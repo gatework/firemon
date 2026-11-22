@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/gatework/netops/parse"
+
 	"github.com/gatework/firemon"
 	"github.com/gatework/firemon/design"
 	"github.com/gatework/firemon/hits"
@@ -54,6 +56,9 @@ type Options struct {
 	// Services, when not nil, is the predefined service book observed on
 	// the device; it overrides the vendor default.
 	Services firemon.ServiceBook
+	// Limits bound what the parser reads; the zero value is the vendor
+	// default.
+	Limits parse.Limits
 }
 
 // Vendors are the supported vendors.
@@ -65,7 +70,7 @@ func Vendors() []firemon.Vendor {
 func For(vendor firemon.Vendor, opts Options) (Platform, error) {
 	switch vendor {
 	case firemon.VendorHillstone:
-		p := hillstone.New(hillstone.Options{Location: opts.Location, Services: opts.Services})
+		p := hillstone.New(hillstone.Options{Location: opts.Location, Services: opts.Services, Limits: opts.Limits})
 		return Platform{
 			Vendor: vendor, Services: hillstone.DefaultServices().With(opts.Services), Applications: hillstone.DefaultApplications(),
 			Parse: p.Parse, Render: hillstone.Renderer{}.Render, DeployCommands: hillstone.DeployCommands,
@@ -73,7 +78,7 @@ func For(vendor firemon.Vendor, opts Options) (Platform, error) {
 			HARole: hillstone.HARole, Capabilities: hillstone.Capabilities(),
 		}, nil
 	case firemon.VendorPaloAlto:
-		p := paloalto.New(paloalto.Options{Location: opts.Location, Services: opts.Services})
+		p := paloalto.New(paloalto.Options{Location: opts.Location, Services: opts.Services, Limits: opts.Limits})
 		loc := cmp.Or(opts.Location, time.UTC)
 		return Platform{
 			Vendor: vendor, Services: paloalto.DefaultServices().With(opts.Services), Applications: paloalto.DefaultApplications(), Naming: paloalto.Naming(),
