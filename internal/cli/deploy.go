@@ -1,11 +1,12 @@
 package cli
 
 import (
-	"bufio"
 	"errors"
 	"fmt"
-	"strings"
+	"io"
 	"time"
+
+	"github.com/gatework/netops/term"
 
 	"github.com/spf13/cobra"
 
@@ -57,8 +58,12 @@ func newDeployCmd(o *options) *cobra.Command {
 			if !prop.Plan.Verified {
 				return errors.New("方案未通过验证，拒绝下发")
 			}
-			if !yes && !confirm(cmd) {
-				return errors.New("未确认，没有发送任何命令")
+			prompt := term.Prompt{In: cmd.InOrStdin(), Out: cmd.ErrOrStderr(), Interactive: true}
+			if err := prompt.ConfirmContext(cmd.Context(), "确认把以上命令下发到设备？", "yes", yes); err != nil {
+				if errors.Is(err, term.ErrAborted) {
+					return fmt.Errorf("未确认，没有发送任何命令：%w", err)
+				}
+				return err
 			}
 			if journalRoot == "" {
 				journalRoot = defaultJournalRoot(o.deps.Getenv)
@@ -93,7 +98,7 @@ func (o *options) push(cmd *cobra.Command, platform bootstrap.Platform, prop wor
 		return err
 	}
 	receipt, err := workflow.Apply(cmd.Context(), client, platform, prop, journal, guard, o.deps.Now)
-	p := &printer{w: cmd.OutOrStdout()}
+	p := &printer{w: o.deployMessages(cmd)}
 	p.f("\n下发结果：%s，日志 %s\n", receipt.Record.Status, dir)
 	if err != nil {
 		p.f("回退命令见上方；不会自动重试\n")
@@ -102,11 +107,11 @@ func (o *options) push(cmd *cobra.Command, platform bootstrap.Platform, prop wor
 	return p.err
 }
 
-func confirm(cmd *cobra.Command) bool {
-	p := &printer{w: cmd.OutOrStdout()}
-	p.f("\n确认把以上命令下发到设备？输入 yes 继续：")
-	line, err := bufio.NewReader(cmd.InOrStdin()).ReadString('\n')
-	return (err == nil || line != "") && strings.TrimSpace(line) == "yes"
+func (o *options) deployMessages(cmd *cobra.Command) io.Writer {
+	if o.json {
+		return cmd.ErrOrStderr()
+	}
+	return cmd.OutOrStdout()
 }
 
 // defaultJournalRoot is the deploy journal root,
@@ -136,7 +141,7 @@ func (o *options) refreshSnapshot(cmd *cobra.Command, platform bootstrap.Platfor
 			}
 		}
 	}
-	p := &printer{w: cmd.OutOrStdout()}
+	p := &printer{w: o.deployMessages(cmd)}
 	if name == "" {
 		p.f("提示：快照库中没有该设备的快照；下次用 --snapshot-name 指定快照名，下发后会自动更新它，否则请运行 firemon collect\n")
 		return p.err

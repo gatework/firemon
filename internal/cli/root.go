@@ -72,6 +72,9 @@ func Run(ctx context.Context, args []string, deps Deps) int {
 			msg = "firemon: " + msg
 		}
 		fmt.Fprintln(deps.Stderr, msg)
+		if errors.Is(err, context.Canceled) && ctx.Err() == context.Canceled {
+			return term.ExitInterrupted
+		}
 		if _, ok := errors.AsType[*usageError](err); ok || strings.HasPrefix(raw, "unknown command ") {
 			return ExitUsage
 		}

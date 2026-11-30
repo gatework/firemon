@@ -4,6 +4,11 @@ All notable changes are documented here, following [Keep a Changelog](https://ke
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-11-30
+
+- Deploy confirmations support cancellation. In JSON mode the proposal stays on stdout and deployment diagnostics go to stderr.
+- NetOps v0.7.0, Net Connector v0.13.0.
+
 ## [0.6.0] - 2026-11-30
 
 - Select operator settings with `--settings FILE` and inspect the installed version with `--version`.
