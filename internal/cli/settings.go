@@ -34,28 +34,31 @@ const app = "firemon"
 // the credentials file beside the settings file under the process
 // environment, so FIREMON_PASSWORD may live in ~/.gatework/.env.
 func (o *options) resolveDefaults(cmd *cobra.Command) error {
+	if o.noSettings && cmd.Flags().Changed("settings") {
+		return &usageError{fmt.Errorf("--settings 与 --no-settings 不能同时使用")}
+	}
+	if o.deps.Getenv == nil {
+		o.deps.Getenv = func(string) string { return "" }
+	}
 	getenv := o.deps.Getenv
-	if getenv == nil {
-		getenv = func(string) string { return "" }
-	}
 	layout := gatework(getenv)
-	path := o.settings
-	if path == "" {
-		path = layout.Discover()
+	document, err := layout.ReadSettings(cmd.Context(), o.settings, o.noSettings)
+	if err != nil {
+		return &usageError{err}
 	}
+	path := document.Path
 	var settings yamlfile.Settings
 	if path != "" {
-		raw, _, err := nbootstrap.ReadFile(cmd.Context(), path, o.settings == "")
-		if err != nil {
-			return &usageError{err}
-		}
-		settings, err = yamlfile.ParseSettings(raw)
+		settings, err = yamlfile.ParseSettings(document.Body)
 		if err != nil {
 			return &usageError{err}
 		}
 	}
-	if err := o.overlayCredentials(cmd.Context(), cmp.Or(path, layout.ConfigPath()), getenv); err != nil {
-		return &usageError{err}
+	if !o.noSettings {
+		if err := o.overlayCredentials(cmd.Context(), cmp.Or(path, layout.ConfigPath()), getenv); err != nil {
+			return &usageError{err}
+		}
+		getenv = o.deps.Getenv
 	}
 	// Relative paths in the settings file are relative to it, as in every
 	// gatework tool.
@@ -127,8 +130,8 @@ func (o *options) inventoryStore() string {
 func gatework(getenv func(string) string) nbootstrap.Env {
 	home, _ := os.UserHomeDir()
 	environ := map[string]string{}
-	if v := getenv(envConfig); v != "" {
-		environ[envConfig] = v
+	if getenv != nil {
+		environ[envConfig] = getenv(envConfig)
 	}
 	return nbootstrap.Env{App: app, Environ: environ, Home: home}
 }

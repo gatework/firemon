@@ -19,7 +19,7 @@ func TestLayout(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "firemon.yml"), []byte("timezone: Asia/Shanghai\ninventory: firemon/inventory.yaml\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, ".env"), []byte("FIREMON_PASSWORD=file\nFIREMON_ENABLE_PASSWORD=file\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, ".env"), []byte("FIREMON_PASSWORD=file\nFIREMON_ENABLE_PASSWORD=file\nFIREMON_TIMEZONE=UTC\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	process := map[string]string{"FIREMON_PASSWORD": "process"}
@@ -45,7 +45,7 @@ func TestLayout(t *testing.T) {
 	if err := o.resolveDefaults(cmd); err != nil {
 		t.Fatal(err)
 	}
-	if o.timezone != "Asia/Shanghai" || o.store != filepath.Join(data, "snapshots") ||
+	if o.timezone != "UTC" || o.store != filepath.Join(data, "snapshots") ||
 		o.inventoryFile != filepath.Join(dir, "firemon", "inventory.yaml") {
 		t.Errorf("defaults timezone=%q store=%q inventory=%q", o.timezone, o.store, o.inventoryFile)
 	}

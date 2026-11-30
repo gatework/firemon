@@ -84,6 +84,8 @@ firemon search --src 10.40.30.5 --dst 10.50.116.25 --service 22 --backup-dir ~/D
 
 The older `protected:`/`protected_zone:` keys still read as protected zones. A transparent (layer-2) firewall needs the far side bound too; without it search says which binding is missing instead of guessing.
 
+Import a local backup with `firemon snapshot import --config FILE --name NAME`. Read it back with `firemon parse --snapshot-name NAME`. Both commands use the configured snapshot store or an explicit `--snapshot-store DIR`.
+
 To select one firewall, supply a configuration file with `--config FILE` (the vendor is recognised from the file; `--vendor` overrides), a stored snapshot with `--snapshot-name NAME` (directory `--snapshot-store`), or the device with `--vendor`, `--host` and `--user` (the password comes from `FIREMON_PASSWORD`, an enable password from `FIREMON_ENABLE_PASSWORD`). `--json` prints machine-readable output.
 
 ```sh
@@ -164,3 +166,9 @@ FIREMON_CORPUS=/path/to/backups make corpus # parse and prove on private configu
 Test layers: unit and golden tests use synthetic fixtures under `testdata/`; the corpus tests run only when `FIREMON_CORPUS` is set; nothing in the test suite connects to a device. `internal/oracle` decides single packets by reading the rules top down, independently of the query engine, and `make corpus` proves the core algorithms on every configuration with it: the engine's first-match decisions on the boundary packets of every rule, designs that permit exactly the request and read back as predicted, cleanups that keep every decision and roll back exactly, and migrations that decide like the source.
 
 Deployment takes a shared device lease. Use `--authz FILE` for operator authorization and `--lease-ttl` for the lease lifetime. See [the policy example](examples/authz.yml).
+
+## 工具运行设置
+
+`firemon settings show --json` 显示配置路径及来源。`firemon settings validate FILE` 校验设置文件的字段与类型。
+
+用 `firemon settings import FILE --dry-run` 预览默认位置，去掉 `--dry-run` 即可导入。默认位置的符号链接引用源文件，配置中的相对路径和相邻凭据继续从源目录读取。重复导入同一文件可直接成功，替换其他已有设置需加 `--replace`。

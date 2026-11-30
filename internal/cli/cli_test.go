@@ -25,7 +25,10 @@ func run(t *testing.T, stdin string, args ...string) (code int, stdout, stderr s
 // runEnv runs with an environment; the settings file is never the user's.
 func runEnv(t *testing.T, env map[string]string, stdin string, args ...string) (code int, stdout, stderr string) {
 	t.Helper()
-	settings := t.TempDir() + "/none.yaml"
+	settings := t.TempDir() + "/settings.yaml"
+	if err := os.WriteFile(settings, []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	var out, errw bytes.Buffer
 	code = cli.Run(t.Context(), args, cli.Deps{
 		Stdin: strings.NewReader(stdin), Stdout: &out, Stderr: &errw,

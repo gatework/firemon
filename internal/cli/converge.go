@@ -69,7 +69,7 @@ type review struct {
 
 func (o *options) converge(cmd *cobra.Command, f convergeFlags) error {
 	var targets []fleetCluster
-	if o.inventoryFile != "" || o.backupDir != "" {
+	if !o.single() && (o.inventoryFile != "" || o.backupDir != "") {
 		var err error
 		if targets, err = o.fleetClusters(cmd, f.clusters); err != nil {
 			return err
@@ -122,7 +122,7 @@ func (o *options) converge(cmd *cobra.Command, f convergeFlags) error {
 // whose snapshots the store holds (a rule unused on the active member may
 // carry the standby's traffic after a failover).
 func (o *options) reviewCounters(cmd *cobra.Command, f convergeFlags, t fleetCluster) (*hits.Snapshot, error) {
-	if (o.inventoryFile == "" && o.backupDir == "") || f.hitsFile != "" {
+	if o.single() || (o.inventoryFile == "" && o.backupDir == "") || f.hitsFile != "" {
 		return o.counters(cmd, f.hitsFile)
 	}
 	if o.backupDir != "" {

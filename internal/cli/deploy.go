@@ -32,6 +32,9 @@ func newDeployCmd(o *options) *cobra.Command {
 			if o.file != "" {
 				return &usageError{errors.New("deploy 直接读取设备，不要指定 --config")}
 			}
+			if o.device.host == "" {
+				return &usageError{errors.New("deploy 需要用 --host 指定设备地址")}
+			}
 			// --snapshot-name names the stored snapshot to refresh after the
 			// change; the configuration itself is read from the device.
 			refresh := o.snapshot

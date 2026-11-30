@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gatework/expect/record"
 	"github.com/gatework/net-connector/connector"
 	"github.com/gatework/net-connector/driver"
 	"github.com/gatework/net-connector/transport"
@@ -43,6 +44,8 @@ type Client struct {
 
 // SSHConfig contains the SSH settings accepted by the operator interface.
 type SSHConfig struct {
+	Recorder                                 *record.Recorder
+	IdentityFile, KeyPassphrase              string
 	Host, Username, Password, EnablePassword string
 	Port                                     int
 	KnownHosts                               string
@@ -57,14 +60,18 @@ func NewSSH(vendor firemon.Vendor, s SSHConfig, parse ParseFunc) (*Client, error
 	if err != nil {
 		return nil, fmt.Errorf("netconnector: %w", err)
 	}
-	creds := credential.Static{Username: s.Username, Password: secret.New(s.Password), EnablePassword: secret.New(s.EnablePassword)}
-	return New(vendor, s.Host, sd, creds, s.Port, s.CommandTimeout, parse)
+	creds := credential.Static{IdentityFile: s.IdentityFile, KeyPassphrase: secret.New(s.KeyPassphrase), Username: s.Username, Password: secret.New(s.Password), EnablePassword: secret.New(s.EnablePassword)}
+	return newClient(vendor, s.Host, sd, creds, s.Port, s.CommandTimeout, parse, s.Recorder)
 }
 
 // New returns a client for the device at host, reached through t. parse
 // converts the running configuration of vendor.
 func New(vendor firemon.Vendor, host string, t transport.Dialer, creds credential.Provider, port int, timeout time.Duration, parse ParseFunc) (*Client, error) {
-	platform, err := platformOf(vendor)
+	return newClient(vendor, host, t, creds, port, timeout, parse, nil)
+}
+
+func newClient(vendor firemon.Vendor, host string, t transport.Dialer, creds credential.Provider, port int, timeout time.Duration, parse ParseFunc, recorder *record.Recorder) (*Client, error) {
+	platform, err := PlatformKey(vendor)
 	if err != nil {
 		return nil, err
 	}
@@ -72,7 +79,7 @@ func New(vendor firemon.Vendor, host string, t transport.Dialer, creds credentia
 	if err != nil {
 		return nil, fmt.Errorf("netconnector: device address %q: %w", host, err)
 	}
-	d, err := connector.NewDialer(connector.Options{Registry: vendors.Builtin(), Credentials: creds, Transport: t, Port: port, Timeout: timeout})
+	d, err := connector.NewDialer(connector.Options{Recorder: recorder, Registry: vendors.Builtin(), Credentials: creds, Transport: t, Port: port, Timeout: timeout})
 	if err != nil {
 		return nil, fmt.Errorf("netconnector: %w", err)
 	}
@@ -80,7 +87,8 @@ func New(vendor firemon.Vendor, host string, t transport.Dialer, creds credentia
 	return &Client{d: d, dev: dev, vendor: vendor, parse: parse}, nil
 }
 
-func platformOf(v firemon.Vendor) (string, error) {
+// PlatformKey returns the connector platform used for device credentials.
+func PlatformKey(v firemon.Vendor) (string, error) {
 	switch v {
 	case firemon.VendorHillstone:
 		return "hillstone", nil

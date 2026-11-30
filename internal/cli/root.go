@@ -10,6 +10,11 @@ import (
 	"strings"
 	"time"
 
+	nbootstrap "github.com/gatework/netops/bootstrap"
+
+	"github.com/gatework/firemon/adapter/yamlfile"
+	"github.com/gatework/netops/cli/settings"
+
 	"github.com/gatework/netops/term"
 
 	"github.com/spf13/cobra"
@@ -75,7 +80,7 @@ func Run(ctx context.Context, args []string, deps Deps) int {
 		if errors.Is(err, context.Canceled) && ctx.Err() == context.Canceled {
 			return term.ExitInterrupted
 		}
-		if _, ok := errors.AsType[*usageError](err); ok || strings.HasPrefix(raw, "unknown command ") {
+		if _, ok := errors.AsType[*usageError](err); ok || errors.Is(err, nbootstrap.ErrConfig) || strings.HasPrefix(raw, "unknown command ") {
 			return ExitUsage
 		}
 		return ExitError
@@ -100,13 +105,14 @@ func (e *usageError) Unwrap() error { return e.err }
 
 // options are the flags shared by every command.
 type options struct {
-	settings string
-	deps     *Deps
-	vendor   string
-	file     string
-	snapshot string
-	store    string
-	book     string
+	settings   string
+	noSettings bool
+	deps       *Deps
+	vendor     string
+	file       string
+	snapshot   string
+	store      string
+	book       string
 	// inventoryFile holds the operator inventory.
 	inventoryFile string
 	backupDir     string
@@ -146,6 +152,8 @@ func newRoot(ctx context.Context, deps *Deps) *cobra.Command {
 	})
 	f := root.PersistentFlags()
 	f.StringVar(&o.settings, "settings", "", "工具运行设置 YAML 文件")
+	f.BoolVar(&o.noSettings, "no-settings", false, "跳过自动发现的设置与凭据文件")
+	root.MarkFlagsMutuallyExclusive("settings", "no-settings")
 	f.StringVar(&o.vendor, "vendor", "", "设备厂商：hillstone 或 paloalto")
 	f.StringVar(&o.file, "config", "", "运行配置文件（代替登录设备读取）")
 	f.StringVar(&o.inventoryFile, "inventory", "", "设备清单 YAML：防火墙、HA 集群与受保护网段；配置备份目录请用 --backup-dir")
@@ -165,7 +173,8 @@ func newRoot(ctx context.Context, deps *Deps) *cobra.Command {
 		return o.resolveDefaults(cmd)
 	}
 	root.SetContext(ctx)
-	root.AddCommand(newCheckCmd(o), newNATCmd(o), newBlockCmd(o), newDeployCmd(o), newCollectCmd(o), newHitsCmd(o), newConvergeCmd(o), newHealthCmd(o), newZonesCmd(o), newAuditCmd(o), newMigrateCmd(o), newParseCmd(o), newServicesCmd(o), newUsageCmd(o)) //nolint:contextcheck // cobra hands the context to RunE through cmd.Context()
+	root.AddCommand(settings.Command(gatework(deps.Getenv), settings.Schema[yamlfile.Settings]))
+	root.AddCommand(newCheckCmd(o), newNATCmd(o), newBlockCmd(o), newDeployCmd(o), newCollectCmd(o), newSnapshotCmd(o), newHitsCmd(o), newConvergeCmd(o), newHealthCmd(o), newZonesCmd(o), newAuditCmd(o), newMigrateCmd(o), newParseCmd(o), newServicesCmd(o), newUsageCmd(o)) //nolint:contextcheck // cobra hands the context to RunE through cmd.Context()
 	localizeHelp(root)
 	return root
 }

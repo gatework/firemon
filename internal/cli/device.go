@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"errors"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -11,10 +10,7 @@ import (
 )
 
 // Environment variables holding credentials; credentials are never flags.
-const (
-	envPassword = "FIREMON_PASSWORD"
-	envEnable   = "FIREMON_ENABLE_PASSWORD"
-)
+const envPassword = "FIREMON_PASSWORD"
 
 // deviceFlags select the device to read or change.
 type deviceFlags struct {
@@ -35,11 +31,9 @@ func (d *deviceFlags) register(cmd *cobra.Command) {
 }
 
 func (d *deviceFlags) client(p bootstrap.Platform, getenv func(string) string) (*netconnector.Client, error) {
-	if d.host == "" || d.user == "" {
-		return nil, &usageError{errors.New("请用 --config 指定配置文件，或用 --host 和 --user 登录设备读取")}
+	s := netconnector.SSHConfig{Host: d.host, Username: d.user, Port: d.port, KnownHosts: d.knownHosts, CommandTimeout: d.timeout}
+	if err := bootstrap.ConfigureLiveSSH(&s, p.Vendor, getenv); err != nil {
+		return nil, &usageError{err}
 	}
-	return netconnector.NewSSH(p.Vendor, netconnector.SSHConfig{
-		Host: d.host, Username: d.user, Password: getenv(envPassword), EnablePassword: getenv(envEnable),
-		Port: d.port, KnownHosts: d.knownHosts, CommandTimeout: d.timeout,
-	}, p.Parse)
+	return netconnector.NewSSH(p.Vendor, s, p.Parse)
 }

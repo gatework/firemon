@@ -32,30 +32,53 @@ func newCollectCmd(o *options) *cobra.Command {
 			if list {
 				return o.listSnapshots(cmd, store)
 			}
-			if name == "" {
-				return &usageError{errors.New("需要 --name 指定快照名称")}
-			}
-			loaded, _, err := o.load(cmd.Context())
-			if err != nil {
-				return err
-			}
-			snap, err := store.Save(cmd.Context(), filestore.Snapshot{
-				Device: name, Host: o.device.host, CollectedAt: o.deps.Now().UTC(), Config: loaded.Config, Raw: loaded.Raw,
-			})
-			if err != nil {
-				return err
-			}
-			if o.json {
-				return writeJSON(cmd.OutOrStdout(), snap)
-			}
-			p := &printer{w: cmd.OutOrStdout()}
-			p.f("已保存快照 %s（%s，%d 条策略，指纹 %s）到 %s\n", snap.Device, snap.Vendor, len(loaded.Config.Rules), snap.Fingerprint[:16], o.store)
-			return p.err
+			return o.saveSnapshot(cmd, store, name)
 		},
 	}
 	cmd.Flags().StringVar(&name, "name", "", "快照名称，通常用设备名")
 	cmd.Flags().BoolVar(&list, "list", false, "列出已保存的快照")
 	return cmd
+}
+
+func newSnapshotCmd(o *options) *cobra.Command {
+	parent := &cobra.Command{Use: "snapshot", Short: "管理配置快照"}
+	var name string
+	imp := &cobra.Command{Use: "import", Short: "从本地配置文件导入具名快照", Args: usageArgs(cobra.NoArgs),
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if o.file == "" || name == "" || o.snapshot != "" {
+				return &usageError{errors.New("导入需要 --config FILE 和 --name，不接受 --snapshot-name")}
+			}
+			store, err := bootstrap.OpenSnapshots(o.store)
+			if err != nil {
+				return err
+			}
+			return o.saveSnapshot(cmd, store, name)
+		}}
+	imp.Flags().StringVar(&name, "name", "", "快照名称")
+	parent.AddCommand(imp)
+	return parent
+}
+
+func (o *options) saveSnapshot(cmd *cobra.Command, store *filestore.Store, name string) error {
+	if name == "" {
+		return &usageError{errors.New("需要 --name 指定快照名称")}
+	}
+	loaded, _, err := o.load(cmd.Context())
+	if err != nil {
+		return err
+	}
+	snap, err := store.Save(cmd.Context(), filestore.Snapshot{
+		Device: name, Host: o.device.host, CollectedAt: o.deps.Now().UTC(), Config: loaded.Config, Raw: loaded.Raw,
+	})
+	if err != nil {
+		return err
+	}
+	if o.json {
+		return writeJSON(cmd.OutOrStdout(), snap)
+	}
+	p := &printer{w: cmd.OutOrStdout()}
+	p.f("已保存快照 %s（%s，%d 条策略，指纹 %s）到 %s\n", snap.Device, snap.Vendor, len(loaded.Config.Rules), snap.Fingerprint[:16], o.store)
+	return p.err
 }
 
 func (o *options) listSnapshots(cmd *cobra.Command, store *filestore.Store) error {

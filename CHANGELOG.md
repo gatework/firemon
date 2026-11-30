@@ -4,6 +4,10 @@ All notable changes are documented here, following [Keep a Changelog](https://ke
 
 ## [Unreleased]
 
+## v0.7.0（2026-12-01）
+
+- 新增共享设置命令和具名快照导入。运行参数接受进程环境和相邻 dotenv 覆盖，结构化输出与诊断按输出流区分。
+
 ## [0.6.1] - 2026-11-30
 
 - Deploy confirmations support cancellation. In JSON mode the proposal stays on stdout and deployment diagnostics go to stderr.

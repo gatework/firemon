@@ -77,6 +77,9 @@ func (o *options) health(cmd *cobra.Command, f healthFlags) error {
 	}
 	p := &printer{w: cmd.OutOrStdout()}
 	var source []string
+	if o.noSettings {
+		source = append(source, "--no-settings")
+	}
 	if o.settings != "" {
 		source = append(source, "--settings", quoteArgument(o.settings))
 	}
