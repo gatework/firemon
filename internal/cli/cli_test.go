@@ -395,7 +395,14 @@ func TestSearchBackupDirectory(t *testing.T) {
 	if len(files) != 1 || !strings.Contains(files[0], "LAB-FW01-192.0.2.1-cleanup.txt") {
 		t.Fatalf("cleanup files %v", files)
 	}
-	code, out, errOut = run(t, "", "health", "--backup-dir", dir, "--timezone", "UTC")
+	settings := filepath.Join(t.TempDir(), "fleet settings.yml")
+	if err := os.WriteFile(settings, []byte("timezone: Asia/Shanghai\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, out, errOut = run(t, "", "health", "--settings", settings, "--backup-dir", dir, "--timezone", "UTC")
+	if !strings.Contains(out, "firemon converge --settings '"+settings+"' --timezone 'UTC'") {
+		t.Errorf("follow-up command lost report settings: %s", out)
+	}
 	if code != cli.ExitOK || !strings.Contains(out, "全网策略健康：1 台") || !strings.Contains(out, "健康分") {
 		t.Fatalf("health: %d\n%s%s", code, out, errOut)
 	}

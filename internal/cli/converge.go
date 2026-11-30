@@ -49,7 +49,7 @@ func newConvergeCmd(o *options) *cobra.Command {
 	fl.DurationVar(&f.minWindow, "min-window", converge.DefaultMinWindow, "判定零命中所需的最短观察时长")
 	fl.BoolVar(&f.plan, "plan", false, "为安全项生成变更方案、命令与回退命令")
 	fl.StringSliceVar(&f.selection, "select", nil, "只处理这些发现（-v 列表方括号中的编号）；默认全部安全项")
-	fl.StringSliceVar(&f.clusters, "cluster", nil, "只处理这些集群（--inventory 时）")
+	fl.StringSliceVar(&f.clusters, "cluster", nil, "只处理指定的集群（备份目录或设备清单）")
 	fl.StringVar(&f.out, "out", "", "清理脚本与回退写入此目录（每台 <设备>-cleanup.txt 与 <设备>-rollback.txt）")
 	fl.CountVarP(&f.verbosity, "verbose", "v", "逐条列出发现及证据")
 	return cmd

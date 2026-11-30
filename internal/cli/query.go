@@ -19,7 +19,7 @@ func newUsageCmd(o *options) *cobra.Command {
 	var verbosity int
 	cmd := &cobra.Command{
 		Use:   "usage --addr 地址",
-		Short: "查找引用某个地址的对象和策略：一台防火墙，或用 --inventory 查全网",
+		Short: "查找引用某个地址的对象和策略：一台防火墙，或从备份目录、设备清单查全网",
 		Long: "列出地址对象和策略里引用该地址的地方。默认先列精确引用：对象或策略一侧就是该地址、落在所查范围内、\n" +
 			"或与它部分重叠，服务器下线或改地址时需要修改；只是包含该地址的更大网段折叠为计数，-v 列出。\n" +
 			"--backup-dir 备份目录或 --inventory 清单文件时逐台查找：\n" +

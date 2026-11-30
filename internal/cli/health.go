@@ -77,8 +77,17 @@ func (o *options) health(cmd *cobra.Command, f healthFlags) error {
 	}
 	p := &printer{w: cmd.OutOrStdout()}
 	var source []string
+	if o.settings != "" {
+		source = append(source, "--settings", quoteArgument(o.settings))
+	}
+	if cmd.Flags().Changed("timezone") {
+		source = append(source, "--timezone", quoteArgument(o.timezone))
+	}
 	if o.inventoryFile != "" {
 		source = append(source, "--inventory", quoteArgument(o.inventoryFile))
+		if o.backupDir == "" {
+			source = append(source, "--snapshot-store", quoteArgument(o.store))
+		}
 	}
 	if o.backupDir != "" {
 		source = append(source, "--backup-dir", quoteArgument(o.backupDir))
@@ -178,10 +187,10 @@ func nextStep(pr health.Priority, source string) string {
 	base := "firemon converge " + source + " --cluster " + quoteArgument(pr.Cluster)
 	switch pr.Worst.Factor {
 	case health.FactorIneffective, health.FactorUnused:
-		return base + " --plan --out ./cleanup（生成已验证的清理脚本与回退）"
+		return base + " --plan --out ./cleanup"
 	case health.FactorBroad, health.FactorNoLog:
-		return base + " -v（逐条评估）"
+		return base + " -v"
 	default:
-		return "firemon parse --config <该设备的配置>（查看无法解析的行）"
+		return "用 firemon parse 的 --config 参数指定该设备的配置文件，查看无法解析的行"
 	}
 }

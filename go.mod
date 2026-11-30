@@ -3,8 +3,8 @@ module github.com/gatework/firemon
 go 1.26.0
 
 require (
-	github.com/gatework/net-connector v0.12.0
-	github.com/gatework/netops v0.5.3
+	github.com/gatework/net-connector v0.12.1
+	github.com/gatework/netops v0.5.4
 	github.com/google/go-cmp v0.7.0
 	github.com/spf13/cobra v1.10.2
 	github.com/spf13/pflag v1.1.0

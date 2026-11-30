@@ -6,8 +6,11 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime/debug"
 	"strings"
 	"time"
+
+	"github.com/gatework/netops/term"
 
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
@@ -27,17 +30,17 @@ type Deps struct {
 
 // Exit codes.
 const (
-	ExitOK = iota
-	ExitError
-	ExitUsage
+	ExitOK    = term.ExitOK
+	ExitError = term.ExitError
+	ExitUsage = term.ExitUsage
 	// ExitNotAllowed reports traffic that is not (fully) allowed; search
 	// returns it when every firewall that needs a change has a verified
 	// one, ready to deploy.
-	ExitNotAllowed
+	ExitNotAllowed = term.ExitFindings
 	// ExitUndecided reports a result that needs a person: rules that
 	// cannot be evaluated offline, a NAT publication that would take over
 	// another server's address, or a change that failed verification.
-	ExitUndecided
+	ExitUndecided = 4
 )
 
 var (
@@ -94,6 +97,7 @@ func (e *usageError) Unwrap() error { return e.err }
 
 // options are the flags shared by every command.
 type options struct {
+	settings string
 	deps     *Deps
 	vendor   string
 	file     string
@@ -122,6 +126,12 @@ func newRoot(ctx context.Context, deps *Deps) *cobra.Command {
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}
+	root.Version = "(devel)"
+	if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" {
+		root.Version = info.Main.Version
+	}
+	root.Flags().Bool("version", false, "显示版本")
+	root.SetVersionTemplate("firemon {{.Version}}\n")
 	root.SetGlobalNormalizationFunc(func(_ *pflag.FlagSet, name string) pflag.NormalizedName {
 		switch name {
 		case "store":
@@ -132,9 +142,10 @@ func newRoot(ctx context.Context, deps *Deps) *cobra.Command {
 		return pflag.NormalizedName(name)
 	})
 	f := root.PersistentFlags()
+	f.StringVar(&o.settings, "settings", "", "工具运行设置 YAML 文件")
 	f.StringVar(&o.vendor, "vendor", "", "设备厂商：hillstone 或 paloalto")
 	f.StringVar(&o.file, "config", "", "运行配置文件（代替登录设备读取）")
-	f.StringVar(&o.inventoryFile, "inventory", "", "设备清单 YAML：防火墙、HA 集群与受保护网段（兼容旧版备份目录参数）")
+	f.StringVar(&o.inventoryFile, "inventory", "", "设备清单 YAML：防火墙、HA 集群与受保护网段；配置备份目录请用 --backup-dir")
 	f.StringVar(&o.backupDir, "backup-dir", "", "配置备份目录（<名称>-<IP>.txt），可配合 --inventory 清单提供拓扑")
 	f.StringVar(&o.snapshot, "snapshot-name", "", "已保存的设备快照名称（collect --list）")
 	f.StringVar(&o.store, "snapshot-store", "", "存放具名配置快照的目录")

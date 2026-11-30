@@ -4,6 +4,12 @@ All notable changes are documented here, following [Keep a Changelog](https://ke
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-11-30
+
+- Select operator settings with `--settings FILE` and inspect the installed version with `--version`.
+- Health report commands carry the selected settings, time zone and snapshot store.
+- Update NetOps to v0.5.4 and Net Connector to v0.12.1.
+
 ## [0.5.0] - 2026-11-30
 
 ### Added

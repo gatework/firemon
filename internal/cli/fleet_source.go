@@ -2,6 +2,7 @@ package cli
 
 import (
 	"runtime"
+	"strings"
 	"sync"
 
 	"github.com/spf13/cobra"
@@ -28,7 +29,7 @@ func (c fleetCluster) Label() string {
 	return c.Name
 }
 
-// fleetClusters loads the fleet of --inventory, a backup directory or an
+// fleetClusters loads the fleet from a configuration backup directory or an
 // inventory file with its snapshots, one entry per cluster in name order;
 // only names the clusters to keep when not empty.
 func (o *options) fleetClusters(cmd *cobra.Command, only []string) ([]fleetCluster, error) {
@@ -69,28 +70,9 @@ func eachParallel(n int, work func(i int)) {
 
 func containsFold(list []string, s string) bool {
 	for _, x := range list {
-		if equalFold(x, s) {
+		if strings.EqualFold(x, s) {
 			return true
 		}
 	}
 	return false
-}
-
-func equalFold(a, b string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range len(a) {
-		ca, cb := a[i], b[i]
-		if 'A' <= ca && ca <= 'Z' {
-			ca += 'a' - 'A'
-		}
-		if 'A' <= cb && cb <= 'Z' {
-			cb += 'a' - 'A'
-		}
-		if ca != cb {
-			return false
-		}
-	}
-	return true
 }

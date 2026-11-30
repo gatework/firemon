@@ -39,10 +39,20 @@ func (o *options) resolveDefaults(cmd *cobra.Command) error {
 		getenv = func(string) string { return "" }
 	}
 	layout := gatework(getenv)
-	path := layout.Discover()
-	settings, err := yamlfile.LoadSettings(path)
-	if err != nil {
-		return &usageError{err}
+	path := o.settings
+	if path == "" {
+		path = layout.Discover()
+	}
+	var settings yamlfile.Settings
+	if path != "" {
+		raw, _, err := nbootstrap.ReadFile(cmd.Context(), path, o.settings == "")
+		if err != nil {
+			return &usageError{err}
+		}
+		settings, err = yamlfile.ParseSettings(raw)
+		if err != nil {
+			return &usageError{err}
+		}
 	}
 	if err := o.overlayCredentials(cmd.Context(), cmp.Or(path, layout.ConfigPath()), getenv); err != nil {
 		return &usageError{err}
