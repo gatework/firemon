@@ -4,6 +4,8 @@ import (
 	"cmp"
 	"slices"
 
+	"github.com/gatework/netops/term"
+
 	"github.com/spf13/cobra"
 
 	"github.com/gatework/firemon"
@@ -21,11 +23,11 @@ func newParseCmd(o *options) *cobra.Command {
 				return err
 			}
 			if full {
-				return writeJSON(cmd.OutOrStdout(), loaded.Config)
+				return term.WriteJSON(cmd.OutOrStdout(), loaded.Config)
 			}
 			s := summarize(loaded.Config, loaded.Firewall)
 			if o.json {
-				return writeJSON(cmd.OutOrStdout(), s)
+				return writeJSON(cmd, s)
 			}
 			p := &printer{w: cmd.OutOrStdout()}
 			// PAN-OS set output carries no software version.

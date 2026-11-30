@@ -76,7 +76,7 @@ func TestSearch_BatchRuleIDs(t *testing.T) {
 			} `json:"firewalls"`
 		} `json:"report"`
 	}
-	if err := json.Unmarshal([]byte(out), &results); err != nil || len(results) != 2 {
+	if err := json.Unmarshal(resultJSON(t, out), &results); err != nil || len(results) != 2 {
 		t.Fatalf("%v\n%s%s", err, out, errOut)
 	}
 	ids := map[string]bool{}

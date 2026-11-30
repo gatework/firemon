@@ -67,7 +67,7 @@ func (o *options) natLookup(cmd *cobra.Command, addr traffic.AddressSet, svc tra
 		out = append(out, natFirewall{Firewall: name, Entries: uses})
 	}
 	if o.json {
-		return writeJSON(cmd.OutOrStdout(), out)
+		return writeJSON(cmd, out)
 	}
 	p := &printer{w: cmd.OutOrStdout()}
 	found := 0

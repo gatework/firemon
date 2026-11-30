@@ -52,6 +52,18 @@ type SSHConfig struct {
 	CommandTimeout                           time.Duration
 }
 
+// SetRecorderFromEnv resolves application recording settings for live SSH.
+func (s *SSHConfig) SetRecorderFromEnv(environ map[string]string) error {
+	if s.Recorder != nil {
+		return nil
+	}
+	r, err := connector.RecorderFromEnv(environ)
+	if err == nil {
+		s.Recorder = r
+	}
+	return err
+}
+
 // NewSSH returns a client using SSH and the supplied device credentials.
 // Host keys are checked strictly against KnownHosts (default
 // ~/.ssh/known_hosts).

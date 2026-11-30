@@ -70,7 +70,7 @@ func (o *options) health(cmd *cobra.Command, f healthFlags) error {
 	}
 	priorities := health.Priorities(devices, 5)
 	if format == formatJSON {
-		return writeJSON(cmd.OutOrStdout(), struct {
+		return writeJSON(cmd, struct {
 			Devices    []healthResult    `json:"devices"`
 			Priorities []health.Priority `json:"priorities"`
 		}{results, priorities})

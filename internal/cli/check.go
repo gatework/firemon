@@ -212,7 +212,7 @@ func (o *options) outputFormat(f string) (string, error) {
 func writeReport(cmd *cobra.Command, format string, rep report.Report, view reportView) error {
 	switch format {
 	case formatJSON:
-		return writeJSON(cmd.OutOrStdout(), rep)
+		return writeJSON(cmd, rep)
 	case formatMarkdown:
 		return printMarkdown(cmd.OutOrStdout(), rep, view)
 	default:

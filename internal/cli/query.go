@@ -50,7 +50,7 @@ func newUsageCmd(o *options) *cobra.Command {
 					Usage: query.New(t.Firewall, query.Options{Now: o.deps.Now}).Usage(a, withAny)}
 			})
 			if o.json {
-				return writeJSON(cmd.OutOrStdout(), usageJSON(uses))
+				return writeJSON(cmd, usageJSON(uses))
 			}
 			p := &printer{w: cmd.OutOrStdout()}
 			printUsage(p, a, uses, verbosity > 0)

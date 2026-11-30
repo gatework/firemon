@@ -116,7 +116,7 @@ func TestAccept_JSONAgreesWithExit(t *testing.T) {
 			Status    string            `json:"status"`
 			Firewalls []json.RawMessage `json:"firewalls"`
 		}
-		if err := json.Unmarshal([]byte(out), &rep); err != nil {
+		if err := json.Unmarshal(resultJSON(t, out), &rep); err != nil {
 			t.Fatalf("%v: %v\n%s%s", c.args, err, out, errOut)
 		}
 		if code != c.code || rep.Status != c.status || rep.Firewalls == nil {

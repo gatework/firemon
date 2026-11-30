@@ -6,13 +6,13 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"runtime/debug"
 	"strings"
 	"time"
 
 	nbootstrap "github.com/gatework/netops/bootstrap"
 
 	"github.com/gatework/firemon/adapter/yamlfile"
+	ncli "github.com/gatework/netops/cli"
 	"github.com/gatework/netops/cli/settings"
 
 	"github.com/gatework/netops/term"
@@ -26,11 +26,13 @@ import (
 
 // Deps are the process resources the commands use.
 type Deps struct {
-	Stdin  io.Reader
-	Stdout io.Writer
-	Stderr io.Writer
-	Getenv func(string) string
-	Now    func() time.Time
+	Interactive bool
+	Environ     map[string]string
+	Stdin       io.Reader
+	Stdout      io.Writer
+	Stderr      io.Writer
+	Getenv      func(string) string
+	Now         func() time.Time
 }
 
 // Exit codes.
@@ -58,6 +60,7 @@ var (
 // Run executes the command line and returns the process exit code.
 func Run(ctx context.Context, args []string, deps Deps) int {
 	root := newRoot(ctx, &deps)
+	ncli.Configure(root)
 	root.SetArgs(args)
 	root.SetIn(deps.Stdin)
 	root.SetOut(deps.Stdout)
@@ -80,7 +83,7 @@ func Run(ctx context.Context, args []string, deps Deps) int {
 		if errors.Is(err, context.Canceled) && ctx.Err() == context.Canceled {
 			return term.ExitInterrupted
 		}
-		if _, ok := errors.AsType[*usageError](err); ok || errors.Is(err, nbootstrap.ErrConfig) || strings.HasPrefix(raw, "unknown command ") {
+		if _, ok := errors.AsType[*usageError](err); ok || errors.Is(err, ncli.ErrUsage) || errors.Is(err, nbootstrap.ErrConfig) || strings.HasPrefix(raw, "unknown command ") {
 			return ExitUsage
 		}
 		return ExitError
@@ -135,10 +138,7 @@ func newRoot(ctx context.Context, deps *Deps) *cobra.Command {
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}
-	root.Version = "(devel)"
-	if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" {
-		root.Version = info.Main.Version
-	}
+	root.Version = ncli.Version()
 	root.Flags().Bool("version", false, "显示版本")
 	root.SetVersionTemplate("firemon {{.Version}}\n")
 	root.SetGlobalNormalizationFunc(func(_ *pflag.FlagSet, name string) pflag.NormalizedName {
@@ -175,7 +175,7 @@ func newRoot(ctx context.Context, deps *Deps) *cobra.Command {
 	root.SetContext(ctx)
 	root.AddCommand(settings.Command(gatework(deps.Getenv), settings.Schema[yamlfile.Settings]))
 	root.AddCommand(newCheckCmd(o), newNATCmd(o), newBlockCmd(o), newDeployCmd(o), newCollectCmd(o), newSnapshotCmd(o), newHitsCmd(o), newConvergeCmd(o), newHealthCmd(o), newZonesCmd(o), newAuditCmd(o), newMigrateCmd(o), newParseCmd(o), newServicesCmd(o), newUsageCmd(o)) //nolint:contextcheck // cobra hands the context to RunE through cmd.Context()
-	localizeHelp(root)
+	groupCommands(root)
 	return root
 }
 
@@ -224,7 +224,7 @@ func (o *options) load(ctx context.Context) (workflow.Loaded, bootstrap.Platform
 	}
 	src := workflow.Source{Platform: p, File: o.file}
 	if o.file == "" {
-		client, err := o.device.client(p, o.deps.Getenv)
+		client, err := o.device.client(p, o.deps)
 		if err != nil {
 			return workflow.Loaded{}, p, err
 		}

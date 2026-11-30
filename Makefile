@@ -23,3 +23,7 @@ corpus:
 	@test -n "$(FIREMON_CORPUS)" || { echo "set FIREMON_CORPUS to a directory of device configurations"; exit 1; }
 	$(GO) test -count=1 -run Corpus -v ./vendors/... | grep -E '^(=== RUN|--- |\s+corpus_test|ok|FAIL)'
 	$(GO) test -count=1 -timeout 40m -run Corpus ./migrate ./internal/oracle
+
+.PHONY: build
+build:
+	$(GO) build -o bin/firemon ./cmd/firemon

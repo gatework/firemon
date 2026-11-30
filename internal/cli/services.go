@@ -4,6 +4,8 @@ import (
 	"os"
 	"strings"
 
+	"github.com/gatework/netops/term"
+
 	"github.com/spf13/cobra"
 
 	"github.com/gatework/firemon"
@@ -22,7 +24,7 @@ func newServicesCmd(o *options) *cobra.Command {
 				return err
 			}
 			if o.json {
-				return writeJSON(cmd.OutOrStdout(), p.Services)
+				return term.WriteJSON(cmd.OutOrStdout(), p.Services)
 			}
 			rows := make([][]string, 0, len(p.Services))
 			for _, name := range p.Services.Names() {

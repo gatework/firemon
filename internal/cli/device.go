@@ -30,9 +30,9 @@ func (d *deviceFlags) register(cmd *cobra.Command) {
 	f.DurationVar(&d.timeout, "command-timeout", 2*time.Minute, "单条设备命令的超时时间")
 }
 
-func (d *deviceFlags) client(p bootstrap.Platform, getenv func(string) string) (*netconnector.Client, error) {
+func (d *deviceFlags) client(p bootstrap.Platform, deps *Deps) (*netconnector.Client, error) {
 	s := netconnector.SSHConfig{Host: d.host, Username: d.user, Port: d.port, KnownHosts: d.knownHosts, CommandTimeout: d.timeout}
-	if err := bootstrap.ConfigureLiveSSH(&s, p.Vendor, getenv); err != nil {
+	if err := bootstrap.ConfigureLiveSSH(&s, p.Vendor, deps.Getenv, deps.Environ); err != nil {
 		return nil, &usageError{err}
 	}
 	return netconnector.NewSSH(p.Vendor, s, p.Parse)

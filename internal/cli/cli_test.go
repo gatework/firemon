@@ -17,6 +17,19 @@ const (
 	paloaltoConf  = "../../vendors/paloalto/testdata/basic.conf"
 )
 
+func resultJSON(t *testing.T, output string) json.RawMessage {
+	t.Helper()
+	var doc struct {
+		Schema    string
+		Generated string
+		Result    json.RawMessage
+	}
+	if err := json.Unmarshal([]byte(output), &doc); err != nil || doc.Schema != "firemon.search.v1" || doc.Generated == "" || doc.Result == nil {
+		t.Fatalf("unexpected search document: %v: %s", err, output)
+	}
+	return doc.Result
+}
+
 func run(t *testing.T, stdin string, args ...string) (code int, stdout, stderr string) {
 	t.Helper()
 	return runEnv(t, nil, stdin, args...)
@@ -96,7 +109,7 @@ func TestRun_QueryJSON(t *testing.T) {
 			} `json:"paths"`
 		} `json:"firewalls"`
 	}
-	if err := json.Unmarshal([]byte(out), &res); err != nil {
+	if err := json.Unmarshal(resultJSON(t, out), &res); err != nil {
 		t.Fatalf("code %d: %v\n%s%s", code, err, out, errOut)
 	}
 	if len(res.Firewalls) != 1 || len(res.Firewalls[0].Paths) != 1 || res.Firewalls[0].Paths[0].From != "trust" || res.Firewalls[0].Paths[0].To != "untrust" {
@@ -192,7 +205,7 @@ func TestRun_Check(t *testing.T) {
 			Status string `json:"status"`
 		} `json:"firewalls"`
 	}
-	if err := json.Unmarshal([]byte(out), &rep); err != nil || len(rep.Firewalls) != 1 || rep.Status == "" {
+	if err := json.Unmarshal(resultJSON(t, out), &rep); err != nil || len(rep.Firewalls) != 1 || rep.Status == "" {
 		t.Fatalf("json report (code %d): %v\n%s", code, err, out)
 	}
 }
@@ -240,7 +253,7 @@ func TestRun_CheckDefaults(t *testing.T) {
 			} `json:"scripts"`
 		} `json:"firewalls"`
 	}
-	if err := json.Unmarshal([]byte(out), &rep); err != nil || len(rep.Firewalls) != 1 || len(rep.Firewalls[0].Scripts) == 0 || len(rep.Firewalls[0].Scripts[0].Rollback) == 0 {
+	if err := json.Unmarshal(resultJSON(t, out), &rep); err != nil || len(rep.Firewalls) != 1 || len(rep.Firewalls[0].Scripts) == 0 || len(rep.Firewalls[0].Scripts[0].Rollback) == 0 {
 		t.Fatalf("json carries the commands (code %d): %v\n%s", code, err, out)
 	}
 }

@@ -54,8 +54,9 @@ func (o *options) resolveDefaults(cmd *cobra.Command) error {
 			return &usageError{err}
 		}
 	}
-	if !o.noSettings {
-		if err := o.overlayCredentials(cmd.Context(), cmp.Or(path, layout.ConfigPath()), getenv); err != nil {
+	envFile, _ := cmd.Flags().GetString("env-file")
+	if !o.noSettings || envFile != "" {
+		if err := o.overlayCredentials(cmd.Context(), cmp.Or(path, layout.ConfigPath()), envFile, getenv); err != nil {
 			return &usageError{err}
 		}
 		getenv = o.deps.Getenv
@@ -98,14 +99,17 @@ func (o *options) resolveDefaults(cmd *cobra.Command) error {
 // overlayCredentials makes o.deps.Getenv fall back to the .env file beside
 // the settings file; the process environment still wins. A missing file is
 // fine; one readable by group or others is refused.
-func (o *options) overlayCredentials(ctx context.Context, settingsPath string, getenv func(string) string) error {
-	if settingsPath == "" {
+func (o *options) overlayCredentials(ctx context.Context, settingsPath, envFile string, getenv func(string) string) error {
+	if settingsPath == "" && envFile == "" {
 		return nil
 	}
-	file, err := nbootstrap.LoadEnv(ctx, "", settingsPath, nil)
+	layout := gatework(getenv)
+	layout.Environ = o.deps.Environ
+	file, err := layout.LoadCredentials(ctx, settingsPath, envFile, o.noSettings)
 	if err != nil || len(file) == 0 {
 		return err
 	}
+	o.deps.Environ = file
 	o.deps.Getenv = func(name string) string { return cmp.Or(getenv(name), file[name]) }
 	return nil
 }

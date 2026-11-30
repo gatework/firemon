@@ -4,6 +4,12 @@ All notable changes are documented here, following [Keep a Changelog](https://ke
 
 ## [Unreleased]
 
+## v0.8.0（2026-12-01）
+
+- 使用 `snapshot import FILE --name NAME` 和 `snapshot list`。原 `collect --list` 在本次版本仍可使用。查询结论改读 `.result.status`。
+- 普通 JSON 查询使用 `--json` 或 `--format json`，脚本从 `.result` 取数。设置路径由 `.path` 迁移至 `.result.path`。
+- 与其他运维工具共享中文帮助、补全、凭据文件和终端契约。
+
 ## v0.7.0（2026-12-01）
 
 - 新增共享设置命令和具名快照导入。运行参数接受进程环境和相邻 dotenv 覆盖，结构化输出与诊断按输出流区分。

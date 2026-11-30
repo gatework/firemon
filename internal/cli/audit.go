@@ -22,7 +22,7 @@ func newAuditCmd(o *options) *cobra.Command {
 			}
 			r := audit.Run(loaded.Firewall, audit.Options{Now: o.deps.Now})
 			if o.json {
-				return writeJSON(cmd.OutOrStdout(), r)
+				return writeJSON(cmd, r)
 			}
 			p := &printer{w: cmd.OutOrStdout()}
 			printAudit(p, r, verbosity > 0)

@@ -176,7 +176,7 @@ func batchExit(results []ticketResult, designed bool) error {
 // writeBatch writes the summary table and each ticket.
 func writeBatch(cmd *cobra.Command, format string, results []ticketResult, platforms map[string]bootstrap.Platform, base reportView) error {
 	if format == formatJSON {
-		return writeJSON(cmd.OutOrStdout(), results)
+		return writeJSON(cmd, results)
 	}
 	p := &printer{w: cmd.OutOrStdout()}
 	md := format == formatMarkdown

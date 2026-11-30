@@ -108,7 +108,7 @@ func (o *options) converge(cmd *cobra.Command, f convergeFlags) error {
 		}
 	}
 	if o.json {
-		return writeJSON(cmd.OutOrStdout(), reviews)
+		return writeJSON(cmd, reviews)
 	}
 	p := &printer{w: cmd.OutOrStdout()}
 	for _, r := range reviews {

@@ -104,7 +104,7 @@ func (o *options) block(cmd *cobra.Command, req blockRequest) error {
 		out = append(out, r)
 	}
 	if o.json {
-		if err := writeJSON(cmd.OutOrStdout(), out); err != nil {
+		if err := writeJSON(cmd, out); err != nil {
 			return err
 		}
 	} else if err := printBlock(cmd, in.Notes, out); err != nil {

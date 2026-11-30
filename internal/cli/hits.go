@@ -73,7 +73,7 @@ func (o *options) readHits(cmd *cobra.Command, name, command, file string) (hits
 	if err != nil {
 		return hits.Snapshot{}, err
 	}
-	client, err := o.device.client(p, o.deps.Getenv)
+	client, err := o.device.client(p, o.deps)
 	if err != nil {
 		return hits.Snapshot{}, err
 	}
@@ -89,7 +89,7 @@ func (o *options) readHits(cmd *cobra.Command, name, command, file string) (hits
 
 func printHits(o *options, cmd *cobra.Command, snap hits.Snapshot) error {
 	if o.json {
-		return writeJSON(cmd.OutOrStdout(), snap)
+		return writeJSON(cmd, snap)
 	}
 	rows := make([][]string, 0, len(snap.Counters))
 	for _, c := range snap.Counters {

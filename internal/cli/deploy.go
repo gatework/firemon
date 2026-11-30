@@ -61,7 +61,7 @@ func newDeployCmd(o *options) *cobra.Command {
 			if !prop.Plan.Verified {
 				return errors.New("方案未通过验证，拒绝下发")
 			}
-			prompt := term.Prompt{In: cmd.InOrStdin(), Out: cmd.ErrOrStderr(), Interactive: true}
+			prompt := term.Prompt{In: cmd.InOrStdin(), Out: cmd.ErrOrStderr(), Interactive: o.deps.Interactive}
 			if err := prompt.ConfirmContext(cmd.Context(), "确认把以上命令下发到设备？", "yes", yes); err != nil {
 				if errors.Is(err, term.ErrAborted) {
 					return fmt.Errorf("未确认，没有发送任何命令：%w", err)
@@ -92,7 +92,7 @@ func newDeployCmd(o *options) *cobra.Command {
 }
 
 func (o *options) push(cmd *cobra.Command, platform bootstrap.Platform, prop workflow.Proposal, journalRoot string, guard deploy.Guard) error {
-	client, err := o.device.client(platform, o.deps.Getenv)
+	client, err := o.device.client(platform, o.deps)
 	if err != nil {
 		return err
 	}
@@ -149,7 +149,7 @@ func (o *options) refreshSnapshot(cmd *cobra.Command, platform bootstrap.Platfor
 		p.f("提示：快照库中没有该设备的快照；下次用 --snapshot-name 指定快照名，下发后会自动更新它，否则请运行 firemon collect\n")
 		return p.err
 	}
-	client, err := o.device.client(platform, o.deps.Getenv)
+	client, err := o.device.client(platform, o.deps)
 	if err != nil {
 		return err
 	}

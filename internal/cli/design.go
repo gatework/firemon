@@ -59,7 +59,7 @@ func printProposal(cmd *cobra.Command, asJSON bool, prop workflow.Proposal, fw *
 		changes[i] = c.String()
 	}
 	if asJSON {
-		return writeJSON(cmd.OutOrStdout(), proposalView{Plan: prop.Plan, ChangeList: changes, Script: prop.Script})
+		return writeJSON(cmd, proposalView{Plan: prop.Plan, ChangeList: changes, Script: prop.Script})
 	}
 	for i, c := range prop.Plan.Changes {
 		changes[i] = changeText(c) // JSON keeps the stable English form above

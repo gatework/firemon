@@ -77,7 +77,7 @@ func (o *options) migrate(cmd *cobra.Command, f migrateFlags) error {
 		return err
 	}
 	if o.json {
-		if err := writeJSON(cmd.OutOrStdout(), struct {
+		if err := writeJSON(cmd, struct {
 			From           firemon.Vendor `json:"from"`
 			To             firemon.Vendor `json:"to"`
 			DisabledDenies []string       `json:"disabled_denies,omitempty"`

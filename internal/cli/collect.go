@@ -43,8 +43,14 @@ func newCollectCmd(o *options) *cobra.Command {
 func newSnapshotCmd(o *options) *cobra.Command {
 	parent := &cobra.Command{Use: "snapshot", Short: "管理配置快照"}
 	var name string
-	imp := &cobra.Command{Use: "import", Short: "从本地配置文件导入具名快照", Args: usageArgs(cobra.NoArgs),
-		RunE: func(cmd *cobra.Command, _ []string) error {
+	imp := &cobra.Command{Use: "import [FILE]", Short: "从本地配置文件导入具名快照", Args: usageArgs(cobra.MaximumNArgs(1)),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if len(args) == 1 {
+				if cmd.Flags().Changed("config") {
+					return &usageError{errors.New("请仅指定一个设备配置文件")}
+				}
+				o.file = args[0]
+			}
 			if o.file == "" || name == "" || o.snapshot != "" {
 				return &usageError{errors.New("导入需要 --config FILE 和 --name，不接受 --snapshot-name")}
 			}
@@ -55,7 +61,14 @@ func newSnapshotCmd(o *options) *cobra.Command {
 			return o.saveSnapshot(cmd, store, name)
 		}}
 	imp.Flags().StringVar(&name, "name", "", "快照名称")
-	parent.AddCommand(imp)
+	list := &cobra.Command{Use: "list", Short: "列出已保存的快照", Args: usageArgs(cobra.NoArgs), RunE: func(cmd *cobra.Command, _ []string) error {
+		store, err := bootstrap.OpenSnapshots(o.store)
+		if err != nil {
+			return err
+		}
+		return o.listSnapshots(cmd, store)
+	}}
+	parent.AddCommand(imp, list)
 	return parent
 }
 
@@ -74,7 +87,7 @@ func (o *options) saveSnapshot(cmd *cobra.Command, store *filestore.Store, name 
 		return err
 	}
 	if o.json {
-		return writeJSON(cmd.OutOrStdout(), snap)
+		return writeJSON(cmd, snap)
 	}
 	p := &printer{w: cmd.OutOrStdout()}
 	p.f("已保存快照 %s（%s，%d 条策略，指纹 %s）到 %s\n", snap.Device, snap.Vendor, len(loaded.Config.Rules), snap.Fingerprint[:16], o.store)
@@ -87,7 +100,7 @@ func (o *options) listSnapshots(cmd *cobra.Command, store *filestore.Store) erro
 		return err
 	}
 	if o.json {
-		return writeJSON(cmd.OutOrStdout(), snaps)
+		return writeJSON(cmd, snaps)
 	}
 	rows := make([][]string, 0, len(snaps))
 	for _, s := range snaps {

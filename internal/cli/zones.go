@@ -33,7 +33,7 @@ func newZonesCmd(o *options) *cobra.Command {
 			}
 			suggestions := inv.SuggestZones()
 			if o.json {
-				return writeJSON(cmd.OutOrStdout(), suggestions)
+				return writeJSON(cmd, suggestions)
 			}
 			p := &printer{w: cmd.OutOrStdout()}
 			printZoneSuggestions(p, suggestions)
