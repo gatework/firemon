@@ -4,11 +4,74 @@ All notable changes are documented here, following [Keep a Changelog](https://ke
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-11-30
+
 ### Added
 
 - `firemon deploy` leases the firewall by management address in the lease area every gatework tool shares (`~/.local/share/gatework/leases`, overridable with `$GATEWORK_LEASES_DIR`) before it opens a session, and releases the lease afterwards. A firewall that fabric or another tool is changing is refused with the holder's name; no command is sent. `--lease-ttl` bounds the lease (default 1h).
 - `--authz <policy>` checks `$USER`'s `deploy` permission with netops `authz` before any session opens. Without the flag, behavior is unchanged. See `examples/authz.yml`.
-- netops updated to v0.5.2.
+- Updated NetOps to v0.5.3, Net Connector to v0.12.0 and Expect to v0.4.1.
+- Added explicit `--backup-dir`, `--snapshot-name` and `--snapshot-store` arguments; the legacy spellings remain supported.
+
+- Transparent firewalls (ADR 0020):
+  - StoneOS management ports (`MGT0`) no longer make routes or claim addresses.
+  - A routed firewall that also bridges, without zone bindings, is taken not to bridge the request, a stated premise (`--strict` keeps asking for zones).
+  - `firemon zones suggest --inventory …` proposes the missing zone bindings from the rules, with evidence and confidence.
+  - On 60 sampled corpus queries, indeterminate results went from 31 to 0.
+- StoneOS `periodic day-in-month` and `day-range` schedules are parsed (they made rules using them undecidable) and render back in cleanup rollbacks.
+- Cleanup verification checks one direction per outcome: both evaluations partition the same bound, so inclusion implies equality. This halves the CPU of that step (LAB9-IN `converge --plan` about 30% faster in the benchmark).
+- `firemon usage --addr … --inventory …` searches the whole fleet. It lists precise references first (the object or rule side is the address, lies within it, or overlaps it) and folds broader networks into a count (`-v` lists them).
+
+
+
+- Package `platform` exports the vendor bundle the CLI uses (`For`, `Vendors`, `Platform.MigrationTarget`), so backends parse, render, read hit counters and plan migrations without rebuilding it.
+- `Platform.HARole` reads a member's runtime HA role: from the StoneOS prompt (`(M)`/`(B)`), and from the PAN-OS prompt or `show high-availability state` (`HAStateCommand`; not yet checked on a device).
+- Design plans over the period the access must hold: a timed rule in force only part of it counts against the access (`query.ScheduleWorstCase`). A scheduled deny is a conflict for permanent access, and rules are extended only when they are in force exactly when the intent asks.
+- Design: an undecidable deny that may match first (an application deny on a port no application claims) leaves the access indeterminate and names the rule, as ADR 0017 states; a plan that opens nothing is not verified.
+- `migrate` translates policy-based routing between StoneOS and PAN-OS, keeping each entry's place in the order of every ingress it applies to; both renderers write policy routes and bindings.
+- Fix: `nat` reports a rule in effect when any decided path uses it, and judges shadowing only on the paths its zones apply to.
+- Fix: a deployment whose session close fails persists the settled (uncertain) record again.
+- Fix: migration keeps a default static route distance the target's default.
+
+- Fleet health and cleanup output (ADR 0019):
+  - `firemon health --inventory DIR|FILE` scores every cluster with stated deductions and lists the first things to fix, each with the command that acts on it.
+  - `converge` and `audit` print a summary by default (`-v` lists findings). `converge --inventory` accepts a backup directory; `--cluster` narrows the fleet; `--plan --out DIR` writes the cleanup and rollback files.
+  - Coverage analysis includes rules restricted to applications, and finishes on every corpus firewall: a projection test, then an order-free fallback past the budget.
+  - `parse`/`audit` count conditional rules apart from undecidable ones.
+  - Performance: the wide query went from 1.7 s to 0.76 s (report spaces gathered once instead of merged piece by piece). Fleet review runs in parallel.
+
+- `search` answers with scripts, firewall by firewall:
+  - the existing rules that permit the traffic, in the device's own text (`Config.Source`, recorded by both parsers; `Config.RuleSource` puts the addresses, services and schedules a rule names before it);
+  - the add or modify script, with its rollback, for what is still needed.
+
+  `-v` keeps the reasoning and `-vv` the full detail. The model is version 6: snapshots are parsed again to record the source text.
+
+
+
+- Hop chaining, change risk and operations output (ADR 0018):
+  - **Bounded output.** Wide requests print a zone-pair summary and bounded lists (the /16-to-any probe went from 1.7 MB to 20 KB); `-v`/`--json` keep everything.
+  - **One reading of each firewall.** Firewalls are described by flows; the conclusion says whether the plans add or modify rules, and rules not chosen for modification are named with the reasons. Applications are spelled as configured.
+  - **NAT chaining.** A firewall whose NAT rewrites traffic hands the translated packet on: the next firewall is evaluated and planned for the server address and port it really sees.
+  - **Change risk.** Planned changes are graded for risk, including bypassing a network-isolation deny.
+  - **Operations.**
+    - `--until` grants temporary access, through a validity window (StoneOS) or a one-time schedule (PAN-OS).
+    - `--file` answers a CSV batch of tickets, each designed on the ones before it.
+    - `--format markdown` prints a report ready for a ticket.
+
+- Determinate verdicts with stated premises (ADR 0017):
+  - A five-tuple query identifies the traffic as the standard application of its ports (tcp/22 is SSH). Rules for other applications no longer leave it "需确认".
+  - Rules by user, URL category or domain name, and scheduled rules inactive at the query time, are taken not to match. The report lists each such premise with what it would change.
+  - `--user` and `--url-category` settle those criteria exactly; `--strict` keeps the conservative reading.
+  - The model is version 5 (predefined application groups). The PAN-OS application book gains the applications seen on production rulebases.
+- `search` reports by flow:
+  - Every source × destination item is followed through the firewalls it crosses, in order, with the deciding rule on each.
+  - Firewalls are named `NAME(management address)`, taken from the backup file name or the inventory `host`, with their HA peers.
+  - Planned rules print in full: action, zones, source, destination, service, application, time, logging and objects created. Modified rules show their state before the change.
+- Fix: a plan with several parts on one cluster was never re-verified after merging, so it printed "方案验证未通过（未验证）" without commands. It is now replayed and verified from the current configuration.
+- Input: full-width digits and punctuation are read as ASCII. A host written as a network or broadcast address (`10.1.1.0`) is flagged in case a mask is missing.
+
+- `--inventory` accepts a configuration backup directory: its Hillstone and PAN-OS configurations become the fleet, read directly; the configured inventory file still supplies clusters, roles and zone bindings for the firewalls it names, the others pair into HA clusters by name and own what their routes reach.
+- Paths follow the shared gatework layout: the settings file is `$FIREMON_CONFIG`, `./firemon.yml`, then `~/.gatework/firemon.yml` (was `~/.config/firemon/config.yaml`, which on macOS resolved under `~/Library/Application Support`), with relative paths resolved against it; credentials may come from the `.env` beside it under the process environment; snapshots default to `~/.local/share/gatework/firemon/snapshots` and deploy journals to `~/.local/share/gatework/firemon/deploy` (was the OS cache directory).
 
 ## [0.4.2] - 2026-11-21
 

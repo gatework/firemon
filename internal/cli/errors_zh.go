@@ -33,7 +33,7 @@ func vendor(flag, value string) (firemon.Vendor, error) {
 // snapshotError explains a snapshot that cannot be loaded.
 func snapshotError(err error, name, store string) error {
 	if errors.Is(err, filestore.ErrNotFound) {
-		return &usageError{fmt.Errorf("快照 %s 不存在（快照目录 %s）：先用 firemon collect --name %s 保存，或用 --store 指定快照目录", name, store, name)}
+		return &usageError{fmt.Errorf("快照 %s 不存在（快照目录 %s）：先用 firemon collect --name %s 保存，或用 --snapshot-store 指定快照目录", name, store, name)}
 	}
 	return fmt.Errorf("读取快照 %s 失败：%w", name, err)
 }
@@ -41,9 +41,9 @@ func snapshotError(err error, name, store string) error {
 // inventoryError explains an inventory file that cannot be read.
 func inventoryError(err error, path string) error {
 	if errors.Is(err, fs.ErrNotExist) {
-		return &usageError{fmt.Errorf("找不到库存文件 %s：用 --inventory 指定，或设置环境变量 FIREMON_INVENTORY", path)}
+		return &usageError{fmt.Errorf("找不到设备清单文件 %s：用 --inventory 指定，或设置环境变量 FIREMON_INVENTORY", path)}
 	}
-	return &usageError{fmt.Errorf("库存文件 %s 有误：%w", path, err)}
+	return &usageError{fmt.Errorf("设备清单文件 %s 有误：%w", path, err)}
 }
 
 // cobraErrors translate the argument errors cobra returns in English.

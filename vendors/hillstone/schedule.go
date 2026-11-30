@@ -1,6 +1,7 @@
 package hillstone
 
 import (
+	"strconv"
 	"strings"
 	"time"
 
@@ -14,9 +15,10 @@ import (
 //	description "TEXT"
 //
 // A period spanning days ("monday 08:00 to friday 18:00") becomes one
-// recurrence per day. day-in-month and day-range are reported as
-// diagnostics; a schedule with an unparsed period makes the rules using it
-// undecidable.
+// recurrence per day; "day-range D1 HH:MM:SS to D2 HH:MM:SS" likewise
+// becomes one recurrence per day of the month, and "day-in-month D,D…"
+// one recurrence on those days. A schedule with an unparsed period makes
+// the rules using it undecidable.
 func (s *state) schedule(b block, head *words) {
 	name := head.next()
 	sch := s.schedules.upsert(name, func() firemon.Schedule { return firemon.Schedule{Name: name} })
@@ -84,6 +86,23 @@ func (s *state) dateTime(w *words) (time.Time, bool) {
 }
 
 func periodic(w *words) ([]firemon.Recurrence, bool) {
+	switch w.peek() {
+	case "day-in-month":
+		w.next()
+		days, ok := monthDays(w.next())
+		if !ok {
+			return nil, false
+		}
+		var r firemon.Recurrence
+		if r.Start, r.End, ok = clockSpan(w); !ok {
+			return nil, false
+		}
+		r.MonthDays = days
+		return []firemon.Recurrence{r}, true
+	case "day-range":
+		w.next()
+		return monthSpan(w)
+	}
 	if from, ok := weekday(w.peek()); ok && w.peekAt(2) == "to" {
 		if to, ok := weekday(w.peekAt(3)); ok {
 			return spanning(w, from, to)
@@ -142,20 +161,25 @@ func sameDay(w *words) (firemon.Recurrence, bool) {
 			return firemon.Recurrence{}, false
 		}
 	}
-	start, ok := clockOffset(w.next())
-	if !ok || w.next() != "to" {
+	var ok bool
+	if r.Start, r.End, ok = clockSpan(w); !ok {
 		return firemon.Recurrence{}, false
-	}
-	end, ok := clockOffset(w.next())
-	if !ok || !w.done() {
-		return firemon.Recurrence{}, false
-	}
-	// StoneOS end times are inclusive to the second.
-	r.Start, r.End = start, end+time.Second
-	if end >= 24*time.Hour-time.Second {
-		r.End = 24 * time.Hour
 	}
 	return r, true
+}
+
+// clockSpan reads "HH:MM:SS to HH:MM:SS" to the end of the line. StoneOS
+// end times are inclusive to the second.
+func clockSpan(w *words) (start, end time.Duration, ok bool) {
+	start, ok = clockOffset(w.next())
+	if !ok || w.next() != "to" {
+		return 0, 0, false
+	}
+	last, ok := clockOffset(w.next())
+	if !ok || !w.done() {
+		return 0, 0, false
+	}
+	return start, min(last+time.Second, 24*time.Hour), true
 }
 
 func weekday(text string) (time.Weekday, bool) {
@@ -179,4 +203,44 @@ func clockOffset(text string) (time.Duration, bool) {
 		return 0, false
 	}
 	return time.Duration(t.Hour())*time.Hour + time.Duration(t.Minute())*time.Minute + time.Duration(t.Second())*time.Second, true
+}
+
+// monthDays parses "3,11,12": days of the month, 1-31.
+func monthDays(text string) ([]int, bool) {
+	var days []int
+	for f := range strings.SplitSeq(text, ",") {
+		d, err := strconv.Atoi(f)
+		if err != nil || d < 1 || d > 31 {
+			return nil, false
+		}
+		days = append(days, d)
+	}
+	return days, len(days) > 0
+}
+
+// monthSpan reads "D1 HH:MM:SS to D2 HH:MM:SS": a continuous period from
+// one day of the month to another, as one recurrence per day. A period
+// ending on an earlier day wraps into the next month.
+func monthSpan(w *words) ([]firemon.Recurrence, bool) {
+	from, ok1 := monthDays(w.next())
+	start, ok2 := clockOffset(w.next())
+	to := w.next() == "to"
+	last, ok3 := monthDays(w.next())
+	end, ok4 := clockOffset(w.next())
+	if !ok1 || !ok2 || !to || !ok3 || !ok4 || !w.done() || len(from) != 1 || len(last) != 1 {
+		return nil, false
+	}
+	end = min(end+time.Second, 24*time.Hour) // inclusive to the second
+	d1, d2 := from[0], last[0]
+	if d1 == d2 {
+		if end <= start {
+			return nil, false // a month-long period: not a form StoneOS writes
+		}
+		return []firemon.Recurrence{{MonthDays: []int{d1}, Start: start, End: end}}, true
+	}
+	out := []firemon.Recurrence{{MonthDays: []int{d1}, Start: start, End: 24 * time.Hour}}
+	for d := d1%31 + 1; d != d2; d = d%31 + 1 {
+		out = append(out, firemon.Recurrence{MonthDays: []int{d}, Start: 0, End: 24 * time.Hour})
+	}
+	return append(out, firemon.Recurrence{MonthDays: []int{d2}, Start: 0, End: end}), true
 }

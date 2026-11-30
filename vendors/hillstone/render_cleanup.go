@@ -3,6 +3,7 @@ package hillstone
 import (
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -77,6 +78,17 @@ func renderSchedule(s firemon.Schedule) ([]string, error) {
 		out = append(out, line+" end "+stoneTime(w.End))
 	}
 	for _, r := range s.Recurrences {
+		if len(r.MonthDays) > 0 {
+			if len(r.Days) > 0 {
+				return nil, fmt.Errorf("hillstone: schedule %q: a period on both weekdays and month days", s.Name)
+			}
+			days := make([]string, len(r.MonthDays))
+			for i, d := range r.MonthDays {
+				days[i] = strconv.Itoa(d)
+			}
+			out = append(out, "  periodic day-in-month "+strings.Join(days, ",")+" "+clockText(r.Start)+" to "+clockText(r.End-time.Second))
+			continue
+		}
 		days := "daily"
 		if len(r.Days) > 0 {
 			names := make([]string, len(r.Days))

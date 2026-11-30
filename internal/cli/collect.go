@@ -5,8 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -23,9 +21,9 @@ func newCollectCmd(o *options) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "collect",
 		Short: "保存设备配置为快照，或列出已保存的快照",
-		Long: "读取运行配置（或 --config 指定的文件），解析后以 --name 为名保存到快照目录 --store；\n" +
-			"其他命令用 --snapshot 名称 使用该快照。--list 列出已保存的快照。",
-		Args: cobra.NoArgs,
+		Long: "读取运行配置（或 --config 指定的文件），解析后以 --name 为名保存到快照目录 --snapshot-store；\n" +
+			"其他命令用 --snapshot-name 名称 使用该快照。--list 列出已保存的快照。",
+		Args: usageArgs(cobra.NoArgs),
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			store, err := bootstrap.OpenSnapshots(o.store)
 			if err != nil {
@@ -80,7 +78,7 @@ func (o *options) listSnapshots(cmd *cobra.Command, store *filestore.Store) erro
 // loadSnapshot compiles a stored snapshot; its vendor selects the platform.
 func (o *options) loadSnapshot(ctx context.Context) (workflow.Loaded, bootstrap.Platform, error) {
 	if o.file != "" {
-		return workflow.Loaded{}, bootstrap.Platform{}, &usageError{errors.New("--config 和 --snapshot 只能二选一")}
+		return workflow.Loaded{}, bootstrap.Platform{}, &usageError{errors.New("--config 和 --snapshot-name 只能二选一")}
 	}
 	store, err := bootstrap.OpenSnapshots(o.store)
 	if err != nil {
@@ -103,12 +101,9 @@ func (o *options) loadSnapshot(ctx context.Context) (workflow.Loaded, bootstrap.
 	return loaded, p, err
 }
 
-func defaultStore() string {
-	dir, err := os.UserConfigDir()
-	if err != nil {
-		return "firemon-snapshots"
-	}
-	return filepath.Join(dir, "firemon", "snapshots")
+// defaultStore is the snapshot store, ~/.local/share/gatework/firemon/snapshots.
+func defaultStore(getenv func(string) string) string {
+	return dataDir(getenv, "snapshots", "firemon-snapshots")
 }
 
 // loadStored loads a snapshot; one stored by another firemon version is

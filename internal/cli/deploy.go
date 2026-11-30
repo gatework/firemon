@@ -4,8 +4,6 @@ import (
 	"bufio"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -33,7 +31,7 @@ func newDeployCmd(o *options) *cobra.Command {
 			if o.file != "" {
 				return &usageError{errors.New("deploy 直接读取设备，不要指定 --config")}
 			}
-			// --snapshot names the stored snapshot to refresh after the
+			// --snapshot-name names the stored snapshot to refresh after the
 			// change; the configuration itself is read from the device.
 			refresh := o.snapshot
 			o.snapshot = ""
@@ -62,6 +60,9 @@ func newDeployCmd(o *options) *cobra.Command {
 			if !yes && !confirm(cmd) {
 				return errors.New("未确认，没有发送任何命令")
 			}
+			if journalRoot == "" {
+				journalRoot = defaultJournalRoot(o.deps.Getenv)
+			}
 			guard, err := bootstrap.Guard(cmd.Context(), o.deps.Getenv, authzPath, leaseTTL)
 			if err != nil {
 				return err
@@ -76,7 +77,7 @@ func newDeployCmd(o *options) *cobra.Command {
 	f := cmd.Flags()
 	f.BoolVar(&apply, "apply", false, "把变更下发到设备（默认只演练）")
 	f.BoolVar(&yes, "yes", false, "加 --apply 时不再询问确认")
-	f.StringVar(&journalRoot, "journal", defaultJournalRoot(), "下发日志目录")
+	f.StringVar(&journalRoot, "journal", "", "下发日志目录（默认 ~/.local/share/gatework/firemon/deploy）")
 	f.StringVar(&authzPath, "authz", "", "权限策略文件（省略表示不做权限检查）")
 	f.DurationVar(&leaseTTL, "lease-ttl", time.Hour, "设备租约时长；进程异常退出后到期自动释放")
 	return cmd
@@ -108,17 +109,15 @@ func confirm(cmd *cobra.Command) bool {
 	return (err == nil || line != "") && strings.TrimSpace(line) == "yes"
 }
 
-func defaultJournalRoot() string {
-	dir, err := os.UserCacheDir()
-	if err != nil {
-		return "firemon-journal"
-	}
-	return filepath.Join(dir, "firemon", "deploy")
+// defaultJournalRoot is the deploy journal root,
+// ~/.local/share/gatework/firemon/deploy.
+func defaultJournalRoot(getenv func(string) string) string {
+	return dataDir(getenv, "deploy", "firemon-journal")
 }
 
 // refreshSnapshot stores the device's configuration after a change, so
 // that the next search sees it and does not design the same change again.
-// The snapshot is the one --snapshot names, else the one stored from the
+// The snapshot is the one --snapshot-name names, else the one stored from the
 // same device address.
 func (o *options) refreshSnapshot(cmd *cobra.Command, platform bootstrap.Platform, name string) error {
 	store, err := bootstrap.OpenSnapshots(o.store)
@@ -139,7 +138,7 @@ func (o *options) refreshSnapshot(cmd *cobra.Command, platform bootstrap.Platfor
 	}
 	p := &printer{w: cmd.OutOrStdout()}
 	if name == "" {
-		p.f("提示：快照库中没有该设备的快照；下次用 --snapshot 指定快照名，下发后会自动更新它，否则请运行 firemon collect\n")
+		p.f("提示：快照库中没有该设备的快照；下次用 --snapshot-name 指定快照名，下发后会自动更新它，否则请运行 firemon collect\n")
 		return p.err
 	}
 	client, err := o.device.client(platform, o.deps.Getenv)

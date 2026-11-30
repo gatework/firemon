@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 
 	"github.com/gatework/firemon/internal/bootstrap"
 	"github.com/gatework/firemon/internal/workflow"
@@ -68,21 +69,21 @@ func Run(ctx context.Context, args []string, deps Deps) int {
 			msg = "firemon: " + msg
 		}
 		fmt.Fprintln(deps.Stderr, msg)
-		if _, ok := errors.AsType[*usageError](err); ok || isCobraUsage(raw) {
+		if _, ok := errors.AsType[*usageError](err); ok || strings.HasPrefix(raw, "unknown command ") {
 			return ExitUsage
 		}
 		return ExitError
 	}
 }
 
-// isCobraUsage reports the argument errors cobra returns unwrapped.
-func isCobraUsage(msg string) bool {
-	for _, p := range []string{"unknown command", "accepts ", "requires at ", "invalid argument", "unknown flag", "unknown shorthand flag"} {
-		if strings.Contains(msg, p) {
-			return true
+// usageArgs marks positional argument errors at the validation boundary.
+func usageArgs(validate cobra.PositionalArgs) cobra.PositionalArgs {
+	return func(cmd *cobra.Command, args []string) error {
+		if err := validate(cmd, args); err != nil {
+			return &usageError{err}
 		}
+		return nil
 	}
-	return false
 }
 
 // usageError marks invalid flags or arguments.
@@ -99,9 +100,11 @@ type options struct {
 	snapshot string
 	store    string
 	book     string
-	// inventoryFile is the YAML operator inventory with protected networks.
+	// inventoryFile holds the operator inventory.
 	inventoryFile string
+	backupDir     string
 	timezone      string
+
 	// timezoneDefault reports no time zone chosen by flag, environment or
 	// settings: a configuration that names its own is read in it.
 	timezoneDefault bool
@@ -119,20 +122,36 @@ func newRoot(ctx context.Context, deps *Deps) *cobra.Command {
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}
+	root.SetGlobalNormalizationFunc(func(_ *pflag.FlagSet, name string) pflag.NormalizedName {
+		switch name {
+		case "store":
+			name = "snapshot-store"
+		case "snapshot":
+			name = "snapshot-name"
+		}
+		return pflag.NormalizedName(name)
+	})
 	f := root.PersistentFlags()
 	f.StringVar(&o.vendor, "vendor", "", "设备厂商：hillstone 或 paloalto")
 	f.StringVar(&o.file, "config", "", "运行配置文件（代替登录设备读取）")
-	f.StringVar(&o.snapshot, "snapshot", "", "使用已保存的该设备快照（见 collect）")
-	f.StringVar(&o.store, "store", "", "快照目录（默认依次取 $FIREMON_STORE、库存文件的 store、配置文件、用户配置目录）")
-	f.StringVar(&o.inventoryFile, "inventory", "", "库存文件（YAML）：防火墙、HA 集群、快照与受保护网段（默认取 $FIREMON_INVENTORY 或配置文件）")
+	f.StringVar(&o.inventoryFile, "inventory", "", "设备清单 YAML：防火墙、HA 集群与受保护网段（兼容旧版备份目录参数）")
+	f.StringVar(&o.backupDir, "backup-dir", "", "配置备份目录（<名称>-<IP>.txt），可配合 --inventory 清单提供拓扑")
+	f.StringVar(&o.snapshot, "snapshot-name", "", "已保存的设备快照名称（collect --list）")
+	f.StringVar(&o.store, "snapshot-store", "", "存放具名配置快照的目录")
 	f.StringVar(&o.book, "predefined-service", "", "设备上实际的预定义服务表（JSON），覆盖厂商默认值（见 predefined-service 命令）")
 	f.StringVar(&o.timezone, "timezone", "", "设备时区，用于时间计划，IANA 名称（默认取 $FIREMON_TIMEZONE、配置文件或本机时区）")
 	f.BoolVar(&o.json, "json", false, "输出 JSON")
 	o.device.register(root)
 	root.SetFlagErrorFunc(func(_ *cobra.Command, err error) error { return &usageError{err} })
-	root.PersistentPreRunE = func(cmd *cobra.Command, _ []string) error { return o.resolveDefaults(cmd) }
+	//nolint:contextcheck // cobra hands the command context to resolveDefaults through cmd.Context()
+	root.PersistentPreRunE = func(cmd *cobra.Command, _ []string) error {
+		if cmd.Parent() == root && (cmd.Name() == "help" || cmd.Name() == "completion") {
+			return nil
+		}
+		return o.resolveDefaults(cmd)
+	}
 	root.SetContext(ctx)
-	root.AddCommand(newCheckCmd(o), newNATCmd(o), newBlockCmd(o), newDeployCmd(o), newCollectCmd(o), newHitsCmd(o), newConvergeCmd(o), newAuditCmd(o), newMigrateCmd(o), newParseCmd(o), newServicesCmd(o), newUsageCmd(o)) //nolint:contextcheck // cobra hands the context to RunE through cmd.Context()
+	root.AddCommand(newCheckCmd(o), newNATCmd(o), newBlockCmd(o), newDeployCmd(o), newCollectCmd(o), newHitsCmd(o), newConvergeCmd(o), newHealthCmd(o), newZonesCmd(o), newAuditCmd(o), newMigrateCmd(o), newParseCmd(o), newServicesCmd(o), newUsageCmd(o)) //nolint:contextcheck // cobra hands the context to RunE through cmd.Context()
 	localizeHelp(root)
 	return root
 }
@@ -141,7 +160,7 @@ func newRoot(ctx context.Context, deps *Deps) *cobra.Command {
 func (o *options) platform() (bootstrap.Platform, error) {
 	name := o.vendor
 	if name == "" && !o.single() {
-		return bootstrap.Platform{}, &usageError{errors.New("该命令一次处理一台防火墙：请用 --snapshot 快照名、--config 配置文件或 --host 设备地址指定（已保存的快照见 firemon collect --list）")}
+		return bootstrap.Platform{}, &usageError{errors.New("该命令一次处理一台防火墙：请用 --snapshot-name 快照名、--config 配置文件或 --host 设备地址指定（已保存的快照见 firemon collect --list）")}
 	}
 	if o.file != "" {
 		if _, err := os.Stat(o.file); err != nil {
@@ -171,7 +190,7 @@ func (o *options) platform() (bootstrap.Platform, error) {
 	return bootstrap.Lookup(v, loc, book)
 }
 
-// load reads the configuration from --config, --snapshot or the device.
+// load reads the configuration from --config, --snapshot-name or the device.
 func (o *options) load(ctx context.Context) (workflow.Loaded, bootstrap.Platform, error) {
 	if o.snapshot != "" {
 		return o.loadSnapshot(ctx)

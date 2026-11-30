@@ -48,7 +48,8 @@ func (s *state) zone(b block, head *words) {
 //	description "TEXT" | management and tunnel settings (ignored)
 func (s *state) iface(b block, head *words) {
 	name := head.next()
-	i := s.ifaces.upsert(name, func() firemon.Interface { return firemon.Interface{Name: name} })
+	// MGT0, MGT1: the dedicated management ports, whatever zone they are in.
+	i := s.ifaces.upsert(name, func() firemon.Interface { return firemon.Interface{Name: name, Management: isManagementPort(name)} })
 	for _, l := range b.body {
 		w := newWords(l.Text)
 		switch kw := w.next(); kw {
@@ -335,4 +336,11 @@ func natOperand(w *words) (firemon.AddressRef, bool) {
 	default:
 		return firemon.AddressRef{}, false
 	}
+}
+
+// isManagementPort reports a StoneOS out-of-band management port: MGT
+// followed by its number.
+func isManagementPort(name string) bool {
+	rest, ok := strings.CutPrefix(name, "MGT")
+	return ok && rest != "" && strings.Trim(rest, "0123456789") == ""
 }

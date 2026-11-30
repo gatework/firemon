@@ -19,10 +19,10 @@ func newHitsCmd(o *options) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "hits",
 		Short: "采集（只读）、导入或查看策略命中计数",
-		Long: "用只读命令读取设备（--host、--user）的策略命中计数，按快照名 --name 保存到 --store；\n" +
+		Long: "用只读命令读取设备（--host、--user）的策略命中计数，按快照名 --name 保存到 --snapshot-store；\n" +
 			"--file 导入 JSON 或 CSV 格式的计数（列：rule,hits[,last_hit,first_hit,reset]）；--show 打印最近保存的计数。\n" +
 			"converge 用它作为策略未被使用的证据。",
-		Args: cobra.NoArgs,
+		Args: usageArgs(cobra.NoArgs),
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if name == "" {
 				return &usageError{errors.New("需要 --name 指定快照名称")}
