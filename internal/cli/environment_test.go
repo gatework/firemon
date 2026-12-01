@@ -1,0 +1,163 @@
+package cli_test
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/gatework/netops/bootstrap"
+	"github.com/gatework/netops/cache"
+	"github.com/gatework/netops/capture"
+	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/store/archive"
+	"github.com/gatework/netops/store/snapshot"
+
+	"github.com/gatework/firemon/internal/cli"
+	"github.com/gatework/firemon/vendors/hillstone"
+)
+
+func TestFixedReadModes(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	missing := filepath.Join(t.TempDir(), "missing")
+	for _, tc := range []struct {
+		args []string
+		code int
+	}{
+		{[]string{"parse", "--config", hillstoneConf, "--offline", "--environment", "absent", "--env-file", missing}, cli.ExitOK},
+		{[]string{"search", "--config", hillstoneConf, "--offline", "--resolve", "--src", "198.51.100.9", "--dst", "lab.invalid", "--service", "tcp/443"}, cli.ExitUsage},
+		{[]string{"parse", "--snapshot", "named", "--live"}, cli.ExitUsage},
+		{[]string{"hits", "--name", "named", "--live", "--show"}, cli.ExitUsage},
+		{[]string{"collect", "--list", "--live"}, cli.ExitUsage},
+		{[]string{"deploy", "--apply", "--environment", "absent"}, cli.ExitUsage},
+		{[]string{"parse", "--vendor", "hillstone", "--offline", "--backup-dir", t.TempDir(), "--host", "127.0.0.1"}, cli.ExitUsage},
+	} {
+		code, _, diag := run(t, "", tc.args...)
+		if code != tc.code {
+			t.Errorf("%v: %d %s", tc.args, code, diag)
+		}
+	}
+}
+
+func TestEnvironmentEvidence(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	dir := filepath.Join(home, bootstrap.ConfigHome, "environments")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range map[string]string{"lab.yml": "inventory: devices.yml\nenv_file: missing.env\nconfig_ttl: 1ns\nruntime_ttl: 1h\n", "devices.yml": "devices:\n  - {id: fw, mgmt: 127.0.0.1, platform: hillstone}\n"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	env := bootstrap.Env{Home: home}
+	profile, err := env.ReadEnvironment(t.Context(), "lab", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dev := device.Device{ID: "fw", Mgmt: netip.MustParseAddr("127.0.0.1"), Platform: "hillstone"}
+	configs, err := archive.Open(filepath.Join(profile.CacheDir, "configurations"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(hillstoneConf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = configs.Observe(t.Context(), dev, "", cache.ModeLive, time.Hour, func(context.Context) (string, error) { return string(raw), nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := snapshot.OpenDevice(profile.CacheDir, dev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := time.Now().UTC()
+	checkEvidence(t, []string{"search", "--offline", "--src", "198.51.100.9", "--dst", "172.16.0.10", "--service", "tcp/443"}, 0, cache.SourceStored, false)
+	checkEvidence(t, []string{"parse", "--offline"}, 0, cache.SourceStored, false)
+	checkEvidence(t, []string{"nat", "--ip", "192.0.2.1"}, 0, cache.SourceFallback, true)
+	checkEvidence(t, []string{"parse", "--live"}, cli.ExitError, cache.SourceUnavailable, true)
+	checkEvidence(t, []string{"hits", "--offline"}, cli.ExitError, cache.SourceUnavailable, true)
+	checkEvidence(t, []string{"hits"}, cli.ExitError, cache.SourceUnavailable, true)
+	for _, code := range []failure.Code{failure.CodeIncomplete, failure.CodeUnset} {
+		_, err := store.Merge(t.Context(), capture.Capture{Host: dev.Mgmt, Outputs: []capture.Output{{Command: hillstone.HitCountCommand, Raw: "rule id 3 hit count 5", RecordedAt: seen, Failure: code}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if code != "" {
+			checkEvidence(t, []string{"hits", "--offline"}, cli.ExitError, cache.SourceStored, true)
+		} else {
+			checkEvidence(t, []string{"hits", "--offline"}, 0, cache.SourceStored, false)
+		}
+	}
+	checkEvidence(t, []string{"hits"}, 0, cache.SourceReused, false)
+	if err := os.WriteFile(filepath.Join(dir, "lab.yml"), []byte("inventory: devices.yml\nenv_file: missing.env\nruntime_ttl: 1ns\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if checkEvidence(t, []string{"hits"}, 0, cache.SourceFallback, true) {
+		t.Fatal("skipped credential lookup reported an online attempt")
+	}
+	configureFailedRefresh(t, dir)
+	if !checkEvidence(t, []string{"hits"}, 0, cache.SourceFallback, true) {
+		t.Fatal("missing failed online attempt")
+	}
+	checkEvidence(t, []string{"hits", "--live"}, cli.ExitError, cache.SourceUnavailable, true)
+}
+
+func checkEvidence(t *testing.T, args []string, want int, source cache.Source, failed bool) bool {
+	t.Helper()
+	code, out, diag := run(t, "", append(args, "--environment", "lab", "--json")...)
+	var doc struct {
+		Result    json.RawMessage
+		Freshness struct {
+			Skipped string
+			Attempt json.RawMessage
+			Receipt cache.Receipt
+			Failure failure.Code
+		}
+	}
+	if code != want || json.Unmarshal([]byte(out), &doc) != nil || doc.Freshness.Receipt.Source != source || (doc.Freshness.Failure != "") != failed || (string(doc.Result) == "null") != (want == cli.ExitError) {
+		t.Fatalf("%v: code=%d stdout=%s stderr=%s", args, code, out, diag)
+	}
+	if source == cache.SourceFallback && doc.Freshness.Skipped == "" && len(doc.Freshness.Attempt) == 0 {
+		t.Fatalf("fallback missing attempted refresh: %s", out)
+	}
+	return len(doc.Freshness.Attempt) > 0
+}
+
+func configureFailedRefresh(t *testing.T, dir string) {
+	t.Helper()
+	// Fail an actual SSH refresh before authentication. The old counter remains usable in auto only.
+	ln, err := new(net.ListenConfig).Listen(t.Context(), "tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			_ = conn.Close()
+		}
+	}()
+	if err := os.WriteFile(filepath.Join(dir, "credentials.env"), []byte("NC_DEVICE_USERNAME=fixture\nNC_DEVICE_PASSWORD=fixture\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, port, err := net.SplitHostPort(ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	profileText := fmt.Sprintf("inventory: devices.yml\nenv_file: credentials.env\nruntime_ttl: 1ns\nssh: {port: %s, login_timeout: 1s}\n", port)
+	if err := os.WriteFile(filepath.Join(dir, "lab.yml"), []byte(profileText), 0600); err != nil {
+		t.Fatal(err)
+	}
+}

@@ -38,7 +38,8 @@ type Snapshot struct {
 	Device      string         `json:"device"`
 	Vendor      firemon.Vendor `json:"vendor"`
 	Host        string         `json:"host,omitempty"`
-	CollectedAt time.Time      `json:"collected_at"`
+	CollectedAt time.Time      `json:"collected_at,omitzero"`
+	SavedAt     time.Time      `json:"saved_at,omitzero"`
 	Fingerprint string         `json:"fingerprint"`
 	// Model is the firemon.ModelVersion the configuration was stored with.
 	Model int `json:"model,omitempty"`

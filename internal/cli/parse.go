@@ -22,6 +22,9 @@ func newParseCmd(o *options) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			if full && o.json {
+				return o.writeReadResult(cmd, loaded.Config)
+			}
 			if full {
 				return term.WriteJSON(cmd.OutOrStdout(), loaded.Config)
 			}

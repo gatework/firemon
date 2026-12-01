@@ -91,6 +91,7 @@ func newCheckCmd(o *options) *cobra.Command {
 	fl.StringSliceVar(&f.users, "user", nil, "源的用户、用户组或角色，用于判定按用户匹配的策略（可多个，逗号分隔）")
 	fl.StringSliceVar(&f.urlCategories, "url-category", nil, "请求的 URL 分类，用于判定按 URL 分类匹配的策略")
 	fl.CountVarP(&f.verbosity, "verbose", "v", "推理过程：-v 命中策略详情、前提说明、风险与未选修改的原因、完整策略定义；-vv 再加路径、NAT、输入说明、候选策略、对象展开，列表不截断")
+	o.read.Bind(cmd)
 	f.nat.register(fl)
 	return cmd
 }
@@ -112,7 +113,7 @@ func (o *options) check(cmd *cobra.Command, f checkFlags) error {
 		return err
 	}
 	view := reportView{plans: a.plans, platforms: platforms, fws: fws, detail: f.verbosity >= 1, verbose: f.verbosity >= 2, single: o.single()}
-	if err := writeReport(cmd, format, a.rep, view); err != nil {
+	if err := o.writeReport(cmd, format, a.rep, view); err != nil {
 		return err
 	}
 	return checkExit(a.rep, f.plan)
@@ -209,10 +210,10 @@ func (o *options) outputFormat(f string) (string, error) {
 }
 
 // writeReport writes one report in the chosen format.
-func writeReport(cmd *cobra.Command, format string, rep report.Report, view reportView) error {
+func (o *options) writeReport(cmd *cobra.Command, format string, rep report.Report, view reportView) error {
 	switch format {
 	case formatJSON:
-		return writeJSON(cmd, rep)
+		return o.writeReadResult(cmd, rep)
 	case formatMarkdown:
 		return printMarkdown(cmd.OutOrStdout(), rep, view)
 	default:

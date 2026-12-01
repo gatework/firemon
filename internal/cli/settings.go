@@ -55,9 +55,18 @@ func (o *options) resolveDefaults(cmd *cobra.Command) error {
 		}
 	}
 	envFile, _ := cmd.Flags().GetString("env-file")
-	pinned := o.file != "" || o.snapshot != "" || o.backupDir != "" || localSnapshotInput(cmd)
+	o.fixedFleet = cmd.Flags().Changed("inventory") || cmd.Flags().Changed("backup-dir")
+	pinned := o.file != "" || (o.snapshot != "" && cmd.Name() != "deploy") || o.backupDir != "" || o.inventoryFile != "" || localSnapshotInput(cmd)
+	fleetQuery := cmd.Name() == "search" || cmd.Name() == "nat" || cmd.Name() == "usage"
+	if fleetQuery && cmd.Flags().Changed("snapshot-store") && o.device.host == "" && o.read.Environment == "" {
+		pinned = true
+	}
 	if err := o.resolveEnvironment(cmd, layout, settings.Environment, pinned); err != nil {
 		return err
+	}
+	localFleet := fleetQuery && !o.single()
+	if resolve, _ := cmd.Flags().GetBool("resolve"); resolve && (pinned || o.read.Offline || localFleet) {
+		return &usageError{fmt.Errorf("--resolve 与离线或固定输入冲突")}
 	}
 	if cmd.Parent() != nil && cmd.Parent().Name() == "cache" {
 		if pinned {
@@ -65,14 +74,17 @@ func (o *options) resolveDefaults(cmd *cobra.Command) error {
 		}
 		return nil
 	}
-	if (!o.noSettings || envFile != "") && !o.read.Offline && !pinned && o.profile == nil {
+	if (!o.noSettings || envFile != "") && !o.read.Offline && !pinned && !localFleet && o.profile == nil {
 		if err := o.overlayCredentials(cmd.Context(), cmp.Or(path, layout.ConfigPath()), envFile, getenv); err != nil {
 			return &usageError{err}
 		}
 		getenv = o.deps.Getenv
 	}
-	// Relative paths in the settings file are relative to it, as in every
-	// gatework tool.
+	return o.applyFileDefaults(cmd, path, settings, getenv)
+}
+
+// applyFileDefaults resolves local paths relative to the settings file.
+func (o *options) applyFileDefaults(cmd *cobra.Command, path string, settings yamlfile.Settings, getenv func(string) string) error {
 	settings.Inventory = relativeTo(path, expandHome(settings.Inventory))
 	settings.Store = relativeTo(path, expandHome(settings.Store))
 	o.logSetting = settings.LogSetting
@@ -101,7 +113,11 @@ func (o *options) resolveDefaults(cmd *cobra.Command) error {
 		o.timezone = cmp.Or(o.timezone, "Local")
 	}
 	if !flags.Changed("snapshot-store") {
-		o.store = cmp.Or(expandHome(getenv(envStore)), o.inventoryStore(), expandHome(settings.Store), defaultStore(getenv))
+		o.store = expandHome(getenv(envStore))
+		if o.store == "" && ((o.file == "" && o.profile == nil) || cmd.Name() == "collect" || localSnapshotInput(cmd)) {
+			o.store = o.inventoryStore()
+		}
+		o.store = cmp.Or(o.store, expandHome(settings.Store), defaultStore(getenv))
 	}
 	return nil
 }
@@ -129,7 +145,14 @@ func (o *options) resolveEnvironment(cmd *cobra.Command, layout nbootstrap.Env, 
 			return &usageError{fmt.Errorf("--select 需要设备环境")}
 		}
 		o.forceCollect = cmd.Name() == "collect" && !list && !pinned
-		if o.read.Offline && !pinned && (o.profile == nil && cmd.Name() != "hits" || o.forceCollect) {
+		if o.read.Live && o.read.Offline {
+			return &usageError{fmt.Errorf("--live 与 --offline 冲突")}
+		}
+		localFleet := (cmd.Name() == "search" || cmd.Name() == "nat") && o.profile == nil && o.device.host == ""
+		if o.read.Live && localFleet {
+			return &usageError{fmt.Errorf("--live 需要设备环境或在线设备")}
+		}
+		if o.read.Offline && !pinned && !localFleet && (o.profile == nil && cmd.Name() != "hits" || o.forceCollect) {
 			return &usageError{fmt.Errorf("--offline 需要固定输入或环境查询")}
 		}
 	}
@@ -214,6 +237,10 @@ func expandHome(path string) string {
 func localSnapshotInput(cmd *cobra.Command) bool {
 	if cmd.Parent() != nil && cmd.Parent().Name() == "snapshot" {
 		return true
+	}
+	if cmd.Name() == "collect" {
+		list, _ := cmd.Flags().GetBool("list")
+		return list
 	}
 	if cmd.Name() != "hits" {
 		return false

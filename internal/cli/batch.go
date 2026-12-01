@@ -130,7 +130,7 @@ func (o *options) batch(cmd *cobra.Command, f checkFlags, format string, inv *in
 		}
 		results = append(results, res)
 	}
-	if err := writeBatch(cmd, format, results, platforms, reportView{detail: f.verbosity >= 1, verbose: f.verbosity >= 2}); err != nil {
+	if err := o.writeBatch(cmd, format, results, platforms, reportView{detail: f.verbosity >= 1, verbose: f.verbosity >= 2}); err != nil {
 		return err
 	}
 	return batchExit(results, f.plan)
@@ -174,9 +174,9 @@ func batchExit(results []ticketResult, designed bool) error {
 }
 
 // writeBatch writes the summary table and each ticket.
-func writeBatch(cmd *cobra.Command, format string, results []ticketResult, platforms map[string]bootstrap.Platform, base reportView) error {
+func (o *options) writeBatch(cmd *cobra.Command, format string, results []ticketResult, platforms map[string]bootstrap.Platform, base reportView) error {
 	if format == formatJSON {
-		return writeJSON(cmd, results)
+		return o.writeReadResult(cmd, results)
 	}
 	p := &printer{w: cmd.OutOrStdout()}
 	md := format == formatMarkdown
@@ -219,7 +219,7 @@ func writeBatch(cmd *cobra.Command, format string, results []ticketResult, platf
 		if p.err != nil {
 			return p.err
 		}
-		if err := writeReport(cmd, format, *r.Report, view); err != nil {
+		if err := o.writeReport(cmd, format, *r.Report, view); err != nil {
 			return err
 		}
 	}

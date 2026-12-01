@@ -13,6 +13,9 @@ import (
 	"github.com/gatework/firemon/adapter/filestore"
 	"github.com/gatework/firemon/internal/bootstrap"
 	"github.com/gatework/firemon/internal/workflow"
+	"github.com/gatework/netops/cache"
+	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/term"
 )
 
 func newCollectCmd(o *options) *cobra.Command {
@@ -81,12 +84,12 @@ func (o *options) saveSnapshot(cmd *cobra.Command, store *filestore.Store, name 
 	if err != nil {
 		return err
 	}
-	at := o.deps.Now().UTC()
+	var at time.Time
 	if o.evidence != nil {
 		at = o.evidence.RecordedAt
 	}
 	snap, err := store.Save(cmd.Context(), filestore.Snapshot{
-		Device: name, Host: o.device.host, CollectedAt: at, Config: loaded.Config, Raw: loaded.Raw,
+		Device: name, Host: o.device.host, CollectedAt: at, SavedAt: o.deps.Now().UTC(), Config: loaded.Config, Raw: loaded.Raw,
 	})
 	if err != nil {
 		return err
@@ -109,7 +112,7 @@ func (o *options) listSnapshots(cmd *cobra.Command, store *filestore.Store) erro
 	}
 	rows := make([][]string, 0, len(snaps))
 	for _, s := range snaps {
-		rows = append(rows, []string{s.Device, s.Vendor.String(), s.Host, s.CollectedAt.Format(time.RFC3339), s.Fingerprint[:16]})
+		rows = append(rows, []string{s.Device, s.Vendor.String(), s.Host, term.Time(s.CollectedAt), s.Fingerprint[:16]})
 	}
 	p := &printer{w: cmd.OutOrStdout()}
 	p.table("设备\t厂商\t主机名\t采集时间\t指纹", rows)
@@ -139,6 +142,14 @@ func (o *options) loadSnapshot(ctx context.Context) (workflow.Loaded, bootstrap.
 		return workflow.Loaded{}, bootstrap.Platform{}, err
 	}
 	loaded, err := workflow.FromConfig(snap.Config)
+	if err == nil {
+		row := &readEvidence{Device: snap.Device, Source: cache.SourceStored, ModelFingerprint: loaded.Firewall.Fingerprint()}
+		row.RecordedAt, row.Cached = snap.CollectedAt, true
+		if snap.Raw != "" {
+			row.Digest = evidence.DigestString(snap.Raw)
+		}
+		o.evidence = row
+	}
 	return loaded, p, err
 }
 

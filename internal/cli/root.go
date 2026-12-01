@@ -10,6 +10,8 @@ import (
 	"time"
 
 	nbootstrap "github.com/gatework/netops/bootstrap"
+	"github.com/gatework/netops/cache"
+	"github.com/gatework/netops/evidence"
 
 	"github.com/gatework/firemon/adapter/yamlfile"
 	ncli "github.com/gatework/netops/cli"
@@ -59,13 +61,25 @@ var (
 
 // Run executes the command line and returns the process exit code.
 func Run(ctx context.Context, args []string, deps Deps) int {
-	root := newRoot(ctx, &deps)
+	o := &options{deps: &deps}
+	root := o.root(ctx)
 	ncli.Configure(root)
 	root.SetArgs(args)
 	root.SetIn(deps.Stdin)
 	root.SetOut(deps.Stdout)
 	root.SetErr(deps.Stderr)
-	err := root.Execute()
+	cmd, err := root.ExecuteC()
+	if o.readErr != nil && (err == nil || errors.Is(err, errNotAllowed) || errors.Is(err, errUndecided)) {
+		err = o.readErr
+	}
+	if read, ok := errors.AsType[*evidenceReadError](err); ok {
+		jsonOutput, _ := cmd.Flags().GetBool("json")
+		format, _ := cmd.Flags().GetString("format")
+		dump, _ := cmd.Flags().GetBool("dump")
+		if jsonOutput || format == "json" || dump {
+			err = errors.Join(err, ncli.WriteCommandResult(cmd, nil, read.freshness))
+		}
+	}
 	switch {
 	case err == nil:
 		return ExitOK
@@ -109,9 +123,11 @@ func (e *usageError) Unwrap() error { return e.err }
 // options are the flags shared by every command.
 type options struct {
 	read         ncli.ReadOptions
+	readErr      error
 	profile      *nbootstrap.Environment
 	evidence     *readEvidence
 	forceCollect bool
+	fixedFleet   bool
 	settings     string
 	noSettings   bool
 	deps         *Deps
@@ -134,8 +150,8 @@ type options struct {
 	json       bool
 }
 
-func newRoot(ctx context.Context, deps *Deps) *cobra.Command {
-	o := &options{deps: deps}
+func (o *options) root(ctx context.Context) *cobra.Command {
+	deps := o.deps
 	root := &cobra.Command{
 		Use:           "firemon",
 		Short:         "防火墙策略查询、设计、收敛、迁移与下发（山石 StoneOS、Palo Alto PAN-OS）",
@@ -231,6 +247,9 @@ func (o *options) load(ctx context.Context) (workflow.Loaded, bootstrap.Platform
 	}
 	src := workflow.Source{Platform: p, File: o.file}
 	if o.file == "" {
+		if o.read.Offline || o.fixedFleet {
+			return workflow.Loaded{}, p, &usageError{errors.New("需要本地配置文件或具名快照，不能连接设备")}
+		}
 		client, err := o.device.client(p, o.deps)
 		if err != nil {
 			return workflow.Loaded{}, p, err
@@ -238,5 +257,14 @@ func (o *options) load(ctx context.Context) (workflow.Loaded, bootstrap.Platform
 		src.Device = client
 	}
 	loaded, err := workflow.Load(ctx, src)
+	if err == nil {
+		row := &readEvidence{Device: loaded.Config.Hostname, Source: cache.SourceStored}
+		row.Cached = o.file != ""
+		row.Digest = evidence.DigestString(loaded.Raw)
+		if o.file == "" {
+			row.Source, row.RecordedAt = cache.SourceCollected, o.deps.Now().UTC()
+		}
+		o.evidence = row
+	}
 	return loaded, p, err
 }

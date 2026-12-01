@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/netip"
 
@@ -12,6 +13,7 @@ import (
 	ncli "github.com/gatework/netops/cli"
 	"github.com/gatework/netops/cli/cachecmd"
 	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/evidence"
 	"github.com/gatework/netops/failure"
 	"github.com/gatework/netops/store/archive"
 
@@ -55,9 +57,12 @@ func (o *options) firewallSelection() (device.Selector, netconnector.FirewallFil
 
 type readEvidence struct {
 	archive.Observation
-	Device      string       `json:"device"`
-	Environment string       `json:"environment"`
-	Failure     failure.Code `json:"failure,omitempty"`
+
+	Device           string       `json:"device"`
+	Environment      string       `json:"environment,omitempty"`
+	Source           cache.Source `json:"source"`
+	ModelFingerprint string       `json:"model_fingerprint,omitempty"`
+	Failure          failure.Code `json:"failure,omitempty"`
 }
 
 func (o *options) loadEnvironment(ctx context.Context) (workflow.Loaded, bootstrap.Platform, error) {
@@ -88,18 +93,31 @@ func (o *options) loadEnvironment(ctx context.Context) (workflow.Loaded, bootstr
 		mode = cache.ModeLive
 	}
 	obs, err := configs.Read(ctx, found, mode)
-	if err != nil {
-		return empty, p, err
-	}
-	row := &readEvidence{Observation: obs, Device: found.ID, Environment: o.profile.Name}
+	row := &readEvidence{Observation: obs, Environment: o.profile.Name, Device: found.ID, Failure: failure.Primary(errors.Join(err, obs.RefreshError))}
 	row.Text = ""
-	if obs.RefreshError != nil {
-		row.Failure = failure.Primary(obs.RefreshError)
+	row.Source = cache.SourceUnavailable
+	if obs.Receipt != nil {
+		row.Source = obs.Receipt.Source
+	}
+	if err != nil && row.Receipt == nil {
+		row.Receipt = &cache.Receipt{Device: found, Source: cache.SourceUnavailable, Failure: row.Failure, Dimensions: []cache.DimensionReceipt{{Dimension: "configuration", Status: evidence.StatusFailed, Source: cache.SourceUnavailable}}}
+	}
+	if err != nil && obs.Text == "" {
+		return empty, p, &evidenceReadError{err, row}
+	}
+	o.readErr = err
+	if obs.RefreshError != nil && row.Source == cache.SourceFallback {
 		fmt.Fprintf(o.deps.Stderr, "设备 %s 刷新失败（%s），使用 %s 的缓存\n", found.Label(), row.Failure, obs.RecordedAt)
+	} else if obs.RefreshError != nil && err == nil {
+		fmt.Fprintf(o.deps.Stderr, "设备 %s 已取得配置，本次采集部分失败（%s）\n", found.Label(), row.Failure)
 	}
 	o.evidence = row
 	loaded, err := workflow.LoadText(p, obs.Text)
-	return loaded, p, err
+	if err != nil {
+		row.Failure = failure.CodeInvalid
+		return empty, p, &evidenceReadError{err, row}
+	}
+	return loaded, p, nil
 }
 
 func (o *options) writeReadResult(cmd *cobra.Command, v any) error {
@@ -108,3 +126,12 @@ func (o *options) writeReadResult(cmd *cobra.Command, v any) error {
 	}
 	return ncli.WriteCommandResult(cmd, v, o.evidence)
 }
+
+// evidenceReadError retains acquisition evidence even when there is no query result.
+type evidenceReadError struct {
+	cause     error
+	freshness any
+}
+
+func (e *evidenceReadError) Error() string { return e.cause.Error() }
+func (e *evidenceReadError) Unwrap() error { return e.cause }

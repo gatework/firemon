@@ -2,11 +2,14 @@ package cli
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"strconv"
 	"time"
 
 	"github.com/gatework/firemon/adapter/netconnector"
+	"github.com/gatework/netops/cache"
+	"github.com/gatework/netops/failure"
 	"github.com/gatework/netops/inventory"
 
 	"github.com/gatework/firemon/internal/bootstrap"
@@ -35,6 +38,9 @@ func newHitsCmd(o *options) *cobra.Command {
 			if name == "" {
 				return &usageError{errors.New("需要 --name 指定快照名称")}
 			}
+			if o.file != "" || o.snapshot != "" || o.fixedFleet {
+				return &usageError{errors.New("hits 使用 --file 或 --name --show 读取本地计数")}
+			}
 			store, err := bootstrap.OpenSnapshots(o.store)
 			if err != nil {
 				return err
@@ -42,13 +48,13 @@ func newHitsCmd(o *options) *cobra.Command {
 			if show || (o.read.Offline && file == "") {
 				snap, err := store.LatestHits(cmd.Context(), name)
 				if err != nil {
-					return err
+					return &evidenceReadError{err, hitEvidence{Source: "unavailable", Failure: failure.Primary(err)}}
 				}
 				return printHits(o, cmd, snap, "stored")
 			}
 			snap, err := o.readHits(cmd, name, command, file)
 			if err != nil {
-				return err
+				return &evidenceReadError{err, hitEvidence{Source: "unavailable", Failure: failure.Primary(err)}}
 			}
 			if err := store.SaveHits(cmd.Context(), name, snap); err != nil {
 				return err
@@ -102,18 +108,22 @@ func (o *options) environmentHits(cmd *cobra.Command, command string) error {
 	}
 	env := gatework(o.deps.Getenv)
 	env.Environ = o.deps.Environ
-	output, f, err := netconnector.ReadCounterOutput(ctx, env, *o.profile, inv, d, o.read.Mode(), command)
-	if err != nil {
-		return err
+	output, f, readErr := netconnector.ReadCounterOutput(ctx, env, *o.profile, inv, d, o.read.Mode(), command)
+	if readErr != nil && output.Command == "" {
+		return &evidenceReadError{readErr, f}
 	}
 	snap, err := p.ParseHits(output.Raw, d.ID, output.RecordedAt)
 	if err != nil {
-		return err
+		f.Failure = failure.CodeInvalid
+		return &evidenceReadError{errors.Join(err, readErr), f}
+	}
+	if f.Receipt.Source == cache.SourceFallback {
+		fmt.Fprintf(cmd.ErrOrStderr(), "设备 %s 刷新失败（%s），使用 %s 的计数\n", d.Label(), f.Failure, output.RecordedAt)
 	}
 	if o.json {
-		return ncli.WriteCommandResult(cmd, snap, f)
+		return errors.Join(readErr, ncli.WriteCommandResult(cmd, snap, f))
 	}
-	return printHits(o, cmd, snap, string(f.Receipt.Source))
+	return errors.Join(readErr, printHits(o, cmd, snap, string(f.Receipt.Source)))
 }
 
 // readHits reads counters from a file or the device.
@@ -147,12 +157,15 @@ func (o *options) readHits(cmd *cobra.Command, name, command, file string) (hits
 	return p.ParseHits(text, name, now)
 }
 
+type hitEvidence struct {
+	Failure    failure.Code `json:"failure,omitempty"`
+	Source     string       `json:"source"`
+	RecordedAt time.Time    `json:"recorded_at,omitzero"`
+}
+
 func printHits(o *options, cmd *cobra.Command, snap hits.Snapshot, source string) error {
 	if o.json {
-		return ncli.WriteCommandResult(cmd, snap, struct {
-			Source     string    `json:"source"`
-			RecordedAt time.Time `json:"recorded_at,omitzero"`
-		}{source, snap.Taken})
+		return ncli.WriteCommandResult(cmd, snap, hitEvidence{Source: source, RecordedAt: snap.Taken})
 	}
 	rows := make([][]string, 0, len(snap.Counters))
 	for _, c := range snap.Counters {

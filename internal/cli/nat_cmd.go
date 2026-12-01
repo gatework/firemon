@@ -47,6 +47,7 @@ func newNATCmd(o *options) *cobra.Command {
 	}
 	cmd.Flags().StringVar(&ip, "ip", "", "要查的地址：内部地址或公网地址，IP、网段或范围")
 	cmd.Flags().StringVar(&service, "service", "", "只看该服务，例如 tcp/443（默认全部）")
+	o.read.Bind(cmd)
 	return cmd
 }
 
@@ -67,7 +68,7 @@ func (o *options) natLookup(cmd *cobra.Command, addr traffic.AddressSet, svc tra
 		out = append(out, natFirewall{Firewall: name, Entries: uses})
 	}
 	if o.json {
-		return writeJSON(cmd, out)
+		return o.writeReadResult(cmd, out)
 	}
 	p := &printer{w: cmd.OutOrStdout()}
 	found := 0

@@ -4,6 +4,10 @@ All notable changes are documented here, following [Keep a Changelog](https://ke
 
 ## [Unreleased]
 
+## v0.11.0（2026-12-01）
+
+- 策略和命中计数查询支持统一的环境、联机与离线读取。回执保留当前成功项、原始时间和失败原因，固定文件与命名快照可独立回放。
+
 ## v0.10.0（2026-12-01）
 
 - 环境缓存与配置读取共用厂商及设备选择器。hits 支持从共享缓存或联机读取计数，保留原始采集时间，支持 JSON 导出回读和同秒历史记录。

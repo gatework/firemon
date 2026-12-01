@@ -20,7 +20,7 @@ func hasHan(s string) bool {
 // Every command and flag explains itself in Chinese.
 func TestHelpIsChinese(t *testing.T) {
 	t.Parallel()
-	root := newRoot(t.Context(), &Deps{Getenv: func(string) string { return "" }})
+	root := (&options{deps: &Deps{Getenv: func(string) string { return "" }}}).root(t.Context())
 	var walk func(c *cobra.Command)
 	walk = func(c *cobra.Command) {
 		if !hasHan(c.Short) {
