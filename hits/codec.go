@@ -19,15 +19,35 @@ var ErrFormat = errors.New("hits: invalid counters")
 // optionally last_hit, first_hit, reset (RFC 3339). taken and since
 // describe a CSV export, which carries neither.
 func Decode(r io.Reader, taken, since time.Time) (Snapshot, error) {
-	body, err := io.ReadAll(io.LimitReader(r, 64<<20))
+	const limit = 64 << 20
+	body, err := io.ReadAll(io.LimitReader(r, limit+1))
 	if err != nil {
 		return Snapshot{}, err
 	}
+	if len(body) > limit {
+		return Snapshot{}, fmt.Errorf("%w: input exceeds %d bytes", ErrFormat, limit)
+	}
 	text := strings.TrimSpace(string(body))
 	if strings.HasPrefix(text, "{") {
+		var doc struct {
+			Schema string          `json:"schema"`
+			Result json.RawMessage `json:"result"`
+		}
+		if err := json.Unmarshal(body, &doc); err != nil {
+			return Snapshot{}, fmt.Errorf("%w: %w", ErrFormat, err)
+		}
+		if doc.Schema != "" || doc.Result != nil {
+			if doc.Schema != "firemon.hits.v1" || len(doc.Result) == 0 {
+				return Snapshot{}, fmt.Errorf("%w: expected firemon.hits.v1 result", ErrFormat)
+			}
+			body = doc.Result
+		}
 		var s Snapshot
 		if err := json.Unmarshal(body, &s); err != nil {
 			return Snapshot{}, fmt.Errorf("%w: %w", ErrFormat, err)
+		}
+		if s.Taken.IsZero() {
+			return Snapshot{}, fmt.Errorf("%w: missing observation time", ErrFormat)
 		}
 		return s, nil
 	}

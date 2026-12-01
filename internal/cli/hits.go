@@ -8,6 +8,7 @@ import (
 
 	"github.com/gatework/firemon/internal/bootstrap"
 
+	ncli "github.com/gatework/netops/cli"
 	"github.com/spf13/cobra"
 
 	"github.com/gatework/firemon/hits"
@@ -36,7 +37,7 @@ func newHitsCmd(o *options) *cobra.Command {
 				if err != nil {
 					return err
 				}
-				return printHits(o, cmd, snap)
+				return printHits(o, cmd, snap, "stored")
 			}
 			snap, err := o.readHits(cmd, name, command, file)
 			if err != nil {
@@ -45,7 +46,11 @@ func newHitsCmd(o *options) *cobra.Command {
 			if err := store.SaveHits(cmd.Context(), name, snap); err != nil {
 				return err
 			}
-			return printHits(o, cmd, snap)
+			source := "collected"
+			if file != "" {
+				source = "file"
+			}
+			return printHits(o, cmd, snap, source)
 		},
 	}
 	f := cmd.Flags()
@@ -54,6 +59,10 @@ func newHitsCmd(o *options) *cobra.Command {
 	f.StringVar(&file, "file", "", "从 JSON 或 CSV 文件导入计数，而不是读取设备")
 	f.BoolVar(&show, "show", false, "打印最近保存的计数")
 	f.BoolVar(&o.read.Offline, "offline", false, "读取本地命中计数或导入计数文件")
+	f.BoolVar(&o.read.Live, "live", false, "仅使用本次设备读取的命中计数")
+	for _, flag := range []string{"file", "show", "offline"} {
+		cmd.MarkFlagsMutuallyExclusive("live", flag)
+	}
 	cmd.MarkFlagsMutuallyExclusive("show", "file")
 	cmd.MarkFlagsMutuallyExclusive("command", "offline")
 	cmd.MarkFlagsMutuallyExclusive("command", "show")
@@ -92,9 +101,12 @@ func (o *options) readHits(cmd *cobra.Command, name, command, file string) (hits
 	return p.ParseHits(text, name, now)
 }
 
-func printHits(o *options, cmd *cobra.Command, snap hits.Snapshot) error {
+func printHits(o *options, cmd *cobra.Command, snap hits.Snapshot, source string) error {
 	if o.json {
-		return writeJSON(cmd, snap)
+		return ncli.WriteCommandResult(cmd, snap, struct {
+			Source     string    `json:"source"`
+			RecordedAt time.Time `json:"recorded_at,omitzero"`
+		}{source, snap.Taken})
 	}
 	rows := make([][]string, 0, len(snap.Counters))
 	for _, c := range snap.Counters {
