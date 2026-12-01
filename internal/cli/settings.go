@@ -59,6 +59,12 @@ func (o *options) resolveDefaults(cmd *cobra.Command) error {
 	if err := o.resolveEnvironment(cmd, layout, settings.Environment, pinned); err != nil {
 		return err
 	}
+	if cmd.Parent() != nil && cmd.Parent().Name() == "cache" {
+		if pinned {
+			return &usageError{fmt.Errorf("环境缓存操作与固定配置或快照输入冲突")}
+		}
+		return nil
+	}
 	if (!o.noSettings || envFile != "") && !o.read.Offline && !pinned && o.profile == nil {
 		if err := o.overlayCredentials(cmd.Context(), cmp.Or(path, layout.ConfigPath()), envFile, getenv); err != nil {
 			return &usageError{err}

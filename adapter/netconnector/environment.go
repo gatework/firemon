@@ -24,13 +24,8 @@ func SelectFirewall(inv *device.Inventory, sel device.Selector, host netip.Addr)
 		if host.IsValid() && d.Mgmt != host.Unmap() {
 			continue
 		}
-		var v firemon.Vendor
-		switch d.Platform {
-		case "hillstone":
-			v = firemon.VendorHillstone
-		case "palo_alto":
-			v = firemon.VendorPaloAlto
-		default:
+		v, ok := FirewallVendor(d.Platform)
+		if !ok {
 			continue
 		}
 		if found.Mgmt.IsValid() {
@@ -42,4 +37,17 @@ func SelectFirewall(inv *device.Inventory, sel device.Selector, host netip.Addr)
 		return found, selectedVendor, fmt.Errorf("环境内没有匹配的防火墙")
 	}
 	return found, selectedVendor, nil
+}
+
+// FirewallVendor maps a supported inventory platform to its policy vendor.
+func FirewallVendor(platform string) (firemon.Vendor, bool) {
+	switch platform {
+	case "hillstone":
+		return firemon.VendorHillstone, true
+	case "palo_alto":
+		return firemon.VendorPaloAlto, true
+	default:
+		var zero firemon.Vendor
+		return zero, false
+	}
 }

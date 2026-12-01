@@ -10,6 +10,7 @@ import (
 	"github.com/gatework/firemon/adapter/netconnector"
 	"github.com/gatework/netops/cache"
 	ncli "github.com/gatework/netops/cli"
+	"github.com/gatework/netops/cli/cachecmd"
 	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/failure"
 	"github.com/gatework/netops/store/archive"
@@ -17,6 +18,40 @@ import (
 	"github.com/gatework/firemon/internal/bootstrap"
 	"github.com/gatework/firemon/internal/workflow"
 )
+
+func newCacheCmd(o *options) *cobra.Command {
+	parent := cachecmd.Command(func(cmd *cobra.Command) (cachecmd.Scope, error) {
+		if o.profile == nil {
+			return cachecmd.Scope{}, &usageError{fmt.Errorf("请使用 --environment 指定设备环境")}
+		}
+		sel, err := device.ParseSelector(o.read.Select...)
+		if err != nil {
+			return cachecmd.Scope{}, &usageError{err}
+		}
+		var host netip.Addr
+		if o.device.host != "" {
+			host, err = netip.ParseAddr(o.device.host)
+			if err != nil {
+				return cachecmd.Scope{}, &usageError{err}
+			}
+		}
+		selectedVendor := ""
+		if o.vendor != "" {
+			v, err := vendor("--vendor", o.vendor)
+			if err != nil {
+				return cachecmd.Scope{}, err
+			}
+			selectedVendor = v.String()
+		}
+		return cachecmd.Open(cmd.Context(), *o.profile, sel, func(d device.Device) bool {
+			v, ok := netconnector.FirewallVendor(d.Platform)
+			return ok && (selectedVendor == "" || v.String() == selectedVendor) && (!host.IsValid() || host.Unmap() == d.Mgmt)
+		})
+	})
+	parent.PersistentFlags().StringVar(&o.read.Environment, "environment", "", "设备清单与缓存所属环境")
+	parent.PersistentFlags().StringArrayVar(&o.read.Select, "select", nil, "设备选择器，可重复")
+	return parent
+}
 
 type readEvidence struct {
 	archive.Observation
