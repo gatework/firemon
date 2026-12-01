@@ -6,6 +6,7 @@
     "intrazone_action": "deny",
     "interzone_action": "deny",
     "default_virtual_router": "default",
+    "static_route_distance": 10,
     "nat_order": "single",
     "port_services_only": true
   },
@@ -201,6 +202,17 @@
             "high": 65535
           },
           "dst": {
+            "low": 5672,
+            "high": 5672
+          }
+        },
+        {
+          "protocol": "tcp",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
             "low": 7020,
             "high": 7020
           }
@@ -214,17 +226,6 @@
           "dst": {
             "low": 15672,
             "high": 15672
-          }
-        },
-        {
-          "protocol": "tcp",
-          "src": {
-            "low": 0,
-            "high": 65535
-          },
-          "dst": {
-            "low": 5672,
-            "high": 5672
           }
         }
       ]

@@ -25,6 +25,10 @@ const (
 	// PremiseDomain: the requested addresses are taken not to be ones the
 	// domain names of a rule resolve to.
 	PremiseDomain = "domain"
+	// PremiseBridge: a firewall routed the request at layer 3 but also
+	// bridges without zone bindings; the request is taken not to cross
+	// its bridges (ADR 0020).
+	PremiseBridge = "bridge"
 )
 
 // Premise is an assumption the result rests on (ADR 0017): stated, so the

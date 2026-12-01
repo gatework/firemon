@@ -80,9 +80,13 @@ func Plan(fw *firemon.Firewall, rep Report, sel Selection, opts PlanOptions) (*d
 			return nil, err
 		}
 	}
+	ids := make([]string, len(chosen))
+	for i, f := range chosen {
+		ids[i] = f.ID
+	}
 	return design.NewCleanupPlan(fw, b.changes(), now(), func(before, after *firemon.Firewall, at time.Time) error {
 		return verify(before, after, b.affected, b.merged, at)
-	})
+	}, ids...)
 }
 
 func selectFindings(rep Report, sel Selection) ([]Finding, error) {
@@ -296,7 +300,7 @@ func (b *builder) changes() []design.Change {
 func verify(fw, after *firemon.Firewall, affected []*firemon.Rule, merged []mergeCheck, at time.Time) error {
 	for _, m := range merged {
 		r, ok := after.Rule(m.keep)
-		if !ok || !sameRegion(traffic.NewRegion(r.Match()), m.want) {
+		if !ok || !(withinRegion(traffic.NewRegion(r.Match()), m.want) && withinRegion(m.want, traffic.NewRegion(r.Match()))) {
 			return fmt.Errorf("%w: merged rule %s does not match exactly what it replaces", ErrPolicyChanged, m.keep)
 		}
 	}
@@ -339,13 +343,33 @@ func sameDecisions(before, after *query.Engine, r *firemon.Rule, zones []string,
 		if a.Incomplete || b.Incomplete {
 			return fmt.Errorf("converge: verification of rule %s exceeded the budget", r.ID())
 		}
-		for _, o := range []query.Outcome{query.OutcomePermit, query.OutcomeDeny, query.OutcomeDefault, query.OutcomeUnknown} {
-			if !sameRegion(a.Region(o), b.Region(o)) {
+		// Both evaluations partition the same bound. Every packet must
+		// keep its disposition, logging, inspection and policy group.
+		observed := treatmentRegions(b)
+		for key, spaces := range treatmentRegions(a) {
+			if !withinRegion(traffic.DisjointRegion(spaces...), traffic.DisjointRegion(observed[key]...)) {
 				return fmt.Errorf("%w: rule %s, %s -> %s", ErrPolicyChanged, r.ID(), pair.from, pair.to)
 			}
 		}
 	}
 	return nil
+}
+
+type disposition struct {
+	outcome   query.Outcome
+	treatment treatment
+}
+
+func treatmentRegions(p query.Path) map[disposition][]traffic.Space {
+	regions := make(map[disposition][]traffic.Space)
+	for _, d := range p.Decisions {
+		key := disposition{outcome: d.Outcome}
+		if d.Rule != nil {
+			key.treatment = treatmentOf(d.Rule)
+		}
+		regions[key] = append(regions[key], d.Space.Spaces()...)
+	}
+	return regions
 }
 
 // parallel runs check for every rule on a bounded number of goroutines and
@@ -419,13 +443,14 @@ func zoneNames(cfg *firemon.Config) []string {
 	}
 }
 
-func sameRegion(a, b traffic.Region) bool {
-	// A change that leaves a decision alone usually yields the very same
-	// pieces: compare them first, subtract only when they differ.
+// withinRegion reports a ⊆ b. A change that leaves a decision alone
+// usually yields the very same pieces: compare them first, subtract only
+// when they differ.
+func withinRegion(a, b traffic.Region) bool {
 	if x, y := a.Spaces(), b.Spaces(); slices.EqualFunc(x, y, traffic.Space.Equal) {
 		return true
 	}
-	return regionCovers(b, a) && regionCovers(a, b)
+	return regionCovers(b, a)
 }
 
 // regionCovers reports whether every packet of inner is in outer, space by

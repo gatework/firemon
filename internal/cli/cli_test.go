@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -25,7 +27,10 @@ func run(t *testing.T, stdin string, args ...string) (code int, stdout, stderr s
 // runEnv runs with an environment; the settings file is never the user's.
 func runEnv(t *testing.T, env map[string]string, stdin string, args ...string) (code int, stdout, stderr string) {
 	t.Helper()
-	settings := t.TempDir() + "/none.yaml"
+	settings := t.TempDir() + "/settings.yaml"
+	if err := os.WriteFile(settings, []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	var out, errw bytes.Buffer
 	code = cli.Run(t.Context(), args, cli.Deps{
 		Stdin: strings.NewReader(stdin), Stdout: &out, Stderr: &errw,
@@ -58,14 +63,17 @@ func TestRun(t *testing.T) {
 			"--src", "192.0.2.7", "--dst", "10.0.0.9", "--service", "tcp/443"}, cli.ExitNotAllowed, "原被策略 block-bad 拒绝"},
 		{"vendor from the configuration", []string{"search", "--config", paloaltoConf,
 			"--src", "192.0.2.7", "--dst", "10.0.0.9", "--service", "tcp/443"}, cli.ExitNotAllowed, "原被策略 block-bad 拒绝"},
-		{"same side does not cross", []string{"search", "--config", paloaltoConf,
-			"--src", "10.0.0.5", "--dst", "10.0.0.9", "--service", "tcp/443"}, cli.ExitUndecided, "源和目的在防火墙同一侧"},
+		{"inconsistent return translation needs review", []string{"search", "--config", paloaltoConf,
+			"--src", "203.0.113.9", "--dst", "172.16.0.11", "--service", "tcp/443", "--nat", "static", "--nat-ip", "198.51.100.11"}, cli.ExitUndecided, "静态 NAT 映射的回程源地址转换与请求不符"},
+		{"same interface without zone evidence needs review", []string{"search", "--config", paloaltoConf,
+			"--src", "10.0.0.5", "--dst", "10.0.0.9", "--service", "tcp/443"}, cli.ExitUndecided, "结论：需确认"},
 		{"usage", []string{"usage", "--vendor", "paloalto", "--config", paloaltoConf, "--addr", "172.16.0.10"}, cli.ExitOK, "web-01"},
 		{"design", []string{"search", "--vendor", "paloalto", "--config", paloaltoConf,
 			"--src", "10.0.7.0/24", "--dst", "172.16.0.40", "--service", "tcp/8443", "--from-zone", "trust", "--to-zone", "dmz", "--name", "req"},
 			cli.ExitNotAllowed, "set rulebase security rules req action allow"},
 		{"audit", []string{"audit", "--vendor", "hillstone", "--config", hillstoneConf}, cli.ExitOK, "未使用的地址对象"},
 		{"unknown vendor", []string{"parse", "--vendor", "acme", "--config", hillstoneConf}, cli.ExitUsage, ""},
+		{"vendor conflicts with backup", []string{"parse", "--vendor", "hillstone", "--config", paloaltoConf}, cli.ExitUsage, ""},
 		{"deploy rejects files", []string{"deploy", "--vendor", "hillstone", "--config", hillstoneConf,
 			"--src", "10.0.0.1", "--dst", "10.0.0.2", "--service", "tcp/22"}, cli.ExitUsage, ""},
 		{"missing traffic", []string{"search", "--vendor", "hillstone", "--config", hillstoneConf}, cli.ExitUsage, ""},
@@ -101,6 +109,28 @@ func TestRun_QueryJSON(t *testing.T) {
 	}
 }
 
+func TestRun_MixedAddressAndDomain(t *testing.T) {
+	t.Parallel()
+	const domain = "api.example.com"
+	dir := t.TempDir()
+	code, out, stderr := run(t, "", "search", "--config", paloaltoConf, "--host", "192.0.2.88", "--timezone", "UTC", "--json",
+		"--src", "10.0.7.1", "--dst", "172.16.0.40,"+domain, "--service", "app:ssh", "--plan-out", dir)
+	var got struct {
+		Status string
+		Flows  []struct{ Dst, Status string }
+		Gaps   []struct{ Domain, Application string } `json:"unlocated_domains"`
+	}
+	if err := json.Unmarshal([]byte(out), &got); err != nil {
+		t.Fatalf("report: %v, exit %d, %s", err, code, stderr)
+	}
+	files, err := os.ReadDir(dir)
+	if err != nil || len(files) != 0 || code != cli.ExitUndecided || got.Status != "indeterminate" ||
+		len(got.Gaps) != 1 || got.Gaps[0].Domain != domain || got.Gaps[0].Application != "ssh" ||
+		len(got.Flows) != 2 || got.Flows[0].Dst != "172.16.0.40" || got.Flows[1].Dst != domain || got.Flows[1].Status != "unlocated" {
+		t.Fatalf("mixed request: report %+v, exit %d, files %v, err %v", got, code, files, err)
+	}
+}
+
 func TestRun_CollectThenQuerySnapshot(t *testing.T) {
 	t.Parallel()
 	store := t.TempDir() + "/snapshots"
@@ -108,18 +138,45 @@ func TestRun_CollectThenQuerySnapshot(t *testing.T) {
 	if code != cli.ExitOK || !strings.Contains(out, "已保存快照 pa1") {
 		t.Fatalf("collect: %d\n%s%s", code, out, errOut)
 	}
+	before, err := os.ReadFile(filepath.Join(store, "pa1", "meta.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, _, _ = run(t, "", "collect", "--snapshot-name", "pa1", "--name", "pa1", "--store", store)
+	after, err := os.ReadFile(filepath.Join(store, "pa1", "meta.json"))
+	if err != nil || code != cli.ExitUsage || !bytes.Equal(before, after) {
+		t.Fatalf("collect from a snapshot: code %d, error %v", code, err)
+	}
 	code, out, errOut = run(t, "", "collect", "--list", "--store", store)
 	if code != cli.ExitOK || !strings.Contains(out, "pa1") {
 		t.Fatalf("list: %d\n%s%s", code, out, errOut)
 	}
-	code, out, errOut = run(t, "", "search", "-vv", "--snapshot", "pa1", "--store", store,
+	code, out, errOut = run(t, "", "search", "-vv", "--snapshot-name", "pa1", "--snapshot-store", store,
 		"--src", "10.0.0.5", "--dst", "203.0.113.208", "--service", "udp/53")
 	if code != cli.ExitNotAllowed || !strings.Contains(out, "路径 trust(ethernet1/2) → untrust") {
 		t.Fatalf("query snapshot: %d\n%s%s", code, out, errOut)
 	}
+	code, out, errOut = run(t, "", "search", "--json", "--snapshot-name", "pa1", "--store", store,
+		"--src", "10.0.0.5", "--dst", "203.0.113.208", "--service", "udp/53")
+	if code != cli.ExitNotAllowed || !strings.Contains(out, `"snapshot": "pa1"`) || !strings.Contains(out, `"imported_at":`) || !strings.Contains(out, `"fingerprint":`) {
+		t.Fatalf("snapshot evidence: %d\n%s%s", code, out, errOut)
+	}
 	code, _, _ = run(t, "", "deploy", "--snapshot", "pa1", "--store", store, "--src", "10.0.0.1", "--dst", "10.0.0.2", "--service", "tcp/22")
 	if code != cli.ExitUsage {
 		t.Fatalf("deploy from snapshot: %d", code)
+	}
+	code, _, _ = run(t, "", "collect", "--config", paloaltoConf, "--host", "192.0.2.7", "--store", store, "--name", "managed")
+	if code != cli.ExitOK {
+		t.Fatalf("collect bound snapshot: %d", code)
+	}
+	for _, tt := range []struct {
+		host string
+		code int
+	}{{"192.0.2.8", cli.ExitUsage}, {"::ffff:192.0.2.7", cli.ExitOK}} {
+		code, _, errOut = run(t, "", "parse", "--snapshot-name", "managed", "--store", store, "--host", tt.host)
+		if code != tt.code {
+			t.Fatalf("snapshot with host %s: %d %s", tt.host, code, errOut)
+		}
 	}
 }
 
@@ -142,8 +199,9 @@ func TestRun_Locate(t *testing.T) {
 
 func TestRun_ServiceBook(t *testing.T) {
 	t.Parallel()
-	book := t.TempDir() + "/book.json"
-	if err := os.WriteFile(book, []byte(`{"HTTPS":["tcp/443","tcp/8443"]}`), 0o600); err != nil {
+	dir := t.TempDir()
+	book := filepath.Join(dir, "book.json")
+	if err := os.WriteFile(book, []byte(`{"HTTPS":["tcp/443","tcp/8443"],"TICKET":["tcp/8443"],"TCP_8080":["udp/8080"]}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	code, out, _ := run(t, "", "predefined-service", "--vendor", "hillstone", "--predefined-service", book)
@@ -157,6 +215,81 @@ func TestRun_ServiceBook(t *testing.T) {
 	}
 	if code, out, _ := run(t, "", append(args, "--predefined-service", book)...); code != cli.ExitOK {
 		t.Fatalf("device book: %d\n%s", code, out)
+	}
+
+	store := filepath.Join(dir, "snapshots")
+	collect := func(name string) {
+		t.Helper()
+		if code, _, errOut := run(t, "", "collect", "--name", name, "--config", hillstoneConf, "--predefined-service", book, "--store", store); code != cli.ExitOK {
+			t.Fatalf("collect %s: %d %s", name, code, errOut)
+		}
+	}
+	search := []string{"search", "--no-design", "--store", store, "--src", "198.51.100.9", "--dst", "172.16.0.10", "--from-zone", "untrust", "--to-zone", "dmz"}
+	collect("edge")
+	meta := filepath.Join(store, "edge", "meta.json")
+	for _, phase := range []string{"collected", "model upgrade"} {
+		if phase == "model upgrade" {
+			body, err := os.ReadFile(meta)
+			if err != nil {
+				t.Fatal(err)
+			}
+			old := regexp.MustCompile(`"model": [0-9]+`).ReplaceAll(body, []byte(`"model": 1`))
+			if bytes.Equal(old, body) {
+				t.Fatal("stored model was not changed for the upgrade")
+			}
+			if err := os.WriteFile(meta, old, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, source := range [][]string{{"--snapshot-name", "edge"}, {}} {
+			args := slices.Concat(search, source, []string{"--service", "ticket", "--json"})
+			code, out, stderr := run(t, "", args...)
+			if code != cli.ExitOK || !strings.Contains(out, `"status": "full-match"`) || !strings.Contains(out, `"result": "tcp/8443"`) {
+				t.Fatalf("%s %v: %d\n%s%s", phase, source, code, out, stderr)
+			}
+			if phase == "model upgrade" && len(source) != 0 && !strings.Contains(stderr, "重新解析") {
+				t.Fatal("stale snapshot was not reparsed")
+			}
+		}
+	}
+	code, out, stderr := run(t, "", "predefined-service", "--snapshot-name", "edge", "--store", store, "--predefined-service", book, "--json")
+	var dump map[string][]string
+	if err := json.Unmarshal([]byte(out), &dump); code != cli.ExitOK || err != nil || !slices.Equal(dump["TCP_8080"], []string{"udp/8080"}) {
+		t.Fatalf("recorded book with a locally shadowed service: %d, %v, %s", code, err, stderr)
+	}
+	if err := os.WriteFile(book, []byte(`{"TICKET":["tcp/443"]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, _, stderr = run(t, "", slices.Concat(search, []string{"--snapshot-name", "edge", "--service", "ticket", "--predefined-service", book})...)
+	if code != cli.ExitUsage || !strings.Contains(stderr, "重新采集") {
+		t.Fatalf("mismatched book: %d %s", code, stderr)
+	}
+	collect("peer")
+	for _, args := range [][]string{
+		slices.Concat(search, []string{"--service", "ticket,tcp/443", "--format", "json"}),
+		{"block", "--dst", "172.16.0.10", "--service", "ticket", "--store", store, "--json"},
+	} {
+		code, out, stderr = run(t, "", args...)
+		if code != cli.ExitUsage || out != "" || !strings.Contains(stderr, "ticket") || !strings.Contains(stderr, "不同定义") {
+			t.Fatalf("conflicting recorded books: %d stdout %q stderr %s", code, out, stderr)
+		}
+	}
+	code, out, stderr = run(t, "", slices.Concat(search, []string{"--service", "tcp/443", "--json"})...)
+	if code != cli.ExitOK || !strings.Contains(out, `"status": "full-match"`) {
+		t.Fatalf("explicit port with conflicting books: %d %s%s", code, out, stderr)
+	}
+	csv := filepath.Join(dir, "tickets.csv")
+	if err := os.WriteFile(csv, []byte("bad,198.51.100.9,172.16.0.10,ticket\ngood,198.51.100.9,172.16.0.10,tcp/443\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, out, stderr = run(t, "", slices.Concat(search, []string{"--file", csv, "--format", "json"})...)
+	var tickets []struct {
+		Report *struct{ Status string }
+		Error  string
+	}
+	if err := json.Unmarshal([]byte(out), &tickets); err != nil || code != cli.ExitUndecided || len(tickets) != 2 || tickets[0].Error == "" ||
+		tickets[1].Report == nil || tickets[1].Report.Status != "full-match" || !strings.Contains(stderr, "工单 bad") {
+		t.Fatalf("batch with one conflicting name: %d %s%s", code, out, stderr)
 	}
 }
 
@@ -172,10 +305,14 @@ func TestRun_Check(t *testing.T) {
 	if err := os.WriteFile(inv, []byte(yaml), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	code, out, errOut := run(t, "", "search", "-v", "--store", store, "--inventory", inv,
+	artifacts := t.TempDir()
+	code, out, errOut := run(t, "", "search", "-v", "--store", store, "--inventory", inv, "--plan-out", artifacts,
 		"--src", "10.0.5.0 255.255.255.0，172.31.0.9", "--dst", "203.0.113.208", "--service", "53/udp", "--name", "REQ-7")
-	if code != cli.ExitNotAllowed {
-		t.Fatalf("a verified change is ready: code %d\n%s%s", code, out, errOut)
+	if code != cli.ExitUndecided || !strings.HasPrefix(out, "结论：需确认") {
+		t.Fatalf("one source is outside inventory coverage: code %d\n%s%s", code, out, errOut)
+	}
+	if files, err := os.ReadDir(artifacts); err != nil || len(files) != 0 {
+		t.Fatalf("incomplete request exported %v: %v", files, err)
 	}
 	for _, want := range []string{"结论：", "■ pa1：", "不在任何防火墙的受保护网段内（库存未覆盖，或确实不经过防火墙）：源 172.31.0.9", "地址+掩码已转换为网段", "在 pa1 上执行"} {
 		if !strings.Contains(out, want) {
@@ -288,9 +425,9 @@ func TestRun_CheckFullMatch(t *testing.T) {
 	t.Parallel()
 	code, out, errOut := run(t, "", "search", "-v", "--vendor", "hillstone", "--config", hillstoneConf, "--timezone", "UTC",
 		"--src", "198.51.100.9", "--dst", "172.16.0.10", "--service", "tcp/443")
-	want := "结论：完全命中\n\n■ lab-fw1：完全命中\n  ✓ 已放通  198.51.100.9 -> 172.16.0.10 tcp/443\n      放通策略：策略 1 web-in（第 2 条）\n" +
+	want := "结论：完全命中\n\n■ lab-fw1：完全命中\n  配置依据：配置文件 " + hillstoneConf + "，指纹 <hash>\n  ✓ 已放通  198.51.100.9 -> 172.16.0.10 tcp/443\n      放通策略：策略 1 web-in（第 2 条）\n" +
 		"      区域 untrust → dmz；源 任意；目的 web-servers（172.16.0.10、172.16.0.20-172.16.0.29）；服务 web（tcp/80、tcp/443、tcp/8080）；日志 会话结束\n  处置：无需变更\n"
-	if code != cli.ExitOK || out != want {
+	if code != cli.ExitOK || regexp.MustCompile(`指纹 [0-9a-f]{16}\n`).ReplaceAllString(out, "指纹 <hash>\n") != want {
 		t.Fatalf("code %d\n%s%s", code, out, errOut)
 	}
 }
@@ -341,9 +478,44 @@ func TestRun_Block(t *testing.T) {
 	}
 }
 
+func TestApplicationChangeReview(t *testing.T) {
+	t.Parallel()
+	for _, command := range []string{"search", "block"} {
+		code, out, errOut := run(t, "", command, "--config", paloaltoConf, "--src", "10.0.7.1", "--dst", "172.16.0.40", "--service", "app:ping")
+		if code != cli.ExitNotAllowed || !strings.Contains(strings.ToLower(out), "ping") || !strings.Contains(out, "service application-default") ||
+			strings.Contains(out, "放通全部服务") || strings.Contains(out, "任意服务") || strings.Contains(out, "，服务 任意") {
+			t.Errorf("%s scope: code %d\n%s%s", command, code, out, errOut)
+		}
+	}
+}
+
 // TestSearchBackupDirectory reads the fleet from a configuration backup
 // directory: firewall files become members, HA copies pair by name, other
 // vendors' files are skipped.
+func TestHelpWithInvalidSettings(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "firemon.yml")
+	if err := os.WriteFile(path, []byte("invalid: ["), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env := map[string]string{"FIREMON_CONFIG": path}
+	for _, args := range [][]string{{"help", "search"}, {"help", "snapshot", "import"}, {"completion", "zsh"}, {"search", "--help"}} {
+		code, out, diag := runEnv(t, env, "", args...)
+		if code != cli.ExitOK || out == "" || diag != "" {
+			t.Errorf("%v: exit %d, stderr %q", args, code, diag)
+		}
+	}
+	for _, topic := range [][]string{{"absent"}, {"search", "absent"}, {"zones", "absent"}} {
+		code, out, diag := runEnv(t, env, "", append([]string{"help"}, topic...)...)
+		if code != cli.ExitUsage || out != "" || !strings.Contains(diag, "未知的帮助主题") || !strings.Contains(diag, "firemon --help") {
+			t.Errorf("help %v: exit %d, stdout %q, stderr %q", topic, code, out, diag)
+		}
+	}
+	if code, _, diag := runEnv(t, env, "", "collect", "--list"); code != cli.ExitUsage || diag == "" {
+		t.Errorf("collect: exit %d, stderr %q", code, diag)
+	}
+}
+
 func TestSearchBackupDirectory(t *testing.T) {
 	t.Parallel()
 	conf, err := os.ReadFile(hillstoneConf)
@@ -353,8 +525,8 @@ func TestSearchBackupDirectory(t *testing.T) {
 	dir := t.TempDir()
 	ha := append(append([]byte{}, conf...), []byte("\nha cluster 1\n")...)
 	for name, body := range map[string][]byte{
-		"LAB-FW01-192.0.2.1.txt": ha, "LAB-FW02-192.0.2.2.txt": ha,
-		"LAB-SW01-192.0.2.3.txt": []byte("#\n sysname LAB-SW01\n#\n"), "notes.txt": []byte("x"),
+		"LAB-FW01-192.0.2.1.txt": ha, "LAB-FW02-2001:db8::2.txt": ha,
+		"LAB-SW01-192.0.2.3.txt": []byte("set system host-name switch\n"), "notes.txt": []byte("x"),
 	} {
 		if err := os.WriteFile(filepath.Join(dir, name), body, 0o600); err != nil {
 			t.Fatal(err)
@@ -368,8 +540,14 @@ func TestSearchBackupDirectory(t *testing.T) {
 	if !strings.Contains(errOut, "载入 2 台防火墙（1 个集群）") {
 		t.Errorf("summary missing: %s", errOut)
 	}
+	for _, cmd := range []string{"health", "converge"} {
+		code, out, diag := run(t, "", cmd, "--backup-dir", dir, "--cluster", "LAB,absent", "--json")
+		if code != cli.ExitUsage || out != "" || !strings.Contains(diag, "absent") {
+			t.Fatalf("%s accepted a partial cluster selection: %d %s %s", cmd, code, out, diag)
+		}
+	}
 	out2 := t.TempDir()
-	code, out, errOut = run(t, "", "converge", "--inventory", dir, "--timezone", "UTC", "--plan", "--out", out2)
+	code, out, errOut = run(t, "", "converge", "--backup-dir", dir, "--timezone", "UTC", "--plan", "--out", out2)
 	if code != cli.ExitOK || !strings.Contains(out, "已验证全部判定不变") || !strings.Contains(out, "HA 同步至") {
 		t.Fatalf("converge with a backup directory: %d\n%s%s", code, out, errOut)
 	}
@@ -377,8 +555,84 @@ func TestSearchBackupDirectory(t *testing.T) {
 	if len(files) != 1 || !strings.Contains(files[0], "LAB-FW01-192.0.2.1-cleanup.txt") {
 		t.Fatalf("cleanup files %v", files)
 	}
-	code, out, errOut = run(t, "", "health", "--inventory", dir, "--timezone", "UTC")
-	if code != cli.ExitOK || !strings.Contains(out, "全网策略健康：1 台") || !strings.Contains(out, "健康分") {
+	settings := filepath.Join(t.TempDir(), "fleet settings.yml")
+	if err := os.WriteFile(settings, []byte("timezone: Asia/Shanghai\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, out, errOut = run(t, "", "health", "--settings", settings, "--backup-dir", dir, "--timezone", "UTC")
+	if !strings.Contains(out, "firemon converge --settings '"+settings+"' --timezone 'UTC'") {
+		t.Errorf("follow-up command lost report settings: %s", out)
+	}
+	if code != cli.ExitOK || !strings.Contains(out, "物理成员 2 台，评估对象 1 个，策略 5 条") || !strings.Contains(out, "健康分") {
 		t.Fatalf("health: %d\n%s%s", code, out, errOut)
+	}
+	code, out, errOut = run(t, "", "usage", "--inventory", dir, "--addr", "172.16.0.10")
+	if code != cli.ExitOK || !strings.Contains(out, "结论：172.16.0.10 出现在 1 台防火墙") || !strings.Contains(out, "LAB-FW01") {
+		t.Fatalf("fleet usage: %d\n%s%s", code, out, errOut)
+	}
+	code, out, errOut = run(t, "", "zones", "suggest", "--inventory", dir)
+	if code != cli.ExitOK || !strings.Contains(out, "没有需要补充区域绑定的透明防火墙") {
+		t.Fatalf("zones suggest: %d\n%s%s", code, out, errOut)
+	}
+}
+
+func TestReviewedPlanCLI(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		args []string
+		code int
+	}{
+		{"allow", []string{"search", "--src", "10.0.7.1", "--dst", "172.16.0.40", "--service", "app:ssh"}, cli.ExitNotAllowed},
+		{"block", []string{"block", "--dst", "172.16.0.40", "--service", "app:ssh"}, cli.ExitNotAllowed},
+		{"cleanup", []string{"converge", "--plan"}, cli.ExitOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			args := slices.Concat(tc.args, []string{"--config", paloaltoConf, "--host", "192.0.2.88", "--timezone", "UTC", "--plan-out", dir, "--json"})
+			code, _, e := run(t, "", args...)
+			files, err := filepath.Glob(filepath.Join(dir, "*.json"))
+			if code != tc.code || err != nil || len(files) != 1 {
+				t.Fatalf("export (%d, %d files): %s %v", code, len(files), e, err)
+			}
+			code, s, e := run(t, "", "deploy", "--plan-file", files[0], "--json")
+			if code != cli.ExitOK || !strings.Contains(s, "192.0.2.88") || !strings.Contains(s, `"rollback"`) || !strings.Contains(s, `"commit"`) {
+				t.Fatalf("offline preview (%d): %s %s", code, s, e)
+			}
+			for _, extra := range [][]string{{"--host", "192.0.2.89"}, {"--src", "any"}, {"--vendor", "hillstone"}} {
+				args := append([]string{"deploy", "--apply", "--yes", "--plan-file", files[0]}, extra...)
+				if c, _, _ := run(t, "", args...); c != cli.ExitUsage {
+					t.Fatalf("accepted conflicting flags %v: exit %d", extra, c)
+				}
+			}
+		})
+	}
+}
+
+func TestBatchExportsOriginalBaseline(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	tickets := filepath.Join(dir, "tickets.csv")
+	rows := "A,10.0.7.1,172.16.0.40,tcp/8443,trust,dmz\nB,10.0.7.2,172.16.0.40,tcp/8443,trust,dmz\n"
+	if err := os.WriteFile(tickets, []byte(rows), 0600); err != nil {
+		t.Fatal(err)
+	}
+	code, _, stderr := run(t, "", "search", "--file", tickets, "--config", paloaltoConf, "--host", "192.0.2.88", "--timezone", "UTC", "--plan-out", dir)
+	files, err := filepath.Glob(filepath.Join(dir, "*.json"))
+	if code != cli.ExitNotAllowed || err != nil || len(files) != 1 {
+		t.Fatalf("batch (%d, %d files): %s %v", code, len(files), stderr, err)
+	}
+	b, err := os.ReadFile(files[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var d struct {
+		Change struct {
+			Steps []struct{ Intent struct{ Name string } }
+		}
+	}
+	if err := json.Unmarshal(b, &d); err != nil || len(d.Change.Steps) != 2 || d.Change.Steps[0].Intent.Name != "A" || d.Change.Steps[1].Intent.Name != "B" {
+		t.Fatalf("ticket replay order: %+v %v", d, err)
 	}
 }

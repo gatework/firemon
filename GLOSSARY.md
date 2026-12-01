@@ -1,5 +1,8 @@
 # Glossary
 
+跨模块术语与命令约定见 [NetOps 开发契约](https://github.com/gatework/netops/blob/HEAD/GLOSSARY.md)。
+
+
 | Term | 中文 | Meaning in firemon |
 |---|---|---|
 | Address object | 地址对象 | Named set of hosts, subnets, ranges or domain names (`firemon.Address`). |
@@ -24,6 +27,8 @@
 | Baseline fingerprint | 基线指纹 | Digest of the configuration a plan was designed against. |
 | Redundant rule | 冗余策略 | Rule fully covered by earlier rules with the same action; safe to remove. |
 | Shadowed rule | 被遮蔽策略 | Rule fully covered by earlier rules, at least one with the opposite action. |
+| Reviewed artifact | 设备变更制品 | A netops change envelope binding the original requests or safe cleanup findings to a physical target, baseline, expected configuration and both command sequences. |
+| Execution receipt | 下发回执 | Durable command, readback, persistence and snapshot results for one physical execution. |
 | Snapshot | 配置快照 | Stored raw text, parsed configuration and fingerprint of one device. |
 | Inventory | 防火墙清单 | Set of firewalls a flow is located across. |
 | Owner | 归属防火墙 | Firewall with the most specific non-default route to an end of a flow. |
@@ -55,3 +60,5 @@
 | Health score | 健康分 | 100 less stated deductions: rules that never take effect, broad and unlogged permits, unused objects, unreadable configuration (`health.Assess`). |
 | Ineffective rule | 不生效策略 | A rule that never decides traffic: redundant, shadowed, disabled, expired, incomplete or never matching. |
 | Conditional rule | 按条件匹配的策略 | A rule unresolved only by application, user, URL category or domain criteria, which a query settles under premises (`Rule.Conditional`). |
+
+Use `--inventory FILE` for topology and `--backup-dir DIR` for configuration backups. Existing scripts may still use `--inventory DIR`, `--snapshot NAME` and `--store DIR`.

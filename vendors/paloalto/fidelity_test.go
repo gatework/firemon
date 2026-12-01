@@ -8,8 +8,56 @@ import (
 
 	"github.com/gatework/firemon"
 	"github.com/gatework/firemon/design"
+	"github.com/gatework/firemon/traffic"
 	"github.com/gatework/firemon/vendors/paloalto"
 )
+
+func TestServicePortAttributes(t *testing.T) {
+	t.Parallel()
+	const prefix = "set service scoped protocol tcp "
+	src, dst := "source-port 3010,4010", "port 443,8443"
+	var want traffic.ServiceSet
+	for _, s := range []uint16{3010, 4010} {
+		for _, d := range []uint16{443, 8443} {
+			want = want.Union(traffic.NewService(traffic.ProtocolTCP, traffic.Port(s), traffic.Port(d)))
+		}
+	}
+	for _, text := range []string{prefix + dst + "\n" + prefix + src, prefix + src + "\n" + prefix + dst, prefix + dst + " " + src} {
+		cfg, fw := compileSet(t, text)
+		got, ok := fw.Service("scoped")
+		if !ok || !got.Equal(want) {
+			t.Errorf("service ports: got %s, want %s", got, want)
+			continue
+		}
+		script, err := (paloalto.Renderer{}).Render(&design.Plan{Changes: []design.Change{design.AddService{Service: cfg.Services[0]}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, back := compileSet(t, strings.Join(script.Commands, "\n"))
+		if got, ok = back.Service("scoped"); !ok || !got.Equal(want) {
+			t.Fatalf("rendered service ports: %s", got)
+		}
+	}
+	_, broken := compileSet(t, prefix+dst+"\n"+prefix+"source-port invalid")
+	if set, exact := broken.Service("scoped"); exact || !set.IsEmpty() {
+		t.Fatalf("malformed source restriction contributed certain traffic: %s", set)
+	}
+	_, shadowed := compileSet(t, "set shared service scoped protocol tcp source-port 12\n"+prefix+dst+"\nset shared service scoped protocol tcp port 12")
+	got, exact := shadowed.Service("scoped")
+	unrestricted, _ := traffic.ParseServiceSet("tcp/443,tcp/8443")
+	if !exact || !got.Equal(unrestricted) {
+		t.Fatalf("local service inherited a shared port restriction: %s", got)
+	}
+	// Two disjoint tuples cannot be written as two independent port lists.
+	entries := []firemon.ServiceEntry{
+		{Protocol: traffic.ProtocolTCP, Src: traffic.Port(3010), Dst: traffic.Port(443)},
+		{Protocol: traffic.ProtocolTCP, Src: traffic.Port(4010), Dst: traffic.Port(8443)},
+	}
+	_, err := (paloalto.Renderer{}).Render(&design.Plan{Changes: []design.Change{design.AddService{Service: firemon.Service{Name: "pairs", Entries: entries}}}})
+	if err == nil {
+		t.Fatal("rendered unauthorised source and destination port combinations")
+	}
+}
 
 const fidelityBase = `set zone trust network layer3 ethernet1/2
 set zone untrust network layer3 ethernet1/1

@@ -35,6 +35,42 @@ type Parser struct {
 	opts Options
 }
 
+// IsConfigLine recognizes the PAN-OS hierarchy in set output. Several
+// network operating systems use "set" with a different command tree.
+func IsConfigLine(line string) bool {
+	path, ok := strings.CutPrefix(line, "set ")
+	if !ok {
+		return false
+	}
+	root, _, _ := strings.Cut(strings.TrimSpace(path), " ")
+	switch root {
+	case "deviceconfig", "rulebase", "shared", "vsys", "network", "zone", "address", "address-group",
+		"service", "service-group", "schedule", "mgt-config", "device-group", "template", "external-list", "region":
+		return true
+	}
+	return false
+}
+
+// ConfigTimezone returns the declared time-zone name for the caller to validate.
+// A line inside a quoted multiline value is part of the preceding command.
+func ConfigTimezone(text string) string {
+	var zone string
+	var quoted bool
+	for line := range strings.SplitSeq(text, "\n") {
+		line = strings.TrimSpace(line)
+		continuation := quoted
+		if quoted || strings.HasPrefix(line, "set ") {
+			if strings.Count(line, `"`)%2 != 0 {
+				quoted = !quoted
+			}
+		}
+		if rest, ok := strings.CutPrefix(line, "set deviceconfig system timezone "); ok && !continuation {
+			zone = strings.Trim(strings.TrimSpace(rest), `"`)
+		}
+	}
+	return zone
+}
+
 // New returns a parser with the given options.
 func New(opts Options) *Parser {
 	opts.Services = DefaultServices().With(opts.Services)
@@ -132,31 +168,32 @@ type draft struct {
 
 // state accumulates one parse.
 type state struct {
-	cfg       *firemon.Config
-	loc       *time.Location
-	addresses map[string]int // name -> index in cfg.Addresses
-	groups    map[string]int
-	services  map[string]int
-	svcGroups map[string]int
-	schedules map[string]int
-	zones     map[string]int
-	ifaces    map[string]int
-	routes    map[string]*firemon.Route // vr + "/" + name
-	routeKeys []string
-	routeRefs map[string]routeRef
-	ifaceVR   map[string]string
-	ifaceRefs map[string][]string // interface -> address object names used as its IP
-	hostBits  map[string]string   // address object -> unmasked ip-netmask value
-	routeDrop map[string]string   // static route key -> why it does not forward
-	external  map[string]string   // external list or region name -> its kind
-	security  *rulebook
-	nat       *rulebook
-	pbf       *rulebook
-	others    map[string]*rulebook // qos, dos: only their object references matter
-	scope     string               // "shared" or "vsys" for the statement being read
-	owners    map[string]string    // kind:name -> scope that defined it
-	vsysNames map[string]bool
-	book      firemon.ServiceBook
+	cfg          *firemon.Config
+	loc          *time.Location
+	addresses    map[string]int // name -> index in cfg.Addresses
+	groups       map[string]int
+	services     map[string]int
+	servicePorts map[string]servicePorts
+	svcGroups    map[string]int
+	schedules    map[string]int
+	zones        map[string]int
+	ifaces       map[string]int
+	routes       map[string]*firemon.Route // vr + "/" + name
+	routeKeys    []string
+	routeRefs    map[string]routeRef
+	ifaceVR      map[string]string
+	ifaceRefs    map[string][]string // interface -> address object names used as its IP
+	hostBits     map[string]string   // address object -> unmasked ip-netmask value
+	routeDrop    map[string]string   // static route key -> why it does not forward
+	external     map[string]string   // external list or region name -> its kind
+	security     *rulebook
+	nat          *rulebook
+	pbf          *rulebook
+	others       map[string]*rulebook // qos, dos: only their object references matter
+	scope        string               // "shared" or "vsys" for the statement being read
+	owners       map[string]string    // kind:name -> scope that defined it
+	vsysNames    map[string]bool
+	book         firemon.ServiceBook
 }
 
 func newState(loc *time.Location) *state {
@@ -170,31 +207,33 @@ func newState(loc *time.Location) *state {
 				IntrazoneAction:      firemon.ActionPermit,
 				InterzoneAction:      firemon.ActionDeny,
 				DefaultVirtualRouter: DefaultVirtualRouter,
+				StaticRouteDistance:  10,
 				NATOrder:             firemon.NATOrderSingle,
 				PortServicesOnly:     true,
 			},
 		},
-		loc:       loc,
-		addresses: map[string]int{},
-		groups:    map[string]int{},
-		services:  map[string]int{},
-		svcGroups: map[string]int{},
-		schedules: map[string]int{},
-		zones:     map[string]int{},
-		ifaces:    map[string]int{},
-		routes:    map[string]*firemon.Route{},
-		routeRefs: map[string]routeRef{},
-		ifaceVR:   map[string]string{},
-		ifaceRefs: map[string][]string{},
-		hostBits:  map[string]string{},
-		routeDrop: map[string]string{},
-		external:  map[string]string{},
-		security:  newRulebook(),
-		nat:       newRulebook(),
-		pbf:       newRulebook(),
-		others:    map[string]*rulebook{},
-		owners:    map[string]string{},
-		vsysNames: map[string]bool{},
+		loc:          loc,
+		addresses:    map[string]int{},
+		groups:       map[string]int{},
+		services:     map[string]int{},
+		servicePorts: map[string]servicePorts{},
+		svcGroups:    map[string]int{},
+		schedules:    map[string]int{},
+		zones:        map[string]int{},
+		ifaces:       map[string]int{},
+		routes:       map[string]*firemon.Route{},
+		routeRefs:    map[string]routeRef{},
+		ifaceVR:      map[string]string{},
+		ifaceRefs:    map[string][]string{},
+		hostBits:     map[string]string{},
+		routeDrop:    map[string]string{},
+		external:     map[string]string{},
+		security:     newRulebook(),
+		nat:          newRulebook(),
+		pbf:          newRulebook(),
+		others:       map[string]*rulebook{},
+		owners:       map[string]string{},
+		vsysNames:    map[string]bool{},
 	}
 }
 
@@ -262,8 +301,11 @@ func (s *state) dispatch(st statement) {
 		s.rulebase(p, st)
 	case "deviceconfig":
 		section, key := p.next(), p.next()
-		if section == "system" && key == "hostname" {
+		switch {
+		case section == "system" && key == "hostname":
 			s.cfg.Hostname = p.scalar()
+		case section == "high-availability" && key == "enabled":
+			s.cfg.HAEnabled = p.scalar() == "yes"
 		}
 	case "external-list", "region":
 		// Contents the device fetches or knows by country: named here so
@@ -276,6 +318,18 @@ func (s *state) dispatch(st statement) {
 
 // finish resolves deferred references and assembles the configuration.
 func (s *state) finish() *firemon.Config {
+	for i := range s.cfg.Services {
+		svc := &s.cfg.Services[i]
+		ports := s.servicePorts[svc.Name]
+		if len(svc.Invalid) > 0 {
+			continue // a malformed source restriction must not default to any
+		}
+		if ports.dst.IsEmpty() {
+			svc.Invalid = append(svc.Invalid, "missing destination port")
+			continue
+		}
+		svc.Entries = ports.entries()
+	}
 	s.cfg.Services = append(s.cfg.Services, s.book.Services(func(name string) bool {
 		_, isService := s.services[name]
 		_, isGroup := s.svcGroups[name]
@@ -336,8 +390,8 @@ func (p *Parser) applications() firemon.ServiceBook {
 // Capabilities describes what PAN-OS configurations express.
 func Capabilities() firemon.Capabilities {
 	return firemon.Capabilities{
-		NegateAddresses: true, RuleTypes: true, ApplicationDefault: true, DynamicAddressGroups: true,
-		DiscardRoutes: true, MinuteSchedules: true, PerRulePolicyRouteID: pbfPolicyID,
+		NegateAddresses: true, NATZones: true, RuleTypes: true, ApplicationDefault: true, DynamicAddressGroups: true,
+		DiscardRoutes: true, MinuteSchedules: true, PerRulePolicyRouteID: pbfPolicyID, SymmetricReturn: true,
 		ApplicationAlias: applicationAlias, ServiceApplication: serviceApplication, MaxNameLength: maxNameLength,
 	}
 }

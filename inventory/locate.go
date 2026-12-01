@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/netip"
 	"slices"
+	"time"
 
 	"github.com/gatework/firemon"
 	"github.com/gatework/firemon/design"
@@ -22,6 +23,30 @@ type Part struct {
 	Service  traffic.ServiceSet
 	FromZone string
 	ToZone   string
+}
+
+func (p Part) space(service traffic.ServiceSet) traffic.Space {
+	if !p.Service.IsEmpty() {
+		service = p.Service
+	}
+	return traffic.Space{Src: p.Src, Dst: p.Dst, Service: service}
+}
+
+func (p Part) withSpace(s traffic.Space) Part {
+	p.Src, p.Dst, p.Service = s.Src, s.Dst, s.Service
+	return p
+}
+
+func (p Part) request(r query.Request) query.Request {
+	r.Src, r.Dst, r.DstDomains = p.Src, p.Dst, p.DstDomains
+	r.FromZone, r.ToZone = cmp.Or(p.FromZone, r.FromZone), cmp.Or(p.ToZone, r.ToZone)
+	if !p.Service.IsEmpty() {
+		r.Service = p.Service
+	}
+	if domain := p.domain(); domain != "" {
+		return r.ForDestinationDomain(domain, p.Dst)
+	}
+	return r
 }
 
 // Crossing is one cluster a request crosses.
@@ -51,11 +76,16 @@ type Crossing struct {
 	// Incomplete reports that a budget cut the evaluation short: the
 	// verdict covers only part of the traffic and is indeterminate.
 	Incomplete bool
-	// ZonesNeeded reports layer-2 zones that routing cannot locate.
+	// ZonesNeeded reports layer-2 zones that routing cannot locate;
+	// Unplaced that routing placed none of the traffic (otherwise it was
+	// routed at layer 3 and a bridge only may carry it).
 	ZonesNeeded bool
+	Unplaced    bool
+	// ZoneGaps holds the parts whose bridge traversal cannot be settled.
+	ZoneGaps []ZoneGap
 	// ZoneConflicts are request addresses an inventory zone binding places
 	// in one zone while the firewall's routing sends them through another.
-	// Locate does not detect them yet: the list is always empty.
+	// Conflicting packets are excluded from Crossed and from design.
 	ZoneConflicts []ZoneConflict
 	// Inside are the parts that stay behind one interface.
 	Inside  []Inside
@@ -65,6 +95,7 @@ type Crossing struct {
 // ZoneConflict is request traffic whose inventory zone binding disagrees
 // with the firewall's routing on one end.
 type ZoneConflict struct {
+	Domain string
 	// Source is true for the source end, false for the destination.
 	Source        bool
 	Space         traffic.Space
@@ -72,6 +103,29 @@ type ZoneConflict struct {
 	BoundZone     string // the zone the inventory binds the addresses to
 	RouteZone     string // the zone of the interface routing chooses
 	Interface     string
+}
+
+// ZoneGap is traffic whose path through a bridging cluster needs zone evidence.
+type ZoneGap struct {
+	Domain  string        `json:"domain,omitempty"`
+	Cluster string        `json:"cluster"`
+	Traffic traffic.Space `json:"traffic"`
+}
+
+// DomainTarget is a requested name and the DNS answers supplied for routing.
+type DomainTarget struct {
+	Name      string
+	Addresses traffic.AddressSet
+}
+
+// DomainGap identifies the sources for which a named destination has no
+// crossing. Addresses limits the gap to particular DNS answers when known.
+type DomainGap struct {
+	Src         traffic.AddressSet `json:"src"`
+	Domain      string             `json:"domain"`
+	Addresses   traffic.AddressSet `json:"addresses,omitzero"`
+	Service     traffic.ServiceSet `json:"service"`
+	Application string             `json:"application,omitempty"`
 }
 
 // Excluded is the traffic no firewall of the inventory owns on either end.
@@ -83,12 +137,21 @@ type Excluded struct {
 type Trace struct {
 	Crossings []Crossing
 	Excluded  Excluded
+	// Domains keeps the named destinations separately from address selectors.
+	Domains          []DomainTarget
+	UnlocatedDomains []DomainGap
 	// Ambiguous lists address ranges several clusters claim equally; all of
 	// them are evaluated.
 	Ambiguous []string
 	// ZonesNeeded lists clusters with layer-2 zones that the request did
 	// not name zones for: traffic bridged through them is not located.
 	ZonesNeeded []string
+	ZoneGaps    []ZoneGap
+	// BridgeAssumed lists clusters that routed the request at layer 3 but
+	// also bridge, without zone bindings: the trace takes the request not
+	// to cross their bridges, a premise (ADR 0020). Strict requests list
+	// them under ZonesNeeded instead.
+	BridgeAssumed []string
 	// Inside lists parts whose ends are both behind one interface of a
 	// cluster: the traffic does not cross it.
 	Inside []Inside
@@ -106,6 +169,9 @@ type Trace struct {
 //   - traffic with neither end owned is excluded and reported.
 func (inv *Inventory) Locate(req query.Request) (Trace, error) {
 	var t Trace
+	for _, name := range req.DstDomains {
+		t.Domains = append(t.Domains, DomainTarget{Name: name, Addresses: req.DomainAddresses(name)})
+	}
 	work, err := inv.assign(req, &t)
 	if err != nil {
 		return Trace{}, err
@@ -116,10 +182,8 @@ func (inv *Inventory) Locate(req query.Request) (Trace, error) {
 			return Trace{}, err
 		}
 		t.Inside = append(t.Inside, c.Inside...)
-		if c.ZonesNeeded && len(c.Paths) == 0 && !slices.Contains(t.ZonesNeeded, cluster) {
-			t.ZonesNeeded = append(t.ZonesNeeded, cluster)
-		}
-		if len(c.Paths) == 0 && !c.Incomplete {
+		if len(c.Paths) == 0 && !c.Incomplete && len(c.ZoneConflicts) == 0 {
+			t.recordZones(c, req.Strict)
 			continue
 		}
 		t.Crossings = append(t.Crossings, c)
@@ -128,12 +192,81 @@ func (inv *Inventory) Locate(req query.Request) (Trace, error) {
 		return Trace{}, err
 	}
 	inv.sequence(&t, req.VirtualRouter)
+	t.UnlocatedDomains = unlocatedDomains(req, t)
 	outcomes := map[query.Verdict]bool{}
 	for _, c := range t.Crossings {
+		t.recordZones(c, req.Strict)
 		outcomes[c.Verdict] = true
+	}
+	if len(t.ZonesNeeded) > 0 || len(t.UnlocatedDomains) > 0 {
+		outcomes[query.VerdictIndeterminate] = true
 	}
 	t.Verdict = overall(outcomes)
 	return t, nil
+}
+
+func (t *Trace) recordZones(c Crossing, strict bool) {
+	if !c.ZonesNeeded {
+		return
+	}
+	clusters := &t.BridgeAssumed
+	if c.Unplaced || strict {
+		clusters = &t.ZonesNeeded
+		t.ZoneGaps = append(t.ZoneGaps, c.ZoneGaps...)
+	}
+	if !slices.Contains(*clusters, c.Cluster) {
+		*clusters = append(*clusters, c.Cluster)
+	}
+}
+
+// unlocatedDomains accounts for each name independently. An unresolved
+// name has one symbolic destination. DNS answers have distinct routes and
+// must each be located for every source.
+func unlocatedDomains(req query.Request, t Trace) []DomainGap {
+	var gaps []DomainGap
+	applications := req.Applications
+	if len(applications) == 0 {
+		applications = []string{""}
+	}
+	for _, target := range t.Domains {
+		for _, app := range applications {
+			gaps = append(gaps, missingDomain(req, t, target, app)...)
+		}
+	}
+	return gaps
+}
+
+func missingDomain(req query.Request, t Trace, target DomainTarget, app string) []DomainGap {
+	dst := target.Addresses
+	if dst.IsEmpty() {
+		dst = traffic.AnyAddress()
+	}
+	left := traffic.NewRegion(traffic.Space{Src: req.Src, Dst: dst, Service: req.Service})
+	for _, c := range t.Crossings {
+		for _, p := range c.Paths {
+			if p.Domain != target.Name || app != "" && p.Application != app {
+				continue
+			}
+			packet := p.Original
+			if target.Addresses.IsEmpty() {
+				packet.Dst = dst // an unresolved name is one logical target
+			}
+			if app != "" && req.Service.IsAny() {
+				packet.Service = req.Service // the application's own port definition
+			}
+			left = left.Subtract(packet)
+		}
+	}
+	for _, in := range t.Inside {
+		if in.Domain == target.Name {
+			left = left.Subtract(traffic.Space{Src: in.Src, Dst: in.Dst, Service: req.Service})
+		}
+	}
+	var gaps []DomainGap
+	for _, s := range left.Spaces() {
+		gaps = append(gaps, DomainGap{Src: s.Src, Domain: target.Name, Addresses: s.Dst.Intersect(target.Addresses), Service: s.Service, Application: app})
+	}
+	return gaps
 }
 
 // assignment is the work of one cluster.
@@ -194,24 +327,18 @@ func (w works) add(cluster string, o Ownership, p Part, basis ...Basis) {
 // assign splits req into parts per cluster.
 func (inv *Inventory) assign(req query.Request, t *Trace) (map[string]*assignment, error) {
 	srcParts, srcRest, amb1 := inv.owners(req.Src)
-	dstParts, dstRest, amb2 := inv.owners(req.Dst)
-	t.Ambiguous = slices.Concat(amb1, amb2)
+	t.Ambiguous = amb1
+	dstParts := inv.destinations(req, t)
 	if !srcRest.IsEmpty() {
 		srcParts = append(srcParts, owned{set: srcRest})
-	}
-	if !dstRest.IsEmpty() {
-		dstParts = append(dstParts, owned{set: dstRest})
-	}
-	if len(req.DstDomains) > 0 {
-		dstParts = append(dstParts, owned{}) // domains: owned by no firewall
 	}
 	work := works{}
 	add := work.add
 	for _, sp := range srcParts {
 		for _, dp := range dstParts {
 			p := Part{Src: sp.set, Dst: dp.set}
-			if dp.set.IsEmpty() {
-				p.DstDomains = req.DstDomains
+			if dp.domain != "" {
+				p.DstDomains = []string{dp.domain}
 			}
 			if sp.cluster == "" && dp.cluster == "" {
 				if only := inv.Clusters(); len(only) == 1 && req.FromZone != "" && req.ToZone != "" {
@@ -221,13 +348,37 @@ func (inv *Inventory) assign(req query.Request, t *Trace) (map[string]*assignmen
 					continue
 				}
 				t.Excluded.Src, t.Excluded.Dst = t.Excluded.Src.Union(sp.set), t.Excluded.Dst.Union(dp.set)
-				inv.bridgesMayCarry(t)
+				inv.bridgesMayCarry(t, p, req.Service)
 				continue
 			}
-			inv.assignPair(sp, dp, p, req.VirtualRouter, add)
+			inv.assignPair(sp, dp.owned, p, req.VirtualRouter, add)
 		}
 	}
 	return work, nil
+}
+
+type destination struct {
+	owned
+	domain string
+}
+
+func (inv *Inventory) destinations(req query.Request, t *Trace) []destination {
+	var out []destination
+	add := func(addresses traffic.AddressSet, domain string) {
+		parts, rest, amb := inv.owners(addresses)
+		t.Ambiguous = append(t.Ambiguous, amb...)
+		for _, p := range parts {
+			out = append(out, destination{p, domain})
+		}
+		if !rest.IsEmpty() || domain != "" && addresses.IsEmpty() {
+			out = append(out, destination{owned{set: rest}, domain})
+		}
+	}
+	add(req.Dst, "")
+	for _, target := range t.Domains {
+		add(target.Addresses, target.Name)
+	}
+	return out
 }
 
 // assignPair assigns one source part and one destination part to the
@@ -305,26 +456,28 @@ func (inv *Inventory) chain(start string, p Part, vr string) []string {
 // nextHops returns the clusters whose interface addresses are next hops of
 // m's routes toward dst.
 func (inv *Inventory) nextHops(m *member, dst traffic.AddressSet, vr string) []string {
-	table, ok := m.fw.RoutingTable(vr)
-	if !ok {
-		// The requested routing context exists only on some members.
-		table, ok = m.fw.RoutingTable(m.fw.Semantics().DefaultVirtualRouter)
+	return sortedKeys(inv.routedPeers(m, dst, vr, ""))
+}
+
+// routedPeers gives each downstream cluster the destinations its physical
+// gateway forwards. Multiple gateways may share the same outgoing interface.
+func (inv *Inventory) routedPeers(m *member, dst traffic.AddressSet, vr, iface string) map[string]traffic.AddressSet {
+	if _, ok := m.fw.RoutingTable(vr); !ok {
+		vr = m.fw.Semantics().DefaultVirtualRouter
 	}
-	if !ok {
-		return nil
-	}
-	egress, _ := table.Lookup(dst)
-	var out []string
-	for _, e := range egress {
-		if hop := e.Route.NextHop; hop.IsValid() {
-			for _, c := range inv.byAddress[hop] {
-				if c != m.cluster && !slices.Contains(out, c) {
-					out = append(out, c)
-				}
+	exits, _ := m.fw.Forward(vr, dst)
+	peers := make(map[string]traffic.AddressSet)
+	for _, e := range exits {
+		if iface != "" && e.Interface != iface {
+			continue
+		}
+		for _, next := range inv.byAddress[e.NextHop] {
+			if next != m.cluster {
+				peers[next] = peers[next].Union(e.Addresses)
 			}
 		}
 	}
-	return out
+	return peers
 }
 
 // evaluate queries every part of one cluster on its primary member and
@@ -333,47 +486,20 @@ func (inv *Inventory) evaluate(cluster string, a *assignment, req query.Request)
 	m := inv.primary(cluster)
 	c := Crossing{Cluster: cluster, Firewall: m.name, Members: inv.clusterMembers(cluster), Devices: inv.Devices(cluster), Ownership: a.ownership, Parts: a.parts, Basis: a.basis}
 	for _, p := range a.parts {
-		if p.FromZone != "" && p.FromZone == p.ToZone && m.fw.ZoneInterfaceCount(p.FromZone) == 1 {
-			// Both ends behind one interface: the traffic does not cross.
-			c.Inside = append(c.Inside, Inside{Cluster: cluster, Zone: p.FromZone, Src: p.Src, Dst: p.Dst})
-			continue
-		}
-		r := req
-		r.Src, r.Dst, r.DstDomains = p.Src, p.Dst, p.DstDomains
-		if !p.Service.IsEmpty() {
-			r.Service = p.Service
-		}
-		r.FromZone, r.ToZone = cmp.Or(p.FromZone, req.FromZone), cmp.Or(p.ToZone, req.ToZone)
-		if halfBridged(m.fw, r.FromZone, r.ToZone) {
-			// One end is in a layer-2 zone and nothing binds the other:
-			// routing (management only) cannot tell where it is.
-			c.ZonesNeeded = true
-			continue
-		}
-		res, err := m.engine.Query(r)
+		clean, conflicts, err := boundParts(m, p, req, a.ownership)
 		if err != nil {
 			return Crossing{}, fmt.Errorf("inventory: %s: %w", m.name, err)
 		}
-		c.Incomplete = c.Incomplete || res.Incomplete
-		c.ZonesNeeded = c.ZonesNeeded || res.ZonesNeeded
-		var crossing bool
-		for _, path := range res.Paths {
-			// Zones named by the request count as declared too: the path
-			// then has no interfaces to compare.
-			if crossesFirewall(path, Part{FromZone: r.FromZone, ToZone: r.ToZone}) {
-				crossing = true
-				c.Paths = append(c.Paths, path)
-				c.Src, c.Dst = c.Src.Union(path.Original.Src), c.Dst.Union(path.Original.Dst)
+		c.ZoneConflicts = append(c.ZoneConflicts, conflicts...)
+		for _, part := range clean {
+			if err := c.evaluatePart(m, part, req); err != nil {
+				return Crossing{}, fmt.Errorf("inventory: %s: %w", m.name, err)
 			}
-		}
-		if crossing {
-			c.Crossed = append(c.Crossed, p)
-			c.Unrouted = c.Unrouted.Union(res.Unrouted)
 		}
 	}
 	c.Verdict = combine(c.Paths)
 	switch {
-	case c.Incomplete:
+	case c.Incomplete || len(c.ZoneConflicts) > 0 || c.ZonesNeeded && (c.Unplaced || req.Strict):
 		c.Verdict = query.VerdictIndeterminate
 	case !c.Unrouted.IsEmpty() && c.Verdict == query.VerdictAllowed:
 		c.Verdict = query.VerdictPartial // the unrouted part is dropped
@@ -381,6 +507,58 @@ func (inv *Inventory) evaluate(cluster string, a *assignment, req query.Request)
 		c.Verdict = query.VerdictDenied
 	}
 	return c, nil
+}
+
+func (p Part) domain() string {
+	if len(p.DstDomains) == 1 {
+		return p.DstDomains[0]
+	}
+	return ""
+}
+
+func (p Part) zoneGap(cluster string, service traffic.ServiceSet) ZoneGap {
+	space := p.space(service)
+	domain := p.domain()
+	if domain != "" && space.Dst.IsEmpty() {
+		space.Dst = traffic.AnyAddress()
+	}
+	return ZoneGap{Domain: domain, Cluster: cluster, Traffic: space}
+}
+
+func (c *Crossing) evaluatePart(m *member, p Part, req query.Request) error {
+	if p.FromZone != "" && p.FromZone == p.ToZone && m.fw.ZoneInterfaceCount(p.FromZone) == 1 {
+		c.Inside = append(c.Inside, Inside{Cluster: c.Cluster, Zone: p.FromZone, Domain: p.domain(), Src: p.Src, Dst: p.Dst})
+		return nil
+	}
+	r := p.request(req)
+	if halfBridged(m.fw, r.FromZone, r.ToZone) {
+		c.ZonesNeeded, c.Unplaced = true, true
+		c.ZoneGaps = append(c.ZoneGaps, p.zoneGap(c.Cluster, r.Service))
+		return nil
+	}
+	res, err := m.engine.Query(r)
+	if err != nil {
+		return err
+	}
+	c.Incomplete = c.Incomplete || res.Incomplete
+	c.ZonesNeeded = c.ZonesNeeded || res.ZonesNeeded
+	c.Unplaced = c.Unplaced || res.Unplaced
+	needsZone := res.ZonesNeeded && (res.Unplaced || r.Strict)
+	if needsZone {
+		c.ZoneGaps = append(c.ZoneGaps, p.zoneGap(c.Cluster, r.Service))
+	}
+	before := len(c.Paths)
+	for _, path := range res.Paths {
+		if crossesFirewall(path, Part{FromZone: r.FromZone, ToZone: r.ToZone}) {
+			c.Paths = append(c.Paths, path)
+			c.Src, c.Dst = c.Src.Union(path.Original.Src), c.Dst.Union(path.Original.Dst)
+		}
+	}
+	if len(c.Paths) > before && !needsZone && !res.Incomplete {
+		c.Crossed = append(c.Crossed, p)
+		c.Unrouted = c.Unrouted.Union(res.Unrouted)
+	}
+	return nil
 }
 
 // crossesFirewall reports whether a path goes through the firewall: it
@@ -396,10 +574,7 @@ func crossesFirewall(p query.Path, part Part) bool {
 // Plan designs, per crossed cluster and part, the change that permits the
 // part of intent crossing it.
 func (inv *Inventory) Plan(intent design.Intent) ([]ClusterPlan, error) {
-	t, err := inv.Locate(query.Request{
-		Src: intent.Src, Dst: intent.Dst, Service: intent.Service, VirtualRouter: intent.VirtualRouter,
-		FromZone: intent.FromZone, ToZone: intent.ToZone,
-	})
+	t, err := inv.Locate(intent.Request(time.Time{}))
 	if err != nil {
 		return nil, err
 	}
@@ -434,7 +609,11 @@ func (inv *Inventory) planCluster(m *member, parts []Part, intent design.Intent)
 	var intents []design.Intent
 	for i, p := range parts {
 		part := intent
-		part.Src, part.Dst = p.Src, p.Dst
+		part.Src, part.Dst, part.DstDomains = p.Src, p.Dst, p.DstDomains
+		if len(part.DstDomains) > 0 {
+			// The DNS answer used for routing does not authorize an IP rule.
+			part.Dst = traffic.AddressSet{}
+		}
 		if !p.Service.IsEmpty() {
 			part.Service = p.Service
 		}
@@ -518,10 +697,10 @@ func sortedKeys[V any](m map[string]V) []string {
 
 // bridgesMayCarry notes the clusters with layer-2 interfaces: excluded
 // traffic may still cross them, bridged rather than routed.
-func (inv *Inventory) bridgesMayCarry(t *Trace) {
+func (inv *Inventory) bridgesMayCarry(t *Trace, p Part, service traffic.ServiceSet) {
 	for _, m := range inv.members {
-		if m.fw.Bridges() && !inv.declared(m.cluster) && !slices.Contains(t.ZonesNeeded, m.cluster) {
-			t.ZonesNeeded = append(t.ZonesNeeded, m.cluster)
+		if m.fw.Bridges() && !inv.declared(m.cluster) && inv.primary(m.cluster).name == m.name {
+			t.recordZones(Crossing{Cluster: m.cluster, ZonesNeeded: true, Unplaced: true, ZoneGaps: []ZoneGap{p.zoneGap(m.cluster, service)}}, false)
 		}
 	}
 }
@@ -530,6 +709,7 @@ func (inv *Inventory) bridgesMayCarry(t *Trace) {
 // cluster's zone.
 type Inside struct {
 	Cluster  string
+	Domain   string
 	Zone     string
 	Src, Dst traffic.AddressSet
 }

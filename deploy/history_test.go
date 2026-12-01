@@ -1,0 +1,295 @@
+package deploy_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gatework/netops/apply"
+	"github.com/gatework/netops/change"
+	ndevice "github.com/gatework/netops/device"
+	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/store"
+	netjournal "github.com/gatework/netops/store/journal"
+
+	"github.com/gatework/firemon"
+	"github.com/gatework/firemon/adapter/filestore"
+	"github.com/gatework/firemon/deploy"
+	"github.com/gatework/firemon/design"
+	"github.com/gatework/firemon/internal/cli"
+	"github.com/gatework/firemon/planfile"
+	"github.com/gatework/firemon/platform"
+)
+
+func sealedAccess(t *testing.T, text string, plan *design.Plan, target ndevice.Device, active bool) (string, *planfile.Document) {
+	t.Helper()
+	p, err := platform.For(firemon.VendorHillstone, platform.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := p.Parse(text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fw, err := firemon.Compile(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	envelope, err := planfile.Seal(fw, p, plan, target, change.Meta{Created: now, Ticket: plan.Intent.Name}, active)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(envelope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "review.json")
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	doc, err := planfile.Decode(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return path, doc
+}
+
+// The CLI has no credentials or transport in this invocation. Every prior
+// outcome, including a partial device write, must be available before SSH.
+func assertOfflineReceipt(t *testing.T, reviewPath, dir string, success bool, persist, snapshot deploy.Phase) {
+	t.Helper()
+	var out, stderr bytes.Buffer
+	code := cli.Run(t.Context(), []string{"deploy", "--plan-file", reviewPath, "--apply", "--yes", "--json", "--journal", dir}, cli.Deps{
+		Stdout: &out, Stderr: &stderr, Getenv: func(string) string { return "" }, Now: func() time.Time { return now },
+	})
+	var result struct {
+		Receipt deploy.Receipt `json:"receipt"`
+		Script  change.Script  `json:"script"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &result); err != nil {
+		t.Fatalf("reading historical CLI receipt: %v, %s", err, stderr.String())
+	}
+	r := result.Receipt
+	if (code == cli.ExitOK) != success || !r.Previous || r.Persistence != persist || r.Snapshot != snapshot || len(result.Script.Commands) == 0 {
+		t.Fatalf("historical receipt %v, code %d, %s", r, code, stderr.String())
+	}
+}
+
+func TestLegacyBatchPreventsRepeatWrite(t *testing.T) {
+	t.Parallel()
+	text := fixture(t)
+	plan, commands := planFor(t, text)
+	path, review := sealedAccess(t, text, plan, labDevice, false)
+	dir := t.TempDir()
+	batch, err := store.NewBatch(dir, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, err := netjournal.Open(batch.Root(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := evidence.DigestString(strings.Join(commands, "\n"))
+	id := "firemon-" + string(sum)[:16]
+	pending := 1
+	rec := apply.Record{Identity: apply.Identity{PlanID: id, Device: labDevice, PlanDigest: sum, Baseline: review.Baseline()},
+		Commands: commands, Pending: &pending, Acked: 1, Status: apply.StatusUncertain}
+	if err := old.Execution(id, labDevice.ID).Write(t.Context(), rec); err != nil {
+		t.Fatal(err)
+	}
+	history, err := filestore.OpenExecutions(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// An unsuccessful invocation under another inventory ID left a newer
+	// receipt without physical writes. It cannot clear the older batch.
+	unsent := &device{text: text, role: firemon.HARoleStandby}
+	memory := &journal{}
+	dry := deploy.New(unsent.open, deploy.Options{Guard: testGuard(t), Writer: fixed(commands), Journal: memory})
+	r, err := dry.Deploy(t.Context(), deploy.Request{Plan: plan, Device: labDevice, Review: review})
+	if err == nil || r.MayHaveWritten() {
+		t.Fatal("unwritten receipt fixture changed the device")
+	}
+	r.Record.Identity.Device.ID = "different-inventory-alias"
+	if err := history.SaveReceipt(t.Context(), r); err != nil {
+		t.Fatal(err)
+	}
+	assertOfflineReceipt(t, path, dir, false, deploy.Unconfirmed, deploy.Skipped)
+	open := func(context.Context, func(context.Context, deploy.Session) error) (error, error) {
+		t.Fatal("old write was sent again")
+		return nil, nil
+	}
+	d := deploy.New(open, deploy.Options{Guard: testGuard(t), Writer: fixed(commands), Journal: history})
+	r, err = d.Deploy(t.Context(), deploy.Request{Plan: plan, Device: labDevice, Review: review})
+	if !errors.Is(err, deploy.ErrUnconfirmedExecution) || !r.Previous || r.Record.Identity.PlanID != id || r.Record.Acked != 1 {
+		t.Fatalf("lost command history: %+v, %v", r, err)
+	}
+}
+
+func TestPhysicalReceiptAcrossInventoryAliases(t *testing.T) {
+	t.Parallel()
+	text := fixture(t)
+	plan, commands := planFor(t, text)
+	first := labDevice
+	first.ID = "inventory-edge"
+	other := labDevice
+	other.ID = "standalone-edge"
+	dev := &device{text: text, identity: first, failOn: commands[2]}
+	root := t.TempDir()
+	journal, err := filestore.OpenExecutions(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	guard := testGuard(t)
+	guard.Authorize = func(target ndevice.Device) error {
+		if target.ID != first.ID && target.ID != other.ID {
+			t.Errorf("lost inventory identity at authorization: %s", target.ID)
+		}
+		return nil
+	}
+	d := deploy.New(dev.open, deploy.Options{Guard: guard, Writer: fixed(commands), Journal: journal})
+	r, err := d.Deploy(t.Context(), deploy.Request{Device: first, Plan: plan})
+	if err == nil || !r.Record.Sent() {
+		t.Fatalf("expected a partial device write: %v", err)
+	}
+	open := func(context.Context, func(context.Context, deploy.Session) error) (error, error) {
+		t.Error("the same physical device was opened again under another alias")
+		return errors.New("unexpected retry"), nil
+	}
+	d = deploy.New(open, deploy.Options{Guard: guard, Writer: fixed(commands), Journal: journal})
+	r, err = d.Deploy(t.Context(), deploy.Request{Device: other, Plan: plan})
+	if !errors.Is(err, deploy.ErrUnconfirmedExecution) || !r.Previous || r.Record.Identity.Device.ID != labDevice.ID {
+		t.Errorf("lost physical receipt: previous %t, id %s, error %v", r.Previous, r.Record.Identity.Device.ID, err)
+	}
+}
+
+func TestReviewedIPv6Deployment(t *testing.T) {
+	t.Parallel()
+	text := fixture(t)
+	plan, cmds := planFor(t, text)
+	for _, host := range []string{"::1", "fe80::1%en0", "::ffff:192.0.2.1"} {
+		t.Run(host, func(t *testing.T) {
+			t.Parallel()
+			target := ndevice.Device{ID: host, Mgmt: netip.MustParseAddr(host), Platform: labDevice.Platform}
+			path, review := sealedAccess(t, text, plan, target, false)
+			dir := t.TempDir()
+			journal, err := filestore.OpenExecutions(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			dev := &device{text: text, identity: target}
+			d := deploy.New(dev.open, deploy.Options{Guard: testGuard(t), Writer: fixed(cmds), Journal: journal})
+			r, err := d.Deploy(t.Context(), deploy.Request{Plan: plan, Device: target, Review: review})
+			if err != nil || r.Persistence != deploy.Confirmed || r.Record.Identity.Device.ID != review.Target().ID {
+				t.Fatalf("IPv6 management target %s: persistence %s, %v", host, r.Persistence, err)
+			}
+			assertOfflineReceipt(t, path, dir, true, deploy.Confirmed, deploy.Skipped)
+		})
+	}
+}
+
+// Older SDK callers filed both receipts and command journals under an inventory ID.
+func TestReviewedHistoryWithOlderInventoryID(t *testing.T) {
+	t.Parallel()
+	text := fixture(t)
+	plan, commands := planFor(t, text)
+	path, review := sealedAccess(t, text, plan, labDevice, false)
+	dev := &device{text: text}
+	d := deploy.New(dev.open, deploy.Options{Guard: testGuard(t), Writer: fixed(commands), Journal: &journal{}})
+	r, err := d.Deploy(t.Context(), deploy.Request{Device: labDevice, Plan: plan, Review: review})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	history, err := filestore.OpenExecutions(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Record.Identity.Device.ID = "earlier-inventory-id"
+	if err := history.SaveReceipt(t.Context(), r); err != nil {
+		t.Fatal(err)
+	}
+	assertOfflineReceipt(t, path, dir, true, deploy.Confirmed, deploy.Skipped)
+
+	// Reissuing the same forward writes with active-member approval changes
+	// the review. Present the original execution without attributing this
+	// artifact's rollback or approval to it.
+	otherPath, other := sealedAccess(t, text, plan, labDevice, true)
+	prior, found, err := deploy.PreviousReview(t.Context(), history, other)
+	if !errors.Is(err, deploy.ErrReviewMismatch) || !found || !prior.Previous || prior.ReviewDigest != review.Digest() {
+		t.Errorf("matched the wrong approval: found %t, error %v", found, err)
+	}
+	var out, stderr bytes.Buffer
+	code := cli.Run(t.Context(), []string{"deploy", "--plan-file", otherPath, "--apply", "--yes", "--json", "--journal", dir},
+		cli.Deps{Stdout: &out, Stderr: &stderr, Getenv: func(string) string { return "" }})
+	var result struct {
+		Receipt deploy.Receipt `json:"receipt"`
+		Script  change.Script  `json:"script"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &result); err != nil || code == cli.ExitOK || result.Receipt.ReviewDigest != review.Digest() ||
+		len(result.Script.Commands) != len(commands) || len(result.Script.Rollback) != 0 {
+		t.Errorf("reissued review: code %d, rollback length %d, error %v", code, len(result.Script.Rollback), err)
+	}
+}
+
+func TestPreviousReviewNeedsCompleteEvidence(t *testing.T) {
+	t.Parallel()
+	text := fixture(t)
+	plan, cmds := planFor(t, text)
+	_, review := sealedAccess(t, text, plan, labDevice, false)
+	dev := &device{text: text}
+	d := deploy.New(dev.open, deploy.Options{Guard: testGuard(t), Writer: fixed(cmds), Journal: &journal{}})
+	r, err := d.Deploy(t.Context(), deploy.Request{Device: labDevice, Plan: plan, Review: review})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		name string
+		omit func(*deploy.Receipt)
+		want error
+	}{
+		{"missing readback phase", func(r *deploy.Receipt) { r.Readback = "" }, deploy.ErrUnconfirmedExecution},
+		{"missing observed fingerprint", func(r *deploy.Receipt) { r.Record.Observed = "" }, deploy.ErrUnconfirmedExecution},
+		{"incomplete command acknowledgement", func(r *deploy.Receipt) { r.Record.Acked-- }, deploy.ErrUnconfirmedExecution},
+		{"truncated log and matching acknowledgement", func(r *deploy.Receipt) {
+			r.Record.Commands = r.Record.Commands[:1]
+			r.Record.Acked = 1
+		}, deploy.ErrUnconfirmedExecution},
+		{"reordered command log", func(r *deploy.Receipt) {
+			lines := r.Record.Commands
+			lines[0], lines[1] = lines[1], lines[0]
+		}, deploy.ErrUnconfirmedExecution},
+		{"missing all acknowledgements", func(r *deploy.Receipt) { r.Record.Acked = 0 }, deploy.ErrUnconfirmedExecution},
+		{"contradictory write phase", func(r *deploy.Receipt) { r.Writes = deploy.Skipped }, deploy.ErrUnconfirmedExecution},
+		{"unknown snapshot phase", func(r *deploy.Receipt) { r.Snapshot = "" }, deploy.ErrSnapshot},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			prior := r
+			prior.Record.Commands = slices.Clone(r.Record.Commands)
+			tt.omit(&prior)
+			history := &journal{receipt: prior, hasReceipt: true}
+			got, found, err := deploy.PreviousReview(t.Context(), history, review)
+			if !errors.Is(err, tt.want) || !found || !got.Previous {
+				t.Errorf("unsubstantiated receipt: found %t, error %v", found, err)
+			}
+			open := func(context.Context, func(context.Context, deploy.Session) error) (error, error) {
+				t.Fatal("incomplete physical write history was retried")
+				return nil, nil
+			}
+			live := deploy.New(open, deploy.Options{Guard: testGuard(t), Writer: fixed(cmds), Journal: history})
+			got, err = live.Deploy(t.Context(), deploy.Request{Device: labDevice, Plan: plan, Review: review})
+			if !errors.Is(err, tt.want) || !got.Previous {
+				t.Errorf("live check: previous %t, error %v", got.Previous, err)
+			}
+		})
+	}
+}

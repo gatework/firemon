@@ -2,6 +2,7 @@ package cli
 
 import (
 	"errors"
+	"fmt"
 	"regexp"
 	"slices"
 	"strings"
@@ -70,22 +71,20 @@ func localizeHelp(root *cobra.Command) {
 	root.SetHelpCommand(&cobra.Command{
 		Use:   "help [命令]",
 		Short: "显示任一命令的帮助",
-		Run: func(c *cobra.Command, args []string) {
-			cmd, _, err := c.Root().Find(args)
-			if cmd == nil || err != nil {
-				c.Printf("未知的帮助主题 %q\n", args)
-				_ = c.Root().Usage()
-				return
+		RunE: func(c *cobra.Command, args []string) error {
+			cmd, rest, err := c.Root().Find(args)
+			if err != nil || len(rest) != 0 {
+				return &usageError{fmt.Errorf("未知的帮助主题 %q，请运行 firemon --help 查看可用命令", strings.Join(args, " "))}
 			}
 			cmd.InitDefaultHelpFlag()
-			_ = cmd.Help()
+			return cmd.Help()
 		},
 	})
 	root.CompletionOptions.DisableDefaultCmd = true
 	root.AddCommand(&cobra.Command{
 		Use:       "completion [bash|zsh|fish|powershell]",
 		Short:     "生成 shell 自动补全脚本",
-		Args:      cobra.ExactArgs(1),
+		Args:      usageArgs(cobra.ExactArgs(1)),
 		ValidArgs: []string{"bash", "zsh", "fish", "powershell"},
 		RunE: func(c *cobra.Command, args []string) error {
 			out := c.OutOrStdout()
@@ -128,9 +127,9 @@ var commandGroups = []struct {
 	commands []string
 }{
 	{cobra.Group{ID: "daily", Title: "日常：查询、设计与下发"}, []string{"search", "nat", "block", "deploy"}},
-	{cobra.Group{ID: "collect", Title: "采集：配置快照与命中计数"}, []string{"collect", "hits"}},
-	{cobra.Group{ID: "govern", Title: "治理：收敛、审计与迁移"}, []string{"converge", "audit", "migrate"}},
-	{cobra.Group{ID: "tools", Title: "排查工具"}, []string{"parse", "predefined-service", "usage"}},
+	{cobra.Group{ID: "collect", Title: "采集：配置快照与命中计数"}, []string{"collect", "snapshot", "hits"}},
+	{cobra.Group{ID: "govern", Title: "治理：健康、收敛、审计与迁移"}, []string{"health", "converge", "audit", "migrate"}},
+	{cobra.Group{ID: "tools", Title: "排查工具"}, []string{"parse", "predefined-service", "usage", "zones", "settings"}},
 }
 
 func groupCommands(root *cobra.Command) {

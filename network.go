@@ -69,6 +69,10 @@ type Interface struct {
 	// AddressObjects names address objects the interface addresses were
 	// taken from (PAN-OS), so they count as used.
 	AddressObjects []string `json:"address_objects,omitempty"`
+	// Management marks the device's out-of-band management port (StoneOS
+	// MGT0): its address and routes describe how the device is reached,
+	// not where the traffic it inspects lives.
+	Management bool `json:"management,omitempty"`
 }
 
 // Route is a static route in a virtual router. Interface, NextHop or both

@@ -29,46 +29,49 @@ type BlockPlan struct {
 // matches only that traffic. When every zone pair already denies all of
 // it, the plan has no change and BlockedBy names the rules that do.
 func (p *Planner) PlanBlock(intent Intent) (*BlockPlan, error) {
-	space := traffic.Space{Src: orAny(intent.Src), Dst: orAny(intent.Dst), Service: intent.Service}
-	if space.Service.IsEmpty() {
-		space.Service = traffic.AnyService()
+	intent = cloneIntent(intent)
+	if why := p.selectorLimit(intent); why != "" {
+		return &BlockPlan{Plan: p.unsettled(intent, why)}, nil
 	}
+	if !intent.Until.IsZero() || intent.NAT != nil || intent.FromZone != "" || intent.ToZone != "" || intent.VirtualRouter != "" {
+		return &BlockPlan{Plan: p.unsettled(intent, "a block with an expiry, NAT or routing restriction needs review")}, nil
+	}
+	space := p.blockSpace(intent)
 	at := p.now()
 	plan := &Plan{Kind: PlanKindAccess, Intent: intent, Baseline: p.fw.Fingerprint()}
-	open, by, proofErr := blocked(p.fw, space, at, intent.Schedule)
+	open, by, proofErr := blocked(p.fw, space, at, intent)
 	if proofErr != nil && intent.Schedule != "" {
 		plan.Status, plan.VerifyError = StatusIndeterminate, proofErr.Error()
 		return &BlockPlan{Plan: plan}, nil
 	}
 	if !open {
 		plan.Status, plan.Verified = StatusNoChange, true
-		if err := plan.recordPart(p.fw, intent); err != nil {
+		if err := plan.recordPart(p, intent, at); err != nil {
 			return nil, err
 		}
 		plan.parts[0].block = &space
 		return &BlockPlan{Plan: plan, BlockedBy: by}, nil
 	}
+	if p.fw.Semantics().PortServicesOnly && !space.Service.IsAny() && !portProtocols.ContainsSet(space.Service) && !p.applicationDefault(intent, space.Service) {
+		return &BlockPlan{Plan: p.unsettled(intent, "the requested block needs a service the device cannot express")}, nil
+	}
 	cat := newCatalog(p.fw, p.naming)
+	cat.threshold = p.threshold
 	space.Src, space.Dst = cat.anyFor(space.Src, space.Dst), cat.anyFor(space.Dst, space.Src)
 	index := cat.nextRule()
 	name := p.naming.Rule(intent, index)
 	if intent.Name == "" {
 		name = cat.dated("B", at) // B-20261118-001: a block of the day
 	}
-	r := firemon.SecurityRule{Name: cat.unique(name), Description: intent.Description, Action: firemon.ActionDeny, Schedule: intent.Schedule}
+	r := firemon.SecurityRule{Name: cat.unique(name), Description: intent.Description, Action: firemon.ActionDeny, Schedule: intent.Schedule,
+		Conditions: firemon.WithApplications(nil, intent.Applications)}
 	if r.Description == "" {
 		r.Description = r.Name + "-By-Firemon"
 	}
 	if !intent.NoLog {
 		r.Log = firemon.Logging{End: true, Deny: p.caps.LogDeny, Forward: intent.LogSetting}
 	}
-	for _, n := range cat.groupAddresses(cat.addressNames(space.Src), space.Src, p.naming.Group(r.Name, FieldSource)) {
-		r.Source = append(r.Source, firemon.NamedAddress(n))
-	}
-	for _, n := range cat.groupAddresses(cat.addressNames(space.Dst), space.Dst, p.naming.Group(r.Name, FieldDestination)) {
-		r.Destination = append(r.Destination, firemon.NamedAddress(n))
-	}
-	r.Services = cat.groupServices(cat.serviceNames(space.Service), space.Service, p.naming.Group(r.Name, FieldService))
+	p.setRuleOperands(&r, space, intent, cat)
 	r.ID = p.ruleID(r.Name, index)
 	add := AddRule{Rule: r}
 	if first := firstOverlapping(p.fw, space); first != nil {
@@ -78,16 +81,30 @@ func (p *Planner) PlanBlock(intent Intent) (*BlockPlan, error) {
 	plan.Status = StatusChange
 	// A plan that fails verification is returned with the reason, not as
 	// an error: the caller reports it and prints no commands.
-	verr := p.verifyBlock(plan.Changes, space, intent.Schedule)
+	verr := p.verifyBlock(plan.Changes, space, intent, at)
 	plan.Verified = verr == nil
 	if verr != nil {
 		plan.VerifyError = verr.Error()
 	}
-	if err := plan.recordPart(p.fw, intent); err != nil {
+	if err := plan.recordPart(p, intent, at); err != nil {
 		return nil, err
 	}
 	plan.parts[0].block = &space
 	return &BlockPlan{Plan: plan}, nil
+}
+
+// blockSpace follows the query contract for the default ports of a named application.
+func (p *Planner) blockSpace(intent Intent) traffic.Space {
+	space := traffic.Space{Src: orAny(intent.Src), Dst: orAny(intent.Dst), Service: intent.Service}
+	if space.Service.IsEmpty() {
+		space.Service = traffic.AnyService()
+	}
+	if len(intent.Applications) == 1 && space.Service.IsAny() {
+		if ports, ok := p.fw.ApplicationPorts(intent.Applications[0]); ok && !ports.IsEmpty() {
+			space.Service = ports
+		}
+	}
+	return space
 }
 
 // orAny is s, or every address when s is empty.
@@ -112,7 +129,7 @@ func firstOverlapping(fw *firemon.Firewall, s traffic.Space) *firemon.Rule {
 // blocked checks for an explicit deny on every zone pair throughout the
 // requested schedule. A permanent rule covering the whole space ends the
 // search for relevant schedules, since later rules cannot decide a packet.
-func blocked(fw *firemon.Firewall, s traffic.Space, at time.Time, schedule string) (bool, []string, error) {
+func blocked(fw *firemon.Firewall, s traffic.Space, at time.Time, intent Intent) (bool, []string, error) {
 	var timed []*firemon.Rule
 	for _, r := range fw.Rules() {
 		if r.Ignored() || !r.Bound().Overlaps(s) {
@@ -127,7 +144,7 @@ func blocked(fw *firemon.Firewall, s traffic.Space, at time.Time, schedule strin
 			break
 		}
 	}
-	times, err := fw.PolicyTimes(at, schedule, timed)
+	times, err := fw.PolicyTimes(at, intent.Schedule, timed)
 	if err != nil {
 		return true, nil, err
 	}
@@ -135,7 +152,11 @@ func blocked(fw *firemon.Firewall, s traffic.Space, at time.Time, schedule strin
 	zones := zoneNames(fw)
 	var rules []string
 	for _, instant := range times {
-		open, by := blockedAt(e, zones, s, instant)
+		app := ""
+		if len(intent.Applications) > 0 {
+			app = intent.Applications[0]
+		}
+		open, by := blockedAt(e, zones, s, app, instant)
 		if open {
 			return true, nil, nil
 		}
@@ -148,7 +169,7 @@ func blocked(fw *firemon.Firewall, s traffic.Space, at time.Time, schedule strin
 	return false, rules, nil
 }
 
-func blockedAt(e *query.Engine, zones []string, s traffic.Space, at time.Time) (open bool, by []string) {
+func blockedAt(e *query.Engine, zones []string, s traffic.Space, app string, at time.Time) (open bool, by []string) {
 	// Zone pairs are independent: each keeps only its outcome, read back
 	// in order so the result does not depend on scheduling.
 	type pair struct {
@@ -157,7 +178,12 @@ func blockedAt(e *query.Engine, zones []string, s traffic.Space, at time.Time) (
 	}
 	pairs := make([]pair, len(zones)*len(zones))
 	query.Each(len(pairs), func(i int) {
-		for _, d := range e.Evaluate(zones[i/len(zones)], zones[i%len(zones)], s, at).Decisions {
+		path := e.EvaluateApplication(zones[i/len(zones)], zones[i%len(zones)], s, app, at)
+		if path.Incomplete {
+			pairs[i].open = true
+			return
+		}
+		for _, d := range path.Decisions {
 			switch {
 			case d.Outcome != query.OutcomeDeny:
 				// Permitted, possibly permitted, or denied only by the
@@ -182,7 +208,7 @@ func blockedAt(e *query.Engine, zones []string, s traffic.Space, at time.Time) (
 
 // verifyBlock applies the changes to a copy and checks that the space is
 // denied on every zone pair.
-func (p *Planner) verifyBlock(changes []Change, s traffic.Space, schedule string) error {
+func (p *Planner) verifyBlock(changes []Change, s traffic.Space, intent Intent, at time.Time) error {
 	cfg := p.fw.Config()
 	if err := Apply(cfg, changes); err != nil {
 		return err
@@ -191,7 +217,7 @@ func (p *Planner) verifyBlock(changes []Change, s traffic.Space, schedule string
 	if err != nil {
 		return err
 	}
-	open, _, err := blocked(fw, s, p.now(), schedule)
+	open, _, err := blocked(fw, s, at, intent)
 	if err != nil {
 		return err
 	}

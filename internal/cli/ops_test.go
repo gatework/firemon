@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -34,7 +35,7 @@ func TestSearch_Operations(t *testing.T) {
 		{"markdown for a ticket", []string{"search", "--format", "markdown", "--src", "10.0.0.5,10.0.0.6", "--dst", "203.0.113.208", "--service", "tcp/80"},
 			cli.ExitNotAllowed, []string{"**结论**", "| # | 源 | 目的 |", "```"}, "■"},
 		{"batch tickets: summary, then each on the one before", []string{"search", "-v", "--file", batch},
-			cli.ExitNotAllowed, []string{"批量工单汇总（2 单）", "新增策略 T-1", "修改策略 11 T-1", "修改工单 T-1 新建的策略", "结论：需要修改已有策略"}, ""},
+			cli.ExitNotAllowed, []string{"批量工单汇总（2 单）", "新增策略 T-1", "修改策略 11 T-1", "工单 T-1 执行后：需要修改已有策略"}, ""},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
@@ -52,6 +53,59 @@ func TestSearch_Operations(t *testing.T) {
 				t.Fatalf("unexpected %q\n%s", c.absent, all)
 			}
 		})
+	}
+}
+
+type batchTicketStatus struct {
+	DependsOn []string `json:"depends_on"`
+	Report    struct{ Status string }
+}
+
+func TestBatchPriorRuleEvidence(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "tickets.csv")
+	rows := "A,10.0.0.5,203.0.113.208,tcp/80\nB,10.0.0.5,203.0.113.208,tcp/80\n" +
+		"C,10.0.0.6,203.0.113.208,tcp/80\nD,10.0.0.5,203.0.113.208,tcp/80\n" +
+		"E,10.0.0.6,203.0.113.208,tcp/80\nF,203.0.113.9,172.16.0.10,tcp/8080\n"
+	if err := os.WriteFile(path, []byte(rows), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	base := []string{"search", "--file", path, "--config", hillstoneConf, "--timezone", "UTC"}
+	code, out, diag := run(t, "", append(base, "--json")...)
+	var results []batchTicketStatus
+	if code != cli.ExitNotAllowed || json.Unmarshal([]byte(out), &results) != nil || len(results) != 6 {
+		t.Fatalf("exit %d: %s", code, diag)
+	}
+	for i, want := range [][]string{nil, {"A"}, {"A"}, {"A"}, {"A", "C"}, nil} {
+		if !slices.Equal(results[i].DependsOn, want) {
+			t.Errorf("row %d: dependencies %v, want %v", i+1, results[i].DependsOn, want)
+		}
+	}
+	if results[1].Report.Status != "full-match" || results[4].Report.Status != "full-match" {
+		t.Fatal("the dependent tickets should match the simulated policy")
+	}
+	for _, flags := range [][]string{nil, {"-v"}, {"--format", "markdown"}} {
+		code, text, _ := run(t, "", append(base, flags...)...)
+		if code != cli.ExitNotAllowed || strings.Count(text, "需先执行工单 A，执行后此申请已放通") < 4 ||
+			strings.Count(text, "需先执行工单 A、C，执行后此申请已放通") < 2 {
+			t.Errorf("%v: prior changes missing from the summary or ticket detail", flags)
+		}
+	}
+}
+
+func TestBatchPriorPublication(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "publish.csv")
+	row := ",203.0.113.9,172.16.0.10,tcp/8080\n"
+	if err := os.WriteFile(path, []byte("A"+row+"B"+row), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, out, diag := run(t, "", "search", "--file", path, "--config", hillstoneConf, "--nat", "dnat",
+		"--nat-ip", "198.51.100.82", "--nat-port", "9000", "--json")
+	var tickets []batchTicketStatus
+	if code != cli.ExitNotAllowed || json.Unmarshal([]byte(out), &tickets) != nil || len(tickets) != 2 ||
+		tickets[1].Report.Status != "full-match" || !slices.Equal(tickets[1].DependsOn, []string{"A"}) {
+		t.Fatalf("second ticket should use the first ticket's NAT: exit %d, %v, %s", code, tickets, diag)
 	}
 }
 

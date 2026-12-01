@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"slices"
 
+	"github.com/gatework/firemon"
 	"github.com/gatework/firemon/traffic"
 )
 
@@ -103,7 +104,7 @@ func (inv *Inventory) buildClaims(protections []Protection) ([]claim, error) {
 		egress, _ := table.Lookup(traffic.AnyAddress())
 		for _, e := range egress {
 			b := e.Route.Destination.Bits()
-			if b == 0 || e.Interface == "" || inv.towardOther(m.cluster, e.Route.NextHop) {
+			if b == 0 || e.Interface == "" || inv.towardOther(m.cluster, e.Route.NextHop) || managementPort(m.fw, e.Interface) {
 				continue
 			}
 			if isDeclared && !slices.Contains(zones, e.Zone) {
@@ -176,4 +177,11 @@ func (inv *Inventory) towardOther(cluster string, hop netip.Addr) bool {
 		return false
 	}
 	return slices.ContainsFunc(inv.byAddress[hop], func(c string) bool { return c != cluster })
+}
+
+// managementPort reports an out-of-band management interface: the networks
+// it reaches are where the device is managed from, not traffic it inspects.
+func managementPort(fw *firemon.Firewall, name string) bool {
+	i, ok := fw.Interface(name)
+	return ok && i.Management
 }

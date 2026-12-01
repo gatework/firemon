@@ -27,6 +27,11 @@ type PlannedRule struct {
 	opens []traffic.Space
 }
 
+// OpensTraffic reports whether this change adds a match for any part of the observed traffic.
+func (pr PlannedRule) OpensTraffic(region traffic.Region) bool {
+	return slices.ContainsFunc(pr.opens, region.Overlaps)
+}
+
 // plannedRules applies the plan to a copy of fw and describes every rule
 // it adds or modifies. A plan that does not apply describes nothing.
 func plannedRules(fw *firemon.Firewall, plan *design.Plan) []PlannedRule {

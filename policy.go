@@ -15,14 +15,15 @@ import (
 // Rule values are immutable; Spec shares memory with the Firewall and must
 // not be modified.
 type Rule struct {
-	position   int
-	spec       SecurityRule
-	match      traffic.Space
-	bound      traffic.Space
-	issues     []Issue // every reason the match is inexact
-	dstDomains traffic.DomainSet
-	apps       []string // normalized application names
-	appSet     []string // apps with the members of the groups they name, sorted
+	destinationDomains
+
+	position int
+	spec     SecurityRule
+	match    traffic.Space
+	bound    traffic.Space
+	issues   []Issue  // every reason the match is inexact
+	apps     []string // normalized application names
+	appSet   []string // apps with the members of the groups they name, sorted
 	// certain is set when Match is certainly matched even though the rule
 	// is undecidable: its unresolved parts can only add to the match.
 	certain  bool
@@ -116,9 +117,6 @@ func (r *Rule) DecidableWithout(kinds ...IssueKind) bool {
 	}
 	return true
 }
-
-// DstDomains returns the destination domain patterns of the rule.
-func (r *Rule) DstDomains() traffic.DomainSet { return r.dstDomains }
 
 // Applications returns the lowercase application names the rule matches;
 // empty means any application.

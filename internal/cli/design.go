@@ -39,7 +39,7 @@ func (i *intentFlags) intent(book firemon.ServiceBook) (design.Intent, error) {
 		return design.Intent{}, &usageError{err}
 	}
 	return design.Intent{
-		Src: t.src, Dst: t.dst, Service: t.service,
+		Src: t.src, Dst: t.dst, Service: t.service, DstDomains: t.domains, Applications: t.apps,
 		FromZone: i.fromZone, ToZone: i.toZone, VirtualRouter: i.vr,
 		// As search: a deny that blocks the request is passed with a warning.
 		Name: i.name, Description: i.description, Schedule: i.schedule, Override: true, NAT: nat,

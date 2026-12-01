@@ -3,6 +3,7 @@ package cli
 import (
 	"cmp"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -17,7 +18,7 @@ import (
 // Environment variables that set defaults for the shared flags.
 const (
 	envConfig    = "FIREMON_CONFIG"    // settings file
-	envStore     = "FIREMON_STORE"     // --store
+	envStore     = "FIREMON_STORE"     // --snapshot-store
 	envInventory = "FIREMON_INVENTORY" // --inventory
 	envTimezone  = "FIREMON_TIMEZONE"  // --timezone
 )
@@ -33,28 +34,58 @@ const app = "firemon"
 // the credentials file beside the settings file under the process
 // environment, so FIREMON_PASSWORD may live in ~/.gatework/.env.
 func (o *options) resolveDefaults(cmd *cobra.Command) error {
-	getenv := o.deps.Getenv
-	if getenv == nil {
-		getenv = func(string) string { return "" }
+	flags := cmd.Flags()
+	if o.single() && (o.backupDir != "" || flags.Changed("inventory") && isDir(o.inventoryFile)) {
+		return &usageError{errors.New("单台来源（--config、--snapshot-name 或 --host）与备份目录（--backup-dir 或 --inventory 目录）不能同时使用")}
 	}
+	if o.noSettings && flags.Changed("settings") {
+		return &usageError{errors.New("--settings 与 --no-settings 不能同时使用")}
+	}
+	if o.deps.Getenv == nil {
+		o.deps.Getenv = func(string) string { return "" }
+	}
+	getenv := o.deps.Getenv
 	layout := gatework(getenv)
-	path := layout.Discover()
-	settings, err := yamlfile.LoadSettings(path)
+	document, err := layout.ReadSettings(cmd.Context(), o.settings, o.noSettings)
 	if err != nil {
 		return &usageError{err}
 	}
-	if err := o.overlayCredentials(cmd.Context(), cmp.Or(path, layout.ConfigPath()), getenv); err != nil {
-		return &usageError{err}
+	path := document.Path
+	o.settings = path
+	var settings yamlfile.Settings
+	if path != "" {
+		settings, err = yamlfile.ParseSettings(document.Body)
+		if err != nil {
+			return &usageError{err}
+		}
+	}
+	if !o.noSettings {
+		if err := o.overlayCredentials(cmd.Context(), cmp.Or(path, layout.ConfigPath()), getenv); err != nil {
+			return &usageError{err}
+		}
+		getenv = o.deps.Getenv
 	}
 	// Relative paths in the settings file are relative to it, as in every
 	// gatework tool.
 	settings.Inventory = relativeTo(path, expandHome(settings.Inventory))
 	settings.Store = relativeTo(path, expandHome(settings.Store))
 	o.logSetting = settings.LogSetting
-	flags := cmd.Flags()
-	o.inventoryDefault = expandHome(cmp.Or(getenv(envInventory), settings.Inventory))
+	inventoryDefault := expandHome(cmp.Or(getenv(envInventory), settings.Inventory))
 	if !flags.Changed("inventory") {
-		o.inventoryFile = o.inventoryDefault
+		o.inventoryFile = inventoryDefault
+	}
+	// Older invocations supplied the backup directory as the inventory.
+	if isDir(o.inventoryFile) {
+		if o.backupDir != "" && o.backupDir != o.inventoryFile && flags.Changed("inventory") {
+			return &usageError{errors.New("--inventory 需要设备清单 YAML；备份目录已由 --backup-dir 指定")}
+		}
+		if o.backupDir == "" {
+			o.backupDir = o.inventoryFile
+		}
+		o.inventoryFile = ""
+		if flags.Changed("inventory") && !isDir(inventoryDefault) {
+			o.inventoryFile = inventoryDefault
+		}
 	}
 	if !flags.Changed("timezone") {
 		o.timezone = cmp.Or(getenv(envTimezone), settings.Timezone)
@@ -62,7 +93,7 @@ func (o *options) resolveDefaults(cmd *cobra.Command) error {
 		o.timezoneDefault = o.timezone == ""
 		o.timezone = cmp.Or(o.timezone, "Local")
 	}
-	if !flags.Changed("store") {
+	if !flags.Changed("snapshot-store") {
 		o.store = cmp.Or(expandHome(getenv(envStore)), o.inventoryStore(), expandHome(settings.Store), defaultStore(getenv))
 	}
 	return nil
@@ -103,8 +134,8 @@ func (o *options) inventoryStore() string {
 func gatework(getenv func(string) string) nbootstrap.Env {
 	home, _ := os.UserHomeDir()
 	environ := map[string]string{}
-	if v := getenv(envConfig); v != "" {
-		environ[envConfig] = v
+	if getenv != nil {
+		environ[envConfig] = getenv(envConfig)
 	}
 	return nbootstrap.Env{App: app, Environ: environ, Home: home}
 }

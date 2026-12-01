@@ -17,7 +17,7 @@ type resolved[T any] struct {
 	problems []string
 	// domains are the domain names among the entries; each also leaves a
 	// problem in domainProblems, since IP-based evaluation cannot use it.
-	domains        traffic.DomainSet
+	domains        []domainEntry
 	domainProblems []string
 	// overstated is set when set may contain values the true set lacks: an
 	// exclusion or a membership could not be resolved. Otherwise set is
@@ -28,11 +28,18 @@ type resolved[T any] struct {
 func (r resolved[T]) exact() bool { return len(r.problems) == 0 && len(r.domainProblems) == 0 }
 
 // absorb adds a part to an OR-list: the list overstates when any part does.
-func (r *resolved[T]) absorb(problems, domainProblems []string, domains traffic.DomainSet, overstated bool) {
-	r.problems = append(r.problems, problems...)
-	r.domains = r.domains.Union(domains)
-	r.domainProblems = append(r.domainProblems, domainProblems...)
-	r.overstated = r.overstated || overstated
+func (r *resolved[T]) absorb(part resolved[T]) {
+	r.problems = append(r.problems, part.problems...)
+	for _, entry := range part.domains {
+		i := slices.IndexFunc(r.domains, func(d domainEntry) bool { return d.excluded.Equal(entry.excluded) })
+		if i < 0 {
+			r.domains = append(r.domains, entry)
+		} else {
+			r.domains[i].names = r.domains[i].names.Union(entry.names)
+		}
+	}
+	r.domainProblems = append(r.domainProblems, part.domainProblems...)
+	r.overstated = r.overstated || part.overstated
 }
 
 // allProblems returns every reason the set is inexact, domains included.
@@ -123,15 +130,11 @@ func (r *resolver) group(g *AddressGroup) resolved[traffic.AddressSet] {
 	for _, m := range g.Members {
 		member := r.address(m)
 		parts = append(parts, member.set)
-		res.absorb(member.problems, member.domainProblems, member.domains, member.overstated)
+		res.absorb(member)
 	}
 	res.set = traffic.UnionAll(parts...)
 	// Excluded entries apply after members are merged.
-	for _, e := range g.Entries {
-		if s, ok := e.Set(); ok && e.Exclude {
-			res.set = res.set.Subtract(s)
-		}
-	}
+	excludeAddresses(&res, g.Entries)
 	return res
 }
 
@@ -150,7 +153,7 @@ func (r *resolver) operands(refs []AddressRef) resolved[traffic.AddressSet] {
 			part = r.address(ref.Name)
 		}
 		sets = append(sets, part.set)
-		res.absorb(part.problems, part.domainProblems, part.domains, part.overstated)
+		res.absorb(part)
 	}
 	res.set = traffic.UnionAll(sets...)
 	return res
@@ -181,7 +184,7 @@ func (r *resolver) service(name string) resolved[traffic.ServiceSet] {
 		for _, m := range r.serviceGroups[name].Members {
 			member := r.service(m)
 			res.set = res.set.Union(member.set)
-			res.absorb(member.problems, nil, traffic.DomainSet{}, member.overstated)
+			res.absorb(member)
 		}
 	default:
 		res.problems = []string{"unknown service " + quote(name)}
@@ -199,7 +202,7 @@ func (r *resolver) serviceList(names []string) resolved[traffic.ServiceSet] {
 	for _, n := range names {
 		part := r.service(n)
 		res.set = res.set.Union(part.set)
-		res.absorb(part.problems, nil, traffic.DomainSet{}, part.overstated)
+		res.absorb(part)
 	}
 	return res
 }
@@ -207,7 +210,8 @@ func (r *resolver) serviceList(names []string) resolved[traffic.ServiceSet] {
 // entriesSet unions the included entries and subtracts the excluded ones.
 func entriesSet(entries []AddressEntry, owner string) resolved[traffic.AddressSet] {
 	var res resolved[traffic.AddressSet]
-	var included, excluded []traffic.AddressSet
+	var included []traffic.AddressSet
+	var names []string
 	for _, e := range entries {
 		s, ok := e.Set()
 		if !ok {
@@ -217,7 +221,7 @@ func entriesSet(entries []AddressEntry, owner string) resolved[traffic.AddressSe
 			}
 			reason := "unresolvable " + e.Kind.String() + " " + quote(e.String()) + where
 			if e.Kind == AddressKindFQDN && !e.Exclude {
-				res.domains = res.domains.Union(traffic.NewDomainSet(e.FQDN))
+				names = append(names, e.FQDN)
 				res.domainProblems = append(res.domainProblems, reason)
 				continue
 			}
@@ -225,14 +229,35 @@ func entriesSet(entries []AddressEntry, owner string) resolved[traffic.AddressSe
 			res.overstated = res.overstated || e.Exclude // an unknown exclusion may remove more
 			continue
 		}
-		if e.Exclude {
-			excluded = append(excluded, s)
-		} else {
+		if !e.Exclude {
 			included = append(included, s)
 		}
 	}
-	res.set = traffic.UnionAll(included...).Subtract(traffic.UnionAll(excluded...))
+	if len(names) != 0 {
+		res.domains = []domainEntry{{names: traffic.NewDomainSet(names...)}}
+	}
+	res.set = traffic.UnionAll(included...)
+	excludeAddresses(&res, entries)
 	return res
+}
+
+// excludeAddresses applies the same subtraction to literal addresses and
+// the DNS answers of each member. Other groups may reuse the cached member.
+func excludeAddresses(r *resolved[traffic.AddressSet], entries []AddressEntry) {
+	var excluded traffic.AddressSet
+	for _, e := range entries {
+		if e.Exclude {
+			s, _ := e.Set()
+			excluded = excluded.Union(s)
+		}
+	}
+	if excluded.IsEmpty() {
+		return
+	}
+	r.set = r.set.Subtract(excluded)
+	for i := range r.domains {
+		r.domains[i].excluded = r.domains[i].excluded.Union(excluded)
+	}
 }
 
 func quote(s string) string { return "\"" + s + "\"" }

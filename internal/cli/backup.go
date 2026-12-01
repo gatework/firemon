@@ -3,30 +3,70 @@ package cli
 import (
 	"cmp"
 	"fmt"
+	"io"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
-	"time"
+
+	"github.com/gatework/netops/parse"
 
 	"github.com/spf13/cobra"
 
+	"github.com/gatework/firemon"
 	"github.com/gatework/firemon/adapter/yamlfile"
 	"github.com/gatework/firemon/internal/bootstrap"
 	"github.com/gatework/firemon/internal/workflow"
 	"github.com/gatework/firemon/inventory"
 )
 
-var (
-	// backupFile is a backup "<name>-<IPv4>.txt"; the member is named
-	// "<name>-<IPv4>", as snapshots and inventory files name it.
-	backupFile = regexp.MustCompile(`^(.+)-(\d+\.\d+\.\d+\.\d+)\.txt$`)
-	// haBase is the cluster part of "<base>-FW<nn>" or "<base>FW<nn>".
-	haBase = regexp.MustCompile(`^(.+?)-?FW0*\d+$`)
-	// haEnabled marks a configuration that runs HA.
-	haEnabled = regexp.MustCompile(`(?m)^(ha cluster \d|set deviceconfig high-availability enabled yes)`)
-)
+// haBase is the cluster part of "<base>-FW<nn>" or "<base>FW<nn>".
+var haBase = regexp.MustCompile(`^(.+?)-?FW0*\d+$`)
+
+// backupAddress extracts the IP from "<name>-<IP>.txt". Both names and
+// IPv6 interface scopes may contain a hyphen.
+func backupAddress(filename string) string {
+	name, ok := strings.CutSuffix(filename, ".txt")
+	if !ok {
+		return ""
+	}
+	for i := 1; i < len(name); i++ {
+		if name[i] == '-' {
+			if _, err := netip.ParseAddr(name[i+1:]); err == nil {
+				return name[i+1:]
+			}
+		}
+	}
+	return ""
+}
+
+type backupConfig struct {
+	text, zone string
+	vendor     firemon.Vendor
+}
+
+// readBackup identifies the same bytes that will be parsed and archived.
+func readBackup(path string) (backupConfig, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return backupConfig{}, err
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, parse.DefaultMaxBytes+1))
+	if err != nil {
+		return backupConfig{}, err
+	}
+	config := backupConfig{text: string(raw)}
+	config.vendor, config.zone = bootstrap.IdentifyConfig(config.text)
+	// Large files belonging to other network equipment can be skipped in
+	// a mixed directory. Supported configurations must be complete.
+	if len(raw) > parse.DefaultMaxBytes && config.vendor.Valid() {
+		return backupConfig{}, &parse.LimitError{Resource: "bytes", Limit: parse.DefaultMaxBytes, Observed: len(raw)}
+	}
+	return config, nil
+}
 
 // isDir reports whether path is a directory.
 func isDir(path string) bool {
@@ -67,18 +107,19 @@ func (o *options) backupInventory(cmd *cobra.Command, dir string) (*inventory.In
 		fm := fleetMember{name: m.name, snapshot: m.name, cluster: clusters[m.name]}
 		if fw, ok := topology[m.name]; ok {
 			described++
-			fm.active = fw.Active()
+			fm.active, fm.roleDeclared = fw.Active(), fw.Role != ""
 		}
 		fleet = append(fleet, fm)
 		platforms[m.name] = m.platform
 		invMembers = append(invMembers, inventory.Member{
 			Name: m.name, Cluster: fm.cluster, Firewall: m.loaded.Firewall, Naming: m.platform.Naming, Active: fm.active, Host: m.host, Capabilities: m.platform.Capabilities,
+			Evidence: m.loaded.Evidence, RoleDeclared: fm.roleDeclared,
 		})
 	}
 	// Bindings of firewalls the backup does not hold do not apply.
 	zones = slices.DeleteFunc(zones, func(z inventory.ZoneBinding) bool { return !hasMember(members, z.Firewall) })
 	p := &printer{w: cmd.ErrOrStderr()}
-	p.f("提示：从备份目录 %s 载入 %d 台防火墙（%d 个集群）；库存文件描述其中 %d 台的区域绑定，其余按各自路由判定归属\n",
+	p.f("提示：从备份目录 %s 载入 %d 台防火墙（%d 个集群）；设备清单文件描述其中 %d 台的区域绑定，其余按各自路由判定归属\n",
 		dir, len(members), countClusters(fleet), described)
 	if p.err != nil {
 		return nil, nil, p.err
@@ -101,38 +142,32 @@ func (o *options) backupMembers(cmd *cobra.Command, dir string) ([]backupMember,
 	}
 	var out []backupMember
 	for _, e := range entries {
-		m := backupFile.FindStringSubmatch(e.Name())
-		if m == nil || !e.Type().IsRegular() {
+		host := backupAddress(e.Name())
+		if host == "" || !e.Type().IsRegular() {
 			continue
+		}
+		if err := cmd.Context().Err(); err != nil {
+			return nil, err
 		}
 		path := filepath.Join(dir, e.Name())
-		name := detectVendor(path)
-		if name == "" {
+		config, err := readBackup(path)
+		if err != nil {
+			return nil, fmt.Errorf("读取备份 %s：%w", e.Name(), err)
+		}
+		if !config.vendor.Valid() {
 			continue
 		}
-		v, err := vendor("--vendor", name)
-		if err != nil {
-			continue
-		}
-		zone := o.timezone
-		if o.timezoneDefault {
-			zone = cmp.Or(deviceTimezone(path), zone)
-		}
-		loc, err := time.LoadLocation(zone)
-		if err != nil {
-			return nil, &usageError{fmt.Errorf("--timezone %q 不是有效的时区：请用 IANA 名称，例如 Asia/Shanghai", zone)}
-		}
-		p, err := bootstrap.Lookup(v, loc, book)
+		p, err := platformFor(config.vendor, o.effectiveZone(config.zone), book)
 		if err != nil {
 			return nil, err
 		}
-		loaded, err := workflow.Load(cmd.Context(), workflow.Source{Platform: p, File: path})
+		loaded, err := (workflow.Source{Platform: p, File: path}).Parse(config.text)
 		if err != nil {
 			return nil, fmt.Errorf("备份 %s 解析失败：%w", e.Name(), err)
 		}
 		out = append(out, backupMember{
-			name: strings.TrimSuffix(e.Name(), ".txt"), file: path, host: m[2], loaded: loaded, platform: p,
-			ha: haEnabled.MatchString(loaded.Raw),
+			name: strings.TrimSuffix(e.Name(), ".txt"), file: path, host: host, loaded: loaded, platform: p,
+			ha: loaded.Config.HAEnabled,
 		})
 	}
 	if len(out) == 0 {
@@ -145,7 +180,7 @@ func (o *options) backupMembers(cmd *cobra.Command, dir string) ([]backupMember,
 // backupTopology reads the configured inventory file, when it is a file,
 // for the clusters, roles and zone bindings of the firewalls it names.
 func (o *options) backupTopology() (map[string]yamlfile.Firewall, []inventory.ZoneBinding, error) {
-	path := o.inventoryDefault
+	path := o.inventoryFile
 	if path == "" || isDir(path) {
 		return nil, nil, nil
 	}

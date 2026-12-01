@@ -1,14 +1,12 @@
 package yamlfile
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"os"
 
-	"go.yaml.in/yaml/v3"
+	"github.com/gatework/netops/bootstrap"
 )
 
 // Settings are the operator's defaults, read from the user configuration
@@ -40,9 +38,7 @@ func LoadSettings(path string) (Settings, error) {
 // ParseSettings decodes settings; unknown keys are errors.
 func ParseSettings(raw []byte) (Settings, error) {
 	var s Settings
-	dec := yaml.NewDecoder(bytes.NewReader(raw))
-	dec.KnownFields(true)
-	if err := dec.Decode(&s); err != nil && !errors.Is(err, io.EOF) {
+	if err := bootstrap.DecodeYAML(raw, &s); err != nil {
 		return Settings{}, fmt.Errorf("yamlfile: settings: %w", err)
 	}
 	return s, nil

@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
-	"maps"
 	"net/netip"
 	"slices"
 	"strings"
@@ -26,19 +25,19 @@ import (
 // checkFlags are the inputs of the check command: free-form text the
 // operator pastes, read by intake.
 type checkFlags struct {
-	src, dst, service    string
-	fromZone, toZone     string
-	nat                  natFlags
-	name, description    string
-	plan, resolve        bool
-	verbosity            int
-	noDesign             bool
-	vr, at, schedule     string
-	noLog                bool
-	strict               bool
-	users, urlCategories []string
-	until                string
-	file, format         string
+	src, dst, service     string
+	fromZone, toZone      string
+	nat                   natFlags
+	name, description     string
+	plan, resolve         bool
+	verbosity             int
+	noDesign              bool
+	vr, at, schedule      string
+	noLog                 bool
+	strict                bool
+	users, urlCategories  []string
+	until                 string
+	file, format, planOut string
 }
 
 func newCheckCmd(o *options) *cobra.Command {
@@ -52,7 +51,7 @@ func newCheckCmd(o *options) *cobra.Command {
 			"默认按防火墙给出脚本：已有放通策略（设备配置写法），或需新增、修改的策略脚本与回退；-v 显示推理过程（命中依据、前提说明、风险与未选修改的原因）；\n" +
 			"-vv 再显示路径、NAT、输入说明、候选策略和对象完整展开：\n" +
 			"  firemon search --src 10.248.30.5 --dst 10.250.116.25 --service 9600\n" +
-			"退出码：0 完全命中或无需策略，3 需新增或修改（已给出验证过的方案；--no-design 时未设计），4 需确认，2 输入、参数或文件错误，1 运行错误。",
+			"退出码：0 完全命中或已确认同侧，3 需新增或修改（已给出验证过的方案；--no-design 时未设计），4 需确认路径、策略条件或方案，2 输入、参数或文件错误，1 运行错误。\nJSON 的 needs_review 表示整单是否需确认，status 汇总设备策略和所请求 NAT 的匹配结果。",
 		Args: func(_ *cobra.Command, args []string) error {
 			if len(args) > 0 {
 				return &usageError{fmt.Errorf("不接受位置参数 %q：请用 --src 源地址 --dst 目的地址 --service 服务", args)}
@@ -79,6 +78,7 @@ func newCheckCmd(o *options) *cobra.Command {
 	fl.StringVar(&f.at, "at", "", "按该时刻（RFC 3339）判断时间计划（默认当前时间）")
 	fl.StringVar(&f.schedule, "schedule", "", "新建策略使用的已有时间计划")
 	fl.StringVar(&f.file, "file", "", "批量工单：CSV 文件，每行 工单号,源,目的,服务[,源区域,目的区域,有效期,描述]，首行可为表头；逐单查询并设计，同一设备上的工单依次叠加")
+	fl.StringVar(&f.planOut, "plan-out", "", "将已验证的变更按物理设备导出为可审阅和下发的方案文件")
 	fl.StringVar(&f.format, "format", "", "输出格式：text（默认）、markdown（可直接贴进工单）、json")
 	fl.StringVar(&f.until, "until", "", "限时开通：新建策略到该时刻失效，如 2026-12-31（当天 23:59 止）或 2026-12-31T18:00")
 	fl.BoolVar(&f.noLog, "no-log", false, "新建策略不开启日志（默认记录会话开始和结束）")
@@ -96,10 +96,14 @@ func newCheckCmd(o *options) *cobra.Command {
 }
 
 func (o *options) check(cmd *cobra.Command, f checkFlags) error {
+	if f.planOut != "" && !f.plan {
+		return &usageError{errors.New("--plan-out 需要启用策略设计")}
+	}
 	format, err := o.outputFormat(f.format)
 	if err != nil {
 		return err
 	}
+	f.format = format
 	inv, platforms, fws, err := o.checkFleet(cmd)
 	if err != nil {
 		return err
@@ -111,17 +115,27 @@ func (o *options) check(cmd *cobra.Command, f checkFlags) error {
 	if err != nil {
 		return err
 	}
+	if f.planOut != "" && !a.rep.NeedsReview {
+		for i := range a.rep.Firewalls {
+			r := &a.rep.Firewalls[i]
+			r.Artifact, err = o.exportPlan(cmd, f.planOut, reviewTarget(inv, platforms, r.Cluster), r.Plan)
+			if err != nil {
+				return err
+			}
+		}
+	}
 	view := reportView{plans: a.plans, platforms: platforms, fws: fws, detail: f.verbosity >= 1, verbose: f.verbosity >= 2, single: o.single()}
 	if err := writeReport(cmd, format, a.rep, view); err != nil {
 		return err
 	}
-	return checkExit(a.rep, f.plan)
+	return a.rep.exit()
 }
 
 // answer is one request answered: the report and the plans behind it.
 type answer struct {
-	rep   report.Report
+	rep   searchReport
 	plans []inventory.ClusterPlan
+	trace inventory.Trace
 }
 
 // answer locates the request of f across inv, designs the changes it
@@ -129,8 +143,12 @@ type answer struct {
 func (o *options) answer(cmd *cobra.Command, f checkFlags, inv *inventory.Inventory, platforms map[string]bootstrap.Platform, fws map[string]*firemon.Firewall) (answer, error) {
 	in, err := intake.Parse(f.src, f.dst, f.service, intakeOptions(platforms, fws))
 	if err != nil {
-		if f.file == "" {
-			printNotes(&printer{w: cmd.OutOrStdout()}, in.Notes)
+		if f.file == "" || f.format == formatJSON {
+			p := inputPrinter(cmd, f.format == formatJSON)
+			if f.file != "" {
+				p.f("工单 %s：\n", f.name)
+			}
+			printNotes(p, in.Notes)
 		}
 		return answer{}, &usageError{err}
 	}
@@ -141,11 +159,11 @@ func (o *options) answer(cmd *cobra.Command, f checkFlags, inv *inventory.Invent
 	if nat != nil && !f.plan {
 		return answer{}, &usageError{errors.New("--nat 需要设计变更方案，请去掉 --no-design")}
 	}
-	req := query.Request{
-		Src: in.Src, Dst: in.Dst, DstDomains: in.DstDomains, Service: in.Service, Applications: in.Applications,
-		FromZone: f.fromZone, ToZone: f.toZone, VirtualRouter: f.vr,
-		Strict: f.strict, Users: f.users, URLCategories: f.urlCategories,
-	}
+	scope := in.Scope()
+	scope.FromZone, scope.ToZone, scope.VirtualRouter = f.fromZone, f.toZone, f.vr
+	scope.Users, scope.URLCategories = f.users, f.urlCategories
+	req := query.ForScope(scope)
+	req.Strict = f.strict
 	if f.at != "" {
 		if req.At, err = time.Parse(time.RFC3339, f.at); err != nil {
 			return answer{}, &usageError{fmt.Errorf("--at %q 不是 RFC 3339 时刻，例如 2026-11-18T09:00:00+08:00", f.at)}
@@ -154,34 +172,54 @@ func (o *options) answer(cmd *cobra.Command, f checkFlags, inv *inventory.Invent
 	if f.resolve && len(in.DstDomains) > 0 {
 		req.Resolved = dns.Resolver{}.Resolve(cmd.Context(), in.DstDomains)
 	}
-	tr, err := locatePublished(inv, req, nat)
-	if err != nil {
-		return answer{}, err
+	var tr inventory.Trace
+	located := req
+	if nat == nil {
+		tr, err = inv.Locate(req)
+		if err != nil {
+			return answer{}, err
+		}
 	}
 	until, err := o.untilTime(f.until)
 	if err != nil {
 		return answer{}, err
 	}
 	var plans []inventory.ClusterPlan
-	if f.plan && !in.Dst.IsEmpty() {
-		intent := design.Intent{
-			Src: in.Src, Dst: in.Dst, Service: in.Service, FromZone: f.fromZone, ToZone: f.toZone, VirtualRouter: f.vr, Schedule: f.schedule,
-			NoLog: f.noLog, LogSetting: o.logSetting,
-			// A deny that blocks the request is passed: the new rule goes
-			// before it, and the report asks to confirm that is intended.
-			Name: f.name, Description: f.description, Override: true, NAT: nat,
-			Strict: f.strict, Users: f.users, URLCategories: f.urlCategories, Until: until,
+	if f.plan {
+		intent := design.ForScope(scope)
+		intent.Schedule, intent.Until, intent.Strict = f.schedule, until, f.strict
+		intent.Name, intent.Description, intent.NAT = f.name, f.description, nat
+		intent.NoLog, intent.LogSetting = f.noLog, o.logSetting
+		intent.Override = true // report the deciding deny the new rule precedes
+		if nat == nil {
+			plans, err = inv.PlanTrace(tr, intent)
+		} else {
+			// Publication is queried from its public side but designed from the real server.
+			plans, err = inv.Plan(intent)
+			if err == nil {
+				tr, located, err = locatePublished(inv, req, *nat, plans)
+			}
 		}
-		if plans, err = inv.Plan(intent); err != nil {
+		if err != nil {
 			return answer{}, err
 		}
 	}
 	rep := report.Build(in.Notes, tr, fws, plans)
-	rep = rep.WithFlows(report.Flows(tr, fws, in.SrcItems, in.DstItems, in.Service))
+	rep = rep.WithFlows(locatedFlows(tr, fws, in, located))
 	if err := attachScripts(&rep, plans, platforms); err != nil {
 		return answer{}, err
 	}
-	return answer{rep: rep, plans: plans}, nil
+	return answer{rep: newSearchReport(rep, f.plan), plans: plans, trace: tr}, nil
+}
+
+// locatedFlows keeps individual address items for the requested server, or
+// uses the public destination and port when that is the packet we traced.
+func locatedFlows(tr inventory.Trace, fws map[string]*firemon.Firewall, in intake.Request, located query.Request) []report.Flow {
+	dsts := in.DstItems
+	if !located.Dst.Equal(in.Dst) {
+		dsts = []traffic.AddressSet{located.Dst}
+	}
+	return report.Flows(tr, fws, in.SrcItems, dsts, located.Service)
 }
 
 // Output formats of search.
@@ -209,7 +247,7 @@ func (o *options) outputFormat(f string) (string, error) {
 }
 
 // writeReport writes one report in the chosen format.
-func writeReport(cmd *cobra.Command, format string, rep report.Report, view reportView) error {
+func writeReport(cmd *cobra.Command, format string, rep searchReport, view reportView) error {
 	switch format {
 	case formatJSON:
 		return writeJSON(cmd.OutOrStdout(), rep)
@@ -242,64 +280,11 @@ func attachScripts(rep *report.Report, plans []inventory.ClusterPlan, platforms 
 	return nil
 }
 
-// checkExit maps the result to the exit status: allowed, a verified
-// change ready for every firewall that needs one, or a person needed.
-func checkExit(rep report.Report, designed bool) error {
-	switch rep.Status {
-	case report.StatusFullMatch:
-		return nil
-	case report.StatusUnset:
-		if rep.Settled() {
-			return nil // both ends in one zone: no rule decides it
-		}
-		return errUndecided // ends the inventory does not cover
-	case report.StatusIndeterminate, report.StatusPartialMatch, report.StatusNeedNew, report.StatusBlocked:
-		if len(rep.Firewalls) == 0 {
-			return errUndecided // firewalls the request may cross were not evaluated
-		}
-	}
-	if !designed {
-		if rep.Status == report.StatusIndeterminate || slices.ContainsFunc(rep.Firewalls, undecided) {
-			return errUndecided
-		}
-		return errNotAllowed
-	}
-	if !planned(rep) {
-		return errUndecided
-	}
-	return errNotAllowed
-}
-
-// planned reports that every firewall the request needs a change on has a
-// verified plan without conflicts or unknown parts. Undecided traffic is
-// then settled: the plan permits the request whatever the undecidable
-// rules do.
-func planned(rep report.Report) bool {
-	for _, f := range rep.Firewalls {
-		if f.Status != report.StatusFullMatch && !settledByPlan(f) {
-			return false
-		}
-	}
-	return len(rep.Firewalls) > 0
-}
-
-// settledByPlan reports a verified plan without conflicts or unknown parts
-// on the firewall.
-func settledByPlan(f report.Firewall) bool {
-	return f.Plan != nil && f.Plan.Verified && len(f.Plan.Conflicts) == 0 && len(f.Plan.Unknown) == 0
-}
-
-// undecided reports a firewall where rules that cannot be evaluated
-// offline may decide part of the request.
-func undecided(f report.Firewall) bool {
-	return f.Incomplete || len(f.Undecided) > 0 || len(f.ZoneConflicts) > 0
-}
-
 // single reports a command run on one firewall named by --config,
-// --snapshot or --host rather than on the inventory.
+// --snapshot-name or --host rather than on the inventory.
 func (o *options) single() bool { return o.file != "" || o.snapshot != "" || o.device.host != "" }
 
-// checkFleet loads the inventory: one firewall from --config or --snapshot,
+// checkFleet loads the inventory: one firewall from --config or --snapshot-name,
 // or the whole snapshot store.
 func (o *options) checkFleet(cmd *cobra.Command) (*inventory.Inventory, map[string]bootstrap.Platform, map[string]*firemon.Firewall, error) {
 	fws := map[string]*firemon.Firewall{}
@@ -312,7 +297,7 @@ func (o *options) checkFleet(cmd *cobra.Command) (*inventory.Inventory, map[stri
 		// The operator named the firewall: it answers for every address,
 		// so no part of the request is set aside as not crossing it.
 		everything := inventory.Protection{Firewall: name, Networks: []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0"), netip.MustParsePrefix("::/0")}}
-		inv, err := inventory.New([]inventory.Member{{Name: name, Firewall: loaded.Firewall, Naming: p.Naming, Capabilities: p.Capabilities}},
+		inv, err := inventory.New([]inventory.Member{{Name: name, Host: cmp.Or(loaded.Host, o.device.host), Evidence: loaded.Evidence, Firewall: loaded.Firewall, Naming: p.Naming, Capabilities: p.Capabilities}},
 			inventory.Options{Now: o.deps.Now, Protections: []inventory.Protection{everything}})
 		fws[name] = loaded.Firewall
 		return inv, map[string]bootstrap.Platform{name: p}, fws, err
@@ -330,17 +315,15 @@ func (o *options) checkFleet(cmd *cobra.Command) (*inventory.Inventory, map[stri
 // intakeOptions reads service and application names with the books of
 // every platform in the fleet.
 func intakeOptions(platforms map[string]bootstrap.Platform, fws map[string]*firemon.Firewall) intake.Options {
-	services := firemon.ServiceBook{}
-	apps := firemon.ServiceBook{}
-	// Later books win on name clashes: merge in a fixed order so that the
-	// result does not depend on map iteration.
-	for _, name := range slices.Sorted(maps.Keys(platforms)) {
-		p := platforms[name]
-		services = services.With(p.Services)
-		apps = apps.With(p.Applications)
+	books := make([]firemon.ServiceBook, 0, len(platforms))
+	named := map[string]bool{}
+	for _, p := range platforms {
+		books = append(books, p.Services)
+		for name := range p.Applications {
+			named[strings.ToLower(name)] = true
+		}
 	}
 	// Applications the rules name are known too, with or without ports.
-	named := map[string]bool{}
 	for _, fw := range fws {
 		if fw == nil {
 			continue
@@ -351,10 +334,16 @@ func intakeOptions(platforms map[string]bootstrap.Platform, fws map[string]*fire
 			}
 		}
 	}
-	return intake.Options{Services: services, IsApplication: func(name string) bool {
-		_, ok := apps.Lookup(name)
-		return ok || named[strings.ToLower(name)]
+	return intake.Options{ServiceBooks: books, IsApplication: func(name string) bool {
+		return named[strings.ToLower(name)]
 	}}
+}
+
+func inputPrinter(cmd *cobra.Command, jsonOutput bool) *printer {
+	if jsonOutput {
+		return &printer{w: cmd.ErrOrStderr()}
+	}
+	return &printer{w: cmd.OutOrStdout()}
 }
 
 func printNotes(p *printer, notes []intake.Note) {
@@ -458,15 +447,40 @@ func orDash(s string) string {
 	return s
 }
 
+// natReview names the publication input or device evidence still needed.
+func natReview(n *design.NATOutcome) string {
+	if n == nil {
+		return ""
+	}
+	switch n.Status {
+	case design.NATStatusNeedsAddress:
+		return cmp.Or(zhReason(n.Reason), "NAT 发布缺少公网地址") + "，请用 --nat-ip 指定"
+	case design.NATStatusConflict:
+		detail := cmp.Or(zhReason(n.Reason), "NAT 映射冲突")
+		if len(n.Existing) > 0 {
+			return "NAT 规则 " + strings.Join(n.Existing, "、") + "：" + detail + "，请核对 --nat-ip 或 --nat-port"
+		}
+		return detail + "，请核对双向转换的地址和首条命中规则"
+	case design.NATStatusIndeterminate:
+		return "请核对 NAT 规则及转发路径：" + zhReason(n.Reason)
+	case design.NATStatusAdded, design.NATStatusSatisfied, design.NATStatusUnset:
+	}
+	return ""
+}
+
 // printNATOutcome writes the NAT part of a plan.
 func printNATOutcome(p *printer, n *design.NATOutcome) {
-	if n == nil {
-		return
+	if n != nil {
+		p.f("  NAT 设计：%s\n", natOutcomeText(n))
 	}
-	line := "  NAT 设计：" + text(natStatusText, n.Status, n.Status.String())
+}
+
+func natOutcomeText(n *design.NATOutcome) string {
+	if why := natReview(n); why != "" {
+		return why
+	}
+	line := text(natStatusText, n.Status, n.Status.String())
 	switch {
-	case len(n.Existing) > 0 && n.Status == design.NATStatusConflict:
-		line += "，NAT 规则 " + strings.Join(n.Existing, ",") + " 排在前面，已把该地址端口映射到其他服务器"
 	case len(n.Existing) > 0:
 		line += "，已由 NAT 规则 " + strings.Join(n.Existing, ",") + " 按顺序首条命中完成"
 	case n.Rule != "":
@@ -489,25 +503,47 @@ func printNATOutcome(p *printer, n *design.NATOutcome) {
 	if n.Reason != "" {
 		line += "：" + zhReason(n.Reason)
 	}
-	p.f("%s\n", line)
+	return line
 }
 
 // locatePublished locates the request as clients send it: to the published
 // address when destination or static NAT already maps it, else to the
 // server itself (an unpublished address ends at the firewall).
-func locatePublished(inv *inventory.Inventory, req query.Request, nat *design.NATIntent) (inventory.Trace, error) {
-	if nat != nil && nat.Mode != design.NATModeSource && nat.Address.IsValid() {
+func locatePublished(inv *inventory.Inventory, req query.Request, nat design.NATIntent, plans []inventory.ClusterPlan) (inventory.Trace, query.Request, error) {
+	address := nat.Address
+	if !address.IsValid() && nat.Mode != design.NATModeSource {
+		address = reusedPublication(plans)
+	}
+	if nat.Mode != design.NATModeSource && address.IsValid() {
 		pub := req
 		svc, err := design.PublishedService(req.Service, nat.Port)
 		if err != nil {
-			return inventory.Trace{}, &usageError{err}
+			return inventory.Trace{}, req, &usageError{err}
 		}
-		pub.Dst, pub.Service = traffic.NewAddressSet(netip.PrefixFrom(nat.Address, nat.Address.BitLen())), svc
+		pub.Dst, pub.Service = traffic.NewAddressSet(netip.PrefixFrom(address, address.BitLen())), svc
 		if tr, err := inv.Locate(pub); err != nil || len(tr.Crossings) > 0 {
-			return tr, err
+			return tr, pub, err
 		}
 	}
-	return inv.Locate(req)
+	tr, err := inv.Locate(req)
+	return tr, req, err
+}
+
+// reusedPublication returns the public address the plans agree to reuse.
+func reusedPublication(plans []inventory.ClusterPlan) netip.Addr {
+	var addr netip.Addr
+	for _, cp := range plans {
+		p := cp.Plan
+		if p == nil || p.NAT == nil || !p.NAT.Reused {
+			continue
+		}
+		a, err := netip.ParseAddr(p.NAT.Address)
+		if err != nil || (addr.IsValid() && a != addr) {
+			return netip.Addr{}
+		}
+		addr = a
+	}
+	return addr
 }
 
 // untilTime reads --until in the device time zone: a day means its end

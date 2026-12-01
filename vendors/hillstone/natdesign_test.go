@@ -101,13 +101,39 @@ func TestNATDesign_DestinationWithPortAndAccess(t *testing.T) {
 		t.Fatalf("plan %s verified %v %s nat %+v unknown %v", p.Status, p.Verified, p.VerifyError, p.NAT, p.Unknown)
 	}
 	text := strings.Join(script.Commands, "\n")
-	if !strings.Contains(text, `dnatrule id 1 from address-book "Any" to ip 198.51.100.50/32 service "TCP_8443" trans-to ip 10.0.5.20/32 port 443`) {
+	if !strings.Contains(text, `dnatrule id 1 from address-book "Host_203.0.113.208" to ip 198.51.100.50/32 service "TCP_8443" trans-to ip 10.0.5.20/32 port 443`) {
 		t.Fatalf("commands:\n%s", text)
 	}
 	pub, _ := traffic.ParseServiceSet("tcp/8443")
 	res := readBack(t, natOrderConf, script, query.Request{Src: in.Src, Dst: host(t, "198.51.100.50"), Service: pub})
 	if res.Verdict != query.VerdictAllowed || len(res.Paths) != 1 || res.Paths[0].DestinationNAT == nil {
 		t.Fatalf("published service must be translated and permitted: %s %+v", res.Verdict, res.Paths)
+	}
+	outside := readBack(t, natOrderConf, script, query.Request{Src: host(t, "203.0.113.209"), Dst: host(t, "198.51.100.50"), Service: pub})
+	for _, path := range outside.Paths {
+		if path.DestinationNAT != nil {
+			t.Fatal("an unrequested client reached the new publication")
+		}
+	}
+	// This StoneOS destination rule has no ingress-zone operand. The client
+	// matches on another physical interface too.
+	bound := in
+	bound.FromZone = "outside"
+	proposal, commands := natPlan(t, natOrderConf, bound)
+	if proposal.Verified || len(commands.Commands) != 0 || proposal.NAT.Status != design.NATStatusIndeterminate {
+		t.Fatal("an outside-only ticket produced an all-ingress mapping")
+	}
+	for _, typ := range []string{"until", "schedule"} {
+		timed := in
+		if typ == "until" {
+			timed.Until = natNow().Add(time.Hour)
+		} else {
+			timed.Schedule = "workday"
+		}
+		proposal, commands := natPlan(t, natOrderConf, timed)
+		if proposal.Verified || proposal.NAT.Status != design.NATStatusIndeterminate || len(commands.Commands) > 0 {
+			t.Fatalf("%s produced permanent NAT", typ)
+		}
 	}
 }
 
@@ -122,13 +148,50 @@ func TestNATDesign_DestinationNeedsAnAddress(t *testing.T) {
 func TestNATDesign_Static(t *testing.T) {
 	t.Parallel()
 	in := natIntent(t, "203.0.113.208", "10.0.5.21", "tcp/22", design.NATIntent{Mode: design.NATModeStatic, Address: netip.MustParseAddr("198.51.100.51")})
-	p, script := natPlan(t, natOrderConf, in)
+	// The existing inside permit would send other clients to the server
+	// through its new public address, on services outside the ticket.
+	unsafe, commands := natPlan(t, natOrderConf, in)
+	if unsafe.Verified || unsafe.NAT.Status != design.NATStatusIndeterminate || len(commands.Commands) != 0 {
+		t.Fatal("the mapping would publish the server outside the ticket")
+	}
+	safe := strings.Replace(natOrderConf, "action permit", "action deny", 1)
+	p, script := natPlan(t, safe, in)
 	if p.NAT.Status != design.NATStatusAdded || !p.Verified {
 		t.Fatalf("plan %s %s %+v", p.Status, p.VerifyError, p.NAT)
 	}
 	if !strings.Contains(strings.Join(script.Commands, "\n"), "bnatrule id 1 virtual ip 198.51.100.51/32 real ip 10.0.5.21/32") {
 		t.Fatalf("commands %v", script.Commands)
 	}
+	fw := compileText(t, safe)
+	if err := p.VerifyBefore(fw, natNow()); err != nil {
+		t.Fatal(err)
+	}
+	changed := fw.Config()
+	if err := design.Apply(changed, p.Changes); err != nil {
+		t.Fatal(err)
+	}
+	other := in
+	other.Name, other.NAT, other.Src = "direct-access", nil, host(t, "203.0.113.209")
+	// This second request names the real IP only. A post-NAT security rule
+	// could also expose the same port through the first ticket's public IP.
+	next, err := design.New(compileConfig(t, changed), design.Options{Now: natNow}).Plan(other)
+	if err != nil || !next.Ready() {
+		t.Fatalf("design direct access: %v", err)
+	}
+	combined := design.Merge(p, next)
+	if err := design.VerifyParts(fw, combined, []design.Intent{in, other}, natNow()); err == nil || combined.Ready() {
+		t.Fatal("combined plan exceeded the reviewed public mapping")
+	}
+	peer := query.Request{Src: host(t, "10.0.1.2"), Dst: host(t, "198.51.100.51"), Service: in.Service, Strict: true}
+	if outside := readBack(t, safe, script, peer); outside.Verdict != query.VerdictDenied {
+		t.Fatal("the reviewed mapping opened another client")
+	}
+	for _, path := range readBack(t, natOrderConf, script, peer).Paths {
+		if path.Verdict == query.VerdictAllowed && path.DestinationNAT != nil && path.DestinationNAT.Translated.Equal(in.Dst) {
+			return // The same mapping on the original baseline actually exposes the server.
+		}
+	}
+	t.Fatal("expected the broad inside permit to expose the mapped server")
 }
 
 func host(t *testing.T, a string) traffic.AddressSet {

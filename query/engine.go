@@ -3,6 +3,7 @@ package query
 import (
 	"cmp"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/gatework/firemon"
@@ -73,17 +74,7 @@ func applicationPorts(fw *firemon.Firewall, rules []*firemon.Rule) map[*firemon.
 		if !r.DefaultPorts() || len(apps) == 0 {
 			continue
 		}
-		var ports traffic.ServiceSet
-		known := true
-		for _, a := range apps {
-			p, ok := fw.ApplicationPorts(a)
-			if !ok || p.IsEmpty() {
-				known = false
-				break
-			}
-			ports = ports.Union(p)
-		}
-		if known {
+		if ports, exact := fw.RuleServices(r, apps); exact {
 			out[r] = ports
 		}
 	}
@@ -117,8 +108,16 @@ func (e *Engine) Query(req Request) (*Result, error) {
 	if !ok && (req.FromZone == "" || req.ToZone == "") {
 		return nil, fmt.Errorf("query: unknown virtual router %q", vr)
 	}
-	res := &Result{Request: req, ZonesNeeded: (req.FromZone == "" || req.ToZone == "") && e.bridges}
+	res := &Result{Request: req}
 	res.Paths, res.Unrouted, res.Incomplete = (&search{Engine: e}).discoverTargets(req, table)
+	// On a bridging firewall routing cannot tell whether an address sits on
+	// a layer-2 segment: zones are needed. Unplaced is the narrower case
+	// routing does not place at all, an end without a route or a path
+	// whose zone is unknown; the rest is routed at layer 3, and only
+	// possibly bridged.
+	res.ZonesNeeded = (req.FromZone == "" || req.ToZone == "") && e.bridges
+	res.Unplaced = res.ZonesNeeded &&
+		(!res.Unrouted.IsEmpty() || slices.ContainsFunc(res.Paths, func(p Path) bool { return p.From == "" || p.To == "" }))
 	outcomes := map[Outcome]bool{}
 	if res.Incomplete {
 		outcomes[OutcomeUnknown] = true
@@ -141,10 +140,34 @@ func (e *Engine) Query(req Request) (*Result, error) {
 	return res, nil
 }
 
+// QueryFromInterface evaluates a request arriving on a known data-plane
+// interface, including policy routes bound specifically to that interface.
+func (e *Engine) QueryFromInterface(req Request, name string) (*Result, error) {
+	i, ok := e.fw.Interface(name)
+	if !ok || i.Management || i.Zone == "" {
+		return nil, fmt.Errorf("query: no data-plane zone for interface %q", name)
+	}
+	vr := cmp.Or(i.VirtualRouter, e.fw.Semantics().DefaultVirtualRouter)
+	if req.FromZone != "" && req.FromZone != i.Zone || req.VirtualRouter != "" && req.VirtualRouter != vr {
+		return nil, fmt.Errorf("query: interface %q conflicts with the requested zone or virtual router", name)
+	}
+	req.ingressInterface, req.FromZone, req.VirtualRouter = name, i.Zone, vr
+	return e.Query(req)
+}
+
 // Evaluate runs ordered first-match on a policy space between two zones
 // without path discovery. Design uses it to verify candidate changes.
 func (e *Engine) Evaluate(from, to string, policy traffic.Space, at time.Time) Path {
 	p := Path{From: from, To: to, Original: policy, Policy: policy}
+	e.evaluate(&p, at)
+	return p
+}
+
+// EvaluateApplication evaluates policy-space packets of a named application.
+// An empty application keeps all application matches possible. Unspecified
+// criteria remain possible during proofs of a block.
+func (e *Engine) EvaluateApplication(from, to string, policy traffic.Space, application string, at time.Time) Path {
+	p := Path{From: from, To: to, Original: policy, Policy: policy, Application: application, strict: true}
 	e.evaluate(&p, at)
 	return p
 }

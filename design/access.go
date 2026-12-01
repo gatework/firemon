@@ -13,9 +13,12 @@ import (
 // its conflicts closed, and a full proof needs the whole request allowed.
 // The planner must be built on after; at is the instant of the proof.
 func (p *Planner) verifyAccess(after *firemon.Firewall, claim accessProof, at time.Time) error {
-	res, err := p.engine(after, claim.intent).Query(claim.intent.request(at))
+	res, err := p.engine(after, claim.intent).Query(claim.intent.Request(at))
 	if err != nil {
 		return err
+	}
+	if res.Incomplete {
+		return fmt.Errorf("%w: incomplete evaluation", ErrPlanChanged)
 	}
 	if claim.full && res.Verdict != query.VerdictAllowed {
 		return fmt.Errorf("%w: request is no longer fully permitted", ErrPlanChanged)

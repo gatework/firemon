@@ -1,6 +1,8 @@
 package query
 
 import (
+	"net/netip"
+
 	"github.com/gatework/firemon"
 	"github.com/gatework/firemon/traffic"
 )
@@ -169,6 +171,8 @@ type Path struct {
 	Conditions []Condition
 	// PolicyRoute names the policy route that chose the egress, if any.
 	PolicyRoute string
+	// PolicyNextHop is the directly reachable gateway selected by that entry.
+	PolicyNextHop netip.Addr
 	// NATUncertain names NAT rules that may apply to this path but cannot
 	// be decided (unknown zones or unresolvable objects); the path's
 	// decisions are then unknown.
@@ -189,35 +193,21 @@ type Path struct {
 	Incomplete bool
 }
 
-// Leaving is the traffic as it leaves the firewall: destination and port
-// after destination NAT, sources after source NAT. A part of the sources
-// no source NAT rule translates leaves as it came.
+// Leaving bounds the traffic as it leaves the firewall. Translations maps
+// the exact source, destination and service combinations between devices.
 func (p *Path) Leaving() traffic.Space {
-	out := p.Translated
-	if out.Src.IsEmpty() {
-		out = p.Original
+	unchanged := traffic.NewRegion(p.Original)
+	var out traffic.Region
+	for _, t := range p.Translations() {
+		unchanged = unchanged.Subtract(t.Original)
+		out = out.Add(t.Translated)
 	}
-	if len(p.SourceNAT) == 0 {
-		return out
-	}
-	src := out.Src
-	var translated traffic.AddressSet
-	for _, h := range p.SourceNAT {
-		covered := h.Space.Bounds().Src
-		if h.Space.IsEmpty() {
-			covered = src
-		}
-		src = src.Subtract(covered)
-		translated = translated.Union(h.Translated)
-	}
-	out.Src = src.Union(translated)
-	return out
+	return out.Union(unchanged).Bounds()
 }
 
 // NATChanges reports whether NAT on the path rewrites addresses or ports.
 func (p *Path) NATChanges() bool {
-	l := p.Leaving()
-	return !l.Src.Equal(p.Original.Src) || !l.Dst.Equal(p.Original.Dst) || !l.Service.Equal(p.Original.Service)
+	return len(p.Translations()) > 0
 }
 
 // Region returns the policy-space region with the given outcome.
@@ -246,6 +236,10 @@ type Result struct {
 	// layer-2 zones, which routing cannot locate: the request should name
 	// its zones.
 	ZonesNeeded bool
+	// Unplaced reports, when zones are needed, traffic routing does not
+	// place at all: without it the request was routed at layer 3 and the
+	// zones only tell whether a bridge may carry it instead.
+	Unplaced bool
 }
 
 // verdictOf combines outcomes into a verdict.

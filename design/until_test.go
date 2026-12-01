@@ -35,6 +35,9 @@ func TestPlan_Until(t *testing.T) {
 			if err != nil || !p.Verified {
 				t.Fatalf("plan %v verified %v: %s %v", err, p.Verified, p.VerifyError, p.Unknown)
 			}
+			if err := p.VerifyBefore(fw, now); err != nil {
+				t.Fatalf("fresh temporary plan: %v", err)
+			}
 			var schedule bool
 			var window firemon.TimeWindow
 			for _, c := range p.Changes {
@@ -57,6 +60,9 @@ func TestPlan_Until(t *testing.T) {
 				t.Fatal(err)
 			}
 			e := query.New(after, query.Options{})
+			if err := p.VerifyResult(after, until.Add(time.Hour)); err == nil {
+				t.Fatal("expired access verified")
+			}
 			req := query.Request{Src: in.Src, Dst: in.Dst, Service: in.Service}
 			for at, want := range map[time.Time]query.Verdict{now: query.VerdictAllowed, until.Add(time.Hour): query.VerdictDenied} {
 				req.At = at
@@ -65,5 +71,35 @@ func TestPlan_Until(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestPlanUntilScheduleCollisionAndDeviceClock(t *testing.T) {
+	t.Parallel()
+	loc, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := intent(t, "10.0.1.5", "172.16.0.10", "tcp/22")
+	in.Until = now.Add(time.Hour)
+	cfg := lab()
+	cfg.Location, cfg.TimeZone = loc, loc.String()
+	p := plan(t, cfg, in)
+	if !p.Ready() {
+		t.Fatalf("device-local schedule: %s %v", p.VerifyError, p.Unknown)
+	}
+	var s firemon.Schedule
+	for _, c := range p.Changes {
+		if add, ok := c.(design.AddSchedule); ok {
+			s = add.Schedule
+		}
+	}
+	if len(s.Windows) != 1 || s.Windows[0].Start.Location() != loc || s.Windows[0].End.Location() != loc || !s.Windows[0].End.Equal(in.Until) {
+		t.Fatalf("wrong device time: %+v", s)
+	}
+	s.Windows[0].End = in.Until.Add(time.Hour)
+	cfg.Schedules = []firemon.Schedule{s}
+	if got := plan(t, cfg, in); got.Verified || len(got.Changes) > 0 {
+		t.Fatal("reused unrelated schedule beyond approved expiry")
 	}
 }

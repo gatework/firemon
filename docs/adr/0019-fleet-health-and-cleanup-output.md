@@ -12,17 +12,18 @@ A self-review on the configuration backups (22 firewalls, 13 clusters) found fou
 
 ## Decision
 
-- **`firemon health`** reviews every cluster of `--inventory` (backup directory or inventory file) on its evaluated member, in parallel.
+- **`firemon health`** reviews a single `--config` or `--snapshot-name`, or evaluates the selected fleet clusters in parallel. Its summary separates physical member count, number of assessed targets and rules on those targets. Each cluster identifies the member whose configuration supplied its score.
   - It scores each firewall: 100 less stated deductions (package `health`). Each deduction is the measured share times a weight:
     - rules that never take effect: 40;
     - broad permits among permits: 30;
     - unlogged permits: 10;
     - unused or empty objects: 10;
     - unreadable lines and undecidable rules: 10.
-  - Priorities rank each firewall's costliest factor by points × log10(1 + items affected), so a share of a large rulebase outranks the same share of a handful of rules. Each priority names the command that acts on it.
+  - Priorities rank each firewall's costliest factor by points × log10(1 + items affected), so a share of a large rulebase outranks the same share of a handful of rules. Each priority supplies the command to reproduce its assessment with the same source, settings and service definitions.
 - **`converge` and `audit` answer with a summary** per firewall: rules that never take effect by reason, objects, mergeable rules, what needs review, and what a verified cleanup can remove.
   - `-v` lists the findings with their selectors.
-  - `--plan --out DIR` writes `<device>-cleanup.txt` and `<device>-rollback.txt`.
+  - `--plan --out DIR` writes `<device>-cleanup.txt` and `<device>-rollback.txt`. Ordinary ASCII device names retain their spelling. Other names use a reversible Base32 encoding with a reserved `@` prefix. Long encodings use subdirectories. Case-only conflicts with a selected or existing filename stop the export before any script is replaced.
+  - Each device's rollback and command files are staged together. During replacement, the command file becomes available after its matching rollback file is durable. If publication stops between files, the CLI reports the recovery directory.
   - `--cluster` narrows the fleet. `converge --inventory` accepts a backup directory.
 - **Application-aware coverage.** A rule whose only unresolved part is its applications takes part in coverage analysis.
   - An earlier rule covers it when it covers its five-tuple and either matches any application or admits every application it names (groups expanded).

@@ -10,6 +10,7 @@ import (
 	"github.com/gatework/firemon/design"
 	"github.com/gatework/firemon/inventory"
 	"github.com/gatework/firemon/query"
+	"github.com/gatework/firemon/report"
 	"github.com/gatework/firemon/traffic"
 )
 
@@ -159,4 +160,100 @@ func TestPlan_DesignsTranslatedTraffic(t *testing.T) {
 		t.Fatalf("no rule on core: %v", cp.Plan.Changes)
 	}
 	t.Fatal("core not planned")
+}
+
+func TestLocate_NATRetainsUntranslatedService(t *testing.T) {
+	t.Parallel()
+	cfg := edgeConfig()
+	cfg.Services = append(cfg.Services, firemon.Service{Name: "https", Entries: []firemon.ServiceEntry{firemon.PortEntry(6, traffic.Port(443))}})
+	cfg.DynamicNATs = []firemon.DynamicNAT{{ID: "publish", From: []string{"internet"}, Services: []string{"https"},
+		Destination: []firemon.AddressRef{firemon.InlineAddress(firemon.HostEntry(netip.MustParseAddr("10.2.0.20")))},
+		TranslatedDestination: firemon.Translation{Mode: firemon.TranslationModeAddress, Port: 8443,
+			Addresses: []firemon.AddressRef{firemon.InlineAddress(firemon.HostEntry(netip.MustParseAddr("10.2.0.9")))}}}}
+	cfg.Rules = []firemon.SecurityRule{{ID: "public", Action: firemon.ActionPermit}}
+	edge, err := firemon.Compile(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	core := firewall(t, []link{{"c0", "transit", "10.0.0.2/30"}, {"c1", "servers", "10.2.0.1/16"}},
+		[]route{{"0.0.0.0/0", "10.0.0.1"}},
+		firemon.SecurityRule{ID: "web", Action: firemon.ActionPermit, ServiceEntries: []firemon.ServiceEntry{firemon.PortEntry(6, traffic.Port(8443))}})
+	inv, err := inventory.New([]inventory.Member{{Name: "core", Firewall: core}, {Name: "edge", Firewall: edge}}, inventory.Options{
+		Protections: []inventory.Protection{{Firewall: "edge", Zone: "internet", Networks: []netip.Prefix{netip.MustParsePrefix("198.51.100.0/24")}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := request("198.51.100.5", "10.2.0.20", "tcp/80,tcp/443")
+	tr, err := inv.Locate(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var seen traffic.Region
+	for _, c := range tr.Crossings {
+		if c.Cluster == "core" {
+			for _, p := range c.Paths {
+				seen = seen.Add(p.Original)
+			}
+		}
+	}
+	plain := request("198.51.100.5", "10.2.0.20", "tcp/80")
+	rewritten := request("198.51.100.5", "10.2.0.9", "tcp/8443")
+	want := traffic.NewRegion(plain.Space(), rewritten.Space())
+	if !seen.SubtractRegion(want).IsEmpty() || !want.SubtractRegion(seen).IsEmpty() {
+		t.Fatalf("core receives %s, want %s", seen, want)
+	}
+	flows := report.Flows(tr, nil, []traffic.AddressSet{req.Src}, []traffic.AddressSet{req.Dst}, req.Service)
+	if len(flows) != 1 || flows[0].Status != report.FlowNeedChange {
+		t.Fatalf("downstream denial of the untranslated service lost: %+v", flows)
+	}
+}
+
+// Two gateways on one interface carry different members of a DNAT pool.
+func TestLocate_NATPartitionsTranslatedDestinationsByGateway(t *testing.T) {
+	t.Parallel()
+	cfg := edgeConfig()
+	cfg.Interfaces[1].Addresses = []netip.Prefix{netip.MustParsePrefix("10.0.0.1/24")}
+	host := func(s string) firemon.AddressRef {
+		return firemon.InlineAddress(firemon.HostEntry(netip.MustParseAddr(s)))
+	}
+	cfg.DynamicNATs = []firemon.DynamicNAT{{
+		ID: "pool", From: []string{"internet"}, Destination: []firemon.AddressRef{host("203.0.113.10")}, Services: []string{"any"},
+		TranslatedDestination: firemon.Translation{Mode: firemon.TranslationModeAddress, Addresses: []firemon.AddressRef{host("10.2.0.9"), host("10.3.0.9")}, Port: 8443},
+	}}
+	var members []inventory.Member
+	want := map[string]string{"east": "10.2.0.9", "west": "10.3.0.9"}
+	for _, peer := range []struct{ name, gateway, prefix, iface string }{
+		{"east", "10.0.0.2", "10.2.0.0/24", "10.2.0.1/24"}, {"west", "10.0.0.3", "10.3.0.0/24", "10.3.0.1/24"},
+	} {
+		cfg.Routes = append(cfg.Routes, firemon.Route{VirtualRouter: "vr", Destination: netip.MustParsePrefix(peer.prefix), NextHop: netip.MustParseAddr(peer.gateway)})
+		fw := firewall(t, []link{{"uplink", "outside", peer.gateway + "/24"}, {"lan", "servers", peer.iface}}, []route{{"0.0.0.0/0", "10.0.0.1"}})
+		members = append(members, inventory.Member{Name: peer.name, Firewall: fw})
+	}
+	edge, err := firemon.Compile(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inv, err := inventory.New(append(members, inventory.Member{Name: "edge", Firewall: edge}), inventory.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := request("198.51.100.5", "203.0.113.10", "tcp/443")
+	tr, err := inv.Locate(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range tr.Crossings {
+		dst, ok := want[c.Cluster]
+		if !ok {
+			continue
+		}
+		if len(c.Upstream) != 1 || c.Upstream[0].Translated.Dst.String() != dst || !c.Upstream[0].Original.Equal(req.Space()) {
+			t.Fatalf("%s should receive %s: %+v", c.Cluster, dst, c.Upstream)
+		}
+		delete(want, c.Cluster)
+	}
+	if len(want) != 0 {
+		t.Fatalf("missing downstream clusters %v", want)
+	}
 }

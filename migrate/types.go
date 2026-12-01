@@ -60,6 +60,9 @@ const (
 	ItemKindDefault
 	ItemKindPolicyRoute
 	ItemKindPolicyBinding
+	// ItemKindExternal is a source construct referenced by the parser but
+	// outside the configuration the target can reproduce.
+	ItemKindExternal
 )
 
 // String returns the kind name.
@@ -93,6 +96,8 @@ func (k ItemKind) String() string {
 		return "policy-route"
 	case ItemKindPolicyBinding:
 		return "policy-binding"
+	case ItemKindExternal:
+		return "external"
 	case ItemKindDefault:
 		return "default"
 	default:
@@ -151,6 +156,13 @@ type Result struct {
 	// deployed.
 	Plan  *design.Plan `json:"plan"`
 	Items []Item       `json:"items"`
+	// Script is the rendered artifact used for target readback.
+	Script design.Script `json:"script"`
+	// ReadbackFingerprint identifies the configuration parsed from Script.
+	ReadbackFingerprint string `json:"readback_fingerprint,omitempty"`
+	// ReadbackIssue explains why target command readback was unavailable
+	// or incomplete. Exact fidelity requires a successful readback.
+	ReadbackIssue string `json:"readback_issue,omitempty"`
 	// DisabledDenies are the source deny rules carried over disabled: the
 	// traffic they blocked is not blocked by them on the target, and the
 	// migration is not safe to apply until they are fixed.

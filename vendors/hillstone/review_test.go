@@ -60,6 +60,21 @@ exit
 	}
 }
 
+func TestUnreadableAddressOperandKeepsItsPolarity(t *testing.T) {
+	t.Parallel()
+	for _, body := range []string{
+		"ip 192.0.2.0/24\n  exclude range broken entry",
+		"ip 192.0.2.0/24\n  exclude member \"unknown\"",
+		"ip broken\n  exclude ip 192.0.2.0/24",
+	} {
+		fw := compileText(t, "address \"partial\"\n  "+body+"\nexit\nrule id 1\n  action permit\n  src-addr \"partial\"\n  dst-addr \"Any\"\n  service \"Any\"\nexit\n")
+		r, _ := fw.Rule("1")
+		if certain, _ := r.Certain(); r.Decidable() || !certain.IsEmpty() {
+			t.Errorf("malformed operand produced certain traffic: %s", certain)
+		}
+	}
+}
+
 func TestPolicyGlobalNestedRules(t *testing.T) {
 	t.Parallel()
 	fw := compileText(t, "policy-global\n  rule id 7\n    action permit\n    service \"HTTPS\"\n  exit\nexit\n")

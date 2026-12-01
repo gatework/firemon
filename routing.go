@@ -169,6 +169,9 @@ func buildRoutingTables(cfg *Config, ifaces map[string]Interface) (map[string]*R
 		table(vr.Name)
 	}
 	for _, i := range cfg.Interfaces {
+		if i.Management {
+			continue // out-of-band management forwards no inspected traffic
+		}
 		for _, p := range i.Addresses {
 			t := table(i.VirtualRouter)
 			r := Route{VirtualRouter: i.VirtualRouter, Destination: p.Masked(), Interface: i.Name}

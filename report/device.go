@@ -56,7 +56,7 @@ type PlannedUse struct {
 func deviceViews(r Report) []DeviceView {
 	var order []string
 	for _, f := range r.Flows {
-		for _, h := range f.Hops {
+		for _, h := range f.PolicyHops() {
 			if !slices.Contains(order, h.Cluster) {
 				order = append(order, h.Cluster)
 			}
@@ -84,7 +84,7 @@ func deviceView(r Report, f Firewall) DeviceView {
 		v.Peers = f.Devices[1:]
 	}
 	for n, fl := range r.Flows {
-		for _, h := range fl.Hops {
+		for _, h := range fl.PolicyHops() {
 			if h.Cluster != f.Cluster {
 				continue
 			}
@@ -165,11 +165,11 @@ func usePosition(u RuleUse) int {
 func plannedFlows(r Report, cluster string, pr PlannedRule) []int {
 	var out []int
 	for n, fl := range r.Flows {
-		for _, h := range fl.Hops {
+		for _, h := range fl.PolicyHops() {
 			if h.Cluster != cluster || hopOutcome(h) == query.OutcomePermit {
 				continue
 			}
-			if slices.ContainsFunc(pr.opens, h.space.Overlaps) {
+			if pr.OpensTraffic(h.space) {
 				out = append(out, n+1)
 				break
 			}

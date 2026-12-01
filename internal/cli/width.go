@@ -1,10 +1,14 @@
 package cli
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/gatework/netops/term"
+)
 
 // padRight fills s with spaces to width columns.
 func padRight(s string, width int) string {
-	if d := width - displayWidth(s); d > 0 {
+	if d := width - term.Width(s); d > 0 {
 		return s + strings.Repeat(" ", d)
 	}
 	return s
@@ -20,7 +24,7 @@ func columns(p *printer, indent string, rows [][]string) {
 	for _, r := range rows {
 		for i, c := range r {
 			if i < len(widths) {
-				widths[i] = max(widths[i], displayWidth(c))
+				widths[i] = max(widths[i], term.Width(c))
 			}
 		}
 	}
@@ -28,7 +32,7 @@ func columns(p *printer, indent string, rows [][]string) {
 		parts := make([]string, len(r))
 		for i, c := range r {
 			if i > 0 && isNumber(c) {
-				parts[i] = strings.Repeat(" ", widths[i]-displayWidth(c)) + c
+				parts[i] = strings.Repeat(" ", widths[i]-term.Width(c)) + c
 				continue
 			}
 			parts[i] = padRight(c, widths[i])

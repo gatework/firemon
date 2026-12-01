@@ -108,6 +108,8 @@ func renderPolicyRoute(r firemon.PolicyRoute) (do, undo []string, err error) {
 	switch {
 	case len(r.Conditions) > 0:
 		return nil, nil, fmt.Errorf("hillstone: policy route %s/%s: criteria beyond addresses and services", r.Policy, r.ID)
+	case r.SymmetricReturn || len(r.ReturnNextHops) != 0:
+		return nil, nil, fmt.Errorf("hillstone: policy route %s/%s: symmetric return settings cannot be expressed", r.Policy, r.ID)
 	case r.NegateSource || r.NegateDestination:
 		return nil, nil, fmt.Errorf("hillstone: policy route %s/%s: negated addresses", r.Policy, r.ID)
 	case !r.NextHop.IsValid():

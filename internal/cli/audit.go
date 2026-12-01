@@ -14,7 +14,7 @@ func newAuditCmd(o *options) *cobra.Command {
 		Use:   "audit",
 		Short: "策略审计：冗余、被覆盖、过期、禁用、全放通策略，以及未使用的对象",
 		Long:  "默认按问题类别汇总数量；-v 逐条列出策略或对象与说明。治理与清理脚本见 firemon converge，全网总览见 firemon health。",
-		Args:  cobra.NoArgs,
+		Args:  usageArgs(cobra.NoArgs),
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			loaded, _, err := o.load(cmd.Context())
 			if err != nil {

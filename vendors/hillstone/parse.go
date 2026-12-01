@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -14,6 +15,13 @@ import (
 // DefaultVirtualRouter is the StoneOS routing context of layer-3 zones that
 // do not name one.
 const DefaultVirtualRouter = "trust-vr"
+
+// IsConfigLine recognizes the version banner and top-level StoneOS commands
+// that identify a running configuration in a mixed backup directory.
+func IsConfigLine(line string) bool {
+	return strings.HasPrefix(line, "Version 5.") || strings.HasPrefix(line, "StoneOS ") ||
+		strings.HasPrefix(line, "ip vrouter ") || strings.HasPrefix(line, "rule id ")
+}
 
 // Options configures a Parser. The zero value parses with UTC schedules
 // and the default input limits.
@@ -109,6 +117,7 @@ func newState(content *parse.Content, loc *time.Location) *state {
 				IntrazoneAction:      firemon.ActionDeny,
 				InterzoneAction:      firemon.ActionDeny,
 				DefaultVirtualRouter: DefaultVirtualRouter,
+				StaticRouteDistance:  1,
 				NumericRuleIDs:       true,
 				NATOrder:             firemon.NATOrderSeparate,
 				StaticNATFirst:       true,
@@ -135,6 +144,12 @@ func (s *state) dispatch(b block) {
 		s.cfg.Version = words.rest()
 	case "hostname":
 		s.cfg.Hostname = words.next()
+	case "ha":
+		if words.next() == "cluster" {
+			if _, err := strconv.ParseUint(words.next(), 10, 32); err == nil {
+				s.cfg.HAEnabled = true
+			}
+		}
 	case "address":
 		s.address(b, words)
 	case "service":

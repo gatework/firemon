@@ -158,7 +158,7 @@ func (s *state) staticRoute(vr string, p *path, st statement) {
 	key := vr + "/" + name
 	r, ok := s.routes[key]
 	if !ok {
-		r = &firemon.Route{Name: name, VirtualRouter: vr, Distance: 10}
+		r = &firemon.Route{Name: name, VirtualRouter: vr, Distance: s.cfg.Semantics.StaticRouteDistance}
 		s.routes[key] = r
 		s.routeKeys = append(s.routeKeys, key)
 	}

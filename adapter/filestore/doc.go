@@ -2,9 +2,11 @@
 // in a directory, so firewalls can be queried, audited and designed on
 // without contacting the device or re-parsing its configuration.
 //
-// Layout: <root>/<device>/raw.txt (the collected text), config.json (the
-// parsed firemon.Config) and meta.json (vendor, host, collection time and
-// fingerprint). Every file is written atomically and meta.json is written
-// last, so a snapshot is complete when its metadata exists. Loading checks
-// that the stored configuration still compiles to the recorded fingerprint.
+// Each device's meta.json publishes its identity, observation time, model,
+// fingerprint and the hashes of its raw and parsed configuration files.
+// Once a snapshot name acquires a management address, each subsequent
+// collection must identify the same address and vendor.
+// Content-addressed files remain readable while another collection replaces
+// the manifest. The original raw.txt and config.json layout is also read.
+// Unreferenced content is retained until an operator removes it.
 package filestore

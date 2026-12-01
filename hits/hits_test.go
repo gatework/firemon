@@ -1,10 +1,16 @@
 package hits_test
 
 import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"net/netip"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/gatework/firemon"
 	"github.com/gatework/firemon/hits"
 )
 
@@ -28,6 +34,10 @@ func TestJudge(t *testing.T) {
 	if (hits.Snapshot{Taken: now, Counters: []hits.Counter{{Rule: "x"}}}).Judge("x", 30*day) != hits.VerdictUnknown {
 		t.Error("an unknown window never proves a rule unused")
 	}
+	s.RosterIncomplete = true
+	if s.Judge("used", day) != hits.VerdictUsed || s.Judge("idle", day) != hits.VerdictUnknown {
+		t.Error("a single member of an unknown HA roster can establish use only")
+	}
 }
 
 func TestMerge_HAMembers(t *testing.T) {
@@ -35,7 +45,9 @@ func TestMerge_HAMembers(t *testing.T) {
 	now := time.Date(2026, 11, 18, 0, 0, 0, 0, time.UTC)
 	a := hits.Snapshot{Taken: now, Since: now.Add(-60 * day), Counters: []hits.Counter{{Rule: "1", Hits: 0}, {Rule: "2", Hits: 5, LastHit: now.Add(-day)}}}
 	b := hits.Snapshot{Taken: now.Add(-time.Hour), Since: now.Add(-40 * day), Counters: []hits.Counter{{Rule: "1", Hits: 2, LastHit: now.Add(-2 * day)}, {Rule: "3"}}}
-	m := hits.Merge("cluster", a, b)
+	a.Firewall, b.Firewall = "primary", "standby"
+	members := []string{a.Firewall, b.Firewall}
+	m := hits.Merge("cluster", members, a, b)
 	if c, _ := m.Counter("1"); c.Hits != 2 || !c.LastHit.Equal(now.Add(-2*day)) {
 		t.Fatalf("rule 1 %+v: the standby member's hits count", c)
 	}
@@ -44,6 +56,32 @@ func TestMerge_HAMembers(t *testing.T) {
 	}
 	if m.Judge("3", 30*day) != hits.VerdictUnknown {
 		t.Fatal("a rule one member did not report is not judged unused")
+	}
+	b.Counters = []hits.Counter{{Rule: "1"}}
+	if got := hits.Merge("cluster", members, a, b).Judge("1", 30*day); got != hits.VerdictUnused {
+		t.Fatalf("all members observed zero over the same window: %v", got)
+	}
+	partial := hits.Merge("cluster", members, a)
+	if partial.Judge("1", day) != hits.VerdictUnknown || partial.Judge("2", day) != hits.VerdictUsed || len(partial.MissingMembers) != 1 {
+		t.Fatalf("missing member: %+v", partial)
+	}
+	b.Since = time.Time{}
+	if got := hits.Merge("cluster", members, a, b).Judge("1", day); got != hits.VerdictUnknown {
+		t.Fatalf("one member has no window: %v", got)
+	}
+	b.Counters[0].Reset = now.Add(-5 * day)
+	if got := hits.Merge("cluster", members, a, b).Judge("1", day); got != hits.VerdictUnused {
+		t.Fatalf("per-rule reset supplies the missing member's window: %v", got)
+	}
+	b.Taken = a.Since.Add(-day)
+	b.Counters[0].Reset = b.Taken.Add(-10 * day)
+	if got := hits.Merge("cluster", members, a, b).Judge("1", day); got != hits.VerdictUnknown {
+		t.Fatalf("members observed disjoint windows: %v", got)
+	}
+	b.Firewall = "another-firewall"
+	b.Counters[0].Hits = 7
+	if got := hits.Merge("cluster", members, a, b).Judge("1", day); got != hits.VerdictUnknown {
+		t.Fatalf("a foreign snapshot cannot testify for the missing standby: %v", got)
 	}
 }
 
@@ -59,5 +97,115 @@ func TestDecode_CSV(t *testing.T) {
 	}
 	if _, err := hits.Decode(strings.NewReader("name,count\nx,1\n"), now, now); err == nil {
 		t.Fatal("columns are required")
+	}
+	const mixed = "rule,hits,taken\na,0,\nb,9,2026-11-18T00:00:00Z\n"
+	for _, bound := range []time.Time{{}, now.Add(time.Hour)} {
+		if _, err := hits.Decode(strings.NewReader(mixed), bound, now.Add(-60*day)); !errors.Is(err, hits.ErrFormat) {
+			t.Errorf("row without its own collection time borrowed another row's: %v", err)
+		}
+	}
+	if s, err := hits.Decode(strings.NewReader(mixed), now, now.Add(-60*day)); err != nil || s.Judge("a", 30*day) != hits.VerdictUnused {
+		t.Errorf("known common observation interval: %v %v", s, err)
+	}
+}
+
+func TestDecodeRequiresExplicitCounts(t *testing.T) {
+	t.Parallel()
+	for _, row := range []string{`{"rule":"web"}`, `{"rule":"web","hits":null}`, `{"hits":0}`, `{"rule":"web","hits":9,"Hits":0}`, `{"rule":"web","hits":9,"hit\u017f":0}`} {
+		_, err := hits.Decode(strings.NewReader(`{"counters":[`+row+`]}`), time.Time{}, time.Time{})
+		if !errors.Is(err, hits.ErrFormat) {
+			t.Errorf("counter %s: got %v, want ErrFormat", row, err)
+		}
+	}
+	for _, data := range []string{`{}`, `{"counters":null}`, `{"counters":[{"rule":"web","hits":9}],"counters":[]}`} {
+		if _, err := hits.Decode(strings.NewReader(data), time.Time{}, time.Time{}); !errors.Is(err, hits.ErrFormat) {
+			t.Errorf("snapshot %s: got %v, want ErrFormat", data, err)
+		}
+	}
+	if _, err := hits.Decode(strings.NewReader(`{"counters":[]}`), time.Time{}, time.Time{}); err != nil {
+		t.Fatalf("explicit empty collection: %v", err)
+	}
+	empty, err := json.Marshal(hits.Snapshot{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hits.Decode(bytes.NewReader(empty), time.Time{}, time.Time{}); err != nil {
+		t.Fatalf("empty collection round trip: %v", err)
+	}
+}
+
+func TestRepeatedRowsCountOncePerMember(t *testing.T) {
+	t.Parallel()
+	now := time.Unix(2_000_000, 0)
+	s := hits.Snapshot{Firewall: "primary", Since: now.Add(-3 * day), Taken: now, Counters: []hits.Counter{
+		{Rule: "used"}, {Rule: "used", Hits: 7}, {Rule: "used", Hits: 7},
+		{Rule: "idle"}, {Rule: "idle"},
+		{Rule: "conflict", LastHit: now.Add(-day)}, {Rule: "reset", Reset: now.Add(-2 * day), LastHit: now.Add(-3 * day)},
+	}}
+	for _, snap := range []hits.Snapshot{s, hits.Merge("pair", []string{s.Firewall}, s)} {
+		c, ok := snap.Counter("used")
+		if !ok || c.Hits != 7 || snap.Judge("used", day) != hits.VerdictUsed {
+			t.Errorf("repeated positive rows: counter %+v, present %t", c, ok)
+		}
+		if snap.Judge("idle", day) != hits.VerdictUnknown || snap.Window("idle") != 0 {
+			t.Error("duplicate zero rows have no unique observation window")
+		}
+		if snap.Judge("conflict", day) != hits.VerdictUnknown || snap.Judge("reset", day) != hits.VerdictUnused {
+			t.Error("a reported hit inside the observation window contradicts zero")
+		}
+	}
+	alias := s
+	alias.Counters = []hits.Counter{{Rule: "used", Hits: 11}, {Rule: "new-zero"}}
+	for _, observations := range [][]hits.Snapshot{{s, alias}, {alias, s}} {
+		m := hits.Merge("pair", []string{s.Firewall}, observations...)
+		if c, ok := m.Counter("used"); !ok || c.Hits != 11 || m.Judge("new-zero", day) != hits.VerdictUnknown {
+			t.Fatalf("conflicting simultaneous aliases: %+v", m)
+		}
+	}
+	s.Fingerprint, alias.Fingerprint = "first", "second"
+	m := hits.Merge("pair", []string{s.Firewall}, s, alias)
+	if !slices.Equal(m.MissingMembers, []string{s.Firewall}) || m.Judge("used", day) != hits.VerdictUnknown {
+		t.Fatalf("one physical member reported two versions at the same instant: %+v", m)
+	}
+}
+
+func TestCountersForIndependentMemberPolicies(t *testing.T) {
+	t.Parallel()
+	model := func(host, addr string) *firemon.Firewall {
+		t.Helper()
+		fw, err := firemon.Compile(&firemon.Config{
+			Vendor: firemon.VendorPaloAlto, Hostname: host,
+			Addresses: []firemon.Address{{Name: "server", Entries: []firemon.AddressEntry{firemon.HostEntry(netip.MustParseAddr(addr))}}},
+			Rules: []firemon.SecurityRule{
+				{ID: "changed", Action: firemon.ActionDeny, Destination: []firemon.AddressRef{firemon.NamedAddress("server")}},
+				{ID: "unchanged", Action: firemon.ActionPermit, Destination: []firemon.AddressRef{
+					firemon.InlineAddress(firemon.HostEntry(netip.MustParseAddr("192.0.2.30"))),
+				}},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return fw
+	}
+	member := model("standby", "192.0.2.10")
+	s := hits.Snapshot{Fingerprint: member.Fingerprint(), Counters: []hits.Counter{{Rule: "changed", Hits: 21}, {Rule: "unchanged", Hits: 8}}}
+	if c := s.CountersFor(member, model("primary", "192.0.2.10")); !slices.Equal(c, s.Counters) {
+		t.Fatalf("equivalent member policies lost counts: %+v", c)
+	}
+	if c := s.CountersFor(member, model("primary", "192.0.2.20")); !slices.Equal(c, s.Counters[1:]) {
+		t.Fatalf("counts with a changed referenced object: %+v", c)
+	}
+	// On standby the earlier deny takes all traffic of "unchanged".
+	// Only a member with the same effective traffic can corroborate zero.
+	primary, standby := model("primary", "192.0.2.10"), model("standby", "192.0.2.30")
+	end := time.Unix(10_000_000, 0)
+	a := hits.Snapshot{Firewall: "primary", Taken: end, Since: end.Add(-90 * day), Counters: []hits.Counter{{Rule: "unchanged"}}}
+	b := a
+	b.Firewall = "standby"
+	b.Counters = b.CountersFor(standby, primary)
+	merged := hits.Merge("pair", []string{"primary", "standby"}, a, b)
+	if got := merged.Judge("unchanged", 30*day); got != hits.VerdictUnknown {
+		t.Fatalf("overlapping predecessor changed the reviewed rule's effective traffic: %s", got)
 	}
 }

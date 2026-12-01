@@ -66,6 +66,7 @@ func TestParse_Services(t *testing.T) {
 		{"port then protocol", "8080/tcp", "tcp/8080"},
 		{"inherited protocol", "udp/53,54", "udp/53-54"},
 		{"range", "tcp/8000-8010", "tcp/8000-8010"},
+		{"source and destination ranges", "tcp/443<-3010-3020, udp 53<-4010", "tcp/443<-3010-3020,udp/53<-4010"},
 		{"names ignore case", "https,ssh", "tcp/22,tcp/443"},
 		{"ping", "ping", "icmp/8"},
 		{"protocol number", "proto/89", "89"},
@@ -81,6 +82,24 @@ func TestParse_Services(t *testing.T) {
 				t.Fatalf("got %s, want %s (notes %v)", req.Service, tt.want, req.Notes)
 			}
 		})
+	}
+}
+
+func TestParse_AmbiguousServiceName(t *testing.T) {
+	t.Parallel()
+	b, err := firemon.ParseServiceBook([]byte(`{"SSH":["tcp/22"],"ssh":["tcp/2222"],"PING":["icmp/0"]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := intake.Options{Services: b, IsApplication: func(string) bool { return true }}
+	in, err := intake.Parse("any", "any", "tcp/443,SSH", opts)
+	if !errors.Is(err, intake.ErrAmbiguousService) || !errors.Is(err, intake.ErrInvalidItem) ||
+		!slices.Contains(codes(in.Notes), intake.CodeAmbiguousService) || len(in.Applications) != 0 {
+		t.Fatalf("ambiguous name in a mixed request: %+v, %v", in, err)
+	}
+	in, err = intake.Parse("any", "any", "ping", opts)
+	if err != nil || in.Service.String() != "icmp/0" {
+		t.Fatalf("device's PING = %s, %v", in.Service, err)
 	}
 }
 

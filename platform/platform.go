@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/gatework/netops/change"
 	"github.com/gatework/netops/parse"
 
 	"github.com/gatework/firemon"
@@ -108,4 +109,14 @@ func (p Platform) MigrationTarget() (migrate.Target, error) {
 		Vendor: p.Vendor, Semantics: empty.Semantics, Capabilities: p.Capabilities, Sanitize: p.Naming.Sanitize, Services: p.Services,
 		Render: p.Render, Parse: p.Parse,
 	}, nil
+}
+
+// DeploymentScript includes the exact transaction boundaries needed to apply
+// a rendered change and, separately, to roll it back.
+func (p Platform) DeploymentScript(s design.Script) change.Script {
+	out := change.Script{Commands: change.Commands(p.DeployCommands(s)...)}
+	if len(s.Rollback) > 0 {
+		out.Rollback = change.Commands(p.DeployCommands(design.Script{Commands: s.Rollback})...)
+	}
+	return out
 }

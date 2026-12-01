@@ -33,6 +33,7 @@ func (inv *Inventory) Applied(plans []ClusterPlan) (*Inventory, error) {
 				return nil, fmt.Errorf("inventory: %s: %w", m.Name, err)
 			}
 			members[i].Firewall = fw
+			members[i].Evidence = Evidence{Source: "planned", Fingerprint: fw.Fingerprint()}
 		}
 	}
 	return New(members, inv.opts)

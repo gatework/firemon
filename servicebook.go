@@ -1,7 +1,9 @@
 package firemon
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -23,12 +25,31 @@ type ServiceBook map[string][]ServiceEntry
 
 // ParseServiceBook decodes the JSON form of a service book.
 func ParseServiceBook(data []byte) (ServiceBook, error) {
-	var raw map[string][]string
-	if err := json.Unmarshal(data, &raw); err != nil {
+	if !json.Valid(data) {
+		return nil, errors.New("firemon: service book: invalid JSON document")
+	}
+	d := json.NewDecoder(bytes.NewReader(data))
+	open, err := d.Token()
+	if err != nil {
 		return nil, fmt.Errorf("firemon: service book: %w", err)
 	}
-	book := make(ServiceBook, len(raw))
-	for name, exprs := range raw {
+	book := make(ServiceBook)
+	if open == nil { // a stored null book selects the vendor default
+		return book, nil
+	}
+	if open != json.Delim('{') {
+		return nil, errors.New("firemon: service book: expected an object")
+	}
+	for d.More() {
+		key, err := d.Token()
+		if err != nil {
+			return nil, fmt.Errorf("firemon: service book: %w", err)
+		}
+		name, _ := key.(string) // JSON object keys are strings
+		var exprs []string
+		if err := d.Decode(&exprs); err != nil {
+			return nil, fmt.Errorf("firemon: service book: %q: %w", name, err)
+		}
 		if strings.TrimSpace(name) == "" || len(exprs) == 0 {
 			return nil, fmt.Errorf("firemon: service book: service %q needs a name and entries", name)
 		}
@@ -40,6 +61,9 @@ func ParseServiceBook(data []byte) (ServiceBook, error) {
 			}
 			set = set.Union(s)
 		}
+		if prev, ok := book[name]; ok && !serviceSet(prev).Equal(set) {
+			return nil, fmt.Errorf("firemon: service book: conflicting definitions for %q", name)
+		}
 		book[name] = ServiceEntries(set)
 	}
 	return book, nil
@@ -49,11 +73,7 @@ func ParseServiceBook(data []byte) (ServiceBook, error) {
 func (b ServiceBook) MarshalJSON() ([]byte, error) {
 	raw := make(map[string][]string, len(b))
 	for name, entries := range b {
-		var set traffic.ServiceSet
-		for _, e := range entries {
-			set = set.Union(e.Set())
-		}
-		raw[name] = strings.Split(set.String(), ",")
+		raw[name] = strings.Split(serviceSet(entries).String(), ",")
 	}
 	return json.Marshal(raw)
 }
@@ -84,22 +104,33 @@ func (b ServiceBook) With(over ServiceBook) ServiceBook {
 	return out
 }
 
-// Lookup returns the set of name, ignoring case.
+// Lookup returns the exact spelling's set. When only case-insensitive
+// spellings match, they must all denote the same traffic.
 func (b ServiceBook) Lookup(name string) (traffic.ServiceSet, bool) {
-	entries, ok := b[name]
-	if !ok {
-		for n, e := range b {
-			if strings.EqualFold(n, name) {
-				entries, ok = e, true
-				break
-			}
-		}
+	if entries, ok := b[name]; ok {
+		return serviceSet(entries), true
 	}
+	var set traffic.ServiceSet
+	found := false
+	for n, entries := range b {
+		if !strings.EqualFold(n, name) {
+			continue
+		}
+		next := serviceSet(entries)
+		if found && !set.Equal(next) {
+			return traffic.ServiceSet{}, false
+		}
+		set, found = next, true
+	}
+	return set, found
+}
+
+func serviceSet(entries []ServiceEntry) traffic.ServiceSet {
 	var set traffic.ServiceSet
 	for _, e := range entries {
 		set = set.Union(e.Set())
 	}
-	return set, ok
+	return set
 }
 
 // Names returns the service names in sorted order.

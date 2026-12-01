@@ -14,7 +14,7 @@ func newParseCmd(o *options) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "parse",
 		Short: "解析并编译配置，报告对象统计、无法解析的行和无法离线判定的策略",
-		Args:  cobra.NoArgs,
+		Args:  usageArgs(cobra.NoArgs),
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			loaded, _, err := o.load(cmd.Context())
 			if err != nil {

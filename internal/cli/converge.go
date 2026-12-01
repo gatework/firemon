@@ -4,8 +4,6 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -20,13 +18,13 @@ import (
 )
 
 type convergeFlags struct {
-	hitsFile  string
-	minWindow time.Duration
-	plan      bool
-	selection []string
-	clusters  []string
-	out       string
-	verbosity int
+	hitsFile     string
+	minWindow    time.Duration
+	plan         bool
+	selection    []string
+	clusters     []string
+	out, planOut string
+	verbosity    int
 }
 
 func newConvergeCmd(o *options) *cobra.Command {
@@ -37,9 +35,9 @@ func newConvergeCmd(o *options) *cobra.Command {
 		Long: "审查策略：不会生效的策略（冗余、被覆盖、禁用、过期、不完整、永不命中），未使用、为空或重复的对象，\n" +
 			"可合并的策略，以及需要人工评估的过宽放通和未开日志的放通。默认每台给出汇总，-v 逐条列出（方括号里是 --select 用的编号）。\n" +
 			"--plan 把安全项（或 --select 指定的发现）设计为变更，验证每个判定都不变后给出脚本与回退；--out 目录 保存为文件。\n" +
-			"--inventory 可以是配置备份目录或库存文件，--cluster 只处理指定集群：\n" +
-			"  firemon converge --inventory ~/Documents/2026-10-14 --cluster SZX9-IN --plan --out ./cleanup",
-		Args: cobra.NoArgs,
+			"--backup-dir 指定配置备份目录，--inventory 指定设备清单，--cluster 只处理指定集群：\n" +
+			"  firemon converge --backup-dir ~/Documents/2026-10-14 --cluster SZX9-IN --plan --out ./cleanup",
+		Args: usageArgs(cobra.NoArgs),
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return o.converge(cmd, f)
 		},
@@ -49,7 +47,8 @@ func newConvergeCmd(o *options) *cobra.Command {
 	fl.DurationVar(&f.minWindow, "min-window", converge.DefaultMinWindow, "判定零命中所需的最短观察时长")
 	fl.BoolVar(&f.plan, "plan", false, "为安全项生成变更方案、命令与回退命令")
 	fl.StringSliceVar(&f.selection, "select", nil, "只处理这些发现（-v 列表方括号中的编号）；默认全部安全项")
-	fl.StringSliceVar(&f.clusters, "cluster", nil, "只处理这些集群（--inventory 时）")
+	fl.StringSliceVar(&f.clusters, "cluster", nil, "只处理指定的集群（备份目录或设备清单）")
+	fl.StringVar(&f.planOut, "plan-out", "", "将已验证的安全清理方案按物理设备导出（与 --plan 一起使用）")
 	fl.StringVar(&f.out, "out", "", "清理脚本与回退写入此目录（每台 <设备>-cleanup.txt 与 <设备>-rollback.txt）")
 	fl.CountVarP(&f.verbosity, "verbose", "v", "逐条列出发现及证据")
 	return cmd
@@ -68,31 +67,17 @@ type review struct {
 }
 
 func (o *options) converge(cmd *cobra.Command, f convergeFlags) error {
-	var targets []fleetCluster
-	if o.inventoryFile != "" {
-		var err error
-		if targets, err = o.fleetClusters(cmd, f.clusters); err != nil {
-			return err
-		}
-		if len(targets) == 0 {
-			return &usageError{fmt.Errorf("--cluster %s 不在库存中", strings.Join(f.clusters, ","))}
-		}
-	} else {
-		loaded, platform, err := o.load(cmd.Context())
-		if err != nil {
-			return err
-		}
-		name := cmp.Or(o.snapshot, loaded.Config.Hostname, "firewall")
-		targets = []fleetCluster{{Name: name, Firewall: loaded.Firewall, Platform: platform, Devices: []inventory.Device{{Name: name, Host: o.device.host, Evaluated: true}}}}
+	if f.planOut != "" && !f.plan {
+		return &usageError{errors.New("--plan-out 需要 --plan")}
+	}
+	targets, err := o.reviewTargets(cmd, f.clusters)
+	if err != nil {
+		return err
 	}
 	reviews := make([]review, len(targets))
-	counters := make([]*hits.Snapshot, len(targets))
-	for i, t := range targets {
-		c, err := o.reviewCounters(cmd, f, t)
-		if err != nil {
-			return err
-		}
-		counters[i] = c
+	counters, err := o.reviewCounters(cmd, f, targets)
+	if err != nil {
+		return err
 	}
 	eachParallel(len(targets), func(i int) {
 		reviews[i] = o.reviewOne(targets[i], counters[i], f)
@@ -102,8 +87,19 @@ func (o *options) converge(cmd *cobra.Command, f convergeFlags) error {
 			return r.err
 		}
 	}
+	if f.planOut != "" {
+		for i, t := range targets {
+			path, err := o.exportPlan(cmd, f.planOut, t, reviews[i].Plan)
+			if err != nil {
+				return err
+			}
+			if path != "" {
+				reviews[i].Files = append(reviews[i].Files, path)
+			}
+		}
+	}
 	if f.out != "" && f.plan {
-		if err := writeCleanups(f.out, reviews); err != nil {
+		if err := writeCleanups(cmd.Context(), f.out, reviews); err != nil {
 			return err
 		}
 	}
@@ -117,37 +113,140 @@ func (o *options) converge(cmd *cobra.Command, f convergeFlags) error {
 	return p.err
 }
 
-// reviewCounters are the hit counters of a firewall: a file, the snapshot
-// store's latest for --snapshot, or those of every member of a cluster
-// whose snapshots the store holds (a rule unused on the active member may
-// carry the standby's traffic after a failover).
-func (o *options) reviewCounters(cmd *cobra.Command, f convergeFlags, t fleetCluster) (*hits.Snapshot, error) {
-	if o.inventoryFile == "" || f.hitsFile != "" {
-		return o.counters(cmd, f.hitsFile)
+// reviewCounters attributes each counter collection to the appropriate
+// inventory member before calculating the cluster's common window.
+func (o *options) reviewCounters(cmd *cobra.Command, f convergeFlags, targets []fleetCluster) ([]*hits.Snapshot, error) {
+	if f.minWindow < 0 {
+		return nil, &usageError{errors.New("--min-window 不能为负数")}
 	}
-	if isDir(o.inventoryFile) {
-		return nil, nil //nolint:nilnil // backups carry no counters
+	out := make([]*hits.Snapshot, len(targets))
+	owners := counterOwners(targets)
+	if f.hitsFile != "" {
+		s, err := o.readHits(cmd, "", "", f.hitsFile)
+		if err != nil {
+			return nil, err
+		}
+		return importedCounters(targets, owners, s)
+	}
+	if o.snapshot == "" && (o.inventoryFile == "" || o.single() || o.backupDir != "") {
+		for i, t := range targets {
+			if len(t.Devices) > 1 || (len(t.Devices) == 1 && t.Devices[0].HA) {
+				out[i] = clusterCounters(t)
+			}
+		}
+		return out, nil
 	}
 	store, err := bootstrap.OpenSnapshots(o.store)
 	if err != nil {
 		return nil, err
 	}
-	var snaps []hits.Snapshot
-	for _, d := range t.Devices {
-		s, err := store.LatestHits(cmd.Context(), d.Name)
-		if errors.Is(err, filestore.ErrNotFound) {
-			continue
+	for i, t := range targets {
+		var snapshots []hits.Snapshot
+		for j, d := range t.Devices {
+			key := cmp.Or(d.Evidence.Snapshot, d.Name)
+			s, err := store.LatestHits(cmd.Context(), key)
+			if errors.Is(err, filestore.ErrNotFound) {
+				continue
+			}
+			if err != nil {
+				return nil, err
+			}
+			owner, found := owners[s.Firewall]
+			// An archive recorded before any baseline was selected cannot be
+			// bound retrospectively to a potentially reused rule ID.
+			if found && owner == (hitOwner{cluster: i, member: j}) && s.Fingerprint != "" && matchesHitMember(s, t, d) {
+				s.Firewall = d.Name
+				snapshots = append(snapshots, s)
+			}
 		}
-		if err != nil {
-			return nil, err
+		out[i] = clusterCounters(t, snapshots...)
+	}
+	return out, nil
+}
+
+// importedCounters accepts an unnamed file only for a single member. A
+// named import must identify exactly one inventory member in the selection.
+func importedCounters(targets []fleetCluster, owners map[string]hitOwner, snap hits.Snapshot) ([]*hits.Snapshot, error) {
+	if snap.Firewall == "" {
+		if len(targets) != 1 || len(targets[0].Devices) != 1 {
+			return nil, &usageError{errors.New("多台设备的命中计数必须用 firewall 字段标明成员名称")}
 		}
-		snaps = append(snaps, s)
+		snap.Firewall = targets[0].Devices[0].Name
 	}
-	if len(snaps) == 0 {
-		return nil, nil //nolint:nilnil // no counters: static review only
+	owner, found := owners[snap.Firewall]
+	if !found || owner.cluster < 0 {
+		return nil, &usageError{fmt.Errorf("计数 %s 无法唯一对应本次审查的设备成员", snap.Firewall)}
 	}
-	merged := hits.Merge(t.Name, snaps...)
-	return &merged, nil
+	t := targets[owner.cluster]
+	member := t.Devices[owner.member]
+	if !matchesHitMember(snap, t, member) {
+		return nil, &usageError{fmt.Errorf("成员 %s 的计数与审查配置的设备地址、厂商或指纹不符", member.Name)}
+	}
+	out := make([]*hits.Snapshot, len(targets))
+	snap.Firewall = member.Name
+	for i, t := range targets {
+		if i == owner.cluster {
+			out[i] = clusterCounters(t, snap)
+		} else {
+			out[i] = clusterCounters(t)
+		}
+	}
+	return out, nil
+}
+
+func matchesHitMember(s hits.Snapshot, t fleetCluster, member inventory.Device) bool {
+	_, err := filestore.BindHost(member.Host, s.Host)
+	return err == nil && s.MatchesConfig(t.Platform.Vendor, member.Evidence.Fingerprint)
+}
+
+func clusterCounters(t fleetCluster, snaps ...hits.Snapshot) *hits.Snapshot {
+	observed := make(map[string]string, len(snaps))
+	for _, s := range snaps {
+		observed[s.Firewall] = s.Host
+	}
+	members, aliases := physicalMembers(t.Devices, observed)
+	for i, s := range snaps {
+		if member := t.members[s.Firewall]; member != nil {
+			snaps[i].Counters = s.CountersFor(member, t.Firewall)
+		}
+		snaps[i].Firewall = aliases[s.Firewall]
+	}
+	merged := hits.Merge(t.Name, members, snaps...)
+	if len(members) == 1 && (len(t.Devices) > 1 || t.Devices[0].HA) {
+		merged.RosterIncomplete = true
+	}
+	return &merged
+}
+
+type hitOwner struct {
+	cluster int
+	member  int
+}
+
+// counterOwners accepts a physical member name or its inventory snapshot
+// alias. A label shared anywhere in the inventory remains ambiguous.
+func counterOwners(targets []fleetCluster) map[string]hitOwner {
+	owners := make(map[string]hitOwner)
+	for i, t := range targets {
+		for j, d := range t.Devices {
+			owner := hitOwner{cluster: i, member: j}
+			for _, key := range []string{d.Name, d.Evidence.Snapshot} {
+				if key == "" {
+					continue
+				}
+				if t.hitMembers != nil && t.hitMembers[key] == "" {
+					owners[key] = hitOwner{cluster: -1}
+					continue
+				}
+				// The inventory already established a single physical
+				// owner. Several aliases can select its same collection.
+				if _, exists := owners[key]; !exists {
+					owners[key] = owner
+				}
+			}
+		}
+	}
+	return owners
 }
 
 // reviewOne analyzes a firewall and, when asked, plans its cleanup.
@@ -169,32 +268,6 @@ func (o *options) reviewOne(t fleetCluster, counters *hits.Snapshot, f convergeF
 	}
 	r.Plan, r.Script = plan, scriptOrNil(plan, script)
 	return r
-}
-
-// writeCleanups writes each verified cleanup as two files.
-func writeCleanups(dir string, reviews []review) error {
-	if err := os.MkdirAll(dir, 0o750); err != nil {
-		return fmt.Errorf("创建 %s 失败：%w", dir, err)
-	}
-	for i := range reviews {
-		r := &reviews[i]
-		if r.Script == nil || len(r.Script.Commands) == 0 {
-			continue
-		}
-		name := r.Cluster
-		if len(r.Devices) > 0 {
-			name = r.Devices[0].Name
-		}
-		base := filepath.Join(dir, fileSafe(name))
-		for suffix, lines := range map[string][]string{"-cleanup.txt": r.Script.Commands, "-rollback.txt": r.Script.Rollback} {
-			path := base + suffix
-			if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
-				return fmt.Errorf("写入 %s 失败：%w", path, err)
-			}
-			r.Files = append(r.Files, path)
-		}
-	}
-	return nil
 }
 
 func fileSafe(s string) string {
@@ -258,6 +331,12 @@ func printReviewSummary(p *printer, rep converge.Report) {
 	if !rep.HitsTaken.IsZero() {
 		p.f("  命中计数采集于 %s\n", rep.HitsTaken.Format("2006-01-02 15:04"))
 	}
+	if len(rep.MissingHitMembers) > 0 {
+		p.f("  缺少成员命中证据：%s\n", strings.Join(rep.MissingHitMembers, ", "))
+	}
+	if rep.HitRosterIncomplete {
+		p.f("  HA 成员名册不完整，无法判定整个集群零命中\n")
+	}
 	if len(rep.Incomplete) > 0 {
 		p.f("  覆盖分析未完成的策略：%s\n", strings.Join(rep.Incomplete, ","))
 	}
@@ -306,27 +385,6 @@ func scriptOrNil(plan *design.Plan, s design.Script) *design.Script {
 		return nil
 	}
 	return &s
-}
-
-// counters reads hit counters from a file or the snapshot store; none is
-// not an error.
-func (o *options) counters(cmd *cobra.Command, file string) (*hits.Snapshot, error) {
-	if file != "" {
-		snap, err := o.readHits(cmd, o.snapshot, "", file)
-		return &snap, err
-	}
-	if o.snapshot == "" {
-		return nil, nil //nolint:nilnil // no counters: static review only
-	}
-	store, err := bootstrap.OpenSnapshots(o.store)
-	if err != nil {
-		return nil, err
-	}
-	snap, err := store.LatestHits(cmd.Context(), o.snapshot)
-	if errors.Is(err, filestore.ErrNotFound) {
-		return nil, nil //nolint:nilnil // no counters collected yet
-	}
-	return &snap, err
 }
 
 // printConverge lists the findings by category, each with its selector.

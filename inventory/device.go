@@ -1,9 +1,37 @@
 package inventory
 
 import (
+	"cmp"
+	"errors"
+	"fmt"
 	"net/netip"
 	"strings"
+	"time"
 )
+
+// Evidence identifies the configuration used to evaluate a device. A file
+// import has an import time; only a device observation has a collection time.
+type Evidence struct {
+	Source      string    `json:"source"`
+	Snapshot    string    `json:"snapshot,omitempty"`
+	File        string    `json:"file,omitempty"`
+	CollectedAt time.Time `json:"collected_at,omitzero"`
+	ImportedAt  time.Time `json:"imported_at,omitzero"`
+	Fingerprint string    `json:"fingerprint"`
+}
+
+func (m Member) evidence() (Evidence, error) {
+	if m.Firewall == nil || m.Name == "" {
+		return Evidence{}, errors.New("inventory: member name and firewall required")
+	}
+	if m.Evidence.Fingerprint != "" && m.Evidence.Fingerprint != m.Firewall.Fingerprint() {
+		return Evidence{}, fmt.Errorf("inventory: %s: evidence fingerprint differs from firewall", m.Name)
+	}
+	ev := m.Evidence
+	ev.Fingerprint = m.Firewall.Fingerprint()
+	ev.Source = cmp.Or(ev.Source, "model")
+	return ev, nil
+}
 
 // Device identifies one member to an operator: its name and management
 // address, the way tickets and change windows name firewalls.
@@ -12,9 +40,11 @@ type Device struct {
 	// unknown.
 	Name string `json:"name"`
 	Host string `json:"host,omitempty"`
-	// Evaluated marks the member a cluster is evaluated and planned on;
-	// the others receive its configuration by HA synchronization.
-	Evaluated bool `json:"evaluated,omitempty"`
+	// HA identifies a configured cluster member, including a one-member inventory.
+	HA bool `json:"ha,omitempty"`
+	// Evaluated marks the member whose configuration supplied the cluster's results.
+	Evaluated bool     `json:"evaluated,omitempty"`
+	Evidence  Evidence `json:"evidence,omitzero"`
 }
 
 // Label writes "SZX9-IN-FW01(10.251.8.203)": the name without a trailing
@@ -44,7 +74,7 @@ func (inv *Inventory) Devices(cluster string) []Device {
 		if m.cluster != cluster {
 			continue
 		}
-		d := Device{Name: m.name, Host: m.host, Evaluated: p != nil && p.name == m.name}
+		d := Device{Name: m.name, Host: m.host, HA: m.ha, Evaluated: p != nil && p.name == m.name, Evidence: m.evidence}
 		if d.Evaluated {
 			out = append([]Device{d}, out...)
 			continue

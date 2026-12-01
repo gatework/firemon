@@ -10,7 +10,7 @@ import (
 
 func TestParseServiceBook(t *testing.T) {
 	t.Parallel()
-	book, err := firemon.ParseServiceBook([]byte(`{"DNS":["udp/53","tcp/53"],"PING":["icmp/8"],"Any":["any"],"WEB":["tcp/80","tcp/81-90"]}`))
+	book, err := firemon.ParseServiceBook([]byte(`{"DNS":["udp/53","tcp/53"],"PING":["icmp/8"],"Any":["any"],"WEB":["tcp/80","tcp/81-90"],"WEB":["tcp/80-90"]}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -38,7 +38,7 @@ func TestParseServiceBook(t *testing.T) {
 
 func TestParseServiceBook_Rejects(t *testing.T) {
 	t.Parallel()
-	for _, in := range []string{`[]`, `{"X":[]}`, `{"":["tcp/1"]}`, `{"X":["tcp/99999"]}`} {
+	for _, in := range []string{`[]`, `{"X":[]}`, `{"":["tcp/1"]}`, `{"X":["tcp/99999"]}`, `{"X":["tcp/443"],"X":["tcp/8443"]}`, `{} {}`} {
 		if _, err := firemon.ParseServiceBook([]byte(in)); err == nil {
 			t.Errorf("%s: want error", in)
 		}
@@ -56,5 +56,21 @@ func TestServiceBook_With(t *testing.T) {
 	svcs := got.Services(func(name string) bool { return name == "X" })
 	if len(svcs) != 1 || svcs[0].Name != "HTTP" || !svcs[0].Predefined {
 		t.Fatalf("services %v", svcs)
+	}
+}
+
+func TestServiceBook_LookupSpelling(t *testing.T) {
+	t.Parallel()
+	book, err := firemon.ParseServiceBook([]byte(`{"SSH":["tcp/22"],"ssh":["tcp/2222"]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]string{"SSH": "tcp/22", "ssh": "tcp/2222"} {
+		if set, ok := book.Lookup(name); !ok || set.String() != want {
+			t.Errorf("exact spelling %s = %s, %t", name, set, ok)
+		}
+	}
+	if _, ok := book.Lookup("Ssh"); ok {
+		t.Error("mixed case selected one of two different definitions")
 	}
 }
