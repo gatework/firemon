@@ -55,7 +55,7 @@ func (o *options) resolveDefaults(cmd *cobra.Command) error {
 		}
 	}
 	envFile, _ := cmd.Flags().GetString("env-file")
-	pinned := o.file != "" || o.snapshot != "" || o.backupDir != "" || localHitInput(cmd)
+	pinned := o.file != "" || o.snapshot != "" || o.backupDir != "" || localSnapshotInput(cmd)
 	if err := o.resolveEnvironment(cmd, layout, settings.Environment, pinned); err != nil {
 		return err
 	}
@@ -199,8 +199,11 @@ func expandHome(path string) string {
 	return filepath.Join(home, rest)
 }
 
-// localHitInput identifies counter reads which only need the snapshot store or a file.
-func localHitInput(cmd *cobra.Command) bool {
+// localSnapshotInput identifies commands that only use local snapshot files.
+func localSnapshotInput(cmd *cobra.Command) bool {
+	if cmd.Parent() != nil && cmd.Parent().Name() == "snapshot" {
+		return true
+	}
 	if cmd.Name() != "hits" {
 		return false
 	}

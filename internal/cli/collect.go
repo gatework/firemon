@@ -148,8 +148,7 @@ func defaultStore(getenv func(string) string) string {
 }
 
 // loadStored loads a snapshot; one stored by another firemon version is
-// parsed again from its collected text and saved, so upgrades never strand
-// the store.
+// parsed in memory from the collected text, preserving the historical files.
 func (o *options) loadStored(ctx context.Context, store *filestore.Store, name string) (filestore.Snapshot, error) {
 	snap, err := store.Load(ctx, name)
 	if !errors.Is(err, filestore.ErrStale) {
@@ -172,11 +171,6 @@ func (o *options) loadStored(ctx context.Context, store *filestore.Store, name s
 		return filestore.Snapshot{}, fmt.Errorf("重新解析快照 %s：%w", name, err)
 	}
 	snap.Config, snap.Raw = cfg, raw
-	saved, err := store.Save(ctx, snap)
-	if err != nil {
-		return filestore.Snapshot{}, err
-	}
-	fmt.Fprintf(o.deps.Stderr, "提示：快照 %s 由旧版本保存，已按当前版本从原始配置重新解析并更新\n", name)
-	saved.Config = cfg
-	return saved, nil
+	fmt.Fprintf(o.deps.Stderr, "提示：快照 %s 由旧版本保存，本次已从原始配置重新解析\n", name)
+	return snap, nil
 }

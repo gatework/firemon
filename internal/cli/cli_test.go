@@ -459,3 +459,37 @@ func TestLocalHitCountersSkipCredentials(t *testing.T) {
 		}
 	}
 }
+
+func TestHistoricalSnapshotReadLeavesOriginalFiles(t *testing.T) {
+	root := t.TempDir()
+	common := []string{"--snapshot-store", root, "--env-file", filepath.Join(t.TempDir(), "absent.env")}
+	code, _, diag := run(t, "", append([]string{"snapshot", "import", hillstoneConf, "--vendor", "hillstone", "--name", "fw"}, common...)...)
+	if code != cli.ExitOK {
+		t.Fatalf("import: %d %s", code, diag)
+	}
+	meta := filepath.Join(root, "fw", "meta.json")
+	body, err := os.ReadFile(meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]any
+	if err := json.Unmarshal(body, &fields); err != nil {
+		t.Fatal(err)
+	}
+	fields["model"] = 0
+	stale, err := json.Marshal(fields)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(meta, stale, 0600); err != nil {
+		t.Fatal(err)
+	}
+	code, _, diag = run(t, "", append([]string{"parse", "--snapshot-name", "fw", "--offline"}, common...)...)
+	if code != cli.ExitOK {
+		t.Fatalf("replay: %d %s", code, diag)
+	}
+	after, err := os.ReadFile(meta)
+	if err != nil || !bytes.Equal(stale, after) {
+		t.Fatalf("historical metadata changed: %v", err)
+	}
+}
