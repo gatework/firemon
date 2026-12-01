@@ -18,7 +18,7 @@ import (
 // runtime evidence. Credentials are read only when collection is required.
 func ReadCounterOutput(ctx context.Context, env nboot.Env, profile nboot.Environment, inv *device.Inventory, d device.Device, mode cache.Mode, command string) (capture.Output, cache.Freshness, error) {
 	const dim evidence.Dimension = "policy_hits"
-	req := ops.RefreshRequest{Devices: []device.Device{d}, Dimensions: []evidence.Dimension{dim}, Probes: ops.ProbeTable{dim: command}, Snapshots: snapshot.NewFleet(profile.CacheDir, inv), Policy: cache.Policy{Mode: mode, DefaultTTL: profile.ConfigTTL}}
+	req := ops.RefreshRequest{Devices: []device.Device{d}, Dimensions: []evidence.Dimension{dim}, Probes: ops.ProbeTable{dim: command}, Snapshots: snapshot.NewFleet(profile.CacheDir, inv), Policy: cache.Policy{Mode: mode, DefaultTTL: profile.RuntimeTTL}}
 	var out ops.Refreshed
 	var err error
 	if mode != cache.ModeLive {
