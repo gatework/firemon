@@ -1,24 +1,19 @@
 package workflow
 
 import (
-	"context"
-	"errors"
-	"os"
+	"time"
 
 	"github.com/gatework/firemon"
 	"github.com/gatework/firemon/internal/bootstrap"
+	"github.com/gatework/firemon/inventory"
 )
 
-// ConfigReader reads a running configuration from a device.
-type ConfigReader interface {
-	RunningConfig(ctx context.Context) (string, error)
-}
-
-// Source names where a configuration comes from: a file, or a device.
+// Source identifies the file or device from which configuration text was read.
 type Source struct {
 	Platform bootstrap.Platform
 	File     string
-	Device   ConfigReader
+	Host     string
+	Now      func() time.Time
 }
 
 // Loaded is a parsed and compiled configuration.
@@ -26,7 +21,9 @@ type Loaded struct {
 	Config   *firemon.Config
 	Firewall *firemon.Firewall
 	// Raw is the configuration text, empty for compiled snapshots.
-	Raw string
+	Raw      string
+	Host     string
+	Evidence inventory.Evidence
 }
 
 // FromConfig compiles an already parsed configuration, such as a stored
@@ -36,37 +33,29 @@ func FromConfig(cfg *firemon.Config) (Loaded, error) {
 	if err != nil {
 		return Loaded{}, err
 	}
-	return Loaded{Config: cfg, Firewall: fw}, nil
+	return Loaded{Config: cfg, Firewall: fw, Evidence: inventory.Evidence{Source: "model", Fingerprint: fw.Fingerprint()}}, nil
 }
 
-// Load reads, parses and compiles the source.
-func Load(ctx context.Context, src Source) (Loaded, error) {
-	var text string
-	switch {
-	case src.File != "":
-		raw, err := os.ReadFile(src.File)
-		if err != nil {
-			return Loaded{}, err
-		}
-		text = string(raw)
-	case src.Device != nil:
-		var err error
-		if text, err = src.Device.RunningConfig(ctx); err != nil {
-			return Loaded{}, err
-		}
-	default:
-		return Loaded{}, errors.New("workflow: a configuration file or a device is required")
-	}
-	return LoadText(src.Platform, text)
-}
-
-// LoadText parses and compiles the configuration supplied by an evidence source.
-func LoadText(platform bootstrap.Platform, text string) (Loaded, error) {
-	cfg, err := platform.Parse(text)
+// Parse compiles the text and records the origin of this particular read.
+func (src Source) Parse(text string) (Loaded, error) {
+	cfg, err := src.Platform.Parse(text)
 	if err != nil {
 		return Loaded{}, err
 	}
 	loaded, err := FromConfig(cfg)
-	loaded.Raw = text
-	return loaded, err
+	if err != nil {
+		return Loaded{}, err
+	}
+	loaded.Raw, loaded.Host = text, src.Host
+	if src.File != "" {
+		loaded.Evidence.Source, loaded.Evidence.File = "file", src.File
+	} else {
+		loaded.Evidence.Source = "device"
+		now := src.Now
+		if now == nil {
+			now = time.Now
+		}
+		loaded.Evidence.CollectedAt = now().UTC()
+	}
+	return loaded, nil
 }

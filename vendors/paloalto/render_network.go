@@ -138,6 +138,19 @@ func renderPolicyRoute(r firemon.PolicyRoute) ([]string, error) {
 	if r.NextHop.IsValid() {
 		out = append(out, p+"action forward nexthop ip-address "+r.NextHop.String())
 	}
+	if r.SymmetricReturn || len(r.ReturnNextHops) > 0 {
+		enabled := "no"
+		if r.SymmetricReturn {
+			enabled = "yes"
+		}
+		out = append(out, p+"enforce-symmetric-return enabled "+enabled)
+		for _, ip := range r.ReturnNextHops {
+			if !ip.IsValid() {
+				return nil, fmt.Errorf("paloalto: policy route %s: invalid symmetric return next hop", r.Policy)
+			}
+			out = append(out, p+"enforce-symmetric-return nexthop-address-list "+ip.String())
+		}
+	}
 	if r.Disabled {
 		out = append(out, p+"disabled yes")
 	}

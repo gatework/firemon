@@ -146,6 +146,15 @@ func TestQ9_EgressUsesTheIngressRoutingContext(t *testing.T) {
 	if len(res.Paths) != 1 || res.Paths[0].From != "lab" || res.Paths[0].To != "lab-out" {
 		t.Fatalf("paths %+v unrouted %s", res.Paths, res.Unrouted)
 	}
+	// A zone declaration still follows the specific reverse route into
+	// vr2, even when the initial table has another interface in that zone.
+	cfg.Interfaces = append(cfg.Interfaces, firemon.Interface{Name: "local", Zone: "lab", VirtualRouter: "vr"})
+	bound := res.Request
+	bound.FromZone = "lab"
+	res = queryOne(t, cfg, bound)
+	if len(res.Paths) != 1 || res.Paths[0].Ingress != "e9" || res.Paths[0].Egress != "e8" || res.Paths[0].VirtualRouter != "vr2" {
+		t.Fatalf("declared zone lost next-VR ingress: %+v", res.Paths)
+	}
 }
 
 func TestQ10_PathBudgetMarksIncomplete(t *testing.T) {

@@ -9,11 +9,10 @@ import (
 
 	"github.com/gatework/firemon/design"
 	"github.com/gatework/firemon/intake"
-	"github.com/gatework/firemon/traffic"
 )
 
 func newBlockCmd(o *options) *cobra.Command {
-	var src, dst, service, name, description string
+	var src, dst, service, name, description, planOut string
 	var noLog bool
 	cmd := &cobra.Command{
 		Use:   "block [--src 源] [--dst 目的] [--service 服务]",
@@ -36,13 +35,14 @@ func newBlockCmd(o *options) *cobra.Command {
 				return &usageError{errors.New("需要 --src 或 --dst 指定要封堵的地址")}
 			}
 			return o.block(cmd, blockRequest{src: cmp.Or(src, "any"), dst: cmp.Or(dst, "any"), service: cmp.Or(service, "any"),
-				name: name, description: description, noLog: noLog})
+				name: name, description: description, noLog: noLog, planOut: planOut})
 		},
 	}
 	f := cmd.Flags()
 	f.StringVar(&src, "src", "", "要封堵的源地址（省略为任意）")
 	f.StringVar(&dst, "dst", "", "要封堵的目的地址（省略为任意）")
 	f.StringVar(&service, "service", "", "要封堵的服务，例如 445、tcp/3389（省略为全部）")
+	f.StringVar(&planOut, "plan-out", "", "将已验证的封堵方案按物理设备导出")
 	f.StringVar(&name, "name", "", "封堵策略名称，例如工单号（默认 B-日期-序号，如 B-20261118-001）")
 	f.StringVar(&description, "description", "", "封堵策略描述（默认 名称-By-Firemon）")
 	f.BoolVar(&noLog, "no-log", false, "封堵策略不记录日志（默认记录拒绝和会话结束）")
@@ -50,12 +50,13 @@ func newBlockCmd(o *options) *cobra.Command {
 }
 
 type blockRequest struct {
-	src, dst, service, name, description string
-	noLog                                bool
+	src, dst, service, name, description, planOut string
+	noLog                                         bool
 }
 
 // blockResult is the JSON form of one firewall's block.
 type blockResult struct {
+	Artifact  string         `json:"artifact,omitempty"`
 	Cluster   string         `json:"cluster"`
 	Firewall  string         `json:"firewall"`
 	Members   []string       `json:"members"`
@@ -72,14 +73,12 @@ func (o *options) block(cmd *cobra.Command, req blockRequest) error {
 	opts := intakeOptions(platforms, fws)
 	in, err := intake.Parse(req.src, req.dst, req.service, opts)
 	if err != nil {
-		printNotes(&printer{w: cmd.OutOrStdout()}, in.Notes)
+		printNotes(inputPrinter(cmd, o.json), in.Notes)
 		return &usageError{err}
 	}
-	intent := design.Intent{Src: in.Src, Dst: in.Dst, Service: in.Service, Name: req.name, Description: req.description,
-		NoLog: req.noLog, LogSetting: o.logSetting}
-	if intent.Service.IsEmpty() {
-		intent.Service = traffic.AnyService()
-	}
+	intent := design.ForScope(in.Scope())
+	intent.Name, intent.Description = req.name, req.description
+	intent.NoLog, intent.LogSetting = req.noLog, o.logSetting
 	var out []blockResult
 	pending, undecided := false, false
 	for _, cluster := range inv.Clusters() {
@@ -100,6 +99,10 @@ func (o *options) block(cmd *cobra.Command, req blockRequest) error {
 				return err
 			}
 			r.Script, pending = &script, true
+			r.Artifact, err = o.exportPlan(cmd, req.planOut, reviewTarget(inv, platforms, cluster), bp.Plan)
+			if err != nil {
+				return err
+			}
 		}
 		out = append(out, r)
 	}

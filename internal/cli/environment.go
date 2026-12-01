@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/netip"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -64,11 +65,11 @@ func (o *options) loadEnvironment(ctx context.Context) (workflow.Loaded, bootstr
 	if err != nil {
 		return empty, p, err
 	}
-	mode := o.read.Mode()
-	if o.forceCollect {
+	mode := cache.ModeOffline
+	if o.forceCollect || o.read.Live {
 		mode = cache.ModeLive
 	}
-	obs, err := configs.Read(ctx, found, mode)
+	obs, err := netconnector.ReadConfiguration(ctx, configs, env, *o.profile, found, mode)
 	if err != nil {
 		return empty, p, err
 	}
@@ -79,7 +80,11 @@ func (o *options) loadEnvironment(ctx context.Context) (workflow.Loaded, bootstr
 		fmt.Fprintf(o.deps.Stderr, "设备 %s 刷新失败（%s），使用 %s 的缓存\n", found.Label(), row.Failure, obs.RecordedAt)
 	}
 	o.evidence = row
-	loaded, err := workflow.LoadText(p, obs.Text)
+	src := workflow.Source{Platform: p, Host: found.Mgmt.String(), Now: func() time.Time { return obs.RecordedAt }}
+	loaded, err := src.Parse(obs.Text)
+	if err == nil && obs.Cached {
+		loaded.Evidence.Source = "archive"
+	}
 	return loaded, p, err
 }
 

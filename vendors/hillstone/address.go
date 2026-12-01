@@ -52,20 +52,22 @@ func (s *state) address(b block, head *words) {
 		if exclude {
 			kw = w.next()
 		}
-		switch kw {
-		case "ip", "range", "host":
+		switch {
+		case kw == "member" && !exclude:
+			d.members = append(d.members, w.next())
+		case kw == "description" && !exclude:
+			d.description = w.next()
+		case exclude || kw == "ip" || kw == "range" || kw == "host":
 			e, ok := addressEntry(kw, w)
 			if !ok {
 				s.diagnose(l, "invalid address")
 				d.invalid = append(d.invalid, strings.TrimSpace(l.Text))
-				continue
+				// An unknown inclusion still contributes a member. An unknown
+				// exclusion can remove even the otherwise certain addresses.
+				e = firemon.AddressEntry{}
 			}
 			e.Exclude = exclude
 			d.entries = append(d.entries, e)
-		case "member":
-			d.members = append(d.members, w.next())
-		case "description":
-			d.description = w.next()
 		default:
 			continue
 		}

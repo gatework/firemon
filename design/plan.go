@@ -246,6 +246,12 @@ type Plan struct {
 	cleanup *cleanupProof
 }
 
+// Ready reports whether the entire request has a verified change for deployment.
+func (p *Plan) Ready() bool {
+	return p != nil && (p.Kind == PlanKindAccess || p.Kind == PlanKindCleanup) &&
+		p.Verified && p.Status == StatusChange && len(p.Changes) > 0 && len(p.Unknown) == 0 && len(p.Conflicts) == 0
+}
+
 // Merge combines the plans of the parts of one request on one firewall,
 // each designed on the configuration the plans before it leave, into one
 // plan for that firewall: its changes in order, its findings together,

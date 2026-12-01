@@ -27,7 +27,7 @@ A review of the reports on production backups found four gaps:
   5. Without NAT the result is unchanged.
 - **Change risk** (`Plan.Risks`) grades what each new or extended permit opens: any address, a network wider than /16, any service, more than 100 ports, or a sensitive service across zones (`design.SensitiveServices`). It also grades each deny the plan bypasses: high when the deny isolates a network for every service, medium otherwise. Risks inform; they never block a plan or change the exit code.
 - **Temporary access** (`Intent.Until`, `--until`): a validity window on vendors whose rules carry one (`Capabilities.RuleWindows`), otherwise a one-time schedule created with the plan. It is verified as a scheduled access.
-- **Batch tickets** (`--file`): each CSV row is a request named by its ticket. Each is designed on the inventory with the verified plans before it applied (`Inventory.Applied`), so objects are reused, rule IDs do not collide, and a later ticket may extend an earlier ticket's rule. The summary says so (`depends_on`). The exit status is the worst one.
+- **Batch tickets** (`--file`): each CSV row is designed on the inventory after the preceding verified plans. A ticket that extends a previous change, matches traffic it newly permits, or uses its NAT records the prerequisite in `depends_on`. The summary and ticket detail identify which changes must run first. An unresolved ticket leaves the simulated inventory at the last verified state. The exit status is the worst one.
 - **`--format markdown`** renders the same report for a ticket: conclusion, premises, flow table, and per firewall the rules in full, the risks, the commands and the rollback.
 
 ## Consequences

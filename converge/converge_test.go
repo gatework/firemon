@@ -8,7 +8,31 @@ import (
 
 	"github.com/gatework/firemon"
 	"github.com/gatework/firemon/converge"
+	"github.com/gatework/firemon/design"
+	"github.com/gatework/firemon/hits"
 )
+
+func TestAnalyze_HAWithoutRoster(t *testing.T) {
+	t.Parallel()
+	fw, err := firemon.Compile(&firemon.Config{
+		Vendor: firemon.VendorPaloAlto, HAEnabled: true,
+		Rules: []firemon.SecurityRule{{ID: "wide", Action: firemon.ActionPermit}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 11, 18, 0, 0, 0, 0, time.UTC)
+	snap := hits.Snapshot{Firewall: "member", Taken: now, Since: now.Add(-60 * 24 * time.Hour), Counters: []hits.Counter{{Rule: "wide"}}}
+	for _, count := range []uint64{0, 5} {
+		snap.Counters[0].Hits = count
+		r := converge.Analyze(fw, converge.Options{Hits: &snap})
+		f, ok := r.Find(converge.CategoryBroad.String() + ":wide")
+		if !ok || !r.HitRosterIncomplete || r.Count(converge.CategoryZeroHit) != 0 || slices.Contains(f.Reasons, converge.ReasonNoHits) ||
+			slices.Contains(f.Reasons, converge.ReasonHits) != (count > 0) {
+			t.Fatalf("single HA member, %d hits: %+v", count, r)
+		}
+	}
+}
 
 func TestDuplicateObjects(t *testing.T) {
 	t.Parallel()
@@ -35,6 +59,71 @@ func TestDuplicateObjects(t *testing.T) {
 	f := rep.Findings[i]
 	if f.Tier != converge.TierReview || len(f.Objects) != 2 {
 		t.Fatalf("finding %+v", f)
+	}
+}
+
+func TestMergePreservesInterveningRuleTreatment(t *testing.T) {
+	t.Parallel()
+	rule := func(id string, sources ...string) firemon.SecurityRule {
+		r := firemon.SecurityRule{ID: id, Action: firemon.ActionPermit}
+		for _, s := range sources {
+			r.Source = append(r.Source, firemon.InlineAddress(firemon.HostEntry(netip.MustParseAddr(s))))
+		}
+		return r
+	}
+	// Moving "later" before "inspected" would let .2 bypass its profile
+	// and log forwarding while the permit verdict stays the same.
+	rules := []firemon.SecurityRule{
+		rule("first", "192.0.2.1"),
+		rule("inspected", "192.0.2.2"),
+		rule("later", "192.0.2.2", "192.0.2.3"),
+	}
+	rules[1].Log = firemon.Logging{End: true, Forward: "audit"}
+	rules[1].Inspection = []string{"ips strict"}
+	fw, err := firemon.Compile(&firemon.Config{Vendor: firemon.VendorPaloAlto, Rules: rules})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep := converge.Analyze(fw, converge.Options{})
+	if f, ok := rep.Find("mergeable:first"); ok {
+		t.Fatalf("merge changes the treatment of 192.0.2.2: %+v", f)
+	}
+	// A caller-supplied selection must also pass the independent plan proof.
+	rep.Findings = []converge.Finding{{ID: "mergeable:first", Category: converge.CategoryMergeable, Tier: converge.TierSafe,
+		Rules: []string{"first", "later"}, Merge: &converge.Merge{Keep: "first", Remove: []string{"later"}, Field: design.FieldSource}}}
+	plan, err := converge.Plan(fw, rep, converge.Selection{}, converge.PlanOptions{})
+	if err != nil || plan.Verified {
+		t.Fatalf("effective log/inspection changed in a verified cleanup: %v, %v", plan, err)
+	}
+}
+
+func TestAnalyzeCountsHaveUniqueRulesAndMatchingVendor(t *testing.T) {
+	t.Parallel()
+	rule := func(id, addr string) firemon.SecurityRule {
+		return firemon.SecurityRule{ID: id, Action: firemon.ActionPermit,
+			Source: []firemon.AddressRef{firemon.InlineAddress(firemon.HostEntry(netip.MustParseAddr(addr)))}}
+	}
+	fw, err := firemon.Compile(&firemon.Config{Vendor: firemon.VendorPaloAlto, Rules: []firemon.SecurityRule{
+		rule("repeated", "192.0.2.1"), rule("repeated", "192.0.2.2"), rule("unique", "192.0.2.3"),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap := hits.Snapshot{Taken: time.Unix(4_000_000, 0), Since: time.Unix(0, 0), Counters: []hits.Counter{{Rule: "repeated"}, {Rule: "unique"}}}
+	for _, vendor := range []firemon.Vendor{firemon.VendorPaloAlto, firemon.VendorHillstone} {
+		snap.Vendor = vendor
+		rep := converge.Analyze(fw, converge.Options{Hits: &snap})
+		for _, f := range rep.Findings {
+			if f.Evidence == converge.EvidenceStatic {
+				continue
+			}
+			if vendor != fw.Vendor() || slices.Contains(f.Rules, "repeated") {
+				t.Fatalf("ambiguous hit evidence: %s %+v", vendor, f)
+			}
+		}
+		if f, ok := rep.Find("broad:unique"); !ok || (f.Evidence == converge.EvidenceBoth) != (vendor == fw.Vendor()) {
+			t.Fatalf("unique rule's counter from %s: %+v", vendor, f)
+		}
 	}
 }
 

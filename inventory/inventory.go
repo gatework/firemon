@@ -33,8 +33,16 @@ type Member struct {
 	// Active marks the cluster member evaluated and planned on; without
 	// one, the first member by name is.
 	Active bool
+	// RoleDeclared means the inventory explicitly identifies the member
+	// as active (Active is true) or backup (Active is false).
+	RoleDeclared bool
+	// HA identifies an explicitly configured HA member even when the peer
+	// and cluster name are absent from the inventory.
+	HA bool
 	// Host is the management address, for naming the device to operators.
 	Host string
+	// Evidence identifies the configuration supplied for this member.
+	Evidence Evidence
 	// Capabilities are what the vendor's rules express (validity windows,
 	// inline entries), for the planner.
 	Capabilities firemon.Capabilities
@@ -95,8 +103,10 @@ type Inventory struct {
 type member struct {
 	name, cluster string
 	host          string
+	evidence      Evidence
 	caps          firemon.Capabilities
-	active        bool
+	active, ha    bool
+	roleDeclared  bool
 	fw            *firemon.Firewall
 	engine        *query.Engine
 	planner       *design.Planner
@@ -125,8 +135,13 @@ func New(members []Member, opts Options) (*Inventory, error) {
 		if slices.ContainsFunc(inv.members, func(x member) bool { return x.name == m.Name }) {
 			return nil, fmt.Errorf("%w: %q", ErrDuplicate, m.Name)
 		}
+		ev, err := m.evidence()
+		if err != nil {
+			return nil, err
+		}
 		inv.members = append(inv.members, member{
 			name: m.Name, cluster: cmp.Or(m.Cluster, m.Name), fw: m.Firewall, active: m.Active, host: m.Host, caps: m.Capabilities,
+			evidence: ev, ha: m.RoleDeclared || m.HA || m.Cluster != "" || m.Active || m.Firewall.HAEnabled(), roleDeclared: m.RoleDeclared,
 			engine:  query.New(m.Firewall, query.Options{Now: now}),
 			planner: design.New(m.Firewall, design.Options{Now: now, Naming: m.Naming, Capabilities: m.Capabilities}),
 			naming:  m.Naming,
@@ -173,6 +188,14 @@ func (inv *Inventory) Clusters() []string {
 // Firewall returns the firewall a cluster is evaluated on, or nil.
 func (inv *Inventory) Firewall(cluster string) *firemon.Firewall {
 	if m := inv.primary(cluster); m != nil {
+		return m.fw
+	}
+	return nil
+}
+
+// MemberFirewall returns one physical member's model, or nil when absent.
+func (inv *Inventory) MemberFirewall(name string) *firemon.Firewall {
+	if m := inv.memberNamed(name); m != nil {
 		return m.fw
 	}
 	return nil

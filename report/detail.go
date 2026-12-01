@@ -90,6 +90,9 @@ func details(fw *firemon.Firewall, ids []string, decided map[string]traffic.Spac
 		for _, e := range s.ServiceEntries {
 			d.Services = append(d.Services, Object{Values: []string{e.String()}, Matched: e.Set().Overlaps(hit.Service)})
 		}
+		if s.DefaultPorts {
+			d.Services = append(d.Services, Object{Values: []string{"application-default"}})
+		}
 		if s.Schedule != "" {
 			o := x.schedule(s.Schedule)
 			d.Schedule = &o

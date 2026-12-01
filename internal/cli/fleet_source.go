@@ -1,13 +1,18 @@
 package cli
 
 import (
+	"cmp"
+	"errors"
+	"fmt"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 
 	"github.com/spf13/cobra"
 
 	"github.com/gatework/firemon"
+	"github.com/gatework/firemon/adapter/filestore"
 	"github.com/gatework/firemon/internal/bootstrap"
 	"github.com/gatework/firemon/inventory"
 )
@@ -19,6 +24,10 @@ type fleetCluster struct {
 	Firewall *firemon.Firewall
 	Platform bootstrap.Platform
 	Devices  []inventory.Device // the evaluated member first
+	members  map[string]*firemon.Firewall
+	// hitMembers includes the whole inventory, even for a filtered review.
+	// A shared label maps to an empty name.
+	hitMembers map[string]string
 }
 
 // Label names the cluster by its evaluated member.
@@ -29,6 +38,26 @@ func (c fleetCluster) Label() string {
 	return c.Name
 }
 
+// reviewTargets selects the explicitly requested device or the inventory clusters.
+func (o *options) reviewTargets(cmd *cobra.Command, clusters []string) ([]fleetCluster, error) {
+	if cmd.Flags().Changed("cluster") && len(clusters) == 0 {
+		return nil, &usageError{errors.New("--cluster 需要集群名称")}
+	}
+	if !o.single() && (o.inventoryFile != "" || o.backupDir != "") {
+		return o.fleetClusters(cmd, clusters)
+	}
+	if len(clusters) > 0 {
+		return nil, &usageError{errors.New("--cluster 需要 --backup-dir 备份目录或 --inventory 清单文件；单台设备已由配置、快照或管理地址指定")}
+	}
+	loaded, platform, err := o.load(cmd.Context())
+	if err != nil {
+		return nil, err
+	}
+	name := cmp.Or(o.snapshot, loaded.Config.Hostname, "firewall")
+	device := inventory.Device{Name: name, Host: cmp.Or(loaded.Host, o.device.host), Evidence: loaded.Evidence, HA: loaded.Config.HAEnabled, Evaluated: true}
+	return []fleetCluster{{Name: name, Firewall: loaded.Firewall, Platform: platform, Devices: []inventory.Device{device}}}, nil
+}
+
 // fleetClusters loads the fleet from a configuration backup directory or an
 // inventory file with its snapshots, one entry per cluster in name order;
 // only names the clusters to keep when not empty.
@@ -37,18 +66,62 @@ func (o *options) fleetClusters(cmd *cobra.Command, only []string) ([]fleetClust
 	if err != nil {
 		return nil, err
 	}
+	names := inv.Clusters()
+	if len(names) == 0 {
+		return nil, &usageError{errors.New("设备清单中没有可审查的防火墙")}
+	}
+	selected, err := selectClusters(names, only)
+	if err != nil {
+		return nil, err
+	}
 	var out []fleetCluster
-	for _, name := range inv.Clusters() {
-		if len(only) > 0 && !containsFold(only, name) {
-			continue
-		}
+	hitMembers := make(map[string]string)
+	for _, name := range names {
 		devices := inv.Devices(name)
-		if len(devices) == 0 {
+		_, physical := physicalMembers(devices, nil)
+		for _, d := range devices {
+			for _, key := range [...]string{d.Name, d.Evidence.Snapshot} {
+				if key == "" {
+					continue
+				}
+				if owner, exists := hitMembers[key]; exists && owner != physical[d.Name] {
+					hitMembers[key] = ""
+				} else {
+					hitMembers[key] = physical[d.Name]
+				}
+			}
+		}
+		if len(devices) == 0 || (len(selected) > 0 && !selected[name]) {
 			continue
 		}
-		out = append(out, fleetCluster{Name: name, Firewall: inv.Firewall(name), Platform: platforms[devices[0].Name], Devices: devices})
+		members := make(map[string]*firemon.Firewall, len(devices))
+		for _, d := range devices {
+			members[d.Name] = inv.MemberFirewall(d.Name)
+		}
+		out = append(out, fleetCluster{Name: name, Firewall: inv.Firewall(name), Platform: platforms[devices[0].Name], Devices: devices, members: members, hitMembers: hitMembers})
 	}
 	return out, nil
+}
+
+// Physical aliases share an observation. Without a recorded management
+// address, the operator's distinct inventory member names identify the roster.
+func physicalMembers(devices []inventory.Device, observed map[string]string) ([]string, map[string]string) {
+	members := make([]string, 0, len(devices))
+	byHost := make(map[string]string, len(devices))
+	aliases := make(map[string]string, len(devices))
+	for _, d := range devices {
+		host, _ := filestore.BindHost("", cmp.Or(d.Host, observed[d.Name]))
+		if host != "" {
+			if first, found := byHost[host]; found {
+				aliases[d.Name] = first
+				continue
+			}
+			byHost[host] = d.Name
+		}
+		aliases[d.Name] = d.Name
+		members = append(members, d.Name)
+	}
+	return members, aliases
 }
 
 // eachParallel runs work on every index, as many at once as there are
@@ -68,11 +141,28 @@ func eachParallel(n int, work func(i int)) {
 	wg.Wait()
 }
 
-func containsFold(list []string, s string) bool {
-	for _, x := range list {
-		if strings.EqualFold(x, s) {
-			return true
+// selectClusters prefers an exact inventory name. A case-insensitive alias
+// must identify one cluster so that a follow-up cannot act on a second target.
+func selectClusters(names, requested []string) (map[string]bool, error) {
+	selected := make(map[string]bool, len(requested))
+	for _, want := range requested {
+		if slices.Contains(names, want) {
+			selected[want] = true
+			continue
 		}
+		var match string
+		for _, name := range names {
+			if strings.EqualFold(name, want) {
+				if match != "" {
+					return nil, &usageError{fmt.Errorf("--cluster %q 对应多个集群，请使用库存中准确的大小写", want)}
+				}
+				match = name
+			}
+		}
+		if match == "" {
+			return nil, &usageError{fmt.Errorf("--cluster %q 不在库存中", want)}
+		}
+		selected[match] = true
 	}
-	return false
+	return selected, nil
 }

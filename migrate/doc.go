@@ -2,11 +2,14 @@
 // the configuration of another: network, objects, schedules, rules in
 // order and NAT, with a report that gives every item its fidelity.
 //
-// The translation never widens what the source permits and never changes
-// it silently: what the target cannot express exactly is rewritten into an
-// equivalent form when one exists (exclusions become explicit ranges,
-// negation a complement object, rule-type a set of zone pairs), marked
-// approximate with the reason when the difference is bounded and stated,
-// and otherwise carried over disabled and marked untranslatable. The
-// result is verified rule by rule against the source.
+// Translate returns the target model, its offline command script and a
+// per-item report. The target parser reads the same script returned to the
+// caller. Security rules, address and service sets, and policy-route matches
+// and forwarding decisions are checked against the source. Rules retain their
+// schedules' precision and time-zone qualifications. Management interfaces
+// and routes that use them require separate out-of-band configuration.
+// A missing readback or a semantic difference is reported.
+// External constructs have a report entry even when they name no object.
+// Unsupported security rules and constrained NAT mappings remain disabled
+// on targets that can render a disabled representation.
 package migrate

@@ -10,10 +10,20 @@ import (
 // printMarkdown writes the report as Markdown to paste into a ticket: the
 // conclusion, premises, a table of the flows, and per firewall the rules
 // to add or modify, the risks, the commands and their rollback.
-func printMarkdown(w io.Writer, rep report.Report, v reportView) error {
+func printMarkdown(w io.Writer, result searchReport, v reportView) error {
+	rep := result.Report
 	p := &printer{w: w}
 	labels := deviceLabels(rep)
-	p.f("**结论**：%s%s\n", headline(rep), flowSummary(rep.Flows))
+	p.f("**结论**：%s%s\n", mdText(result.conclusion(false, v.dependsOn...)), flowSummary(rep.Flows))
+	for _, line := range publicationLines(rep.Flows) {
+		p.f("\n%s\n", mdText(line))
+	}
+	for _, name := range rep.ZonesNeeded {
+		p.f("\n%s\n", mdText(zonesHint(name, rep, v.single)))
+	}
+	for _, gap := range rep.UnlocatedDomains {
+		p.f("\n%s\n", mdText(domainGapText(gap)))
+	}
 	if len(rep.Premises) > 0 {
 		p.f("\n**前提**\n\n")
 		for _, pr := range rep.Premises {
@@ -22,6 +32,15 @@ func printMarkdown(w io.Writer, rep report.Report, v reportView) error {
 	}
 	mdFlows(p, rep)
 	for _, f := range rep.Firewalls {
+		if line := configurationEvidence(report.Device(f)); line != "" {
+			p.f("\n%s 的配置依据：%s\n", mdText(firewallLabel(f)), mdText(line))
+		}
+		for _, conflict := range f.ZoneConflicts {
+			p.f("\n需确认 %s：库存区域 %s 与 %s 的实际转发区域 %s 不一致。\n", mdText(trafficText(conflict.Traffic)), mdText(conflict.BoundZone), mdText(conflict.Interface), mdText(conflict.RouteZone))
+		}
+		if f.Plan != nil && f.Plan.NAT != nil {
+			p.f("\nNAT 设计：%s\n", mdText(natOutcomeText(f.Plan.NAT)))
+		}
 		mdChanges(p, f)
 	}
 	return p.err
@@ -45,8 +64,9 @@ func mdFlows(p *printer, rep report.Report) {
 	}
 	p.f("\n| # | 源 | 目的 | 服务 | 防火墙 | 区域 | 命中策略 | 结果 |\n|---|---|---|---|---|---|---|---|\n")
 	for i, f := range rep.Flows {
-		first := []string{itoa(i + 1), anyAddrText(f.Src), anyAddrText(f.Dst), flowServiceText(f.Service)}
-		if len(f.Hops) == 0 {
+		first := []string{itoa(i + 1), anyAddrText(f.Src), anyAddrText(f.Dst), flowServiceText(f)}
+		hops := f.PolicyHops()
+		if len(hops) == 0 {
 			fw, result := "—", text(flowStatusText, f.Status, f.Status.String())
 			if f.Inside != nil {
 				fw, result = f.Inside.Cluster+"（"+f.Inside.Zone+" 内）", "不经过防火墙"
@@ -54,12 +74,21 @@ func mdFlows(p *printer, rep report.Report) {
 			mdRow(p, append(first, fw, "", "", result))
 			continue
 		}
-		for j, h := range f.Hops {
+		for j, h := range hops {
 			row := []string{"", "", "", ""}
 			if j == 0 {
 				row = first
 			}
-			mdRow(p, append(row, h.Device.Label(), zonePair(h.From, h.To), hopRule(h), hopResult(rep, h, i+1)))
+			rule, result := hopRule(h), hopResult(rep, h, i+1)
+			if pub := f.Publication; pub != nil {
+				label := "当前公网路径 ACL"
+				if len(pub.BackendHops) > 0 {
+					label = "后端 ACL"
+				}
+				rule = label + " " + rule
+				result = publicationAction(f) + "（" + label + "：" + result + "）"
+			}
+			mdRow(p, append(row, h.Device.Label(), zonePair(h.From, h.To), rule, result))
 		}
 	}
 }

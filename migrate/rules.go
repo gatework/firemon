@@ -33,7 +33,6 @@ func (r *ruleResult) untranslatable(note string) {
 // rules translates the rulebase in order. A rule the target cannot express
 // is carried over disabled, with the reason in its description.
 func (tr *translator) rules() {
-	tr.ruleMap = map[string][]string{}
 	compiled := tr.fw.Rules() // by position: rule IDs may repeat
 	for i, src := range tr.src.Rules {
 		if src.Incomplete != "" {
@@ -55,10 +54,7 @@ func (tr *translator) rules() {
 			tr.changes.rules = append(tr.changes.rules, design.AddRule{Rule: r})
 			ids = append(ids, r.ID)
 		}
-		switch {
-		case res.fidelity != FidelityUntranslatable:
-			tr.ruleMap[src.ID] = ids
-		case src.Action == firemon.ActionDeny && !src.Disabled:
+		if res.fidelity == FidelityUntranslatable && src.Action == firemon.ActionDeny && !src.Disabled {
 			tr.disabledDenies = append(tr.disabledDenies, src.ID)
 		}
 		tr.item(ItemKindRule, src.ID, max(res.fidelity, FidelityExact), strings.Join(res.notes, "; "), ids...)
@@ -82,6 +78,9 @@ func (tr *translator) ruleID(src firemon.SecurityRule, n int) string {
 
 func (tr *translator) rule(src firemon.SecurityRule, compiled *firemon.Rule) ruleResult {
 	res := ruleResult{fidelity: FidelityExact}
+	if tr.mergesRuleZones(compiled) {
+		res.untranslatable("the zone mapping merges source zone pairs that the rule distinguishes")
+	}
 	out := firemon.SecurityRule{
 		Name: src.Name, Description: src.Description, From: tr.zones(src.From), To: tr.zones(src.To),
 		Action: src.Action, Disabled: src.Disabled, Log: src.Log,
@@ -331,6 +330,9 @@ func (tr *translator) ruleTime(res *ruleResult, out *firemon.SecurityRule, src f
 				res.untranslatable("schedule " + src.Schedule + " is not defined on the source")
 			}
 			out.Schedule = name
+			if reason := tr.scheduleLoss[src.Schedule]; reason != "" {
+				res.approximate(reason)
+			}
 		}
 	}
 	if src.Window == (firemon.TimeWindow{}) {

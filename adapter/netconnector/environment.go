@@ -4,16 +4,43 @@ import (
 	"context"
 	"fmt"
 	"net/netip"
+	"path/filepath"
 
 	"github.com/gatework/firemon"
 	ncboot "github.com/gatework/net-connector/bootstrap"
 	nboot "github.com/gatework/netops/bootstrap"
+	"github.com/gatework/netops/cache"
 	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/store/archive"
 )
 
 // OpenConfigurations opens the shared configuration source for firewall reads.
 func OpenConfigurations(ctx context.Context, env nboot.Env, profile nboot.Environment) (*ncboot.Configurations, error) {
 	return ncboot.OpenConfigurations(ctx, env, profile)
+}
+
+// ReadConfiguration observes the selected inventory member. Explicit PAN-OS
+// collection records the firmware evidence used by deployment prechecks.
+func ReadConfiguration(ctx context.Context, src *ncboot.Configurations, env nboot.Env, profile nboot.Environment, target device.Device, mode cache.Mode) (archive.Observation, error) {
+	if mode != cache.ModeLive || target.Platform != firemon.VendorPaloAlto.PlatformKey() {
+		return src.Read(ctx, target, mode)
+	}
+	member, ok := src.Inventory.ByAddr(target.Mgmt)
+	if !ok || member.ID != target.ID || member.Platform != target.Platform {
+		return archive.Observation{}, fmt.Errorf("device %s is outside the selected inventory", target.Mgmt)
+	}
+	a, err := archive.Open(filepath.Join(profile.CacheDir, "configurations"))
+	if err != nil {
+		return archive.Observation{}, err
+	}
+	return a.Observe(ctx, member, member.Labels["view"], mode, profile.ConfigTTL, func(ctx context.Context) (string, error) {
+		dialer, err := ncboot.FromEnvironment(ctx, env, profile)
+		if err != nil {
+			return "", err
+		}
+		c := Client{d: dialer, dev: member, vendor: firemon.VendorPaloAlto}
+		return c.RunningConfig(ctx)
+	})
 }
 
 // SelectFirewall resolves one supported inventory member before any connection.

@@ -37,6 +37,10 @@ type Report struct {
 	Incomplete []string `json:"incomplete,omitempty"`
 	// HitsTaken is when the counters were read; zero without counters.
 	HitsTaken time.Time `json:"hits_taken,omitzero"`
+	// MissingHitMembers are expected members without attributable counters.
+	MissingHitMembers []string `json:"missing_hit_members,omitempty"`
+	// HitRosterIncomplete means HA is known but a peer has not been identified.
+	HitRosterIncomplete bool `json:"hit_roster_incomplete,omitempty"`
 	// Baseline is the fingerprint of the configuration reviewed; Plan
 	// refuses a report of another configuration.
 	Baseline string `json:"baseline"`
@@ -75,9 +79,7 @@ func Analyze(fw *firemon.Firewall, opts Options) Report {
 	budget := cmp.Or(opts.MaxSpaces, audit.DefaultMaxSpaces)
 	a := audit.Run(fw, audit.Options{Now: now, MaxSpaces: budget})
 	r := Report{Incomplete: a.Incomplete, Baseline: fw.Fingerprint(), DuplicateRuleIDs: duplicateIDs(fw)}
-	if opts.Hits != nil {
-		r.HitsTaken = opts.Hits.Taken
-	}
+	counters := hitCounters(&r, opts.Hits, fw)
 	flagged := map[string]bool{} // rules already found ineffective
 	for _, f := range a.Findings {
 		if g, ok := fromAudit(f); ok {
@@ -93,11 +95,6 @@ func Analyze(fw *firemon.Firewall, opts Options) Report {
 	merges, cut := mergeable(fw, flagged, at, budget)
 	r.Findings = append(r.Findings, merges...)
 	r.Incomplete = append(r.Incomplete, cut...)
-	var counters *hits.Index
-	if opts.Hits != nil {
-		x := opts.Hits.Indexed()
-		counters = &x
-	}
 	r.Findings = append(r.Findings, broad(fw, flagged, counters, minWindow)...)
 	r.Findings = append(r.Findings, zeroHits(fw, flagged, counters, minWindow)...)
 	r.Findings = append(r.Findings, duplicateObjects(fw, cfg)...)
@@ -110,6 +107,25 @@ func Analyze(fw *firemon.Firewall, opts Options) Report {
 		return cmp.Or(cmp.Compare(x.Category, y.Category), cmp.Compare(firstPosition(x, position), firstPosition(y, position)))
 	})
 	return r
+}
+
+func hitCounters(r *Report, s *hits.Snapshot, fw *firemon.Firewall) *hits.Index {
+	if s == nil || !s.MatchesConfig(fw.Vendor(), fw.Fingerprint()) {
+		r.HitRosterIncomplete = fw.HAEnabled()
+		return nil
+	}
+	snapshot := *s
+	snapshot.RosterIncomplete = snapshot.RosterIncomplete || (fw.HAEnabled() && len(snapshot.ExpectedMembers) < 2)
+	r.HitsTaken = snapshot.Taken
+	r.MissingHitMembers = slices.Clone(snapshot.MissingMembers)
+	r.HitRosterIncomplete = snapshot.RosterIncomplete
+	if len(r.DuplicateRuleIDs) > 0 {
+		snapshot.Counters = slices.DeleteFunc(slices.Clone(snapshot.Counters), func(c hits.Counter) bool {
+			return slices.Contains(r.DuplicateRuleIDs, c.Rule)
+		})
+	}
+	index := snapshot.Indexed()
+	return &index
 }
 
 func firstPosition(f Finding, position map[string]int) int {

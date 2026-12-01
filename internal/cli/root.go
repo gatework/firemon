@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"strings"
 	"time"
 
@@ -20,6 +19,7 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 
+	"github.com/gatework/firemon"
 	"github.com/gatework/firemon/internal/bootstrap"
 	"github.com/gatework/firemon/internal/workflow"
 )
@@ -65,7 +65,7 @@ func Run(ctx context.Context, args []string, deps Deps) int {
 	root.SetIn(deps.Stdin)
 	root.SetOut(deps.Stdout)
 	root.SetErr(deps.Stderr)
-	err := root.Execute()
+	cmd, err := root.ExecuteC()
 	switch {
 	case err == nil:
 		return ExitOK
@@ -76,6 +76,9 @@ func Run(ctx context.Context, args []string, deps Deps) int {
 	default:
 		raw := err.Error()
 		msg := localizeError(err)
+		if cmd != nil && cmd.Name() == "help" && errors.Is(err, ncli.ErrUsage) {
+			msg += "（用 firemon --help 查看可用命令）"
+		}
 		if !strings.HasPrefix(msg, "firemon") {
 			msg = "firemon: " + msg
 		}
@@ -185,34 +188,52 @@ func newRoot(ctx context.Context, deps *Deps) *cobra.Command {
 
 // platform resolves the vendor and time zone flags.
 func (o *options) platform() (bootstrap.Platform, error) {
+	p, _, err := o.sourcePlatform()
+	return p, err
+}
+
+func (o *options) sourcePlatform() (bootstrap.Platform, string, error) {
 	name := o.vendor
 	if name == "" && !o.single() {
-		return bootstrap.Platform{}, &usageError{errors.New("该命令一次处理一台防火墙：请用 --snapshot-name 快照名、--config 配置文件或 --host 设备地址指定（已保存的快照见 firemon collect --list）")}
+		return bootstrap.Platform{}, "", &usageError{errors.New("该命令一次处理一台防火墙：请用 --snapshot-name 快照名、--config 配置文件或 --host 设备地址指定（已保存的快照见 firemon collect --list）")}
 	}
+	var cfg backupConfig
 	if o.file != "" {
-		if _, err := os.Stat(o.file); err != nil {
-			return bootstrap.Platform{}, &usageError{err} // say the file is missing, not that its vendor is unknown
+		var err error
+		if cfg, err = readBackup(o.file); err != nil {
+			return bootstrap.Platform{}, "", &usageError{err}
 		}
-	}
-	if name == "" && o.file != "" {
-		name = detectVendor(o.file) // a configuration says which vendor wrote it
+		if name == "" && cfg.vendor.Valid() {
+			name = cfg.vendor.String()
+		}
 	}
 	v, err := vendor("--vendor", name)
 	if err != nil {
-		return bootstrap.Platform{}, err
+		return bootstrap.Platform{}, "", err
 	}
-	if o.timezoneDefault && o.file != "" {
-		if tz := deviceTimezone(o.file); tz != "" {
-			o.timezone = tz
-		}
-	}
-	loc, err := time.LoadLocation(o.timezone)
-	if err != nil {
-		return bootstrap.Platform{}, &usageError{fmt.Errorf("--timezone %q 不是有效的时区：请用 IANA 名称，例如 Asia/Shanghai", o.timezone)}
+	if cfg.vendor.Valid() && v != cfg.vendor {
+		return bootstrap.Platform{}, "", &usageError{fmt.Errorf("--vendor %s 与配置中识别出的厂商 %s 不一致", v, cfg.vendor)}
 	}
 	book, err := o.serviceBook()
 	if err != nil {
-		return bootstrap.Platform{}, err
+		return bootstrap.Platform{}, "", err
+	}
+	o.timezone = o.effectiveZone(cfg.zone)
+	p, err := platformFor(v, o.timezone, book)
+	return p, cfg.text, err
+}
+
+func (o *options) effectiveZone(deviceZone string) string {
+	if o.timezoneDefault && deviceZone != "" {
+		return deviceZone
+	}
+	return o.timezone
+}
+
+func platformFor(v firemon.Vendor, zone string, book firemon.ServiceBook) (bootstrap.Platform, error) {
+	loc, err := time.LoadLocation(zone)
+	if err != nil {
+		return bootstrap.Platform{}, &usageError{fmt.Errorf("时区 %q 无效，请用 --timezone 指定 IANA 名称，例如 Asia/Shanghai", zone)}
 	}
 	return bootstrap.Lookup(v, loc, book)
 }
@@ -225,18 +246,21 @@ func (o *options) load(ctx context.Context) (workflow.Loaded, bootstrap.Platform
 	if o.snapshot != "" {
 		return o.loadSnapshot(ctx)
 	}
-	p, err := o.platform()
+	p, raw, err := o.sourcePlatform()
 	if err != nil {
 		return workflow.Loaded{}, p, err
 	}
-	src := workflow.Source{Platform: p, File: o.file}
+	src := workflow.Source{Platform: p, File: o.file, Host: o.device.host, Now: o.deps.Now}
 	if o.file == "" {
 		client, err := o.device.client(p, o.deps)
 		if err != nil {
 			return workflow.Loaded{}, p, err
 		}
-		src.Device = client
+		raw, err = client.RunningConfig(ctx)
+		if err != nil {
+			return workflow.Loaded{}, p, err
+		}
 	}
-	loaded, err := workflow.Load(ctx, src)
+	loaded, err := src.Parse(raw)
 	return loaded, p, err
 }

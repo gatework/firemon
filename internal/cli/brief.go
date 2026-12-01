@@ -15,11 +15,15 @@ import (
 // existing rules that already permit the traffic, as the device holds
 // them, and the script that adds or modifies the rules it still needs,
 // with its rollback. -v prints the reasoning.
-func printBrief(w io.Writer, rep report.Report, v reportView) error {
+func printBrief(w io.Writer, result searchReport, v reportView) error {
+	rep := result.Report
 	p := &printer{w: w}
-	p.f("结论：%s\n", headline(rep))
+	p.f("结论：%s\n", result.conclusion(false, v.dependsOn...))
+	for _, line := range publicationLines(rep.Flows) {
+		p.f("%s\n", line)
+	}
 	if len(rep.Premises) > 0 {
-		p.f("前提：%s（-v 查看说明）\n", premiseShort(rep.Premises[0]))
+		p.f("前提：%s（-v 查看说明）\n", premisesShort(rep.Premises))
 	}
 	briefWarnings(p, rep, v)
 	for _, d := range rep.Devices {
@@ -39,6 +43,9 @@ func briefWarnings(p *printer, rep report.Report, v reportView) {
 	for _, name := range rep.ZonesNeeded {
 		p.f("提示：%s\n", zonesHint(name, rep, v.single))
 	}
+	for _, gap := range rep.UnlocatedDomains {
+		p.f("%s\n", domainGapText(gap))
+	}
 	if rep.Excluded.Src != "" || rep.Excluded.Dst != "" {
 		p.f("%s\n", cut("不在任何防火墙的受保护网段内：源 "+orDash(rep.Excluded.Src)+"  目的 "+orDash(rep.Excluded.Dst), false))
 	}
@@ -52,6 +59,12 @@ func briefDevice(p *printer, rep report.Report, d report.DeviceView, v reportVie
 		return
 	}
 	p.f("\n━━ %s%s\n", d.Device.Label(), peersText(d))
+	if line := configurationEvidence(d.Device); line != "" {
+		p.f("配置依据：%s\n", line)
+	}
+	for _, conflict := range f.ZoneConflicts {
+		p.f("需确认 %s：库存区域 %s 与 %s 的实际转发区域 %s 不一致\n", trafficText(conflict.Traffic), conflict.BoundZone, conflict.Interface, conflict.RouteZone)
+	}
 	for _, u := range d.Allowed {
 		if u.Rule == "" {
 			p.f("\n已有：默认动作放通 %s\n", flowsText(rep, u.Flows))
@@ -74,7 +87,14 @@ func briefDevice(p *printer, rep report.Report, d report.DeviceView, v reportVie
 // briefChange writes what a firewall still needs: the script, its
 // rollback and the risks worth a look; or why none could be designed.
 func briefChange(p *printer, rep report.Report, d report.DeviceView, f *report.Firewall) {
+	if f.Plan != nil {
+		printNATOutcome(p, f.Plan.NAT)
+	}
 	if len(d.Added)+len(d.Modified) == 0 {
+		if len(f.Scripts) > 0 {
+			briefScripts(p, f.Scripts)
+			return
+		}
 		if len(d.Blocked) == 0 {
 			return
 		}
@@ -87,10 +107,12 @@ func briefChange(p *printer, rep report.Report, d report.DeviceView, f *report.F
 			blocked = append(blocked, flowsText(rep, u.Flows)+" 被"+hitLabel(u.Rule, u.Name)+" 拒绝")
 		}
 		p.f("\n%s\n", strings.Join(blocked, "；"))
-		switch {
-		case d.Unplanned != "":
-			p.f("  无法给出变更：%s（-v 查看）\n", cut(d.Unplanned, false))
-		case !d.Designed:
+		if f.Plan != nil && natReview(f.Plan.NAT) != "" {
+			return
+		}
+		if d.Unplanned != "" {
+			p.f("  无法给出变更：%s（-v 查看）\n", cut(planNote(d.Unplanned), false))
+		} else if !d.Designed {
 			p.f("  去掉 --no-design 生成新增策略脚本\n")
 		}
 		return
@@ -111,18 +133,22 @@ func briefChange(p *printer, rep report.Report, d report.DeviceView, f *report.F
 		}
 		p.f("  脚本：\n")
 	}
-	for _, s := range f.Scripts {
+	briefScripts(p, f.Scripts)
+	for _, r := range d.Risks {
+		if r.Level >= design.RiskHigh {
+			p.f("  ⚠ %s\n", cut(riskText(r), false))
+		}
+	}
+}
+
+func briefScripts(p *printer, scripts []design.Script) {
+	for _, s := range scripts {
 		for _, c := range s.Commands {
 			p.f("    %s\n", c)
 		}
 		p.f("  回退：\n")
 		for _, c := range s.Rollback {
 			p.f("    %s\n", c)
-		}
-	}
-	for _, r := range d.Risks {
-		if r.Level >= design.RiskHigh {
-			p.f("  ⚠ %s\n", cut(riskText(r), false))
 		}
 	}
 }
@@ -185,7 +211,10 @@ func flowsText(rep report.Report, ns []int) string {
 			continue
 		}
 		f := rep.Flows[n-1]
-		parts = append(parts, anyAddrText(f.Src)+" → "+anyAddrText(f.Dst)+" "+flowServiceText(f.Service))
+		if pub := f.Publication; pub != nil && len(pub.BackendHops) > 0 {
+			f.Dst, f.Service, f.Applications = pub.Backend, pub.Service, pub.BackendApplications
+		}
+		parts = append(parts, anyAddrText(f.Src)+" → "+anyAddrText(f.Dst)+" "+flowServiceText(f))
 	}
 	return capped(parts, 3, "段流量")
 }
@@ -212,59 +241,54 @@ func peersText(d report.DeviceView) string {
 	return "  HA 同步至 " + strings.Join(labels, "、")
 }
 
-// headline says in one sentence whether the request needs a change and
-// where: what an operator answers a ticket with.
-func headline(rep report.Report) string {
-	var change []string
-	for _, d := range rep.Devices {
-		if n := len(d.Added) + len(d.Modified); n > 0 {
-			change = append(change, d.Device.Label()+" "+itoa(n)+" 条")
+// premisesShort names each distinct assumption once, in report order.
+func premisesShort(premises []report.Premise) string {
+	var parts []string
+	seen := map[string]bool{}
+	for _, pr := range premises {
+		for _, kind := range pr.Kinds {
+			if seen[kind] {
+				continue
+			}
+			seen[kind] = true
+			part := kind
+			switch kind {
+			case report.PremiseApplication:
+				part = "应用识别：" + trafficText(pr.Service) + " 按未识别应用判定"
+				if len(pr.Applications) > 0 {
+					part = "应用识别：" + trafficText(pr.Service) + " 按标准端口识别为 " + capped(pr.Applications, 3, "个应用")
+				}
+			case report.PremiseBridge:
+				part = "按三层路由判定，假设不经过透明网段"
+			case report.PremiseUser:
+				part = "未指定用户，按用户条件不命中"
+			case report.PremiseURLCategory:
+				part = "未指定 URL 分类，按分类条件不命中"
+			case report.PremiseDomain:
+				part = "按目的地址不属于规则域名的解析结果判定"
+			case report.PremiseSchedule:
+				part = "按时间计划在查询时刻不生效判定"
+			}
+			parts = append(parts, part)
 		}
 	}
-	switch {
-	case len(change) > 0:
-		return "需要变更 —— " + strings.Join(change, "，") + "（脚本见下）"
-	case rep.Status == report.StatusFullMatch:
-		return "无需变更 —— 已有策略放通"
-	case len(rep.Firewalls) == 0 && rep.Settled():
-		return "无需策略 —— 流量不经过防火墙"
-	case len(rep.Firewalls) == 0 && rep.Excluded.Src == "" && rep.Excluded.Dst == "" && len(rep.ZonesNeeded) == 0:
-		return "无需策略 —— 源和目的在防火墙同一侧（从同一接口进出），或没有到达目的的路由"
-	default:
-		return conclusion(rep)
-	}
-}
-
-// premiseShort is a premise in a few words.
-func premiseShort(pr report.Premise) string {
-	if len(pr.Kinds) == 1 && pr.Kinds[0] == report.PremiseApplication {
-		if len(pr.Applications) == 0 {
-			return trafficText(pr.Service) + " 按未识别应用判定"
-		}
-		if len(pr.Applications) > 3 {
-			return "按标准端口识别应用（" + capped(pr.Applications, 3, "个") + "）"
-		}
-		return trafficText(pr.Service) + " 按 " + strings.Join(pr.Applications, "、") + " 判定"
-	}
-	if len(pr.Kinds) == 1 && pr.Kinds[0] == report.PremiseBridge {
-		return pr.Cluster + " 按三层路由判定，假设不经过其透明网段"
-	}
-	why := map[string]string{
-		report.PremiseUser: "用户", report.PremiseURLCategory: "URL 分类", report.PremiseDomain: "域名", report.PremiseSchedule: "时间",
-	}
-	var kinds []string
-	for _, k := range pr.Kinds {
-		kinds = append(kinds, why[k])
-	}
-	return hitLabel(pr.Rule, pr.Name) + " 按" + strings.Join(kinds, "、") + "匹配，视为不命中"
+	return strings.Join(parts, "；")
 }
 
 // flowServiceText writes a service, protocol numbers as ip/N.
-func flowServiceText(s string) string {
-	if s == "any" {
+func flowServiceText(f report.Flow) string {
+	service := strings.TrimPrefix(protocolNumbers("x -> x "+f.Service), "x -> x ")
+	if f.ExplicitApplications {
+		apps := "应用 " + strings.Join(f.Applications, "、")
+		if f.Service == "any" {
+			return apps
+		}
+		return service + "（" + apps + "）"
+	}
+	if f.Service == "any" {
 		return "任意服务"
 	}
-	return strings.TrimPrefix(protocolNumbers("x -> x "+s), "x -> x ")
+	return service
 }
 
 func zonePair(from, to string) string {

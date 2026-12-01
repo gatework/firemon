@@ -1,6 +1,8 @@
 package inventory
 
 import (
+	"cmp"
+	"iter"
 	"slices"
 
 	"github.com/gatework/firemon/query"
@@ -11,9 +13,9 @@ import (
 // firewall's NAT leaves it: the operator's flow (Original) arrives as
 // Translated.
 type Upstream struct {
-	Cluster    string
-	Original   traffic.Space
-	Translated traffic.Space
+	query.Translation
+	Cluster string
+	Domain  string // requested name, empty for plain address targets
 }
 
 // maxChainHops bounds the NAT hand-offs one trace follows.
@@ -27,28 +29,68 @@ const maxChainHops = 64
 // is left as the per-firewall evaluation found it.
 func (inv *Inventory) followNAT(t *Trace, work map[string]*assignment, req query.Request) error {
 	handed := map[string]bool{}
-	for i := 0; i < len(t.Crossings) && len(handed) < maxChainHops; i++ {
-		c := t.Crossings[i]
-		m := inv.primary(c.Cluster)
-		for _, p := range c.Paths {
-			if !p.NATChanges() {
+	pending := make([]int, len(t.Crossings))
+	for i := range pending {
+		pending[i] = i
+	}
+	for len(pending) > 0 {
+		c := t.Crossings[pending[0]]
+		pending = pending[1:]
+		for next, up := range inv.transfers(c, req.VirtualRouter) {
+			key := c.Cluster + ">" + next + ":" + up.Domain + ":" + up.Original.String() + ">" + up.Translated.String()
+			if handed[key] {
 				continue
 			}
-			out := p.Leaving()
-			for _, next := range inv.nextHops(m, out.Dst, req.VirtualRouter) {
-				key := c.Cluster + ">" + next + ":" + p.Original.String()
-				if handed[key] || next == c.Cluster {
-					continue
+			if len(handed) >= maxChainHops {
+				// The downstream devices and their input packets are unknown.
+				for i := range t.Crossings {
+					t.Crossings[i].Incomplete, t.Crossings[i].Verdict = true, query.VerdictIndeterminate
+					t.Crossings[i].Crossed = nil
 				}
-				handed[key] = true
-				up := Upstream{Cluster: c.Cluster, Original: p.Original, Translated: out}
-				if err := inv.handOff(t, work, next, up, req); err != nil {
-					return err
-				}
+				return nil
+			}
+			handed[key] = true
+			if err := inv.handOff(t, work, next, up, req); err != nil {
+				return err
+			}
+			if i := slices.IndexFunc(t.Crossings, func(x Crossing) bool { return x.Cluster == next }); i >= 0 && !slices.Contains(pending, i) {
+				pending = append(pending, i)
 			}
 		}
 	}
 	return nil
+}
+
+func (inv *Inventory) transfers(c Crossing, vr string) iter.Seq2[string, Upstream] {
+	return func(yield func(string, Upstream) bool) {
+		m := inv.primary(c.Cluster)
+		for _, p := range c.Paths {
+			for _, change := range p.Translations() {
+				peers := inv.translationPeers(m, p, change.Translated.Dst, vr)
+				for _, next := range sortedKeys(peers) {
+					part := change
+					part.Translated.Dst = peers[next]
+					part.Original = change.Before(part.Translated)
+					if !yield(next, Upstream{Cluster: c.Cluster, Domain: p.Domain, Translation: part}) {
+						return
+					}
+				}
+			}
+		}
+	}
+}
+
+func (inv *Inventory) translationPeers(m *member, p query.Path, dst traffic.AddressSet, vr string) map[string]traffic.AddressSet {
+	if p.PolicyRoute == "" {
+		return inv.routedPeers(m, dst, cmp.Or(p.EgressVirtualRouter, vr), p.Egress)
+	}
+	peers := make(map[string]traffic.AddressSet)
+	for _, next := range inv.byAddress[p.PolicyNextHop] {
+		if next != m.cluster {
+			peers[next] = dst
+		}
+	}
+	return peers
 }
 
 // handOff re-evaluates cluster with up's original traffic replaced by its
@@ -59,12 +101,22 @@ func (inv *Inventory) handOff(t *Trace, work map[string]*assignment, cluster str
 	if old != nil {
 		a.ownership, a.basis = old.ownership, slices.Clone(old.basis)
 		for _, q := range old.parts {
-			a.parts = append(a.parts, subtractBox(q, up.Original)...)
+			if q.domain() != up.Domain || !q.space(req.Service).Overlaps(up.Original) {
+				a.parts = append(a.parts, q)
+				continue
+			}
+			for _, left := range q.space(req.Service).Subtract(up.Original) {
+				a.parts = append(a.parts, q.withSpace(left))
+			}
 		}
 	}
 	for _, zs := range inv.zonesOf(cluster, up.Translated.Src) {
 		for _, zd := range inv.zonesOf(cluster, up.Translated.Dst) {
-			a.parts = append(a.parts, Part{Src: zs.set, Dst: zd.set, Service: up.Translated.Service, FromZone: zs.zone, ToZone: zd.zone})
+			p := Part{Src: zs.set, Dst: zd.set, Service: up.Translated.Service, FromZone: zs.zone, ToZone: zd.zone}
+			if up.Domain != "" {
+				p.DstDomains = []string{up.Domain}
+			}
+			a.parts = append(a.parts, p)
 		}
 	}
 	work[cluster] = a
@@ -78,31 +130,11 @@ func (inv *Inventory) handOff(t *Trace, work map[string]*assignment, cluster str
 		t.Crossings[i] = c
 		return nil
 	}
-	if len(c.Paths) > 0 {
+	if len(c.Paths) > 0 || len(c.ZoneConflicts) > 0 || c.Incomplete {
 		c.Upstream = []Upstream{up}
 		t.Crossings = append(t.Crossings, c)
 	}
 	return nil
-}
-
-// subtractBox removes the box s (sources by destinations) from a part:
-// what is left is at most two parts.
-func subtractBox(p Part, s traffic.Space) []Part {
-	if !p.Src.Overlaps(s.Src) || !p.Dst.Overlaps(s.Dst) {
-		return []Part{p}
-	}
-	var out []Part
-	if rest := p.Src.Subtract(s.Src); !rest.IsEmpty() {
-		q := p
-		q.Src = rest
-		out = append(out, q)
-	}
-	if rest := p.Dst.Subtract(s.Dst); !rest.IsEmpty() {
-		q := p
-		q.Src, q.Dst = p.Src.Intersect(s.Src), rest
-		out = append(out, q)
-	}
-	return out
 }
 
 // sequence numbers the crossings in the order traffic meets them: along
@@ -120,7 +152,7 @@ func (inv *Inventory) sequence(t *Trace, vr string) {
 	for i, c := range t.Crossings {
 		dst := c.Dst
 		for _, p := range c.Paths {
-			dst = dst.Union(p.Leaving().Dst)
+			dst = dst.Union(p.Translated.Dst)
 		}
 		for _, cl := range inv.nextHops(inv.primary(c.Cluster), dst, vr) {
 			if j, ok := index[cl]; ok && j != i && !slices.Contains(next[i], j) {

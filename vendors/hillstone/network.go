@@ -117,7 +117,7 @@ func (s *state) route(vr string, w *words) bool {
 	if !ok {
 		return false
 	}
-	r := firemon.Route{VirtualRouter: vr, Destination: dst, Distance: 1}
+	r := firemon.Route{VirtualRouter: vr, Destination: dst, Distance: s.cfg.Semantics.StaticRouteDistance}
 	for !w.done() {
 		if !routeClause(&r, w) {
 			return false

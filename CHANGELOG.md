@@ -4,6 +4,18 @@ All notable changes are documented here, following [Keep a Changelog](https://ke
 
 ## [Unreleased]
 
+- Search reports the same decision in the terminal, Markdown, JSON and batch tickets. Unresolved paths request confirmation (exit 4, `needs_review: true`). Brief reports name all premise kinds.
+- Zone suggestions count distinct policies per zone and network, check overlapping outside prefixes and preserve explicitly declared HA roles.
+- Health accepts one configuration or snapshot and identifies the physical members, assessed targets and rule count. Priority commands carry the assessment's source and settings.
+- Migration opens with a short fidelity and readback summary. Use `-v` for item differences, `-vv` for the script and `--out` to save both complete files.
+- `search`, `block` and safe `converge --plan` export one reviewed JSON artifact per device with `--plan-out`. `deploy --plan-file` previews it offline and `--apply` replays its original proof and command sequences against the target baseline.
+- Device leases and persistent execution receipts cover writes, readback, PAN-OS commit or StoneOS save, and local snapshot refresh. Snapshot publication now binds raw and parsed content atomically. Model version 10 reparses older snapshots from their original text. Export a new review document after upgrading.
+- Query and design preserve operator selectors. Application blocks keep their application restriction, and merged or time-limited plans recheck all recorded intents. Reports trace NAT handoffs by service and identify conflicts between inventory bindings and known routing outcomes.
+- New port forwards are restricted to the requested clients. Scheduled access that requires permanent NAT, or a one-to-one mapping that exposes additional traffic, requires review.
+- Migration verifies the exported target script, reports unrepresented constructs, and checks both directions of bidirectional NAT. HA hit evidence now tracks the expected members and their shared observation window.
+- PAN-OS services preserve source and destination port lists across separate set statements. Domain queries apply address-group exclusions to DNS answers and retain possible first matches for partially overlapping wildcards. Explicit application defaults are verified during access and block planning, including ICMP.
+- Deployment shares receipts across aliases of the same physical member and rechecks the member before commit or save. Migration verifies routing-policy bindings by ingress and keeps management interfaces out of forwarding. Cleanup checks inspection and logging across rule merges and verifies per-member hit evidence against the reviewed policy.
+
 - parse、audit、usage 和 collect 支持共享环境中的 Hillstone 和 Palo Alto 配置。选中多台防火墙时会要求缩小范围。
 
 ## v0.8.0（2026-12-01）

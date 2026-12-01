@@ -83,6 +83,68 @@ func TestSuggestZones(t *testing.T) {
 	}
 }
 
+func TestSuggestZones_DistinctRules(t *testing.T) {
+	t.Parallel()
+	repeated := zoneRule("one", "l2-trust", "l2-trust", "192.0.2.1/32", "192.0.2.9/32")
+	repeated.Source = append(repeated.Source, firemon.InlineAddress(firemon.PrefixEntry(netip.MustParsePrefix("192.0.2.5/32"))))
+	another := zoneRule("two", "l2-untrust", "l2-trust", "", "192.0.2.8/32")
+	for _, tc := range []struct {
+		name       string
+		rules      []firemon.SecurityRule
+		confidence string
+	}{
+		{"one rule on both sides of the zone", []firemon.SecurityRule{repeated}, "none"},
+		{"two distinct rules", []firemon.SecurityRule{repeated, another}, "high"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			inv, err := inventory.New([]inventory.Member{{Name: "lab", Firewall: bridged(t, tc.rules...)}}, inventory.Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			s := inv.SuggestZones()[0]
+			z := s.Zones[0]
+			if s.Confidence != tc.confidence || !z.Protected {
+				t.Fatalf("confidence %q, zone %+v", s.Confidence, z)
+			}
+			if len(tc.rules) == 1 {
+				if len(z.Networks) != 0 || len(z.Evidence) != 0 {
+					t.Errorf("one rule proposed %+v", z)
+				}
+			} else if len(z.Networks) != 1 || z.Networks[0].String() != "192.0.0.0/16" || len(z.Evidence) != 1 || z.Evidence[0] != 2 {
+				t.Errorf("two rules proposed %+v", z)
+			}
+		})
+	}
+}
+
+func TestSuggestZones_OverlappingEvidence(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, inside, outside, confidence string
+	}{
+		{"outside encloses inside", "192.0.0.0/16", "192.0.0.0/12", "low"},
+		{"inside encloses outside", "192.0.0.0/12", "192.0.0.0/16", "low"},
+		{"disjoint observations", "192.0.0.0/12", "198.51.100.0/24", "high"},
+		{"any outside", "192.0.0.0/12", "", "high"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			fw := bridged(t,
+				zoneRule("one", "l2-trust", "l2-untrust", tc.inside, tc.outside),
+				zoneRule("two", "l2-trust", "l2-untrust", tc.inside, ""),
+			)
+			inv, err := inventory.New([]inventory.Member{{Name: "lab", Firewall: fw}}, inventory.Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := inv.SuggestZones()[0].Confidence; got != tc.confidence {
+				t.Errorf("confidence %q, want %q", got, tc.confidence)
+			}
+		})
+	}
+}
+
 // A firewall that routes the request at layer 3 but also bridges, without
 // zone bindings, is taken not to bridge it: a premise; strict asks for the
 // zones as before.

@@ -81,6 +81,9 @@ func (fw *Firewall) Hostname() string { return fw.cfg.Hostname }
 // Semantics returns the vendor evaluation semantics.
 func (fw *Firewall) Semantics() Semantics { return fw.cfg.Semantics }
 
+// HAEnabled reports whether the configuration enables high availability.
+func (fw *Firewall) HAEnabled() bool { return fw.cfg.HAEnabled }
+
 // Location returns the device time zone.
 func (fw *Firewall) Location() *time.Location { return fw.loc }
 
@@ -151,6 +154,18 @@ func (fw *Firewall) ZoneInterfaceCount(zone string) int {
 		}
 	}
 	return n
+}
+
+// ZoneInterfaces returns the data-plane interfaces bound to zone in the
+// selected virtual router, in configuration order.
+func (fw *Firewall) ZoneInterfaces(zone, vr string) []string {
+	var names []string
+	for _, i := range fw.cfg.Interfaces {
+		if !i.Management && i.Zone == zone && cmp.Or(i.VirtualRouter, fw.Semantics().DefaultVirtualRouter) == vr {
+			names = append(names, i.Name)
+		}
+	}
+	return names
 }
 
 // Zone returns the zone with the given name.
@@ -256,7 +271,7 @@ func (fw *Firewall) compileRules(res *resolver) {
 		seen[spec.ID] = true
 		r := &Rule{position: i, spec: spec, loc: fw.loc}
 		var certain bool
-		r.match, r.bound, r.issues, r.dstDomains, certain = ruleSpace(res, spec)
+		r.match, r.bound, r.issues, r.destinationDomains, certain = ruleSpace(res, spec)
 		apps := appIssues(spec)
 		semantic := fw.ruleSemanticIssues(spec)
 		r.issues = slices.Concat(r.issues, apps, semantic)
@@ -306,7 +321,7 @@ func (fw *Firewall) compileRules(res *resolver) {
 
 // ruleSpace resolves a rule's operands into its exact match space, an
 // upper bound of what it can match, and the reasons the match is inexact.
-func ruleSpace(res *resolver, spec SecurityRule) (match, bound traffic.Space, issues []Issue, dstDomains traffic.DomainSet, certain bool) {
+func ruleSpace(res *resolver, spec SecurityRule) (match, bound traffic.Space, issues []Issue, domains destinationDomains, certain bool) {
 	src, dst := res.operands(spec.Source), res.operands(spec.Destination)
 	svc := res.serviceList(spec.Services)
 	if len(spec.ServiceEntries) > 0 {
@@ -343,11 +358,12 @@ func ruleSpace(res *resolver, spec SecurityRule) (match, bound traffic.Space, is
 	// dimension turns an understatement into an overstatement.
 	certain = !src.overstated && !dst.overstated && !svc.overstated && len(Criteria(spec.Conditions)) == 0 &&
 		!spec.DefaultPorts && (!spec.NegateSource || src.exact()) && (!spec.NegateDestination || dst.exact())
-	if spec.NegateDestination && !dst.domains.IsEmpty() {
+	domains = resolvedDomains(dst, spec.NegateDestination)
+	if spec.NegateDestination && len(dst.domains) > 0 {
 		// A negated domain cannot be matched by name either.
-		return match, bound, append(issues, issuesOf(IssueKindDomain, dst.domainProblems)...), traffic.DomainSet{}, certain
+		return match, bound, append(issues, issuesOf(IssueKindDomain, dst.domainProblems)...), domains, certain
 	}
-	return match, bound, append(issues, issuesOf(IssueKindDestinationDomain, dst.domainProblems)...), dst.domains, certain
+	return match, bound, append(issues, issuesOf(IssueKindDestinationDomain, dst.domainProblems)...), domains, certain
 }
 
 // appIssues are the reasons application matching makes a rule inexact for

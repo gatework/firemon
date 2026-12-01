@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/gatework/firemon"
+	"github.com/gatework/firemon/traffic"
 )
 
 // ZoneSuggestion proposes the networks behind one layer-2 zone of a
@@ -20,7 +21,7 @@ type ZoneSuggestion struct {
 	// whole address space.
 	Protected bool           `json:"protected"`
 	Networks  []netip.Prefix `json:"networks"`
-	// Evidence counts the rule references behind each network, in order.
+	// Evidence counts distinct rules supporting each network, in order.
 	Evidence []int `json:"evidence,omitempty"`
 }
 
@@ -29,6 +30,9 @@ type Suggestion struct {
 	Cluster string           `json:"cluster"`
 	Members []string         `json:"members"`
 	Zones   []ZoneSuggestion `json:"zones,omitempty"`
+	// DeclaredActive contains only members whose inventory role was stated.
+	// True means active, false means backup.
+	DeclaredActive map[string]bool `json:"-"`
 	// Confidence is "high" when the protected side's networks are not
 	// also seen on the outside, "low" when they are, "none" without
 	// evidence.
@@ -39,7 +43,7 @@ type Suggestion struct {
 // sites allocate internal networks in /16 blocks far more often than not.
 const suggestBits = 16
 
-// minEvidence is how many rule references a network needs to be proposed,
+// minEvidence is how many distinct rules a network needs to be proposed,
 // and the share of the busiest network it must reach.
 const (
 	minEvidence = 2
@@ -56,7 +60,17 @@ func (inv *Inventory) SuggestZones() []Suggestion {
 			continue
 		}
 		s := suggestFor(m.fw)
-		s.Cluster, s.Members = cluster, inv.clusterMembers(cluster)
+		s.Cluster = cluster
+		s.DeclaredActive = make(map[string]bool)
+		for _, peer := range inv.members {
+			if peer.cluster != cluster {
+				continue
+			}
+			s.Members = append(s.Members, peer.name)
+			if peer.roleDeclared {
+				s.DeclaredActive[peer.name] = peer.active
+			}
+		}
 		out = append(out, s)
 	}
 	return out
@@ -94,20 +108,31 @@ func bridgeZones(fw *firemon.Firewall) []string {
 	return zones
 }
 
-// observed counts, per zone, the /16 networks the rules name with it:
-// sources of rules from the zone, destinations of rules to it.
+// observed counts distinct rules per zone and summarized network. A rule
+// can name the same network through several addresses or both zone lists.
 func observed(fw *firemon.Firewall, zones []string) map[string]map[netip.Prefix]int {
-	seen := map[string]map[netip.Prefix]int{}
-	note := func(zone string, prefixes []netip.Prefix) {
-		if !slices.Contains(zones, zone) {
-			return
-		}
-		if seen[zone] == nil {
-			seen[zone] = map[netip.Prefix]int{}
-		}
-		for _, p := range prefixes {
-			if p.Addr().Is4() && p.Bits() >= 8 { // not any, nor a block wider than a site
-				seen[zone][netip.PrefixFrom(p.Addr(), min(p.Bits(), suggestBits)).Masked()]++
+	seen := make(map[string]map[netip.Prefix]int, len(zones))
+	for _, z := range zones {
+		seen[z] = make(map[netip.Prefix]int)
+	}
+	type observation struct {
+		zone    string
+		network netip.Prefix
+	}
+	inRule := make(map[observation]bool)
+	note := func(ruleZones []string, addresses traffic.AddressSet) {
+		var prefixes []netip.Prefix
+		for _, zone := range ruleZones {
+			if seen[zone] == nil {
+				continue
+			}
+			if prefixes == nil {
+				prefixes = addresses.Prefixes()
+			}
+			for _, p := range prefixes {
+				if p.Addr().Is4() && p.Bits() >= 8 { // not any, nor a block wider than a site
+					inRule[observation{zone, netip.PrefixFrom(p.Addr(), min(p.Bits(), suggestBits)).Masked()}] = true
+				}
 			}
 		}
 	}
@@ -116,12 +141,12 @@ func observed(fw *firemon.Firewall, zones []string) map[string]map[netip.Prefix]
 			continue
 		}
 		from, to := r.Zones()
-		for _, z := range from {
-			note(z, r.Match().Src.Prefixes())
+		note(from, r.Match().Src)
+		note(to, r.Match().Dst)
+		for o := range inRule {
+			seen[o.zone][o.network]++
 		}
-		for _, z := range to {
-			note(z, r.Match().Dst.Prefixes())
-		}
+		clear(inRule)
 	}
 	return seen
 }
@@ -135,11 +160,13 @@ func confidence(zones []ZoneSuggestion, outside []string, seen map[string]map[ne
 			continue
 		}
 		for _, n := range z.Networks {
-			if grade == "none" {
-				grade = "high"
-			}
-			if slices.ContainsFunc(outside, func(o string) bool { return seen[o][n] >= minEvidence }) {
-				return "low" // the same network on both sides
+			grade = "high"
+			for _, o := range outside {
+				for p := range seen[o] {
+					if p.Overlaps(n) {
+						return "low"
+					}
+				}
 			}
 		}
 	}
@@ -160,7 +187,7 @@ func busiest(m map[netip.Prefix]int) []counted {
 		all = append(all, counted{p, n})
 		top = max(top, n)
 	}
-	slices.SortFunc(all, func(a, b counted) int { return cmp.Or(cmp.Compare(b.count, a.count), a.p.Addr().Compare(b.p.Addr())) })
+	slices.SortFunc(all, func(a, b counted) int { return cmp.Or(cmp.Compare(b.count, a.count), a.p.Compare(b.p)) })
 	return slices.DeleteFunc(all, func(c counted) bool { return c.count < minEvidence || float64(c.count) < minShare*float64(top) })
 }
 

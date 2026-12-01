@@ -34,7 +34,11 @@ const app = "firemon"
 // the credentials file beside the settings file under the process
 // environment, so FIREMON_PASSWORD may live in ~/.gatework/.env.
 func (o *options) resolveDefaults(cmd *cobra.Command) error {
-	if o.noSettings && cmd.Flags().Changed("settings") {
+	flags := cmd.Flags()
+	if o.single() && (o.backupDir != "" || flags.Changed("inventory") && isDir(o.inventoryFile)) {
+		return &usageError{fmt.Errorf("单台来源（--config、--snapshot-name 或 --host）与备份目录（--backup-dir 或 --inventory 目录）不能同时使用")}
+	}
+	if o.noSettings && flags.Changed("settings") {
 		return &usageError{fmt.Errorf("--settings 与 --no-settings 不能同时使用")}
 	}
 	if o.deps.Getenv == nil {
@@ -47,6 +51,7 @@ func (o *options) resolveDefaults(cmd *cobra.Command) error {
 		return &usageError{err}
 	}
 	path := document.Path
+	o.settings = path
 	var settings yamlfile.Settings
 	if path != "" {
 		settings, err = yamlfile.ParseSettings(document.Body)
@@ -55,7 +60,7 @@ func (o *options) resolveDefaults(cmd *cobra.Command) error {
 		}
 	}
 	envFile, _ := cmd.Flags().GetString("env-file")
-	pinned := o.file != "" || o.snapshot != "" || o.backupDir != "" || localSnapshotInput(cmd)
+	pinned := o.file != "" || o.snapshot != "" || o.backupDir != "" || isDir(o.inventoryFile) || localSnapshotInput(cmd)
 	if err := o.resolveEnvironment(cmd, layout, settings.Environment, pinned); err != nil {
 		return err
 	}
@@ -70,7 +75,6 @@ func (o *options) resolveDefaults(cmd *cobra.Command) error {
 	settings.Inventory = relativeTo(path, expandHome(settings.Inventory))
 	settings.Store = relativeTo(path, expandHome(settings.Store))
 	o.logSetting = settings.LogSetting
-	flags := cmd.Flags()
 	inventoryDefault := expandHome(cmp.Or(getenv(envInventory), settings.Inventory))
 	if !flags.Changed("inventory") {
 		o.inventoryFile = inventoryDefault

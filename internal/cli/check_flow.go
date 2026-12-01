@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/gatework/firemon"
 	"github.com/gatework/firemon/design"
@@ -19,7 +20,30 @@ var flowStatusText = map[report.FlowStatus]string{
 	report.FlowNoFirewall:    "— 无需策略（不经过防火墙）",
 	report.FlowNeedChange:    "✗ 需新增或修改策略",
 	report.FlowIndeterminate: "? 需确认",
-	report.FlowUnlocated:     "? 不经过库存中的任何防火墙",
+	report.FlowUnlocated:     "? 需确认（未定位到防火墙）",
+}
+
+// publicationLines names the client-facing request and its real server once.
+func publicationLines(flows []report.Flow) []string {
+	var lines []string
+	for _, f := range flows {
+		if f.Publication == nil {
+			continue
+		}
+		public := cmp.Or(f.Dst, "地址待分配") + " " + f.Service
+		line := "公网 " + public + " " + publicationAction(f) + "，后端 " + f.Publication.Backend + " " + f.Publication.Service
+		if !slices.Contains(lines, line) {
+			lines = append(lines, line)
+		}
+	}
+	return lines
+}
+
+func publicationAction(f report.Flow) string {
+	if f.Publication.PlanStatus == design.NATStatusAdded && f.Status == report.FlowNeedChange {
+		return "待新增 NAT 发布"
+	}
+	return "NAT 发布需确认"
 }
 
 // flowSummary counts the flows by answer, for the conclusion line.
@@ -172,7 +196,10 @@ func printFlowTable(p *printer, rep report.Report, verbose bool) {
 		if f.Inside != nil {
 			p.f("      两端都在 %s 的 %s 一侧\n", f.Inside.Cluster, f.Inside.Zone)
 		}
-		for j, h := range f.Hops {
+		if f.Publication != nil && len(f.Publication.BackendHops) > 0 {
+			p.f("      后端策略依据：%s %s\n", f.Publication.Backend, f.Publication.Service)
+		}
+		for j, h := range f.PolicyHops() {
 			mark := itoa(j+1) + "."
 			if j < len(marks) {
 				mark = marks[j]
@@ -186,8 +213,8 @@ func printFlowTable(p *printer, rep report.Report, verbose bool) {
 // and the rules deciding it there with what they match.
 func printHop(p *printer, rep report.Report, mark string, h report.Hop, verbose bool) {
 	p.f("      %s %s  %s → %s\n", mark, h.Device.Label(), orDash(h.From), orDash(h.To))
-	if h.Via != nil {
-		p.f("         经 %s 的 NAT 转换后到达：%s\n", cmp.Or(deviceLabels(rep)[h.Via.Cluster], h.Via.Cluster), trafficText(h.Via.Translated))
+	for _, via := range h.Via {
+		p.f("         经 %s 的 NAT 转换后到达：%s\n", cmp.Or(deviceLabels(rep)[via.Cluster], via.Cluster), trafficText(via.Translated))
 	}
 	fw := firewallOf(rep, h.Cluster)
 	ds := h.Decisions
@@ -278,7 +305,7 @@ func wide(rep report.Report) bool {
 // one through several firewalls. One flow through one firewall is said
 // in full by the firewall section.
 func flowTable(rep report.Report) bool {
-	return len(rep.Flows) > 1 || (len(rep.Flows) == 1 && len(rep.Flows[0].Hops) > 1)
+	return len(rep.Flows) > 1 || (len(rep.Flows) == 1 && len(rep.Flows[0].PolicyHops()) > 1)
 }
 
 func outcomeMark(o query.Outcome) string {
@@ -318,6 +345,22 @@ func firewallLabel(f report.Firewall) string {
 		return f.Devices[0].Label()
 	}
 	return inventory.Device{Name: cmp.Or(f.Firewall, f.Cluster)}.Label()
+}
+
+func configurationEvidence(d inventory.Device) string {
+	e := d.Evidence
+	if e.Fingerprint == "" {
+		return ""
+	}
+	source := map[string]string{"snapshot": "快照", "file": "配置文件", "device": "在线设备", "model": "配置模型", "planned": "叠加前序计划"}[e.Source]
+	parts := []string{strings.TrimSpace(source + " " + cmp.Or(e.Snapshot, e.File))}
+	if !e.CollectedAt.IsZero() {
+		parts = append(parts, "采集于 "+e.CollectedAt.Format(time.RFC3339))
+	} else if !e.ImportedAt.IsZero() {
+		parts = append(parts, "导入于 "+e.ImportedAt.Format(time.RFC3339))
+	}
+	parts = append(parts, "指纹 "+e.Fingerprint[:min(16, len(e.Fingerprint))])
+	return strings.Join(parts, "，")
 }
 
 // haLine names the cluster and the members that receive the change by

@@ -22,7 +22,7 @@ import (
 type fleetMember struct {
 	name, cluster, snapshot string
 	host                    string
-	active                  bool
+	active, roleDeclared    bool
 }
 
 // inventory loads the fleet: the firewalls of --inventory with their
@@ -39,6 +39,10 @@ func (o *options) inventory(cmd *cobra.Command) (*inventory.Inventory, map[strin
 	if err != nil {
 		return nil, nil, err
 	}
+	requested, err := o.serviceBook()
+	if err != nil {
+		return nil, nil, err
+	}
 	var members []inventory.Member
 	platforms := map[string]bootstrap.Platform{}
 	for _, fm := range fleet {
@@ -50,12 +54,16 @@ func (o *options) inventory(cmd *cobra.Command) (*inventory.Inventory, map[strin
 		if err != nil {
 			return nil, nil, err
 		}
-		if platforms[fm.name], err = bootstrap.Lookup(snap.Vendor, snap.Config.Location, nil); err != nil {
+		if platforms[fm.name], err = snapshotPlatform(snap, requested); err != nil {
 			return nil, nil, err
+		}
+		host, err := snapshotHost(snap.Host, fm.host)
+		if err != nil {
+			return nil, nil, fmt.Errorf("库存中的防火墙 %s：%w", fm.name, err)
 		}
 		members = append(members, inventory.Member{
 			Name: fm.name, Cluster: fm.cluster, Firewall: loaded.Firewall, Naming: platforms[fm.name].Naming,
-			Active: fm.active, Host: fm.host, Capabilities: platforms[fm.name].Capabilities,
+			Active: fm.active, RoleDeclared: fm.roleDeclared, Host: host, Evidence: snapshotEvidence(snap), Capabilities: platforms[fm.name].Capabilities,
 		})
 	}
 	warnInventory(cmd.ErrOrStderr(), fleet, members, zones)
@@ -118,7 +126,7 @@ func (o *options) fleet(cmd *cobra.Command, store *filestore.Store) ([]fleetMemb
 		}
 		out := make([]fleetMember, 0, len(f.Firewalls))
 		for _, fw := range f.Firewalls {
-			out = append(out, fleetMember{name: fw.Name, cluster: fw.Cluster, snapshot: fw.SnapshotOf(), active: fw.Active(), host: fw.Host})
+			out = append(out, fleetMember{name: fw.Name, cluster: fw.Cluster, snapshot: fw.SnapshotOf(), active: fw.Active(), roleDeclared: fw.Role != "", host: fw.Host})
 		}
 		return out, zones, nil
 	}

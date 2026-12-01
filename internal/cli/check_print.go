@@ -20,6 +20,7 @@ import (
 
 // reportView is what printing the check report needs besides the report.
 type reportView struct {
+	dependsOn []string
 	plans     []inventory.ClusterPlan
 	platforms map[string]bootstrap.Platform
 	fws       map[string]*firemon.Firewall
@@ -35,10 +36,14 @@ type reportView struct {
 // printReport writes what an operator acts on: per firewall the verdict,
 // the existing rules that decide the request, and what to do. -v adds the
 // paths, NAT, input notes, inferences and candidates.
-func printReport(cmd *cobra.Command, rep report.Report, v reportView) error {
+func printReport(cmd *cobra.Command, result searchReport, v reportView) error {
+	rep := result.Report
 	p := &printer{w: cmd.OutOrStdout()}
 	v.flows = flowTable(rep)
-	p.f("结论：%s%s\n", conclusion(rep), flowSummary(rep.Flows))
+	p.f("结论：%s%s\n", result.conclusion(true, v.dependsOn...), flowSummary(rep.Flows))
+	for _, line := range publicationLines(rep.Flows) {
+		p.f("%s\n", line)
+	}
 	printPremises(p, rep, deviceLabels(rep), v.verbose)
 	if v.detail && len(rep.Notes) > 0 {
 		p.f("\n输入说明：\n")
@@ -58,11 +63,11 @@ func printReport(cmd *cobra.Command, rep report.Report, v reportView) error {
 	for _, name := range rep.ZonesNeeded {
 		p.f("提示：%s\n", zonesHint(name, rep, v.single))
 	}
+	for _, gap := range rep.UnlocatedDomains {
+		p.f("%s\n", domainGapText(gap))
+	}
 	for _, a := range rep.Ambiguous {
 		p.f("%s\n", cut("归属不唯一（多个防火墙同等声明，均已检查）："+a, v.verbose))
-	}
-	if len(rep.Firewalls) == 0 && rep.Excluded.Src == "" && rep.Excluded.Dst == "" && len(rep.Inside) == 0 && len(rep.ZonesNeeded) == 0 {
-		p.f("\n该流量不经过防火墙的策略检查：源和目的在防火墙同一侧（从同一接口进出），或没有到达目的的路由\n")
 	}
 	printZonePairs(p, rep)
 	printFlowTable(p, rep, v.verbose)
@@ -70,6 +75,15 @@ func printReport(cmd *cobra.Command, rep report.Report, v reportView) error {
 		printFirewall(p, f, v)
 	}
 	return p.err
+}
+
+func domainGapText(gap inventory.DomainGap) string {
+	name := gap.Domain
+	if !gap.Addresses.IsEmpty() {
+		name += "（" + gap.Addresses.String() + "）"
+	}
+	service := cmp.Or(gap.Application, gap.Service.String())
+	return fmt.Sprintf("未定位到防火墙的域名流量：%s → %s，服务 %s", gap.Src, name, service)
 }
 
 // zonesHint says why the zone of the far end on a transparent (layer 2)
@@ -86,40 +100,15 @@ func zonesHint(name string, rep report.Report, single bool) string {
 	}
 }
 
-// conclusion is the verdict over every firewall; a request that crosses
-// none is settled only when both ends sit in one zone.
-func conclusion(rep report.Report) string {
-	switch {
-	case rep.Status != report.StatusUnset:
-		undecidedParts := rep.Status == report.StatusIndeterminate || slices.ContainsFunc(rep.Firewalls, undecided)
-		if undecidedParts && planned(rep) {
-			// Same reading as the exit code: the verified plan permits the
-			// request whatever the undecidable rules do.
-			return "需要新增策略（无法离线判定的部分，由已验证的方案确保放通）"
-		}
-		verdict := text(statusText, rep.Status, rep.Status.String())
-		if word := plannedWord(rep); word != "" && rep.Status != report.StatusIndeterminate {
-			verdict = word // what the verified plans do
-		}
-		if rep.Status != report.StatusIndeterminate && undecidedParts {
-			verdict += "（部分流量需确认）"
-		}
-		return verdict
-	case rep.Settled():
-		return "无需策略：不经过防火墙"
-	case rep.Excluded.Src != "" || rep.Excluded.Dst != "":
-		return "需确认：请求不经过库存中的任何防火墙，请检查库存的 zones 是否覆盖源和目的"
-	default:
-		return "需确认：请求不经过防火墙的策略检查"
-	}
-}
-
 func printFirewall(p *printer, f report.Firewall, v reportView) {
 	verdict := firewallVerdict(f)
 	if v.flows {
 		verdict = flowVerdict(f)
 	}
 	p.f("\n■ %s：%s\n", firewallLabel(f), verdict)
+	if line := configurationEvidence(report.Device(f)); line != "" {
+		p.f("  配置依据：%s\n", line)
+	}
 	if line := haLine(f); line != "" {
 		p.f("  %s\n", line)
 	}
@@ -162,6 +151,17 @@ func printFirewall(p *printer, f report.Firewall, v reportView) {
 // firewallVerdict is the verdict with its reason: what blocks the request
 // when nothing permits it.
 func firewallVerdict(f report.Firewall) string {
+	if p := f.Plan; p != nil && p.NAT != nil {
+		if why := natReview(p.NAT); why != "" {
+			return "需确认 NAT：" + why
+		}
+		if p.NAT.Status == design.NATStatusAdded && p.Ready() {
+			if len(f.Planned) > 0 {
+				return "需要新增 NAT 规则并调整访问策略"
+			}
+			return "需要新增 NAT 规则"
+		}
+	}
 	if (f.Status == report.StatusIndeterminate || undecided(f)) && settledByPlan(f) && len(f.Plan.Changes) > 0 {
 		return "需要新增策略（无法离线判定的部分，由已验证的方案确保放通）"
 	}
@@ -729,8 +729,12 @@ func ruleChangeText(c design.Change) string {
 			}
 			return cmp.Or(strings.Join(out, "、"), "任意")
 		}
+		services := r.Services
+		if r.DefaultPorts {
+			services = append(slices.Clone(services), "application-default")
+		}
 		return changeText(c) + "：" + zoneList(r.From) + " → " + zoneList(r.To) + "，源 " + names(r.Source) + "，目的 " + names(r.Destination) +
-			"，服务 " + cmp.Or(strings.Join(r.Services, "、"), "任意")
+			"，服务 " + cmp.Or(strings.Join(services, "、"), "任意") + appsBrief(r.Applications())
 	case design.ExtendRule, design.AddNAT, design.AddStaticNAT:
 		return changeText(c)
 	default:

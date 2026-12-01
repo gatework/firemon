@@ -80,9 +80,13 @@ func Plan(fw *firemon.Firewall, rep Report, sel Selection, opts PlanOptions) (*d
 			return nil, err
 		}
 	}
+	ids := make([]string, len(chosen))
+	for i, f := range chosen {
+		ids[i] = f.ID
+	}
 	return design.NewCleanupPlan(fw, b.changes(), now(), func(before, after *firemon.Firewall, at time.Time) error {
 		return verify(before, after, b.affected, b.merged, at)
-	})
+	}, ids...)
 }
 
 func selectFindings(rep Report, sel Selection) ([]Finding, error) {
@@ -339,17 +343,33 @@ func sameDecisions(before, after *query.Engine, r *firemon.Rule, zones []string,
 		if a.Incomplete || b.Incomplete {
 			return fmt.Errorf("converge: verification of rule %s exceeded the budget", r.ID())
 		}
-		// Each evaluation partitions the same bound among the outcomes
-		// (first match, then the default for the rest): when every
-		// outcome's region before lies within the same outcome's region
-		// after, the two partitions are equal, so one direction suffices.
-		for _, o := range []query.Outcome{query.OutcomePermit, query.OutcomeDeny, query.OutcomeDefault, query.OutcomeUnknown, query.OutcomeUnset} {
-			if !withinRegion(a.Region(o), b.Region(o)) {
+		// Both evaluations partition the same bound. Every packet must
+		// keep its disposition, logging, inspection and policy group.
+		observed := treatmentRegions(b)
+		for key, spaces := range treatmentRegions(a) {
+			if !withinRegion(traffic.DisjointRegion(spaces...), traffic.DisjointRegion(observed[key]...)) {
 				return fmt.Errorf("%w: rule %s, %s -> %s", ErrPolicyChanged, r.ID(), pair.from, pair.to)
 			}
 		}
 	}
 	return nil
+}
+
+type disposition struct {
+	outcome   query.Outcome
+	treatment treatment
+}
+
+func treatmentRegions(p query.Path) map[disposition][]traffic.Space {
+	regions := make(map[disposition][]traffic.Space)
+	for _, d := range p.Decisions {
+		key := disposition{outcome: d.Outcome}
+		if d.Rule != nil {
+			key.treatment = treatmentOf(d.Rule)
+		}
+		regions[key] = append(regions[key], d.Space.Spaces()...)
+	}
+	return regions
 }
 
 // parallel runs check for every rule on a bounded number of goroutines and
