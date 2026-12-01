@@ -112,7 +112,8 @@ func (o *options) resolveEnvironment(cmd *cobra.Command, layout nbootstrap.Env, 
 		if pinned && o.read.Live {
 			return &usageError{fmt.Errorf("--live 与固定输入冲突")}
 		}
-		if !pinned && !list && (!o.noSettings || o.read.Environment != "") {
+		namedHits := cmd.Name() == "hits" && cmd.Flags().Changed("name")
+		if !namedHits && !pinned && !list && (!o.noSettings || o.read.Environment != "") {
 			layout.Environ = o.deps.Environ
 			var err error
 			o.profile, err = layout.ReadEnvironment(cmd.Context(), o.read.Environment, configured)
@@ -128,7 +129,7 @@ func (o *options) resolveEnvironment(cmd *cobra.Command, layout nbootstrap.Env, 
 			return &usageError{fmt.Errorf("--select 需要设备环境")}
 		}
 		o.forceCollect = cmd.Name() == "collect" && !list && !pinned
-		if o.read.Offline && !pinned && (o.profile == nil || o.forceCollect) {
+		if o.read.Offline && !pinned && (o.profile == nil && cmd.Name() != "hits" || o.forceCollect) {
 			return &usageError{fmt.Errorf("--offline 需要固定输入或环境查询")}
 		}
 	}

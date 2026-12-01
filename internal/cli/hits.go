@@ -2,6 +2,8 @@ package cli
 
 import (
 	"errors"
+	"github.com/gatework/firemon/adapter/netconnector"
+	"github.com/gatework/netops/inventory"
 	"os"
 	"strconv"
 	"time"
@@ -25,6 +27,9 @@ func newHitsCmd(o *options) *cobra.Command {
 			"converge 用它作为策略未被使用的证据。",
 		Args: usageArgs(cobra.NoArgs),
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if o.profile != nil {
+				return o.environmentHits(cmd, command)
+			}
 			if name == "" {
 				return &usageError{errors.New("需要 --name 指定快照名称")}
 			}
@@ -58,16 +63,55 @@ func newHitsCmd(o *options) *cobra.Command {
 	f.StringVar(&command, "command", "", "列出命中计数的只读命令（默认使用厂商命令）")
 	f.StringVar(&file, "file", "", "从 JSON 或 CSV 文件导入计数，而不是读取设备")
 	f.BoolVar(&show, "show", false, "打印最近保存的计数")
-	f.BoolVar(&o.read.Offline, "offline", false, "读取本地命中计数或导入计数文件")
-	f.BoolVar(&o.read.Live, "live", false, "仅使用本次设备读取的命中计数")
-	for _, flag := range []string{"file", "show", "offline"} {
+	o.read.Bind(cmd)
+	cmd.MarkFlagsMutuallyExclusive("environment", "name")
+	for _, flag := range []string{"file", "show"} {
 		cmd.MarkFlagsMutuallyExclusive("live", flag)
+		cmd.MarkFlagsMutuallyExclusive("environment", flag)
 	}
 	cmd.MarkFlagsMutuallyExclusive("show", "file")
 	cmd.MarkFlagsMutuallyExclusive("command", "offline")
 	cmd.MarkFlagsMutuallyExclusive("command", "show")
 	cmd.MarkFlagsMutuallyExclusive("command", "file")
 	return cmd
+}
+
+func (o *options) environmentHits(cmd *cobra.Command, command string) error {
+	ctx := cmd.Context()
+	inv, err := inventory.ReadFile(ctx, o.profile.Inventory)
+	if err != nil {
+		return err
+	}
+	sel, filter, err := o.firewallSelection()
+	if err != nil {
+		return err
+	}
+	d, v, err := filter.Select(inv, sel)
+	if err != nil {
+		return &usageError{err}
+	}
+	o.vendor = v.String()
+	p, err := o.platform()
+	if err != nil {
+		return err
+	}
+	if command == "" {
+		command = p.HitCountCommand
+	}
+	env := gatework(o.deps.Getenv)
+	env.Environ = o.deps.Environ
+	output, f, err := netconnector.ReadCounterOutput(ctx, env, *o.profile, inv, d, o.read.Mode(), command)
+	if err != nil {
+		return err
+	}
+	snap, err := p.ParseHits(output.Raw, d.ID, output.RecordedAt)
+	if err != nil {
+		return err
+	}
+	if o.json {
+		return ncli.WriteCommandResult(cmd, snap, f)
+	}
+	return printHits(o, cmd, snap, string(f.Receipt.Source))
 }
 
 // readHits reads counters from a file or the device.
