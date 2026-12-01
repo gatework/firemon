@@ -135,9 +135,36 @@ func TestStaticMapping(t *testing.T) {
 func TestConfig_CloneIsDeep(t *testing.T) {
 	t.Parallel()
 	cfg := sampleConfig()
+	cfg.ApplicationGroups = map[string][]string{"web": {"https"}}
+	cfg.Source = map[string][]string{"rule:1": {"original"}}
+	fw, err := firemon.Compile(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
 	c := cfg.Clone()
 	c.Rules[0].Services[0] = "changed"
 	c.Addresses[0].Entries[0] = firemon.FQDNEntry("x")
+	c.ApplicationGroups["web"][0] = "different"
+	c.Source["rule:1"][0] = "different"
+	if cfg.ApplicationGroups["web"][0] != "https" || cfg.Source["rule:1"][0] != "original" {
+		t.Fatal("clone shares an application group or source line")
+	}
+	cfg.ApplicationGroups["web"][0] = "changed-input"
+	cfg.Source["rule:1"][0] = "changed-input"
+	editable := fw.Config()
+	editable.ApplicationGroups["web"][0] = "changed-copy"
+	editable.Source["rule:1"][0] = "changed-copy"
+	members, ok := fw.ApplicationGroupMembers("web")
+	if !ok || !slices.Equal(members, []string{"https"}) {
+		t.Fatalf("group members = %v, %t", members, ok)
+	}
+	members[0] = "changed-view"
+	members, _ = fw.ApplicationGroupMembers("web")
+	copied := fw.Config()
+	again, err := firemon.Compile(copied)
+	if err != nil || again.Fingerprint() != fw.Fingerprint() || copied.Source["rule:1"][0] != "original" || !slices.Equal(members, []string{"https"}) {
+		t.Fatalf("compiled configuration changed after editing a copy: %v", err)
+	}
 	if cfg.Rules[0].Services[0] != "HTTPS" || cfg.Addresses[0].Entries[0].Kind != firemon.AddressKindPrefix {
 		t.Fatal("clone shares memory with the original")
 	}

@@ -44,11 +44,13 @@ func newUsageCmd(o *options) *cobra.Command {
 				targets = []fleetCluster{{Name: name, Firewall: loaded.Firewall, Devices: []inventory.Device{{Name: name, Host: o.device.host, Evaluated: true}}}}
 			}
 			uses := make([]addressUse, len(targets))
-			eachParallel(len(targets), func(i int) {
+			if err := eachParallel(cmd.Context(), len(targets), func(i int) {
 				t := targets[i]
 				uses[i] = addressUse{Device: t.Label(), Cluster: t.Name,
 					Usage: query.New(t.Firewall, query.Options{Now: o.deps.Now}).Usage(a, withAny)}
-			})
+			}); err != nil {
+				return err
+			}
 			if o.json {
 				return o.writeReadResult(cmd, usageJSON(uses))
 			}

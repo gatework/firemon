@@ -2,6 +2,7 @@ package cli
 
 import (
 	"cmp"
+	"context"
 	"errors"
 	"fmt"
 	"runtime"
@@ -126,19 +127,29 @@ func physicalMembers(devices []inventory.Device, observed map[string]string) ([]
 
 // eachParallel runs work on every index, as many at once as there are
 // CPUs; results go to their own index, so the order stays the input's.
-func eachParallel(n int, work func(i int)) {
-	sem := make(chan struct{}, max(1, runtime.GOMAXPROCS(0)))
+func eachParallel(ctx context.Context, n int, work func(i int)) error {
+	jobs := make(chan int)
 	var wg sync.WaitGroup
-	for i := range n {
-		wg.Add(1)
-		sem <- struct{}{}
-		go func() {
-			defer wg.Done()
-			defer func() { <-sem }()
-			work(i)
-		}()
+	for range min(n, max(1, runtime.GOMAXPROCS(0))) {
+		wg.Go(func() {
+			for i := range jobs {
+				if ctx.Err() == nil {
+					work(i)
+				}
+			}
+		})
 	}
+dispatch:
+	for i := range n {
+		select {
+		case <-ctx.Done():
+			break dispatch
+		case jobs <- i:
+		}
+	}
+	close(jobs)
 	wg.Wait()
+	return ctx.Err()
 }
 
 // selectClusters prefers an exact inventory name. A case-insensitive alias

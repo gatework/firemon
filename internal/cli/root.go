@@ -59,6 +59,8 @@ var (
 
 // Run executes the command line and returns the process exit code.
 func Run(ctx context.Context, args []string, deps Deps) int {
+	stdout := ncli.CheckedWriter(deps.Stdout)
+	deps.Stdout = stdout
 	root := newRoot(ctx, &deps)
 	ncli.Configure(root)
 	root.SetArgs(args)
@@ -67,6 +69,12 @@ func Run(ctx context.Context, args []string, deps Deps) int {
 	root.SetErr(deps.Stderr)
 	cmd, err := root.ExecuteC()
 	switch {
+	case errors.Is(ctx.Err(), context.Canceled):
+		fmt.Fprintln(deps.Stderr, "firemon: 操作已取消")
+		return term.ExitInterrupted
+	case stdout.Err() != nil:
+		fmt.Fprintln(deps.Stderr, "firemon: 写入标准输出失败：", stdout.Err())
+		return ExitError
 	case err == nil:
 		return ExitOK
 	case errors.Is(err, errNotAllowed):
@@ -83,9 +91,6 @@ func Run(ctx context.Context, args []string, deps Deps) int {
 			msg = "firemon: " + msg
 		}
 		fmt.Fprintln(deps.Stderr, msg)
-		if errors.Is(err, context.Canceled) && ctx.Err() == context.Canceled {
-			return term.ExitInterrupted
-		}
 		if _, ok := errors.AsType[*usageError](err); ok || errors.Is(err, ncli.ErrUsage) || errors.Is(err, nbootstrap.ErrConfig) || strings.HasPrefix(raw, "unknown command ") {
 			return ExitUsage
 		}

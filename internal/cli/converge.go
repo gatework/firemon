@@ -79,9 +79,11 @@ func (o *options) converge(cmd *cobra.Command, f convergeFlags) error {
 	if err != nil {
 		return err
 	}
-	eachParallel(len(targets), func(i int) {
+	if err := eachParallel(cmd.Context(), len(targets), func(i int) {
 		reviews[i] = o.reviewOne(targets[i], counters[i], f)
-	})
+	}); err != nil {
+		return err
+	}
 	for _, r := range reviews {
 		if r.err != nil {
 			return r.err

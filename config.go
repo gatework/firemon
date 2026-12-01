@@ -133,9 +133,17 @@ func (c *Config) Clone() *Config {
 	out.ExternalConstructs = slices.Clone(c.ExternalConstructs)
 	out.Diagnostics = slices.Clone(c.Diagnostics)
 	out.Applications = c.Applications.With(nil)
-	out.ApplicationGroups = maps.Clone(c.ApplicationGroups)
-	out.Source = maps.Clone(c.Source)
+	out.ApplicationGroups = cloneStringLists(c.ApplicationGroups)
+	out.Source = cloneStringLists(c.Source)
 	return &out
+}
+
+func cloneStringLists(in map[string][]string) map[string][]string {
+	out := maps.Clone(in)
+	for key, values := range out {
+		out[key] = slices.Clone(values)
+	}
+	return out
 }
 
 func cloneRule(r SecurityRule) SecurityRule {

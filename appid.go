@@ -95,7 +95,7 @@ func (fw *Firewall) IdentifyApplications(s traffic.ServiceSet) []AppGuess {
 // holds, recursively and lowercase; false when name is not a group.
 func (fw *Firewall) ApplicationGroupMembers(name string) ([]string, bool) {
 	members, ok := fw.appGroups[strings.ToLower(name)]
-	return members, ok
+	return slices.Clone(members), ok
 }
 
 // expandAppGroups resolves application groups into their members, keeping

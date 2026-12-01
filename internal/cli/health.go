@@ -82,7 +82,7 @@ func (o *options) health(cmd *cobra.Command, f healthFlags) error {
 		return err
 	}
 	report := healthReport{Devices: make([]healthResult, len(targets))}
-	eachParallel(len(targets), func(i int) {
+	if err := eachParallel(cmd.Context(), len(targets), func(i int) {
 		t := targets[i]
 		review := converge.Analyze(t.Firewall, converge.Options{Now: o.deps.Now})
 		counts := health.CountsOf(t.Firewall, review)
@@ -91,7 +91,9 @@ func (o *options) health(cmd *cobra.Command, f healthFlags) error {
 			Device: health.Device{Cluster: t.Name, Counts: counts, Score: health.Assess(counts)},
 			Label:  t.Label(), MemberCount: len(members), EvaluatedMember: t.Devices[0],
 		}
-	})
+	}); err != nil {
+		return err
+	}
 	var roster []inventory.Device
 	devices := make([]health.Device, len(targets))
 	for i, r := range report.Devices {

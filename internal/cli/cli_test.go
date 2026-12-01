@@ -2,7 +2,9 @@ package cli_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"io"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -70,6 +72,37 @@ func runEnv(t *testing.T, env map[string]string, stdin string, args ...string) (
 		Now: func() time.Time { return time.Date(2026, 11, 17, 10, 0, 0, 0, time.UTC) },
 	})
 	return code, out.String(), errw.String()
+}
+
+func TestHelpOutputFailure(t *testing.T) {
+	t.Parallel()
+	reader, output := io.Pipe()
+	if err := reader.Close(); err != nil {
+		t.Fatal(err)
+	}
+	defer output.Close()
+	var diagnostic bytes.Buffer
+	code := cli.Run(t.Context(), []string{"--help"}, cli.Deps{Stdout: output, Stderr: &diagnostic})
+	if code != 1 || !strings.Contains(diagnostic.String(), "标准输出") {
+		t.Fatalf("exit %d, diagnostic %s", code, &diagnostic)
+	}
+}
+
+func TestHealthCancellationOmitsSuccessReport(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var out, diagnostic bytes.Buffer
+	code := cli.Run(ctx, []string{"health", "--config", hillstoneConf, "--no-settings", "--json"}, cli.Deps{
+		Stdout: &out, Stderr: &diagnostic, Getenv: func(string) string { return "" },
+		Now: func() time.Time {
+			cancel()
+			return time.Now()
+		},
+	})
+	if code != 130 || out.Len() != 0 {
+		t.Fatalf("exit %d, report %s, diagnostic %s", code, &out, &diagnostic)
+	}
 }
 
 func TestRun(t *testing.T) {
