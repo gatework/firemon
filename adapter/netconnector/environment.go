@@ -18,16 +18,30 @@ func OpenConfigurations(ctx context.Context, env nboot.Env, profile nboot.Enviro
 
 // SelectFirewall resolves one supported inventory member before any connection.
 func SelectFirewall(inv *device.Inventory, sel device.Selector, host netip.Addr) (device.Device, firemon.Vendor, error) {
+	return (FirewallFilter{Host: host}).Select(inv, sel)
+}
+
+// FirewallFilter narrows an inventory selection to supported firewall identities.
+type FirewallFilter struct {
+	Host   netip.Addr
+	Vendor firemon.Vendor
+}
+
+// Match reports whether a supported device satisfies both restrictions.
+func (f FirewallFilter) Match(d device.Device) bool {
+	v, ok := FirewallVendor(d.Platform)
+	return ok && (f.Vendor == firemon.VendorUnset || v == f.Vendor) && (!f.Host.IsValid() || d.Mgmt.Unmap() == f.Host.Unmap())
+}
+
+// Select requires exactly one matching firewall.
+func (f FirewallFilter) Select(inv *device.Inventory, sel device.Selector) (device.Device, firemon.Vendor, error) {
 	var found device.Device
 	var selectedVendor firemon.Vendor
 	for _, d := range inv.Select(sel) {
-		if host.IsValid() && d.Mgmt != host.Unmap() {
+		if !f.Match(d) {
 			continue
 		}
-		v, ok := FirewallVendor(d.Platform)
-		if !ok {
-			continue
-		}
+		v, _ := FirewallVendor(d.Platform)
 		if found.Mgmt.IsValid() {
 			return found, selectedVendor, fmt.Errorf("匹配多台防火墙，请用 --select 或 --host 选择一台")
 		}

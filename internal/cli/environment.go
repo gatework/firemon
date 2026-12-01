@@ -24,33 +24,33 @@ func newCacheCmd(o *options) *cobra.Command {
 		if o.profile == nil {
 			return cachecmd.Scope{}, &usageError{fmt.Errorf("请使用 --environment 指定设备环境")}
 		}
-		sel, err := device.ParseSelector(o.read.Select...)
+		sel, filter, err := o.firewallSelection()
 		if err != nil {
-			return cachecmd.Scope{}, &usageError{err}
+			return cachecmd.Scope{}, err
 		}
-		var host netip.Addr
-		if o.device.host != "" {
-			host, err = netip.ParseAddr(o.device.host)
-			if err != nil {
-				return cachecmd.Scope{}, &usageError{err}
-			}
-		}
-		selectedVendor := ""
-		if o.vendor != "" {
-			v, err := vendor("--vendor", o.vendor)
-			if err != nil {
-				return cachecmd.Scope{}, err
-			}
-			selectedVendor = v.String()
-		}
-		return cachecmd.Open(cmd.Context(), *o.profile, sel, func(d device.Device) bool {
-			v, ok := netconnector.FirewallVendor(d.Platform)
-			return ok && (selectedVendor == "" || v.String() == selectedVendor) && (!host.IsValid() || host.Unmap() == d.Mgmt)
-		})
+		return cachecmd.Open(cmd.Context(), *o.profile, sel, filter.Match)
 	})
 	parent.PersistentFlags().StringVar(&o.read.Environment, "environment", "", "设备清单与缓存所属环境")
 	parent.PersistentFlags().StringArrayVar(&o.read.Select, "select", nil, "设备选择器，可重复")
 	return parent
+}
+
+func (o *options) firewallSelection() (device.Selector, netconnector.FirewallFilter, error) {
+	var f netconnector.FirewallFilter
+	sel, err := device.ParseSelector(o.read.Select...)
+	if err != nil {
+		return sel, f, &usageError{err}
+	}
+	if o.device.host != "" {
+		f.Host, err = netip.ParseAddr(o.device.host)
+		if err != nil {
+			return sel, f, &usageError{err}
+		}
+	}
+	if o.vendor != "" {
+		f.Vendor, err = vendor("--vendor", o.vendor)
+	}
+	return sel, f, err
 }
 
 type readEvidence struct {
@@ -69,29 +69,13 @@ func (o *options) loadEnvironment(ctx context.Context) (workflow.Loaded, bootstr
 	if err != nil {
 		return empty, p, err
 	}
-	sel, err := device.ParseSelector(o.read.Select...)
+	sel, filter, err := o.firewallSelection()
+	if err != nil {
+		return empty, p, err
+	}
+	found, selectedVendor, err := filter.Select(configs.Inventory, sel)
 	if err != nil {
 		return empty, p, &usageError{err}
-	}
-	var host netip.Addr
-	if o.device.host != "" {
-		host, err = netip.ParseAddr(o.device.host)
-		if err != nil {
-			return empty, p, &usageError{err}
-		}
-	}
-	found, selectedVendor, err := netconnector.SelectFirewall(configs.Inventory, sel, host)
-	if err != nil {
-		return empty, p, &usageError{err}
-	}
-	if o.vendor != "" {
-		v, err := vendor("--vendor", o.vendor)
-		if err != nil {
-			return empty, p, err
-		}
-		if v != selectedVendor {
-			return empty, p, &usageError{fmt.Errorf("--vendor 与设备平台不一致")}
-		}
 	}
 	o.vendor = selectedVendor.String()
 	o.device.host = found.Mgmt.String()
