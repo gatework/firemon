@@ -27,7 +27,7 @@ func newParseCmd(o *options) *cobra.Command {
 			}
 			s := summarize(loaded.Config, loaded.Firewall)
 			if o.json {
-				return writeJSON(cmd, s)
+				return o.writeReadResult(cmd, s)
 			}
 			p := &printer{w: cmd.OutOrStdout()}
 			// PAN-OS set output carries no software version.
@@ -50,6 +50,7 @@ func newParseCmd(o *options) *cobra.Command {
 		},
 	}
 	cmd.Flags().BoolVar(&full, "dump", false, "以 JSON 输出完整的解析结果")
+	o.read.Bind(cmd)
 	return cmd
 }
 

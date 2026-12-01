@@ -55,7 +55,11 @@ func (o *options) resolveDefaults(cmd *cobra.Command) error {
 		}
 	}
 	envFile, _ := cmd.Flags().GetString("env-file")
-	if !o.noSettings || envFile != "" {
+	pinned := o.file != "" || o.snapshot != "" || o.backupDir != ""
+	if err := o.resolveEnvironment(cmd, layout, settings.Environment, pinned); err != nil {
+		return err
+	}
+	if (!o.noSettings || envFile != "") && !o.read.Offline && !pinned && o.profile == nil {
 		if err := o.overlayCredentials(cmd.Context(), cmp.Or(path, layout.ConfigPath()), envFile, getenv); err != nil {
 			return &usageError{err}
 		}
@@ -92,6 +96,31 @@ func (o *options) resolveDefaults(cmd *cobra.Command) error {
 	}
 	if !flags.Changed("snapshot-store") {
 		o.store = cmp.Or(expandHome(getenv(envStore)), o.inventoryStore(), expandHome(settings.Store), defaultStore(getenv))
+	}
+	return nil
+}
+
+func (o *options) resolveEnvironment(cmd *cobra.Command, layout nbootstrap.Env, configured string, pinned bool) error {
+	if cmd.Flags().Lookup("environment") != nil {
+		list, _ := cmd.Flags().GetBool("list")
+		if pinned && o.read.Live {
+			return &usageError{fmt.Errorf("--live 与固定输入冲突")}
+		}
+		if !pinned && !list && (!o.noSettings || o.read.Environment != "") {
+			layout.Environ = o.deps.Environ
+			var err error
+			o.profile, err = layout.ReadEnvironment(cmd.Context(), o.read.Environment, configured)
+			if err != nil {
+				return &usageError{err}
+			}
+		}
+		if len(o.read.Select) > 0 && o.profile == nil {
+			return &usageError{fmt.Errorf("--select 需要设备环境")}
+		}
+		o.forceCollect = cmd.Name() == "collect" && !list && !pinned
+		if o.read.Offline && !pinned && (o.profile == nil || o.forceCollect) {
+			return &usageError{fmt.Errorf("--offline 需要固定输入或环境查询")}
+		}
 	}
 	return nil
 }

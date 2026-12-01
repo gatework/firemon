@@ -37,6 +37,7 @@ func newCollectCmd(o *options) *cobra.Command {
 	}
 	cmd.Flags().StringVar(&name, "name", "", "快照名称，通常用设备名")
 	cmd.Flags().BoolVar(&list, "list", false, "列出已保存的快照")
+	o.read.Bind(cmd)
 	return cmd
 }
 
@@ -80,14 +81,18 @@ func (o *options) saveSnapshot(cmd *cobra.Command, store *filestore.Store, name 
 	if err != nil {
 		return err
 	}
+	at := o.deps.Now().UTC()
+	if o.evidence != nil {
+		at = o.evidence.RecordedAt
+	}
 	snap, err := store.Save(cmd.Context(), filestore.Snapshot{
-		Device: name, Host: o.device.host, CollectedAt: o.deps.Now().UTC(), Config: loaded.Config, Raw: loaded.Raw,
+		Device: name, Host: o.device.host, CollectedAt: at, Config: loaded.Config, Raw: loaded.Raw,
 	})
 	if err != nil {
 		return err
 	}
 	if o.json {
-		return writeJSON(cmd, snap)
+		return o.writeReadResult(cmd, snap)
 	}
 	p := &printer{w: cmd.OutOrStdout()}
 	p.f("已保存快照 %s（%s，%d 条策略，指纹 %s）到 %s\n", snap.Device, snap.Vendor, len(loaded.Config.Rules), snap.Fingerprint[:16], o.store)

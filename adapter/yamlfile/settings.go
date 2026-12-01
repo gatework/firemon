@@ -13,6 +13,7 @@ import (
 // file (~/.gatework/firemon.yml by default), so that everyday
 // commands need no repeated flags.
 type Settings struct {
+	Environment string `yaml:"environment,omitempty"`
 	// Store is the snapshot directory.
 	Store string `yaml:"store,omitempty"`
 	// Inventory is the inventory file.

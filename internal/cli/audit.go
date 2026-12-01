@@ -22,7 +22,7 @@ func newAuditCmd(o *options) *cobra.Command {
 			}
 			r := audit.Run(loaded.Firewall, audit.Options{Now: o.deps.Now})
 			if o.json {
-				return writeJSON(cmd, r)
+				return o.writeReadResult(cmd, r)
 			}
 			p := &printer{w: cmd.OutOrStdout()}
 			printAudit(p, r, verbosity > 0)
@@ -30,6 +30,7 @@ func newAuditCmd(o *options) *cobra.Command {
 		},
 	}
 	cmd.Flags().CountVarP(&verbosity, "verbose", "v", "逐条列出")
+	o.read.Bind(cmd)
 	return cmd
 }
 

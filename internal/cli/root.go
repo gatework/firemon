@@ -108,14 +108,18 @@ func (e *usageError) Unwrap() error { return e.err }
 
 // options are the flags shared by every command.
 type options struct {
-	settings   string
-	noSettings bool
-	deps       *Deps
-	vendor     string
-	file       string
-	snapshot   string
-	store      string
-	book       string
+	read         ncli.ReadOptions
+	profile      *nbootstrap.Environment
+	evidence     *readEvidence
+	forceCollect bool
+	settings     string
+	noSettings   bool
+	deps         *Deps
+	vendor       string
+	file         string
+	snapshot     string
+	store        string
+	book         string
 	// inventoryFile holds the operator inventory.
 	inventoryFile string
 	backupDir     string
@@ -215,6 +219,9 @@ func (o *options) platform() (bootstrap.Platform, error) {
 
 // load reads the configuration from --config, --snapshot-name or the device.
 func (o *options) load(ctx context.Context) (workflow.Loaded, bootstrap.Platform, error) {
+	if o.profile != nil && o.snapshot == "" && o.file == "" {
+		return o.loadEnvironment(ctx)
+	}
 	if o.snapshot != "" {
 		return o.loadSnapshot(ctx)
 	}

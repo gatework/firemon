@@ -1,0 +1,45 @@
+package netconnector
+
+import (
+	"context"
+	"fmt"
+	"net/netip"
+
+	"github.com/gatework/firemon"
+	ncboot "github.com/gatework/net-connector/bootstrap"
+	nboot "github.com/gatework/netops/bootstrap"
+	"github.com/gatework/netops/device"
+)
+
+// OpenConfigurations opens the shared configuration source for firewall reads.
+func OpenConfigurations(ctx context.Context, env nboot.Env, profile nboot.Environment) (*ncboot.Configurations, error) {
+	return ncboot.OpenConfigurations(ctx, env, profile)
+}
+
+// SelectFirewall resolves one supported inventory member before any connection.
+func SelectFirewall(inv *device.Inventory, sel device.Selector, host netip.Addr) (device.Device, firemon.Vendor, error) {
+	var found device.Device
+	var selectedVendor firemon.Vendor
+	for _, d := range inv.Select(sel) {
+		if host.IsValid() && d.Mgmt != host.Unmap() {
+			continue
+		}
+		var v firemon.Vendor
+		switch d.Platform {
+		case "hillstone":
+			v = firemon.VendorHillstone
+		case "palo_alto":
+			v = firemon.VendorPaloAlto
+		default:
+			continue
+		}
+		if found.Mgmt.IsValid() {
+			return found, selectedVendor, fmt.Errorf("匹配多台防火墙，请用 --select 或 --host 选择一台")
+		}
+		found, selectedVendor = d, v
+	}
+	if !found.Mgmt.IsValid() {
+		return found, selectedVendor, fmt.Errorf("环境内没有匹配的防火墙")
+	}
+	return found, selectedVendor, nil
+}

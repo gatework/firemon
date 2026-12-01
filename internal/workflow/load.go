@@ -57,7 +57,12 @@ func Load(ctx context.Context, src Source) (Loaded, error) {
 	default:
 		return Loaded{}, errors.New("workflow: a configuration file or a device is required")
 	}
-	cfg, err := src.Platform.Parse(text)
+	return LoadText(src.Platform, text)
+}
+
+// LoadText parses and compiles the configuration supplied by an evidence source.
+func LoadText(platform bootstrap.Platform, text string) (Loaded, error) {
+	cfg, err := platform.Parse(text)
 	if err != nil {
 		return Loaded{}, err
 	}

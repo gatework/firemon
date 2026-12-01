@@ -50,7 +50,7 @@ func newUsageCmd(o *options) *cobra.Command {
 					Usage: query.New(t.Firewall, query.Options{Now: o.deps.Now}).Usage(a, withAny)}
 			})
 			if o.json {
-				return writeJSON(cmd, usageJSON(uses))
+				return o.writeReadResult(cmd, usageJSON(uses))
 			}
 			p := &printer{w: cmd.OutOrStdout()}
 			printUsage(p, a, uses, verbosity > 0)
@@ -60,6 +60,7 @@ func newUsageCmd(o *options) *cobra.Command {
 	cmd.Flags().StringVar(&addr, "addr", "", "要查找的地址、网段或范围")
 	cmd.Flags().BoolVar(&withAny, "include-any", false, "同时列出源或目的为任意地址的策略")
 	cmd.Flags().CountVarP(&verbosity, "verbose", "v", "同时列出只是包含该地址的网段对象和策略")
+	o.read.Bind(cmd)
 	return cmd
 }
 

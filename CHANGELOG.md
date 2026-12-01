@@ -4,6 +4,8 @@ All notable changes are documented here, following [Keep a Changelog](https://ke
 
 ## [Unreleased]
 
+- parse、audit、usage 和 collect 支持共享环境中的 Hillstone 和 Palo Alto 配置。选中多台防火墙时会要求缩小范围。
+
 ## v0.8.0（2026-12-01）
 
 - 使用 `snapshot import FILE --name NAME` 和 `snapshot list`。原 `collect --list` 在本次版本仍可使用。查询结论改读 `.result.status`。

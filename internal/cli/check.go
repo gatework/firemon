@@ -297,7 +297,9 @@ func undecided(f report.Firewall) bool {
 
 // single reports a command run on one firewall named by --config,
 // --snapshot-name or --host rather than on the inventory.
-func (o *options) single() bool { return o.file != "" || o.snapshot != "" || o.device.host != "" }
+func (o *options) single() bool {
+	return o.profile != nil || o.file != "" || o.snapshot != "" || o.device.host != ""
+}
 
 // checkFleet loads the inventory: one firewall from --config or --snapshot-name,
 // or the whole snapshot store.
