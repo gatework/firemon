@@ -31,7 +31,7 @@ func newHitsCmd(o *options) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if show {
+			if show || (o.read.Offline && file == "") {
 				snap, err := store.LatestHits(cmd.Context(), name)
 				if err != nil {
 					return err
@@ -53,6 +53,11 @@ func newHitsCmd(o *options) *cobra.Command {
 	f.StringVar(&command, "command", "", "列出命中计数的只读命令（默认使用厂商命令）")
 	f.StringVar(&file, "file", "", "从 JSON 或 CSV 文件导入计数，而不是读取设备")
 	f.BoolVar(&show, "show", false, "打印最近保存的计数")
+	f.BoolVar(&o.read.Offline, "offline", false, "读取本地命中计数或导入计数文件")
+	cmd.MarkFlagsMutuallyExclusive("show", "file")
+	cmd.MarkFlagsMutuallyExclusive("command", "offline")
+	cmd.MarkFlagsMutuallyExclusive("command", "show")
+	cmd.MarkFlagsMutuallyExclusive("command", "file")
 	return cmd
 }
 

@@ -431,3 +431,31 @@ func TestSearchBackupDirectory(t *testing.T) {
 		t.Fatalf("zones suggest: %d\n%s%s", code, out, errOut)
 	}
 }
+
+func TestLocalHitCountersSkipCredentials(t *testing.T) {
+	store := t.TempDir()
+	path := filepath.Join(t.TempDir(), "hits.csv")
+	if err := os.WriteFile(path, []byte("rule,hits\nallow-dns,17\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	base := []string{"hits", "--name", "test-fw", "--env-file", filepath.Join(t.TempDir(), "absent"), "--snapshot-store", store, "--json"}
+	code, _, diag := run(t, "", append(base, "--offline")...)
+	if code != cli.ExitError || !strings.Contains(diag, "hits of test-fw") {
+		t.Fatalf("offline miss: %d %s", code, diag)
+	}
+	for _, flags := range [][]string{{"--file", path}, {"--show"}, {"--offline"}} {
+		code, out, diag := run(t, "", append(base, flags...)...)
+		var doc struct {
+			Schema string
+			Result struct {
+				Counters []struct {
+					Rule string
+					Hits uint64
+				}
+			}
+		}
+		if code != 0 || json.Unmarshal([]byte(out), &doc) != nil || doc.Schema != "firemon.hits.v1" || len(doc.Result.Counters) != 1 || doc.Result.Counters[0].Rule != "allow-dns" || doc.Result.Counters[0].Hits != 17 {
+			t.Fatalf("%s: %d %s", flags[0], code, diag)
+		}
+	}
+}
