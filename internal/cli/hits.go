@@ -2,16 +2,18 @@ package cli
 
 import (
 	"errors"
-	"github.com/gatework/firemon/adapter/netconnector"
-	"github.com/gatework/netops/inventory"
 	"os"
 	"strconv"
 	"time"
 
+	"github.com/gatework/firemon/adapter/netconnector"
+	"github.com/gatework/netops/inventory"
+
 	"github.com/gatework/firemon/internal/bootstrap"
 
-	ncli "github.com/gatework/netops/cli"
 	"github.com/spf13/cobra"
+
+	ncli "github.com/gatework/netops/cli"
 
 	"github.com/gatework/firemon/hits"
 )

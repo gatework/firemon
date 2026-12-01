@@ -4,6 +4,10 @@ All notable changes are documented here, following [Keep a Changelog](https://ke
 
 ## [Unreleased]
 
+## v0.10.0（2026-12-01）
+
+- 环境缓存与配置读取共用厂商及设备选择器。hits 支持从共享缓存或联机读取计数，保留原始采集时间，支持 JSON 导出回读和同秒历史记录。
+
 - parse、audit、usage 和 collect 支持共享环境中的 Hillstone 和 Palo Alto 配置。选中多台防火墙时会要求缩小范围。
 
 ## v0.8.0（2026-12-01）

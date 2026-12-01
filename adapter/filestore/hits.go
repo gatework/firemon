@@ -42,11 +42,11 @@ func (s *Store) SaveHits(ctx context.Context, device string, snap hits.Snapshot)
 	path := filepath.Join(dir, fmt.Sprintf("%s-%09d.json", second, snap.Taken.Nanosecond()))
 	tmp, err := os.CreateTemp(dir, ".hits-*")
 	if err != nil {
-		return err
+		return fmt.Errorf("filestore: create hit snapshot: %w", err)
 	}
 	defer os.Remove(tmp.Name())
 	if err := tmp.Close(); err != nil {
-		return err
+		return fmt.Errorf("filestore: close temporary hit snapshot: %w", err)
 	}
 	if err := s.files.Write(ctx, tmp.Name(), body); err != nil {
 		return err
@@ -113,11 +113,11 @@ func sameHits(a, b hits.Snapshot) error {
 	// Compare their canonical JSON, including the original counter order.
 	left, err := json.Marshal(a)
 	if err != nil {
-		return err
+		return fmt.Errorf("filestore: encode existing hit snapshot: %w", err)
 	}
 	right, err := json.Marshal(b)
 	if err != nil {
-		return err
+		return fmt.Errorf("filestore: encode imported hit snapshot: %w", err)
 	}
 	if !bytes.Equal(left, right) {
 		return fmt.Errorf("filestore: conflicting hit counters at %s", a.Taken)
