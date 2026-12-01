@@ -181,7 +181,7 @@ func newRoot(ctx context.Context, deps *Deps) *cobra.Command {
 	}
 	root.SetContext(ctx)
 	root.AddCommand(settings.Command(gatework(deps.Getenv), settings.Schema[yamlfile.Settings]))
-	root.AddCommand(newCheckCmd(o), newNATCmd(o), newBlockCmd(o), newDeployCmd(o), newCollectCmd(o), newSnapshotCmd(o), newHitsCmd(o), newConvergeCmd(o), newHealthCmd(o), newZonesCmd(o), newAuditCmd(o), newMigrateCmd(o), newParseCmd(o), newServicesCmd(o), newUsageCmd(o)) //nolint:contextcheck // cobra hands the context to RunE through cmd.Context()
+	root.AddCommand(newCacheCmd(o), newCheckCmd(o), newNATCmd(o), newBlockCmd(o), newDeployCmd(o), newCollectCmd(o), newSnapshotCmd(o), newHitsCmd(o), newConvergeCmd(o), newHealthCmd(o), newZonesCmd(o), newAuditCmd(o), newMigrateCmd(o), newParseCmd(o), newServicesCmd(o), newUsageCmd(o)) //nolint:contextcheck // cobra hands the context to RunE through cmd.Context()
 	groupCommands(root)
 	return root
 }
@@ -238,6 +238,42 @@ func platformFor(v firemon.Vendor, zone string, book firemon.ServiceBook) (boots
 	return bootstrap.Lookup(v, loc, book)
 }
 
+// observationParser applies the live configuration's own zone unless the
+// operator selected one. The same parser handles prechecks and readbacks.
+// A counter reader can use the selected platform for timestamps in its reply.
+func (o *options) observationParser(base bootstrap.Platform, selected func(bootstrap.Platform)) func(string) (*firemon.Config, error) {
+	if !o.timezoneDefault {
+		return base.Parse
+	}
+	return func(raw string) (*firemon.Config, error) {
+		p := base
+		if _, zone := bootstrap.IdentifyConfig(raw); zone != "" {
+			var err error
+			p, err = platformFor(base.Vendor, zone, base.Services)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if selected != nil {
+			selected(p)
+		}
+		return p.Parse(raw)
+	}
+}
+
+func (o *options) parseObservation(src workflow.Source, raw string) (workflow.Loaded, bootstrap.Platform, error) {
+	base := src.Platform
+	current := base
+	src.Platform.Parse = o.observationParser(base, func(p bootstrap.Platform) { current = p })
+	loaded, err := src.Parse(raw)
+	if err == nil {
+		o.timezone = loaded.Config.TimeZone
+		// Later reads can observe a changed or removed zone declaration.
+		current.Parse = o.observationParser(base, nil)
+	}
+	return loaded, current, err
+}
+
 // load reads the configuration from --config, --snapshot-name or the device.
 func (o *options) load(ctx context.Context) (workflow.Loaded, bootstrap.Platform, error) {
 	if o.profile != nil && o.snapshot == "" && o.file == "" {
@@ -260,6 +296,7 @@ func (o *options) load(ctx context.Context) (workflow.Loaded, bootstrap.Platform
 		if err != nil {
 			return workflow.Loaded{}, p, err
 		}
+		return o.parseObservation(src, raw)
 	}
 	loaded, err := src.Parse(raw)
 	return loaded, p, err

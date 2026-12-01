@@ -15,7 +15,10 @@ import (
 	"github.com/gatework/firemon/hits"
 )
 
-const hitsDir = "hits"
+const (
+	hitsDir   = "hits"
+	hitSecond = "20060102T150405Z"
+)
 
 // BindHits attributes an observation to this named snapshot. A declared
 // historical fingerprint or a verified live fingerprint always takes precedence.
@@ -48,10 +51,9 @@ func (s *Store) SaveHits(ctx context.Context, device string, snap hits.Snapshot)
 		snap.ImportedAt = time.Now().UTC()
 		at = snap.ImportedAt
 	}
-	// Keep the old second-precision files. The suffix sorts after the
-	// legacy filename and distinguishes observations within the second.
-	second := at.UTC().Format("20060102T150405Z")
-	file := filepath.Join(dir, fmt.Sprintf("%s_%09d.json", second, at.Nanosecond()))
+	second := at.UTC().Format(hitSecond)
+	suffix := fmt.Sprintf("%09d.json", at.Nanosecond())
+	file := filepath.Join(dir, second+"-"+suffix)
 	lock, err := s.files.Lock(ctx, filepath.Join(dir, ".write.lock"))
 	if err != nil {
 		return fmt.Errorf("filestore: lock hit counters: %w", err)
@@ -66,7 +68,7 @@ func (s *Store) SaveHits(ctx context.Context, device string, snap hits.Snapshot)
 	if err != nil {
 		return err
 	}
-	exists, err := s.hitObservationExists(ctx, snap, file, filepath.Join(dir, second+".json"))
+	exists, err := s.hitObservationExists(ctx, snap, filepath.Join(dir, second+".json"), file, filepath.Join(dir, second+"_"+suffix))
 	if err != nil || exists {
 		return err
 	}
@@ -74,17 +76,38 @@ func (s *Store) SaveHits(ctx context.Context, device string, snap hits.Snapshot)
 	if err != nil {
 		return fmt.Errorf("filestore: encode hits: %w", err)
 	}
-	if err := s.files.Write(ctx, file, body); err != nil {
+	// The published writer uses this same name without taking our lock.
+	// Link publishes only if the observation has not already been written.
+	tmp, err := os.CreateTemp(dir, ".hits-*")
+	if err != nil {
+		return fmt.Errorf("filestore: create hit snapshot: %w", err)
+	}
+	defer os.Remove(tmp.Name())
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("filestore: close temporary hit snapshot: %w", err)
+	}
+	if err := s.files.Write(ctx, tmp.Name(), body); err != nil {
 		return fmt.Errorf("filestore: write hits: %w", err)
+	}
+	if err := os.Link(tmp.Name(), file); errors.Is(err, os.ErrExist) {
+		old, err := s.readHits(ctx, file)
+		if err != nil {
+			return err
+		}
+		if !sameHitObservation(old, snap) {
+			return fmt.Errorf("%w: different hit counters or provenance at this collection time", ErrChanged)
+		}
+	} else if err != nil {
+		return fmt.Errorf("filestore: publish hits: %w", err)
 	}
 	return nil
 }
 
-// hitObservationExists compares both on-disk layouts under the writer lock.
+// hitObservationExists compares published and historical layouts under the writer lock.
 // A second-precision filename may hold a different fractional instant.
-func (s *Store) hitObservationExists(ctx context.Context, snap hits.Snapshot, file, legacy string) (bool, error) {
+func (s *Store) hitObservationExists(ctx context.Context, snap hits.Snapshot, legacy string, paths ...string) (bool, error) {
 	exists := false
-	for _, path := range []string{file, legacy} {
+	for _, path := range append(paths, legacy) {
 		old, err := s.readHits(ctx, path)
 		if errors.Is(err, os.ErrNotExist) {
 			continue
@@ -122,32 +145,46 @@ func (s *Store) LatestHits(ctx context.Context, device string) (hits.Snapshot, e
 	if err != nil {
 		return hits.Snapshot{}, fmt.Errorf("filestore: %w", err)
 	}
-	var names []string
-	for _, e := range entries {
-		if !e.IsDir() && strings.HasSuffix(e.Name(), ".json") {
-			names = append(names, e.Name())
+	// ReadDir sorts names. Within the latest UTC second, the legacy name
+	// and both fractional spellings sort separately. The newest file of
+	// each spelling is sufficient; the stored observation time decides.
+	var latest hits.Snapshot
+	var second string
+	var conflicting bool
+	seen := map[byte]bool{}
+	for _, entry := range slices.Backward(entries) {
+		name := entry.Name()
+		if entry.IsDir() || len(name) < len(hitSecond)+len(".json") || !strings.HasSuffix(name, ".json") {
+			continue
 		}
-	}
-	if len(names) == 0 {
-		return hits.Snapshot{}, fmt.Errorf("%w: hits of %s", ErrNotFound, device)
-	}
-	slices.Sort(names) // UTC timestamps sort chronologically
-	name := names[len(names)-1]
-	latest, err := s.readHits(ctx, filepath.Join(dir, name))
-	if err != nil {
-		return hits.Snapshot{}, err
-	}
-	// A legacy filename discarded fractional seconds, but its contents
-	// retain them. Only that same second can contain a later observation.
-	second, _, precise := strings.Cut(name, "_")
-	if precise && slices.Contains(names, second+".json") {
-		legacy, err := s.readHits(ctx, filepath.Join(dir, second+".json"))
+		prefix, separator := name[:len(hitSecond)], name[len(hitSecond)]
+		if separator != '.' && separator != '-' && separator != '_' {
+			continue
+		}
+		if second != "" && prefix != second {
+			break
+		}
+		second = prefix
+		if seen[separator] {
+			continue
+		}
+		seen[separator] = true
+		snap, err := s.readHits(ctx, filepath.Join(dir, name))
 		if err != nil {
 			return hits.Snapshot{}, err
 		}
-		if legacy.Taken.After(cmp.Or(latest.Taken, latest.ImportedAt)) {
-			return legacy, nil
+		at, last := cmp.Or(snap.Taken, snap.ImportedAt), cmp.Or(latest.Taken, latest.ImportedAt)
+		if len(seen) == 1 || at.After(last) {
+			latest, conflicting = snap, false
+		} else if at.Equal(last) && !sameHitObservation(latest, snap) {
+			conflicting = true
 		}
+	}
+	if conflicting {
+		return hits.Snapshot{}, fmt.Errorf("%w: different hit counters at the same instant", ErrChanged)
+	}
+	if second == "" {
+		return hits.Snapshot{}, fmt.Errorf("%w: hits of %s", ErrNotFound, device)
 	}
 	return latest, nil
 }

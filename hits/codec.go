@@ -59,12 +59,44 @@ func Decode(r io.Reader, taken, since time.Time) (Snapshot, error) {
 	}
 	text := strings.TrimSpace(string(body))
 	if strings.HasPrefix(text, "{") {
-		var s Snapshot
-		if err := decodeObject(body, &s); err != nil {
+		var doc struct {
+			Schema    string          `json:"schema"`
+			Result    json.RawMessage `json:"result"`
+			Freshness struct {
+				Failure string
+				Receipt struct{ Failure string }
+			}
+		}
+		if err := decodeObject(body, &doc); err != nil {
 			return Snapshot{}, fmt.Errorf("%w: %w", ErrFormat, err)
 		}
+		wrapped := doc.Schema != "" || doc.Result != nil
+		if wrapped {
+			if doc.Schema != "firemon.hits.v1" || len(doc.Result) == 0 {
+				return Snapshot{}, fmt.Errorf("%w: expected firemon.hits.v1 result", ErrFormat)
+			}
+			if doc.Freshness.Failure != "" || doc.Freshness.Receipt.Failure != "" {
+				return Snapshot{}, fmt.Errorf("%w: counter receipt reports a failure", ErrFormat)
+			}
+			body = doc.Result
+		}
+		type snapshotFields Snapshot
+		var observation struct {
+			snapshotFields
+			Unconfirmed bool `json:"unconfirmed"`
+		}
+		if err := decodeObject(body, &observation); err != nil {
+			return Snapshot{}, fmt.Errorf("%w: %w", ErrFormat, err)
+		}
+		if observation.Unconfirmed {
+			return Snapshot{}, fmt.Errorf("%w: unconfirmed counter observation", ErrFormat)
+		}
+		s := Snapshot(observation.snapshotFields)
 		if s.Counters == nil {
 			return Snapshot{}, fmt.Errorf("%w: counters must be an array", ErrFormat)
+		}
+		if wrapped && s.Taken.IsZero() && s.ImportedAt.IsZero() {
+			return Snapshot{}, fmt.Errorf("%w: missing observation or import time", ErrFormat)
 		}
 		return s, nil
 	}

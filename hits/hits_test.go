@@ -117,7 +117,15 @@ func TestDecodeRequiresExplicitCounts(t *testing.T) {
 			t.Errorf("counter %s: got %v, want ErrFormat", row, err)
 		}
 	}
-	for _, data := range []string{`{}`, `{"counters":null}`, `{"counters":[{"rule":"web","hits":9}],"counters":[]}`} {
+	for _, data := range []string{
+		`{}`, `{"counters":null}`, `{"counters":[{"rule":"web","hits":9}],"counters":[]}`,
+		`{"taken":"2026-11-01T00:00:00Z","counters":[],"unconfirmed":true}`,
+		`{"schema":"firemon.hits.v1","result":{"taken":"2026-11-01T00:00:00Z","counters":[]},"freshness":{"receipt":{"failure":"session_closed"}}}`,
+		`{"schema":"firemon.parse.v1","result":{"counters":[]}}`,
+		`{"schema":"firemon.hits.v1","result":{"counters":[]}}`,
+		`{"schema":"firemon.hits.v1","result":{"taken":"2026-11-01T00:00:00Z","counters":[],"Counters":[]}}`,
+		`{"schema":"firemon.hits.v1","result":{},"Result":{"taken":"2026-11-01T00:00:00Z","counters":[]}}`,
+	} {
 		if _, err := hits.Decode(strings.NewReader(data), time.Time{}, time.Time{}); !errors.Is(err, hits.ErrFormat) {
 			t.Errorf("snapshot %s: got %v, want ErrFormat", data, err)
 		}

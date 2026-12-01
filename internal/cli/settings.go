@@ -64,6 +64,12 @@ func (o *options) resolveDefaults(cmd *cobra.Command) error {
 	if err := o.resolveEnvironment(cmd, layout, settings.Environment, pinned); err != nil {
 		return err
 	}
+	if cmd.Parent() != nil && cmd.Parent().Name() == "cache" {
+		if pinned {
+			return &usageError{fmt.Errorf("环境缓存操作与固定配置或快照输入冲突")}
+		}
+		return nil
+	}
 	if (!o.noSettings || envFile != "") && !o.read.Offline && !pinned && o.profile == nil {
 		if err := o.overlayCredentials(cmd.Context(), cmp.Or(path, layout.ConfigPath()), envFile, getenv); err != nil {
 			return &usageError{err}
@@ -75,7 +81,24 @@ func (o *options) resolveDefaults(cmd *cobra.Command) error {
 	settings.Inventory = relativeTo(path, expandHome(settings.Inventory))
 	settings.Store = relativeTo(path, expandHome(settings.Store))
 	o.logSetting = settings.LogSetting
-	inventoryDefault := expandHome(cmp.Or(getenv(envInventory), settings.Inventory))
+	if err := o.resolveInventory(cmd, expandHome(cmp.Or(getenv(envInventory), settings.Inventory))); err != nil {
+		return err
+	}
+	if !flags.Changed("timezone") {
+		o.timezone = cmp.Or(getenv(envTimezone), settings.Timezone)
+		// Nothing chosen: the configuration's own time zone, else local.
+		o.timezoneDefault = o.timezone == ""
+		o.timezone = cmp.Or(o.timezone, "Local")
+	}
+	if !flags.Changed("snapshot-store") {
+		o.store = cmp.Or(expandHome(getenv(envStore)), o.inventoryStore(), expandHome(settings.Store), defaultStore(getenv))
+	}
+	return nil
+}
+
+// resolveInventory accepts either an inventory file or the older backup directory input.
+func (o *options) resolveInventory(cmd *cobra.Command, inventoryDefault string) error {
+	flags := cmd.Flags()
 	if !flags.Changed("inventory") {
 		o.inventoryFile = inventoryDefault
 	}
@@ -92,15 +115,6 @@ func (o *options) resolveDefaults(cmd *cobra.Command) error {
 			o.inventoryFile = inventoryDefault
 		}
 	}
-	if !flags.Changed("timezone") {
-		o.timezone = cmp.Or(getenv(envTimezone), settings.Timezone)
-		// Nothing chosen: the configuration's own time zone, else local.
-		o.timezoneDefault = o.timezone == ""
-		o.timezone = cmp.Or(o.timezone, "Local")
-	}
-	if !flags.Changed("snapshot-store") {
-		o.store = cmp.Or(expandHome(getenv(envStore)), o.inventoryStore(), expandHome(settings.Store), defaultStore(getenv))
-	}
 	return nil
 }
 
@@ -110,7 +124,8 @@ func (o *options) resolveEnvironment(cmd *cobra.Command, layout nbootstrap.Env, 
 		if pinned && o.read.Live {
 			return &usageError{fmt.Errorf("--live 与固定输入冲突")}
 		}
-		if !pinned && !list && (!o.noSettings || o.read.Environment != "") {
+		namedHits := cmd.Name() == "hits" && cmd.Flags().Changed("name")
+		if !namedHits && !pinned && !list && (!o.noSettings || o.read.Environment != "") {
 			layout.Environ = o.deps.Environ
 			var err error
 			o.profile, err = layout.ReadEnvironment(cmd.Context(), o.read.Environment, configured)
@@ -126,7 +141,7 @@ func (o *options) resolveEnvironment(cmd *cobra.Command, layout nbootstrap.Env, 
 			return &usageError{fmt.Errorf("--select 需要设备环境")}
 		}
 		o.forceCollect = cmd.Name() == "collect" && !list && !pinned
-		if o.read.Offline && !pinned && (o.profile == nil || o.forceCollect) {
+		if o.read.Offline && !pinned && (o.profile == nil && cmd.Name() != "hits" || o.forceCollect) {
 			return &usageError{fmt.Errorf("--offline 需要固定输入或环境查询")}
 		}
 	}
@@ -217,5 +232,9 @@ func localSnapshotInput(cmd *cobra.Command) bool {
 	}
 	show, _ := cmd.Flags().GetBool("show")
 	file, _ := cmd.Flags().GetString("file")
-	return show || file != ""
+	name, _ := cmd.Flags().GetString("name")
+	host, _ := cmd.Flags().GetString("host")
+	live, _ := cmd.Flags().GetBool("live")
+	command, _ := cmd.Flags().GetString("command")
+	return show || file != "" || (name != "" && host == "" && !live && command == "")
 }

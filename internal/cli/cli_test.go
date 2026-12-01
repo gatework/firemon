@@ -12,13 +12,17 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/config"
+	"github.com/gatework/netops/cache"
+	"github.com/gatework/netops/capture"
 	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/store"
+	"github.com/gatework/netops/failure"
 	"github.com/gatework/netops/store/archive"
+	"github.com/gatework/netops/store/snapshot"
 
+	"github.com/gatework/firemon/hits"
 	"github.com/gatework/firemon/internal/cli"
+	"github.com/gatework/firemon/vendors/paloalto"
 )
 
 const (
@@ -607,20 +611,24 @@ func TestLocalHitCountersSkipCredentials(t *testing.T) {
 	if code != cli.ExitError || !strings.Contains(diag, "hits of test-fw") {
 		t.Fatalf("offline miss: %d %s", code, diag)
 	}
-	for _, flags := range [][]string{{"--file", path}, {"--show"}, {"--offline"}} {
+	for _, flags := range [][]string{{"--file", path}, {"--show"}, {"--offline"}, {}, {"--live=false"}} {
 		code, out, diag := run(t, "", append(base, flags...)...)
-		var doc struct {
-			Schema string
-			Result struct {
-				Counters []struct {
-					Rule string
-					Hits uint64
-				}
-			}
+		var snap hits.Snapshot
+		if code != cli.ExitOK || json.Unmarshal(resultJSON(t, "hits", out), &snap) != nil || !snap.Taken.IsZero() ||
+			snap.ImportedAt.IsZero() || len(snap.Counters) != 1 || snap.Counters[0].Rule != "allow-dns" || snap.Counters[0].Hits != 17 {
+			t.Fatalf("read %v: exit %d, result %+v, diagnostic %s", flags, code, snap, diag)
 		}
-		if code != 0 || json.Unmarshal([]byte(out), &doc) != nil || doc.Schema != "firemon.hits.v1" || len(doc.Result.Counters) != 1 || doc.Result.Counters[0].Rule != "allow-dns" || doc.Result.Counters[0].Hits != 17 {
-			t.Fatalf("%s: %d %s", flags[0], code, diag)
-		}
+	}
+	// Exporting an undated import retains its original receipt on import.
+	original := "2025-01-01T12:00:00Z"
+	doc := `{"schema":"firemon.hits.v1","result":{"firewall":"test-fw","imported_at":"` + original + `","counters":[]}}`
+	if err := os.WriteFile(path, []byte(doc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, out, diag := run(t, "", append(base, "--file", path)...)
+	var snap hits.Snapshot
+	if code != cli.ExitOK || json.Unmarshal(resultJSON(t, "hits", out), &snap) != nil || !snap.Taken.IsZero() || snap.ImportedAt.Format(time.RFC3339) != original {
+		t.Fatalf("round trip changed original time: %+v, exit %d, %s", snap, code, diag)
 	}
 }
 
@@ -732,7 +740,7 @@ func TestEnvironmentReadsExistingEvidence(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(envDir, "devices.yml"), []byte(inventory), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	profile := "inventory: devices.yml\nconfig_ttl: 1s\nenv_file: unavailable.env\n"
+	profile := "inventory: devices.yml\nconfig_ttl: 1s\nruntime_ttl: 1s\nenv_file: unavailable.env\n"
 	if err := os.WriteFile(filepath.Join(envDir, "lab.yml"), []byte(profile), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -741,16 +749,80 @@ func TestEnvironmentReadsExistingEvidence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a, err := archive.Open(filepath.Join(home, ".local", "share", "gatework", "cache", "lab", "configurations"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	at := time.Now().UTC().Add(-time.Hour)
+	raw = append(raw, []byte("\nset deviceconfig system timezone Asia/Tokyo\n")...)
+	at := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
 	sum := evidence.DigestString(string(raw))
-	_, err = a.Put(t.Context(), config.Backup{Device: store.DeviceKey(d, ""), Text: string(raw), Normalized: sum, At: at, Source: "live"})
+	backup := t.TempDir()
+	path := filepath.Join(backup, "edge-"+d.Mgmt.String()+".txt")
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(path, at, at); err != nil {
+		t.Fatal(err)
+	}
+	runtime := t.TempDir()
+	legacy, err := snapshot.Open(runtime)
 	if err != nil {
 		t.Fatal(err)
 	}
+	output := capture.Output{Command: paloalto.HitCountCommand, Raw: "allow-dns 17 - - - - -", RecordedAt: at}
+	if _, err := legacy.Merge(t.Context(), capture.Capture{Host: d.Mgmt, Outputs: []capture.Output{output}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, src := range []struct{ dir, kind string }{{backup, "configuration"}, {runtime, "runtime"}} {
+		code, out, diag := run(t, "", "cache", "import", src.dir, "--environment", "lab", "--select", "id=edge", "--vendor", "paloalto", "--json")
+		var result struct {
+			Kind    string
+			Devices int
+			Updated int
+		}
+		if code != cli.ExitOK || json.Unmarshal(resultJSON(t, "cache.import", out), &result) != nil || result.Kind != src.kind || result.Devices != 1 || result.Updated != 1 {
+			t.Fatalf("import %s: exit %d, result %+v, diagnostic %s", src.kind, code, result, diag)
+		}
+	}
+	code, out, diag := run(t, "", "cache", "status", "--environment", "lab", "--host", d.Mgmt.String(), "--json")
+	var status struct {
+		Devices []struct {
+			Device        string
+			Answers       int
+			Configuration *archive.Head
+		}
+	}
+	if code != cli.ExitOK || json.Unmarshal(resultJSON(t, "cache.status", out), &status) != nil || len(status.Devices) != 1 ||
+		status.Devices[0].Device != d.ID || status.Devices[0].Answers != 1 || status.Devices[0].Configuration == nil || !status.Devices[0].Configuration.Checked.Equal(at) {
+		t.Fatalf("cache status: exit %d, status %+v, diagnostic %s", code, status, diag)
+	}
+	for _, flags := range [][]string{{}, {"--offline"}} {
+		args := []string{"hits", "--environment", "lab", "--select", "id=edge", "--json"}
+		code, out, diag := run(t, "", append(args, flags...)...)
+		var doc struct {
+			Freshness cache.Freshness
+			Result    hits.Snapshot
+		}
+		if code != cli.ExitOK || diag != "" || json.Unmarshal([]byte(out), &doc) != nil || doc.Freshness.Receipt == nil ||
+			doc.Freshness.Receipt.Source != cache.SourceStored || !doc.Freshness.Oldest.Equal(at) || !slices.Contains(doc.Freshness.Stale, "policy_hits") ||
+			!doc.Result.Taken.Equal(at) || doc.Result.Firewall != d.ID || doc.Result.Host != d.Mgmt.String() ||
+			len(doc.Result.Counters) != 1 || doc.Result.Counters[0].Hits != 17 {
+			t.Fatalf("runtime evidence %v: exit %d, result %+v, diagnostic %s", flags, code, doc, diag)
+		}
+		_ = resultJSON(t, "hits", out)
+	}
+	for _, flags := range [][]string{{}, {"--timezone", "UTC"}} {
+		var fingerprints []string
+		for _, source := range [][]string{{"--config", path}, {"--environment", "lab", "--select", "id=edge"}} {
+			args := append([]string{"parse", "--json"}, source...)
+			code, out, diag := run(t, "", append(args, flags...)...)
+			var result struct{ Fingerprint string }
+			if code != cli.ExitOK || json.Unmarshal(resultJSON(t, "parse", out), &result) != nil || result.Fingerprint == "" {
+				t.Fatalf("policy fingerprint %v %v: exit %d, %s", source, flags, code, diag)
+			}
+			fingerprints = append(fingerprints, result.Fingerprint)
+		}
+		if fingerprints[0] != fingerprints[1] {
+			t.Fatalf("file and archive fingerprints differ under %v: %v", flags, fingerprints)
+		}
+	}
+	checkStoredCounterHistory(t, filepath.Join(home, ".local", "share", "gatework", "cache", "lab"), d, output)
 	for _, tc := range [][]string{{"parse"}, {"audit", "--offline"}, {"usage", "--addr", "192.0.2.10"}} {
 		code, output, diag := run(t, "", append(tc, "--environment", "lab", "--select", "id=edge", "--json")...)
 		var doc struct {
@@ -765,5 +837,63 @@ func TestEnvironmentReadsExistingEvidence(t *testing.T) {
 			t.Fatalf("%s: exit %d, freshness %+v, diagnostic %q", tc[0], code, doc.Freshness, diag)
 		}
 		_ = resultJSON(t, tc[0], output)
+	}
+}
+
+func checkStoredCounterHistory(t *testing.T, cacheDir string, d device.Device, output capture.Output) {
+	t.Helper()
+	at := output.RecordedAt
+	// Older runtime writers could store a successful answer from a session
+	// whose close failed. Only that command at that instant loses confirmation.
+	stored, err := snapshot.OpenDevice(cacheDir, d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		command       string
+		at            time.Time
+		usable        bool
+		unrelatedFail bool
+	}{{output.Command, at, false, false}, {"show unrelated", at, true, false},
+		{output.Command, at.Add(time.Second), true, false}, {output.Command, at, true, true}} {
+		last := cache.Status{LastAttempt: at.Add(time.Minute), LastSuccess: at.Add(-time.Hour), Failure: failure.CodeClosed,
+			Receipt: &cache.Receipt{Device: d, Source: cache.SourceCollected, Failure: failure.CodeClosed, Dimensions: []cache.DimensionReceipt{{
+				Dimension: "policy_hits", Status: evidence.StatusComplete, Commands: []cache.CommandReceipt{{Command: tc.command, ObservedAt: tc.at}},
+			}}}}
+		if tc.unrelatedFail {
+			last.Failure, last.Receipt.Failure = failure.CodeRejected, failure.CodeRejected
+			last.Receipt.Dimensions = append(last.Receipt.Dimensions, cache.DimensionReceipt{Dimension: "routes", Status: evidence.StatusFailed,
+				Commands: []cache.CommandReceipt{{Command: "show routes", ObservedAt: at, Failure: failure.CodeRejected}}})
+		}
+		if err := stored.SetStatus(t.Context(), d.Mgmt, last); err != nil {
+			t.Fatal(err)
+		}
+		code, out, diag := run(t, "", "hits", "--environment", "lab", "--json")
+		var doc struct {
+			Result struct {
+				Firewall    string
+				Unconfirmed bool
+				Counters    []hits.Counter
+			}
+			Freshness struct {
+				cache.Freshness
+				LastAttempt time.Time    `json:"last_attempt"`
+				LastSuccess time.Time    `json:"last_success"`
+				LastFailure failure.Code `json:"last_failure"`
+			}
+		}
+		data := resultJSON(t, "hits", out)
+		if err := json.Unmarshal([]byte(out), &doc); err != nil {
+			t.Fatal(err)
+		}
+		_, envelopeErr := hits.Decode(strings.NewReader(out), time.Time{}, time.Time{})
+		_, rawErr := hits.Decode(bytes.NewReader(data), time.Time{}, time.Time{})
+		if (code == cli.ExitOK) != tc.usable || (diag == "") != tc.usable || doc.Result.Unconfirmed == tc.usable ||
+			(envelopeErr == nil) != tc.usable || (rawErr == nil) != tc.usable || len(doc.Result.Counters) != 1 ||
+			doc.Result.Counters[0].Hits != 17 || doc.Result.Firewall != d.ID || doc.Freshness.Receipt == nil ||
+			!doc.Freshness.LastSuccess.Equal(last.LastSuccess) || !doc.Freshness.LastAttempt.Equal(last.LastAttempt) || doc.Freshness.LastFailure != last.Failure ||
+			(doc.Freshness.Failure == "") != tc.usable || (doc.Freshness.Receipt.Failure == "") != tc.usable {
+			t.Fatalf("stored evidence confirmation %t: exit %d, diagnostic %s, observation %+v", tc.usable, code, diag, doc)
+		}
 	}
 }

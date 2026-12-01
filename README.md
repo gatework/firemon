@@ -57,6 +57,8 @@ Defaults come, in order, from the flags, the environment (`FIREMON_STORE`, `FIRE
 
 With a shared device environment, `parse`, `audit`, and `usage` read its archived configuration by default. Use `--environment NAME` and `--select id=DEVICE` to select a firewall. Use `--live` to refresh the evidence, or `collect --name NAME` to collect it and save a named snapshot. JSON reports give the data in `.result` and the observed device, time and digest in `.freshness`.
 
+`hits --environment NAME` reads the saved runtime counters with their original collection time. Add `--live` to collect fresh counters. Use `cache import DIR --environment NAME` to import configuration backups or command output and `cache status --environment NAME` to inspect coverage. Both commands accept the same device and vendor selectors as configuration reads. On a device error, `hits --json` keeps the receipt and any available rows, sets `.result.unconfirmed` and exits nonzero. Imports require confirmed observations.
+
 ```yaml
 # ~/.gatework/firemon.yml
 inventory: firemon/inventory.yaml   # ~/.gatework/firemon/inventory.yaml

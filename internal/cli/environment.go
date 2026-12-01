@@ -11,6 +11,7 @@ import (
 	"github.com/gatework/firemon/adapter/netconnector"
 	"github.com/gatework/netops/cache"
 	ncli "github.com/gatework/netops/cli"
+	"github.com/gatework/netops/cli/cachecmd"
 	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/failure"
 	"github.com/gatework/netops/store/archive"
@@ -18,6 +19,40 @@ import (
 	"github.com/gatework/firemon/internal/bootstrap"
 	"github.com/gatework/firemon/internal/workflow"
 )
+
+func newCacheCmd(o *options) *cobra.Command {
+	parent := cachecmd.Command(func(cmd *cobra.Command) (cachecmd.Scope, error) {
+		if o.profile == nil {
+			return cachecmd.Scope{}, &usageError{fmt.Errorf("请使用 --environment 指定设备环境")}
+		}
+		sel, filter, err := o.firewallSelection()
+		if err != nil {
+			return cachecmd.Scope{}, err
+		}
+		return cachecmd.Open(cmd.Context(), *o.profile, sel, filter.Match)
+	})
+	parent.PersistentFlags().StringVar(&o.read.Environment, "environment", "", "设备清单与缓存所属环境")
+	parent.PersistentFlags().StringArrayVar(&o.read.Select, "select", nil, "设备选择器，可重复")
+	return parent
+}
+
+func (o *options) firewallSelection() (device.Selector, netconnector.FirewallFilter, error) {
+	var f netconnector.FirewallFilter
+	sel, err := device.ParseSelector(o.read.Select...)
+	if err != nil {
+		return sel, f, &usageError{err}
+	}
+	if o.device.host != "" {
+		f.Host, err = netip.ParseAddr(o.device.host)
+		if err != nil {
+			return sel, f, &usageError{err}
+		}
+	}
+	if o.vendor != "" {
+		f.Vendor, err = vendor("--vendor", o.vendor)
+	}
+	return sel, f, err
+}
 
 type readEvidence struct {
 	archive.Observation
@@ -35,29 +70,13 @@ func (o *options) loadEnvironment(ctx context.Context) (workflow.Loaded, bootstr
 	if err != nil {
 		return empty, p, err
 	}
-	sel, err := device.ParseSelector(o.read.Select...)
+	sel, filter, err := o.firewallSelection()
+	if err != nil {
+		return empty, p, err
+	}
+	found, selectedVendor, err := filter.Select(configs.Inventory, sel)
 	if err != nil {
 		return empty, p, &usageError{err}
-	}
-	var host netip.Addr
-	if o.device.host != "" {
-		host, err = netip.ParseAddr(o.device.host)
-		if err != nil {
-			return empty, p, &usageError{err}
-		}
-	}
-	found, selectedVendor, err := netconnector.SelectFirewall(configs.Inventory, sel, host)
-	if err != nil {
-		return empty, p, &usageError{err}
-	}
-	if o.vendor != "" {
-		v, err := vendor("--vendor", o.vendor)
-		if err != nil {
-			return empty, p, err
-		}
-		if v != selectedVendor {
-			return empty, p, &usageError{fmt.Errorf("--vendor 与设备平台不一致")}
-		}
 	}
 	o.vendor = selectedVendor.String()
 	o.device.host = found.Mgmt.String()
@@ -65,11 +84,7 @@ func (o *options) loadEnvironment(ctx context.Context) (workflow.Loaded, bootstr
 	if err != nil {
 		return empty, p, err
 	}
-	mode := cache.ModeOffline
-	if o.forceCollect || o.read.Live {
-		mode = cache.ModeLive
-	}
-	obs, err := netconnector.ReadConfiguration(ctx, configs, env, *o.profile, found, mode)
+	obs, err := netconnector.ReadConfiguration(ctx, configs, env, *o.profile, found, o.observationMode())
 	if err != nil {
 		return empty, p, err
 	}
@@ -81,11 +96,19 @@ func (o *options) loadEnvironment(ctx context.Context) (workflow.Loaded, bootstr
 	}
 	o.evidence = row
 	src := workflow.Source{Platform: p, Host: found.Mgmt.String(), Now: func() time.Time { return obs.RecordedAt }}
-	loaded, err := src.Parse(obs.Text)
+	loaded, p, err := o.parseObservation(src, obs.Text)
 	if err == nil && obs.Cached {
 		loaded.Evidence.Source = "archive"
 	}
 	return loaded, p, err
+}
+
+// observationMode leaves collection to an explicit command or live request.
+func (o *options) observationMode() cache.Mode {
+	if o.forceCollect || o.read.Live {
+		return cache.ModeLive
+	}
+	return cache.ModeOffline
 }
 
 func (o *options) writeReadResult(cmd *cobra.Command, v any) error {

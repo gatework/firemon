@@ -36,19 +36,46 @@ func TestLatestHitsOrdersObservationsWithinSecond(t *testing.T) {
 	if err != nil || !got.Taken.Equal(snap.Taken) {
 		t.Fatalf("latest observation %s, want %s: %v", got.Taken, snap.Taken, err)
 	}
-	// The old filename lost the fractional part, but the JSON retained it.
-	legacy := snap
-	legacy.Taken = at.Add(50 * time.Millisecond)
-	body, err := json.Marshal(legacy)
+	// Three generations of writer can leave observations in the same second.
+	prefix := filepath.Join(dir, snap.Firewall, "hits", at.Format("20060102T150405Z"))
+	write := func(suffix string, delta time.Duration) {
+		t.Helper()
+		observation := snap
+		observation.Taken = at.Add(delta)
+		body, err := json.Marshal(observation)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(prefix+suffix, body, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(want time.Duration) {
+		t.Helper()
+		got, err := store.LatestHits(t.Context(), snap.Firewall)
+		if err != nil || !got.Taken.Equal(at.Add(want)) {
+			t.Fatalf("latest across historical layouts: %s, want %s: %v", got.Taken, at.Add(want), err)
+		}
+	}
+	write(".json", 50*time.Millisecond)
+	check(50 * time.Millisecond)
+	write("_060000000.json", 60*time.Millisecond)
+	check(60 * time.Millisecond)
+	write("-070000000.json", 70*time.Millisecond)
+	check(70 * time.Millisecond)
+	// A contradictory copy at the latest instant cannot supply evidence.
+	conflict := snap
+	conflict.Taken = at.Add(70 * time.Millisecond)
+	conflict.Counters = []hits.Counter{{Rule: "contradiction", Hits: 1}}
+	body, err := json.Marshal(conflict)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, snap.Firewall, "hits", at.Format("20060102T150405Z")+".json"), body, 0o600); err != nil {
+	if err := os.WriteFile(prefix+".json", body, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	got, err = store.LatestHits(t.Context(), snap.Firewall)
-	if err != nil || !got.Taken.Equal(legacy.Taken) {
-		t.Fatalf("legacy observation %s, want %s: %v", got.Taken, legacy.Taken, err)
+	if _, err := store.LatestHits(t.Context(), snap.Firewall); !errors.Is(err, filestore.ErrChanged) {
+		t.Fatalf("contradictory latest copies: %v", err)
 	}
 }
 
@@ -94,7 +121,7 @@ func TestSaveHitsAttributesMemberAndConfiguration(t *testing.T) {
 
 func TestSaveHitsKeepsOneImmutableObservation(t *testing.T) {
 	t.Parallel()
-	for _, format := range []string{"precise", "legacy"} {
+	for _, format := range []string{"published", "underscore", "legacy"} {
 		t.Run(format, func(t *testing.T) {
 			t.Parallel()
 			root := t.TempDir()
@@ -106,7 +133,7 @@ func TestSaveHitsKeepsOneImmutableObservation(t *testing.T) {
 			record := hits.Snapshot{Firewall: "member", Taken: at, ImportedAt: at.Add(time.Hour), Since: at.Add(-90 * 24 * time.Hour),
 				Counters: []hits.Counter{{Rule: "web", Hits: 12, LastHit: at}, {Rule: "ssh"}}}
 			dir := filepath.Join(root, record.Firewall, "hits")
-			if format == "legacy" {
+			if format != "published" {
 				if err := os.MkdirAll(dir, 0o700); err != nil {
 					t.Fatal(err)
 				}
@@ -114,7 +141,11 @@ func TestSaveHitsKeepsOneImmutableObservation(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if err := os.WriteFile(filepath.Join(dir, at.Format("20060102T150405Z")+".json"), body, 0o600); err != nil {
+				suffix := ".json"
+				if format == "underscore" {
+					suffix = "_000000999.json"
+				}
+				if err := os.WriteFile(filepath.Join(dir, at.Format("20060102T150405Z")+suffix), body, 0o600); err != nil {
 					t.Fatal(err)
 				}
 			} else if err := store.SaveHits(t.Context(), record.Firewall, record); err != nil {

@@ -15,6 +15,12 @@ All notable changes are documented here, following [Keep a Changelog](https://ke
 - Migration verifies the exported target script, reports unrepresented constructs, and checks both directions of bidirectional NAT. HA hit evidence now tracks the expected members and their shared observation window.
 - PAN-OS services preserve source and destination port lists across separate set statements. Domain queries apply address-group exclusions to DNS answers and retain possible first matches for partially overlapping wildcards. Explicit application defaults are verified during access and block planning, including ICMP.
 - Deployment shares receipts across aliases of the same physical member and rechecks the member before commit or save. Migration verifies routing-policy bindings by ingress and keeps management interfaces out of forwarding. Cleanup checks inspection and logging across rule merges and verifies per-member hit evidence against the reviewed policy.
+- Shared environment reads use stored configurations and hit counters until requested with `--live` or `collect`. File, environment and direct device reads use the configured PAN-OS time zone for schedules and policy fingerprints. An explicit `--timezone` takes precedence.
+- When a runtime counter read fails, `hits --json` returns the device receipt and any readable rows with a nonzero exit status. An unconfirmed observation cannot replace known-good counters or be reimported for convergence.
+
+## v0.10.0（2026-12-01）
+
+- 环境缓存与配置读取共用厂商及设备选择器。hits 支持从共享缓存或联机读取计数，保留原始采集时间，支持 JSON 导出回读和同秒历史记录。
 
 - parse、audit、usage 和 collect 支持共享环境中的 Hillstone 和 Palo Alto 配置。选中多台防火墙时会要求缩小范围。
 
