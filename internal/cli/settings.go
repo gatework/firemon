@@ -114,6 +114,10 @@ func (o *options) resolveEnvironment(cmd *cobra.Command, layout nbootstrap.Env, 
 				return &usageError{err}
 			}
 		}
+		if o.profile != nil {
+			override, _ := cmd.Flags().GetString("env-file")
+			o.profile.EnvFile = cmp.Or(override, o.profile.EnvFile)
+		}
 		if len(o.read.Select) > 0 && o.profile == nil {
 			return &usageError{fmt.Errorf("--select 需要设备环境")}
 		}
