@@ -4,6 +4,10 @@ All notable changes are documented here, following [Keep a Changelog](https://ke
 
 ## [Unreleased]
 
+## v0.11.1（2026-12-02）
+
+- 更新 Net Connector v0.16.1，PAN-OS 多步读取失败后保留之前成功的原始配置。
+
 ## v0.11.0（2026-12-01）
 
 - 策略和命中计数查询支持统一的环境、联机与离线读取。回执保留当前成功项、原始时间和失败原因，固定文件与命名快照可独立回放。
