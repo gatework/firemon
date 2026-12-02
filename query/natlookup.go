@@ -201,7 +201,7 @@ func (e *Engine) NATLookupIn(addr traffic.AddressSet, svc traffic.ServiceSet, op
 		if !m.InVirtualRouter(vr) {
 			continue
 		}
-		for _, u := range staticUses(m, addr) {
+		for _, u := range e.staticUses(m, addr) {
 			add(u)
 		}
 	}
@@ -388,7 +388,7 @@ func zonesCover(a, b []string) bool {
 	return true
 }
 
-func staticUses(m *firemon.StaticMapping, addr traffic.AddressSet) []NATUse {
+func (e *Engine) staticUses(m *firemon.StaticMapping, addr traffic.AddressSet) []NATUse {
 	state := NATStateActive
 	switch {
 	case m.Spec().Disabled:
@@ -406,20 +406,23 @@ func staticUses(m *firemon.StaticMapping, addr traffic.AddressSet) []NATUse {
 		u.Match = traffic.Space{Src: traffic.AnyAddress(), Dst: m.ToMapped(inside), Service: traffic.AnyService()}
 		u.Translated = inside
 		out = append(out, u)
-		if !m.Spec().InboundOnly {
-			u.Role, u.Side = NATRoleOutbound, firemon.NATKindSource
-			u.Match.Src, u.Match.Dst = inside, traffic.AnyAddress()
-			u.Translated = m.ToMapped(inside)
-			out = append(out, u)
-		}
 	}
-	if mapped := m.Mapped().Intersect(addr); !mapped.IsEmpty() {
+	sem := e.fw.Semantics()
+	if inside := sem.PolicyAddresses(m.Real()).Intersect(addr); !spec.InboundOnly && !inside.IsEmpty() {
+		u := base
+		u.Role, u.Side = NATRoleOutbound, firemon.NATKindSource
+		u.Match = traffic.Space{Src: inside, Dst: traffic.AnyAddress(), Service: traffic.AnyService()}
+		u.Translated = m.ToMapped(inside)
+		out = append(out, u)
+	}
+	if mapped := sem.PolicyAddresses(m.Mapped()).Intersect(addr); !mapped.IsEmpty() {
 		u := base
 		u.Role, u.Side = NATRoleInbound, firemon.NATKindDestination
 		u.Match = traffic.Space{Src: traffic.AnyAddress(), Dst: mapped, Service: traffic.AnyService()}
 		u.Translated = m.ToReal(mapped)
 		out = append(out, u)
-		if !m.Spec().InboundOnly {
+		// Source translation pools retain literal addresses.
+		if mapped = mapped.Intersect(m.Mapped()); !m.Spec().InboundOnly && !mapped.IsEmpty() {
 			u.Role, u.Side = NATRolePool, firemon.NATKindSource
 			u.Match.Src, u.Match.Dst = m.ToReal(mapped), traffic.AnyAddress()
 			u.Translated = mapped
@@ -498,11 +501,6 @@ func (e *Engine) natEffect(u NATUse, req Request, bind func(Request) ([]Request,
 	}
 	cov := natCoverage{allShadowed: true, review: u.Review}
 	for _, r := range requests {
-		// With a bridge-only export the vendor default is implicit. Both
-		// bound zones supply the path without a layer-3 table.
-		if _, ok := e.fw.RoutingTable(r.VirtualRouter); !ok && r.VirtualRouter == e.fw.Semantics().DefaultVirtualRouter && r.FromZone != "" && r.ToZone != "" {
-			r.VirtualRouter = ""
-		}
 		res, err := e.Query(r)
 		if err != nil || res.Incomplete {
 			cov.review = append(cov.review, "evaluation incomplete")
@@ -654,9 +652,11 @@ func (e *Engine) lookupPathHits(p Path, side firemon.NATKind) []NATHit {
 	if p.DestinationNAT != nil && (single || p.DestinationNAT.Side == side) {
 		out = append(out, *p.DestinationNAT)
 	}
-	for _, h := range p.SourceNAT {
-		if single || h.Side == side {
-			out = append(out, h)
+	for _, hits := range [][]NATHit{p.SourceNAT, p.Exemptions} {
+		for _, h := range hits {
+			if single || h.Side == side {
+				out = append(out, h)
+			}
 		}
 	}
 	return out

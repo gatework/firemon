@@ -131,7 +131,7 @@ func (fw *Firewall) compilePolicyRoutes(res *resolver) {
 // not exact, and the issues that make it undecidable.
 func (p *PBRRule) compileMatch(res *resolver) {
 	spec := p.spec
-	src, dst := res.operands(spec.Source), res.operands(spec.Destination)
+	src, dst := res.selector(spec.Source), res.selector(spec.Destination)
 	svc := res.serviceList(spec.Services)
 	if spec.NegateSource && src.exact() {
 		src.set = traffic.AnyAddress().Subtract(src.set)

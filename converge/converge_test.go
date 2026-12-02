@@ -177,3 +177,64 @@ func TestAnalyze_UnrestorableRuleIsReview(t *testing.T) {
 		}
 	}
 }
+
+func TestCoverageRetainsEarlierOppositeAction(t *testing.T) {
+	t.Parallel()
+	deny := firemon.SecurityRule{ID: "1", Action: firemon.ActionDeny}
+	permit := firemon.SecurityRule{ID: "2", Action: firemon.ActionPermit}
+	target := firemon.SecurityRule{ID: "3", Action: firemon.ActionPermit, Source: []firemon.AddressRef{firemon.InlineAddress(firemon.PrefixEntry(netip.MustParsePrefix("192.0.2.0/24")))}}
+	for _, tc := range []struct {
+		name   string
+		setup  func(a, b, c *firemon.SecurityRule)
+		budget int
+		by     []string
+	}{
+		{"narrow zone", func(a, _, _ *firemon.SecurityRule) { a.From = []string{"trust"} }, 0, []string{"1", "2"}},
+		{"narrow application", func(a, _, _ *firemon.SecurityRule) {
+			a.Conditions = []firemon.Condition{firemon.ApplicationCondition("ssh")}
+		}, 0, []string{"1", "2"}},
+		{"disjoint intra-zone scope", func(a, _, c *firemon.SecurityRule) {
+			a.Scope = firemon.ZoneScopeIntra
+			c.From, c.To = []string{"trust"}, []string{"outside"}
+		}, 0, []string{"2"}},
+		{"disjoint inter-zone scope", func(a, _, c *firemon.SecurityRule) {
+			a.Scope = firemon.ZoneScopeInter
+			c.From, c.To = []string{"trust"}, []string{"trust"}
+		}, 0, []string{"2"}},
+		{"disjoint applications", func(a, _, c *firemon.SecurityRule) {
+			a.Conditions = []firemon.Condition{firemon.ApplicationCondition("ssh")}
+			c.Conditions = []firemon.Condition{firemon.ApplicationCondition("smtp")}
+		}, 0, []string{"2"}},
+		{"fully hidden deny", func(a, b, _ *firemon.SecurityRule) { a.From = []string{"trust"}; *a, *b = *b, *a }, 0, []string{"2"}},
+		{"fragment budget", func(a, _, _ *firemon.SecurityRule) {
+			a.Source = []firemon.AddressRef{firemon.InlineAddress(firemon.HostEntry(netip.MustParseAddr("192.0.2.1")))}
+			a.Destination = []firemon.AddressRef{firemon.InlineAddress(firemon.HostEntry(netip.MustParseAddr("203.0.113.1")))}
+		}, 1, []string{"1", "2"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			a, b, c := deny, permit, target
+			tc.setup(&a, &b, &c)
+			cfg := &firemon.Config{Vendor: firemon.VendorHillstone, Zones: []firemon.Zone{{Name: "trust"}, {Name: "outside"}}, Rules: []firemon.SecurityRule{a, b, c}}
+			fw, err := firemon.Compile(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			report := converge.Analyze(fw, converge.Options{MaxSpaces: tc.budget})
+			category, tier := converge.CategoryRedundant, converge.TierSafe
+			if len(tc.by) > 1 {
+				category, tier = converge.CategoryShadowed, converge.TierReview
+			}
+			f, ok := report.Find(category.String() + ":3")
+			if !ok || f.Tier != tier || !slices.Equal(f.By, tc.by) {
+				t.Fatalf("finding %+v, wanted %s %s via %v", f, category, tier, tc.by)
+			}
+			if tier == converge.TierReview {
+				_, err := converge.Plan(fw, report, converge.Selection{IDs: []string{f.ID}}, converge.PlanOptions{})
+				if !errors.Is(err, converge.ErrNotSafe) {
+					t.Fatalf("accepted selected review finding: %v", err)
+				}
+			}
+		})
+	}
+}

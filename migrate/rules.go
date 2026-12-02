@@ -165,6 +165,44 @@ func (tr *translator) operands(res *ruleResult, refs []firemon.AddressRef, negat
 		res.notes = append(res.notes, "negated "+side+" written as its complement "+name)
 		return []firemon.AddressRef{firemon.NamedAddress(name)}
 	}
+	out := tr.addressOperands(res, refs)
+	if extra := tr.familyDifference(refs); !extra.IsEmpty() {
+		if tr.t.Semantics.IPv4InIPv6Selectors {
+			res.untranslatable("the target IPv6 " + side + " selector would also match IPv4 addresses outside its source scope")
+		} else if len(out) > 0 {
+			for _, entry := range entriesOf(extra) {
+				out = append(out, firemon.InlineAddress(entry))
+			}
+		}
+	}
+	return out
+}
+
+// familyDifference is the IPv4 portion that the same literal selectors match
+// on only one platform. Endpoint values used for translations stay literal.
+func (tr *translator) familyDifference(refs []firemon.AddressRef) traffic.AddressSet {
+	if tr.src.Semantics.IPv4InIPv6Selectors == tr.t.Semantics.IPv4InIPv6Selectors || len(refs) == 0 {
+		return traffic.AddressSet{}
+	}
+	var operands []traffic.AddressSet
+	for _, ref := range refs {
+		var addr traffic.AddressSet
+		if ref.IsInline() {
+			addr, _ = ref.Entry.Set()
+		} else {
+			addr, _ = tr.fw.Address(ref.Name)
+		}
+		operands = append(operands, addr)
+	}
+	literal := traffic.UnionAll(operands...)
+	sem := tr.src.Semantics
+	if tr.t.Semantics.IPv4InIPv6Selectors {
+		sem = tr.t.Semantics
+	}
+	return sem.PolicyAddresses(literal).Subtract(literal)
+}
+
+func (tr *translator) addressOperands(res *ruleResult, refs []firemon.AddressRef) []firemon.AddressRef {
 	var out []firemon.AddressRef
 	for _, ref := range refs {
 		switch {

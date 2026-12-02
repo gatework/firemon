@@ -8,6 +8,18 @@ import (
 	"github.com/gatework/firemon/traffic"
 )
 
+var zeroExtendedIPv4 = traffic.NewAddressSet(netip.PrefixFrom(netip.IPv6Unspecified(), 96))
+
+// PolicyAddresses returns the addresses a source or destination selector matches.
+// PAN-OS compares an IPv4 packet with IPv6 selectors after zero-extending it.
+func (s Semantics) PolicyAddresses(addrs traffic.AddressSet) traffic.AddressSet {
+	if !s.IPv4InIPv6Selectors || addrs.ContainsSet(traffic.AnyIPv4()) || !addrs.Overlaps(zeroExtendedIPv4) {
+		return addrs
+	}
+	embedded := addrs.Intersect(zeroExtendedIPv4)
+	return addrs.Union(shiftSet(embedded, zeroExtendedIPv4, traffic.AnyIPv4()))
+}
+
 // shiftSet maps every address of s, which must lie inside the single range
 // of from, to the address at the same offset inside the single range of to.
 func shiftSet(s, from, to traffic.AddressSet) traffic.AddressSet {

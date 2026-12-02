@@ -51,6 +51,18 @@ func (p *Planner) verify(changes []Change, intent Intent, needs []need, at time.
 	return nil
 }
 
+// selectorWidensIPv4 checks whether a new pair of address selectors would match
+// extra IPv4 packets. A packet cannot have endpoints of different families.
+func (p *Planner) selectorWidensIPv4(space traffic.Space) bool {
+	sem := p.fw.Semantics()
+	if !sem.IPv4InIPv6Selectors {
+		return false
+	}
+	src := sem.PolicyAddresses(space.Src).Intersect(traffic.AnyIPv4())
+	dst := sem.PolicyAddresses(space.Dst).Intersect(traffic.AnyIPv4())
+	return !src.IsEmpty() && !dst.IsEmpty() && (!space.Src.ContainsSet(src) || !space.Dst.ContainsSet(dst))
+}
+
 // checkScope verifies that every rule's newly matched packets lie inside
 // the intent scope of its zone pair.
 func (p *Planner) checkScope(after *firemon.Firewall, needs []need, intent Intent) error {
@@ -90,12 +102,27 @@ func (p *Planner) checkScope(after *firemon.Firewall, needs []need, intent Inten
 			return fmt.Errorf("%w: rule %s", ErrOutsideIntent, r.ID())
 		}
 		for _, s := range added {
-			if !scope.ContainsSpace(s) {
+			if !containsPackets(scope, s) {
 				return fmt.Errorf("%w: rule %s", ErrOutsideIntent, r.ID())
 			}
 		}
 	}
 	return nil
+}
+
+// Only same-family endpoint pairs can form a packet. A projected IPv4
+// source cannot widen an IPv6-only policy unless its destination admits IPv4.
+func containsPackets(scope traffic.Region, s traffic.Space) bool {
+	if scope.ContainsSpace(s) {
+		return true
+	}
+	for _, family := range []traffic.AddressSet{traffic.AnyIPv4(), traffic.AnyIPv6()} {
+		part := traffic.Space{Src: s.Src.Intersect(family), Dst: s.Dst.Intersect(family), Service: s.Service}
+		if !part.IsEmpty() && !scope.ContainsSpace(part) {
+			return false
+		}
+	}
+	return true
 }
 
 // A zone-based security rule also applies to other interfaces in the same

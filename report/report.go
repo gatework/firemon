@@ -209,14 +209,15 @@ type AppPorts struct {
 	Ports        string   `json:"ports"`
 }
 
-// NAT is one translation applied on a path.
+// NAT records a translation, exemption or possible match on a path.
 type NAT struct {
 	// VirtualRouter identifies the physical NAT table when IDs are local.
 	VirtualRouter string          `json:"virtual_router,omitempty"`
 	Side          firemon.NATKind `json:"side"`
 	Rule          string          `json:"rule"`
 	Static        bool            `json:"static,omitempty"`
-	Translated    string          `json:"translated"`
+	Translated    string          `json:"translated,omitempty"`
+	Exempt        bool            `json:"exempt,omitempty"`
 	// Position is the one-based position in the physical NAT table, or zero
 	// for an uncertain entry.
 	Position  int    `json:"position,omitempty"`
@@ -681,6 +682,9 @@ func pathSummary(p query.Path) Path {
 	for _, h := range p.SourceNAT {
 		out.NAT = append(out.NAT, natLine(h))
 	}
+	for _, h := range p.Exemptions {
+		out.NAT = append(out.NAT, natLine(h))
+	}
 	for _, ref := range p.NATUncertain {
 		n := NAT{Rule: ref.ID(), Static: ref.Static != nil, Uncertain: true, Traffic: describe(traffic.NewRegion(p.Original), p)}
 		if ref.Rule != nil {
@@ -701,6 +705,9 @@ func natLine(h query.NATHit) NAT {
 	switch {
 	case h.Rule != nil:
 		spec := h.Rule.Spec()
+		if h.Rule.Exempts() {
+			n.Exempt, n.Translated = true, ""
+		}
 		n.Rule, n.VirtualRouter, n.Position = spec.ID, spec.VirtualRouter, h.Position+1
 	case h.Static != nil:
 		spec := h.Static.Spec()

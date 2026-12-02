@@ -60,6 +60,8 @@ var reasonRules = []reasonRule{
 	{re: regexp.MustCompile(`^readback did not identify the target vendor$`), repl: "命令回读未识别为目标厂商"},
 	{re: regexp.MustCompile(`^target commands could not be (?:parsed|compiled): (.+)$`), repl: "目标命令无法回读或编译：$1"},
 	{re: regexp.MustCompile(`^target parser could not account for (\d+) command diagnostics$`), repl: "目标命令回读产生 $1 项解析诊断"},
+	{re: regexp.MustCompile(`^an earlier opposite action may decide part of the covered traffic$`), repl: "较早的反向动作可能决定部分流量，请复核策略意图"},
+	{re: regexp.MustCompile(`^static forwarding could not be verified against the source routing table$`), repl: "静态路由的实际出口或不可达范围与源路由表不一致"},
 	{re: regexp.MustCompile(`^target command readback differs for (.+)$`), repl: "目标命令回读与预期项 $1 有差异"},
 	{re: regexp.MustCompile(`^target command readback differs from the planned configuration$`), repl: "目标命令回读与计划配置有差异"},
 	{re: regexp.MustCompile(`^the source rule has no target rule$`), repl: "源策略缺少对应的目标策略"},

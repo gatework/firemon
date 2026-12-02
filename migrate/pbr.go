@@ -293,7 +293,7 @@ func (tr *translator) verifyPolicyRoutes(items []Item, back *firemon.Firewall) {
 			after := target[id]
 			if after == nil || !before.DecidableFor(false) || !after.DecidableFor(false) ||
 				before.Spec().Disabled != after.Spec().Disabled || !before.Match().ContainsSpace(after.Match()) || !after.Match().ContainsSpace(before.Match()) ||
-				!tr.samePolicyExits(before.Egresses(), after.Egresses()) {
+				!tr.sameForwardingExits(before.Egresses(), after.Egresses(), false) {
 				it.review("the policy route's match or forwarding could not be verified against the source")
 				break
 			}
@@ -301,21 +301,29 @@ func (tr *translator) verifyPolicyRoutes(items []Item, back *firemon.Firewall) {
 	}
 }
 
-func (tr *translator) samePolicyExits(source, target []firemon.Egress) bool {
+func (tr *translator) sameForwardingExits(source, target []firemon.Egress, compareDestinations bool) bool {
 	if len(source) == 0 || len(source) != len(target) {
 		return false
 	}
 	type exit struct {
-		vr, iface, zone string
-		gateway         netip.Addr
+		vr, iface, zone, addresses string
+		gateway                    netip.Addr
+	}
+	// Policy routes resolve a next hop, while a static lookup partitions the
+	// packet destinations among potentially overlapping and equal-cost exits.
+	addresses := func(e firemon.Egress) string {
+		if compareDestinations {
+			return e.Addresses.String()
+		}
+		return ""
 	}
 	actual := make(map[exit]int, len(target))
 	for _, e := range target {
-		actual[exit{cmpVR(e.Route.VirtualRouter, tr.t.Semantics.DefaultVirtualRouter), e.Interface, e.Zone, e.NextHop}]++
+		actual[exit{cmpVR(e.Route.VirtualRouter, tr.t.Semantics.DefaultVirtualRouter), e.Interface, e.Zone, addresses(e), e.NextHop}]++
 	}
 	for _, e := range source {
 		vr := tr.vr(cmpVR(e.Route.VirtualRouter, tr.src.Semantics.DefaultVirtualRouter))
-		want := exit{vr, tr.iface(e.Interface), tr.zone(e.Zone), e.NextHop}
+		want := exit{vr, tr.iface(e.Interface), tr.zone(e.Zone), addresses(e), e.NextHop}
 		if e.Interface == "" || actual[want] == 0 {
 			return false
 		}

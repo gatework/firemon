@@ -13,15 +13,20 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/gatework/netops/cache"
+	"github.com/gatework/netops/config"
 	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/store/archive"
 	"github.com/gatework/netops/store/backup"
 
 	"github.com/gatework/firemon"
 
 	"github.com/gatework/firemon/adapter/filestore"
+	"github.com/gatework/firemon/adapter/netconnector"
 	"github.com/gatework/firemon/deploy"
 	"github.com/gatework/firemon/design"
 	"github.com/gatework/firemon/internal/bootstrap"
+	"github.com/gatework/firemon/internal/workflow"
 	"github.com/gatework/firemon/planfile"
 	"github.com/gatework/firemon/query"
 	"github.com/gatework/firemon/report"
@@ -29,13 +34,14 @@ import (
 
 type memberCheck struct {
 	orderMember
-	Snapshot    string          `json:"snapshot,omitempty"`
-	Observed    string          `json:"observed,omitempty"`
-	ObservedAt  time.Time       `json:"observed_at,omitzero"`
-	Receipt     *deploy.Receipt `json:"receipt,omitempty"`
-	Verified    bool            `json:"verified"`
-	Issues      []string        `json:"issues,omitempty"`
-	observation filestore.Snapshot
+	ArchiveRecovered bool            `json:"archive_recovered,omitempty"`
+	Snapshot         string          `json:"snapshot,omitempty"`
+	Observed         string          `json:"observed,omitempty"`
+	ObservedAt       time.Time       `json:"observed_at,omitzero"`
+	Receipt          *deploy.Receipt `json:"receipt,omitempty"`
+	Verified         bool            `json:"verified"`
+	Issues           []string        `json:"issues,omitempty"`
+	observation      filestore.Snapshot
 }
 
 type scopeCheck struct {
@@ -147,11 +153,7 @@ func (o *options) checkOrder(ctx context.Context, order workOrder, dir, journalR
 		if m.File != "" {
 			m.checkReceipt(ctx, filepath.Join(dir, m.File), journal)
 		}
-		if index == nil {
-			m.checkSnapshot(ctx, store, snapshots, order.Created, r.At)
-		} else {
-			o.checkFixedMember(ctx, index, &m, snapshots, order.Created, r.At)
-		}
+		o.checkMemberEvidence(ctx, &m, index, store, snapshots, order.Created, r.At)
 		m.Verified = len(m.Issues) == 0
 		r.Verified = r.Verified && m.Verified
 		r.Members = append(r.Members, m)
@@ -208,6 +210,9 @@ func (m *memberCheck) checkReceipt(ctx context.Context, path string, journal dep
 		m.Issues = append(m.Issues, "设备方案的目标、基线、摘要或预期配置与整单不符")
 		return
 	}
+	if binding, ok := doc.Source(); ok {
+		m.Zone, m.Services = binding.Zone, binding.Services
+	}
 	if src := doc.ObservationSource(); src.Environment != "" {
 		if m.Source != (planfile.Source{}) && m.Source != src {
 			m.Issues = append(m.Issues, "设备方案的采集环境、成员或视图与整单不符")
@@ -244,7 +249,7 @@ func receiptIssue(rc deploy.Receipt, err error) string {
 			return candidateProgress(rc)
 		}
 		return "设备执行未完整确认，请核对执行记录、运行配置及保存或提交结果"
-	case errors.Is(err, deploy.ErrSnapshot) && !errors.Is(err, deploy.ErrArchive) && !rc.ObservedAt.IsZero():
+	case (errors.Is(err, deploy.ErrSnapshot) || errors.Is(err, deploy.ErrArchive)) && !rc.ObservedAt.IsZero():
 		return ""
 	default:
 		return "执行证据待核验：" + err.Error()
@@ -255,6 +260,98 @@ func sameMemberHost(a, b string) bool {
 	left, e1 := netip.ParseAddr(a)
 	right, e2 := netip.ParseAddr(b)
 	return e1 == nil && e2 == nil && left.Unmap() == right.Unmap()
+}
+
+// A bound work order follows the original environment's physical observations.
+// An explicitly pinned member is still checked against newer known evidence.
+func (o *options) checkMemberEvidence(ctx context.Context, m *memberCheck, fixed *backup.Directory, store *filestore.Store, snapshots []filestore.Snapshot, created, now time.Time) {
+	if m.Source.Environment != "" {
+		target, err := netconnector.Target(m.Vendor, m.Device.Host)
+		if err != nil {
+			m.Issues = append(m.Issues, "无效的成员地址："+err.Error())
+			return
+		}
+		env, err := o.environmentForSource(ctx, target, m.Vendor, m.Source)
+		if err != nil {
+			m.Issues = append(m.Issues, "无法确认工单的配置视图或成员："+err.Error())
+			return
+		}
+		s, err := o.environmentObservation(ctx, env, m)
+		if err != nil {
+			m.Issues = append(m.Issues, "无法核实该环境的运行配置："+err.Error())
+			return
+		}
+		if fixed == nil {
+			if s.Firewall == nil {
+				m.Issues = append(m.Issues, "缺少该环境成员的新鲜运行配置，请用 collect 采集或指定工单导出后采集的固定快照")
+				return
+			}
+			m.Snapshot = s.Device
+			m.checkObservation(s, snapshots, created, now)
+			return
+		}
+		if s.Firewall != nil {
+			snapshots = append(snapshots, s)
+		}
+	}
+	if fixed != nil {
+		o.checkFixedMember(ctx, fixed, m, snapshots, created, now)
+	} else {
+		m.checkSnapshot(ctx, store, snapshots, created, now)
+	}
+}
+
+// environmentObservation uses the acquisition marker's time and digest. Import time,
+// cached reads and fallback configuration cannot establish a physical observation.
+func (o *options) environmentObservation(ctx context.Context, env *environmentPublication, m *memberCheck) (filestore.Snapshot, error) {
+	s := filestore.Snapshot{Device: env.name() + "/" + env.member.ID, Environment: env.name(), Member: env.member.ID,
+		View: env.member.Labels["view"], Host: env.member.Mgmt.String(), Vendor: m.Vendor}
+	marker, err := env.read(ctx)
+	if err != nil || marker.At.IsZero() {
+		return s, err
+	}
+	if marker.Digest == "" {
+		s.PendingSince = marker.At
+		return s, env.pending()
+	}
+	a, err := archive.OpenExisting(filepath.Join(env.profile.CacheDir, "configurations"))
+	if err != nil {
+		return s, err
+	}
+	// A collector may have stored a newer physical read and stopped before
+	// publishing its marker. A known newer observation invalidates the old proof.
+	head, status, err := a.Status(ctx, env.key)
+	if err != nil {
+		return s, err
+	}
+	if head != nil && head.Checked.Equal(marker.At) && head.Version.Digest != marker.Digest {
+		return s, env.pending()
+	}
+	if status != nil && status.Receipt != nil && status.Receipt.Source == cache.SourceCollected {
+		for _, dim := range status.Receipt.Dimensions {
+			if dim.Dimension == "configuration" && dim.ObservedAt.After(marker.At) {
+				return s, env.pending()
+			}
+		}
+	}
+	// An import can become the archive head after a physical observation. The
+	// marker pins the exact observed bytes, including when a newer file differs.
+	raw, err := a.Get(ctx, config.Version{Digest: marker.Digest})
+	if err != nil {
+		return s, err
+	}
+	zone := cmp.Or(m.Zone, o.timezone)
+	p, err := platformFor(m.Vendor, zone, m.Services)
+	if err != nil {
+		return s, err
+	}
+	loaded, err := o.parseSource(ctx, workflow.Source{Platform: p, Host: s.Host}, raw, zone)
+	if err != nil {
+		return s, err
+	}
+	s.CollectedAt, s.Persistence, s.WriteReview = marker.At, string(marker.Persistence), string(marker.Review)
+	s.Firewall, s.Fingerprint, s.ServiceBook = loaded.Firewall, loaded.Firewall.Fingerprint(), p.ServiceOverrides
+	return s, nil
 }
 
 func (m *memberCheck) checkSnapshot(ctx context.Context, store *filestore.Store, snapshots []filestore.Snapshot, created, now time.Time) {
@@ -299,6 +396,10 @@ func (o *options) checkFixedMember(ctx context.Context, index *backup.Directory,
 }
 
 func (m *memberCheck) checkObservation(s filestore.Snapshot, snapshots []filestore.Snapshot, created, now time.Time) {
+	if s.Environment != "" && (s.Environment != m.Source.Environment || s.Member != m.Source.Member || s.View != m.Source.View) {
+		m.Issues = append(m.Issues, "观测环境、物理成员标识或配置视图与工单不符")
+		return
+	}
 	if s.Vendor != m.Vendor || !sameMemberHost(s.Host, m.Device.Host) {
 		m.Issues = append(m.Issues, "快照厂商或管理地址与工单成员不符")
 		return
@@ -317,6 +418,9 @@ func (m *memberCheck) checkObservation(s filestore.Snapshot, snapshots []filesto
 		return
 	}
 	for _, other := range snapshots {
+		if other.Environment != "" && (other.Environment != m.Source.Environment || other.Member != m.Source.Member || other.View != m.Source.View) {
+			continue
+		}
 		if other.Device == s.Device || !sameMemberHost(other.Host, s.Host) {
 			continue
 		}
@@ -329,11 +433,17 @@ func (m *memberCheck) checkObservation(s filestore.Snapshot, snapshots []filesto
 		}
 	}
 	m.observation = s
-	if s.Persistence != "" && s.Persistence != string(deploy.Confirmed) && s.Persistence != string(deploy.Skipped) {
-		m.Issues = append(m.Issues, "该成员最新观测的保存或提交状态仍待核实")
-	}
-	if evidence.Digest(s.Fingerprint) != m.Expected && !m.matchesVersionedReadback(s) {
+	matched := evidence.Digest(s.Fingerprint) == m.Expected || m.matchesVersionedReadback(s)
+	if !matched {
 		m.Issues = append(m.Issues, "运行配置指纹与工单预期不符")
+	}
+	// A collection may repair only the local publication of this same write.
+	// A different interruption cannot inherit an older save acknowledgement.
+	rc := m.Receipt
+	m.ArchiveRecovered = matched && rc != nil && rc.Environment != "" && rc.Archive != deploy.Confirmed &&
+		rc.Writes == deploy.Confirmed && rc.Persistence == deploy.Confirmed && rc.ReviewDigest.Valid() && string(rc.ReviewDigest) == s.WriteReview
+	if m.File != "" && !m.ArchiveRecovered && s.Persistence != "" && s.Persistence != string(deploy.Confirmed) && s.Persistence != string(deploy.Skipped) {
+		m.Issues = append(m.Issues, "该成员最新观测的保存或提交状态仍待核实")
 	}
 }
 
@@ -445,6 +555,9 @@ func (r orderCheck) print(cmd *cobra.Command) error {
 		if m.Observed != "" {
 			p.f("  观测 %.16s　%s　%s\n", m.Observed, m.ObservedAt.Format(time.RFC3339), m.Snapshot)
 		}
+		if m.ArchiveRecovered {
+			p.f("  环境归档已由该成员后续采集补证，原执行回执保留当时的发布结果\n")
+		}
 		if m.Receipt != nil {
 			p.f("  写入 %s　回读 %s　保存或提交 %s\n", deploymentPhase(m.Receipt.Writes), deploymentPhase(m.Receipt.Readback), deploymentPhase(m.Receipt.Persistence))
 		}
@@ -523,6 +636,10 @@ func printObservedPath(p *printer, path report.ObservedPath) {
 		table := ""
 		if n.VirtualRouter != "" && n.VirtualRouter != path.VirtualRouter {
 			table = "　虚拟路由器 " + n.VirtualRouter
+		}
+		if n.Exempt {
+			p.f("      NAT 豁免 %s（第 %d 条）　%s%s\n", n.Rule, n.Position, trafficText(n.Traffic), table)
+			continue
 		}
 		p.f("      %s %s（第 %d 条）　%s%s\n", text(natSideText, n.Side, n.Side.String()), n.Rule, n.Position, n.Translated, table)
 	}

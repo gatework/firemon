@@ -115,3 +115,30 @@ func TestChangeRejectsUnknownApplicationBeforeDesign(t *testing.T) {
 		t.Fatalf("invalid application: %d %s%s, ledger %v, %v", code, out, diag, files, err)
 	}
 }
+
+func TestAllowedRequestExportsObservationOnlyOrder(t *testing.T) {
+	t.Parallel()
+	env, id := importFirewallFiles(t, "edge", hillstoneConf)
+	for _, batch := range []bool{false, true} {
+		dir := filepath.Join(t.TempDir(), "review")
+		args := []string{"search", "--snapshot", id, "--plan-out", dir, "--json"}
+		if batch {
+			path := filepath.Join(t.TempDir(), "requests.csv")
+			if err := os.WriteFile(path, []byte("T1,198.51.100.9,172.16.0.10,443\nT2,198.51.100.9,172.16.0.10,443\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			args = append(args, "--file", path)
+		} else {
+			args = append(args, "--src", "198.51.100.9", "--dst", "172.16.0.10", "--service", "443")
+		}
+		code, out, diag := runEnv(t, env, "", args...)
+		files, err := os.ReadDir(dir)
+		if err != nil || code != 0 || len(files) != 1 || !strings.HasSuffix(files[0].Name(), ".order") || !strings.Contains(out, files[0].Name()) {
+			t.Fatalf("batch %v export: code %d dir %v: %s%s", batch, code, err, diag, out)
+		}
+		code, _, diag = runEnv(t, env, "", "verify", "--order", filepath.Join(dir, files[0].Name()), "--snapshot", id)
+		if code != cli.ExitUndecided {
+			t.Fatalf("old import closed observation-only order: exit %d, %s", code, diag)
+		}
+	}
+}

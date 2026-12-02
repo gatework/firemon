@@ -1,6 +1,7 @@
 package migrate
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"reflect"
@@ -57,11 +58,11 @@ func (tr *translator) verifyCommands(ctx context.Context, res *Result, expected 
 	if len(back.Diagnostics) > 0 {
 		unverified(res, fmt.Sprintf("target parser could not account for %d command diagnostics", len(back.Diagnostics)))
 	}
-	tr.checkItems(res, expected, out, back)
+	tr.checkItems(ctx, res, expected, out, back)
 	tr.verifyPolicyRoutes(res.Items, out)
 }
 
-func (tr *translator) checkItems(res *Result, expected, out *firemon.Firewall, back *firemon.Config) {
+func (tr *translator) checkItems(ctx context.Context, res *Result, expected, out *firemon.Firewall, back *firemon.Config) {
 	want := targetRecords(tr.out, expected)
 	got := targetRecords(back, out)
 	src := tr.fw.Rules()
@@ -74,6 +75,7 @@ func (tr *translator) checkItems(res *Result, expected, out *firemon.Firewall, b
 	mappings := sourceMappings(tr.fw)
 	changes := tr.destinationChanges()
 	shifted := tr.shiftedSchedules(out)
+	changedRoutes := tr.changedRouteExits(ctx, out)
 	different := !sameDefaults || !ordered || !natOrder
 	for i := range res.Items {
 		it := &res.Items[i]
@@ -90,17 +92,18 @@ func (tr *translator) checkItems(res *Result, expected, out *firemon.Firewall, b
 			different = true
 		}
 		switch {
+		case it.Kind == ItemKindRoute && it.Fidelity == FidelityExact && changedRoutes[it.Source]:
+			it.review("static forwarding could not be verified against the source routing table")
+			different = true
 		case (it.Kind == ItemKindRule || it.Kind == ItemKindDefault) && !ordered:
 			it.review("target rule order differs after command readback")
 		case it.Kind == ItemKindDefault && (len(it.Target) == 0 || !sameDefaults):
 			it.review("the source default action could not be established on the target")
 		case it.Kind == ItemKindNAT && !natOrder:
 			it.review("target NAT order differs after command readback")
-		case it.Kind == ItemKindNAT && mappings[it.Source] != nil && it.Fidelity == FidelityExact:
-			if !mappingReadBack(mappings[it.Source], out, it.Target) {
-				it.review("bidirectional address translation differs after command readback")
-				different = true
-			}
+		case it.Kind == ItemKindNAT && mappings[it.Source] != nil && it.Fidelity == FidelityExact && !mappingReadBack(mappings[it.Source], out, it.Target):
+			it.review("bidirectional address translation differs after command readback")
+			different = true
 		}
 		for _, name := range it.Target {
 			key := recordKey{kind: it.Kind, name: name}
@@ -114,6 +117,28 @@ func (tr *translator) checkItems(res *Result, expected, out *firemon.Firewall, b
 	if different && res.ReadbackIssue == "" {
 		res.ReadbackIssue = "target command readback differs from the planned configuration"
 	}
+}
+
+// changedRouteExits compares the source and realized routing decisions across each
+// entire static prefix, including more-specific routes, recursive gateways and ECMP.
+func (tr *translator) changedRouteExits(ctx context.Context, back *firemon.Firewall) map[string]bool {
+	checked := make(map[string]bool, len(tr.src.Routes))
+	for _, r := range tr.src.Routes {
+		if ctx.Err() != nil {
+			break
+		}
+		key := r.VirtualRouter + " " + r.Destination.String()
+		if _, seen := checked[key]; seen {
+			continue
+		}
+		vr := cmp.Or(r.VirtualRouter, tr.src.Semantics.DefaultVirtualRouter)
+		addresses := traffic.NewAddressSet(r.Destination)
+		before, lostBefore := tr.fw.Forward(vr, addresses)
+		after, lostAfter := back.Forward(tr.vr(vr), addresses)
+		checked[key] = !lostBefore.Equal(lostAfter) || len(before) != len(after) ||
+			(len(before) > 0 && !tr.sameForwardingExits(before, after, true))
+	}
+	return checked
 }
 
 // Absolute windows carry their own instants. Recurrences follow the device

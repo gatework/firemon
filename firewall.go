@@ -330,7 +330,7 @@ func (fw *Firewall) compileRules(res *resolver) {
 // ruleSpace resolves a rule's operands into its exact match space, an
 // upper bound of what it can match, and the reasons the match is inexact.
 func ruleSpace(res *resolver, spec SecurityRule) (match, bound traffic.Space, issues []Issue, domains destinationDomains, certain bool) {
-	src, dst := res.operands(spec.Source), res.operands(spec.Destination)
+	src, dst := res.selector(spec.Source), res.selector(spec.Destination)
 	svc := res.serviceList(spec.Services)
 	if len(spec.ServiceEntries) > 0 {
 		if len(spec.Services) == 0 {
@@ -400,7 +400,7 @@ func (fw *Firewall) compileNAT(res *resolver) {
 			spec.VirtualRouter = fw.Semantics().NATTableRouter(spec.VirtualRouter)
 		}
 		n := &NATRule{spec: spec}
-		src, dst := res.operands(spec.Source), res.operands(spec.Destination)
+		src, dst := res.selector(spec.Source), res.selector(spec.Destination)
 		svc := res.serviceList(spec.Services)
 		n.match = traffic.Space{Src: src.set, Dst: dst.set, Service: svc.set}
 		n.bound = n.match

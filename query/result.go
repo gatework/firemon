@@ -108,14 +108,14 @@ type Decision struct {
 type NATHit struct {
 	Rule   *firemon.NATRule       // nil for static NAT
 	Static *firemon.StaticMapping // nil for dynamic NAT
-	// Side is the rewritten side: source or destination.
+	// Side identifies the source or destination NAT table entry.
 	Side firemon.NATKind
 	// Translated is the rewritten address set.
 	Translated traffic.AddressSet
 	// Position is the rule's place in its NAT list (zero-based): NAT is
 	// first-match in order, like security rules.
 	Position int
-	// Space is the traffic this rule translates on the path.
+	// Space is the traffic this rule translates or exempts on the path.
 	Space traffic.Region
 }
 
@@ -147,6 +147,8 @@ type Path struct {
 	// DestinationNAT and SourceNAT are the translations applied, if any.
 	DestinationNAT *NATHit
 	SourceNAT      []NATHit
+	// Exemptions records first matches that keep the packet unchanged.
+	Exemptions []NATHit
 	// Domain and Application name the target of this path when the request
 	// asked by domain or by application; DomainResolved reports that the
 	// domain's addresses were known.

@@ -171,3 +171,67 @@ func TestExplicitEnvironmentPublicationTarget(t *testing.T) {
 		t.Fatal("associated wrong vendor")
 	}
 }
+
+// A file import, including an import after a physical collection, must never
+// upgrade the time or the bytes that can close an access ticket.
+func TestOrderFollowsCollectedMemberBytes(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	dev := device.Device{ID: "edge", Mgmt: netip.MustParseAddr("192.0.2.1"), Platform: "hillstone", Labels: map[string]string{"view": "dc"}}
+	profile := &bootstrap.Environment{Name: "lab", CacheDir: t.TempDir()}
+	source := newEnvironmentPublication(profile, dev)
+	root := filepath.Join(profile.CacheDir, "configurations")
+	a, err := archive.Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile("../../vendors/hillstone/testdata/basic.conf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := &options{}
+	m := memberCheck{orderMember: orderMember{Vendor: firemon.VendorHillstone, Zone: "UTC"}}
+	at := time.Now().UTC().Add(-time.Hour)
+	collect := func(text string, when time.Time) filestore.Snapshot {
+		t.Helper()
+		obs, err := a.ObserveSession(ctx, dev, "dc", cache.ModeLive, time.Hour, func(context.Context) (archive.ReadResult, error) {
+			return archive.ReadResult{Text: text, ObservedAt: when}, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = source.checkRead(ctx, obs, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := source.close(); err != nil {
+			t.Fatal(err)
+		}
+		s, err := o.environmentObservation(ctx, source, &m)
+		if err != nil || s.Firewall == nil || !s.CollectedAt.Equal(when) || s.View != "dc" {
+			t.Fatalf("observation at %v: %v", when, err)
+		}
+		return s
+	}
+	first := collect(string(raw), at)
+	drift := collect(string(raw)+"\nhostname changed\n", at.Add(time.Minute))
+	if first.Fingerprint == drift.Fingerprint {
+		t.Fatal("did not observe drift")
+	}
+	if _, err := archive.Import(ctx, root, config.Backup{Device: source.key, Text: string(raw), At: at.Add(2 * time.Minute)}, false); err != nil {
+		t.Fatal(err)
+	}
+	check, err := o.environmentObservation(ctx, source, &m)
+	if err != nil || check.Fingerprint != drift.Fingerprint || !check.CollectedAt.Equal(drift.CollectedAt) {
+		t.Fatalf("import replaced physical observation: %v", err)
+	}
+	_, err = a.ObserveSession(ctx, dev, "dc", cache.ModeLive, time.Hour, func(context.Context) (archive.ReadResult, error) {
+		return archive.ReadResult{Text: string(raw), ObservedAt: at.Add(3 * time.Minute)}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = o.environmentObservation(ctx, source, &m); !errors.Is(err, filestore.ErrPending) {
+		t.Fatalf("older marker masked newer physical read: %v", err)
+	}
+}

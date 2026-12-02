@@ -161,6 +161,8 @@ type view struct {
 	// resolve to; its certain part decides, and the rest is taken not to
 	// match an address target (a premise).
 	domainPremise bool
+	// No domain premise settles an unresolved source identity.
+	userUncertain bool
 }
 
 // ruleView adapts a rule to the target of path p: an application target
@@ -206,7 +208,7 @@ func (e *Engine) ruleView(r *firemon.Rule, p *Path) view {
 		}
 	}
 	if p.Domain == "" {
-		if !v.decidable && !p.strict && !unknownApp && byDomain(r) && r.DecidableWithout(e.settledKinds(named)...) {
+		if !v.decidable && !p.strict && !unknownApp && !v.userUncertain && byDomain(r) && r.DecidableWithout(e.settledKinds(named)...) {
 			v.domainPremise = true
 		}
 		return v

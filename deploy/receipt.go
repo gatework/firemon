@@ -185,7 +185,8 @@ func previous(ctx context.Context, j ReceiptReader, id apply.Identity, review ev
 // Publication binds query sources to the physical member before deployment.
 // Begin marks their previous generation pending before the first physical
 // write. Each destination gets the same verified running configuration,
-// observation time and distinct device persistence outcome.
+// observation time and distinct device persistence outcome. Verify also publishes
+// an independent running-state observation under the same device lease.
 type Publication struct {
 	Name, Environment string
 	Begin             func(context.Context, *firemon.Firewall, string, time.Time, time.Time) error
@@ -343,7 +344,7 @@ func (p *progress) save(ctx context.Context, target device.Device, requireActive
 	return p.store.SaveReceipt(pctx, *r)
 }
 
-func (p *progress) publish(ctx context.Context) error {
+func (p *progress) publish(ctx context.Context, persistence Phase) error {
 	if p.publication == nil {
 		return nil
 	}
@@ -359,7 +360,7 @@ func (p *progress) publish(ctx context.Context) error {
 		}
 		pctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), apply.DefaultPersistTimeout)
 		defer cancel()
-		err := publish(pctx, fw, raw, at, r.Persistence)
+		err := publish(pctx, fw, raw, at, persistence)
 		if err != nil {
 			*phase = Failed
 			err = fmt.Errorf("%w: %w", cause, err)
@@ -368,7 +369,10 @@ func (p *progress) publish(ctx context.Context) error {
 		}
 		// One destination can succeed before the other fails or the process
 		// stops. Checkpoint each outcome. Settlement retries this checkpoint.
-		return errors.Join(err, p.store.SaveReceipt(pctx, *r))
+		if p.store != nil {
+			err = errors.Join(err, p.store.SaveReceipt(pctx, *r))
+		}
+		return err
 	}
 	return errors.Join(write(&r.Snapshot, ErrSnapshot, p.publication.Snapshot), write(&r.Archive, ErrArchive, p.publication.Archive))
 }

@@ -20,6 +20,7 @@ import (
 	"github.com/gatework/netops/cache"
 	"github.com/gatework/netops/capture"
 	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/evidence"
 	"github.com/gatework/netops/failure"
 )
 
@@ -95,6 +96,30 @@ func TestCounterExportRetainsUnconfirmedRows(t *testing.T) {
 	}
 	if _, err := hits.Decode(&out, time.Time{}, time.Time{}); !errors.Is(err, hits.ErrFormat) {
 		t.Fatalf("failed counter export was importable: %v", err)
+	}
+	f.Failure = ""
+	f.Receipt.Device = f.Device
+	f.Receipt.Dimensions = []cache.DimensionReceipt{{Dimension: "policy_hits", Source: cache.SourceCollected, Status: evidence.StatusComplete, ObservedAt: output.RecordedAt,
+		Commands: []cache.CommandReceipt{{Command: output.Command, Source: cache.SourceCollected, ObservedAt: output.RecordedAt}},
+	}}
+	out.Reset()
+	if err := o.reportCounterEvidence(cmd, p, output, f, nil, false); err != nil {
+		t.Fatal(err)
+	}
+	export := out.String()
+	snap, err := hits.Decode(strings.NewReader(export), time.Time{}, time.Time{})
+	if err != nil || snap.Firewall != "edge" || !snap.Taken.Equal(output.RecordedAt) || len(snap.Counters) != 1 {
+		t.Fatalf("confirmed collection did not round-trip: %+v %v", snap, err)
+	}
+	for _, received := range []string{
+		strings.Replace(export, `"edge"`, `"other"`, 1),
+		strings.Replace(export, `"policy_hits"`, `"routes"`, 1),
+		strings.Replace(export, `"complete"`, `"partial"`, 1),
+		strings.Replace(export, "firemon.hits.collect.v1", "firemon.health.v1", 1),
+	} {
+		if _, err := hits.Decode(strings.NewReader(received), time.Time{}, time.Time{}); !errors.Is(err, hits.ErrFormat) {
+			t.Fatalf("accepted foreign or incomplete evidence: %v", err)
+		}
 	}
 	o.json = false
 	out.Reset()

@@ -654,7 +654,12 @@ func printNATSummary(p *printer, paths []report.Path) {
 				if n.Position > 0 {
 					order = "（第 " + itoa(n.Position) + " 条）"
 				}
-				desc = text(natSideText, n.Side, n.Side.String()) + " " + n.Rule + order + "：" + cmp.Or(n.Traffic, "-") + " → " + n.Translated
+				if n.Exempt {
+					key += "|exempt|" + n.Traffic
+					desc = "NAT 豁免 " + n.Rule + order + "：" + n.Traffic
+				} else {
+					desc = text(natSideText, n.Side, n.Side.String()) + " " + n.Rule + order + "：" + cmp.Or(n.Traffic, "-") + " → " + n.Translated
+				}
 			}
 			if i := slices.IndexFunc(lines, func(l line) bool { return l.key == key }); i >= 0 {
 				lines[i].parts++
@@ -666,7 +671,7 @@ func printNATSummary(p *printer, paths []report.Path) {
 	for _, l := range lines {
 		more := ""
 		if l.parts > 1 {
-			more = "（同一规则另转换 " + itoa(l.parts-1) + " 段流量）"
+			more = "（同一规则另命中 " + itoa(l.parts-1) + " 段流量）"
 		}
 		p.f("  %s%s\n", cut(l.text, false), more)
 	}

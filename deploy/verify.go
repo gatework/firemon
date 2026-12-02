@@ -66,7 +66,8 @@ func observe(ctx context.Context, s Session, j apply.Journal, req Request, p *ch
 		}
 	}
 	var err error
-	r.Record, err = apply.Run(ctx, apply.Request[*firemon.Firewall]{Mode: apply.ModeDryRun, Plan: &v, Session: &readSession{Session: s, unversioned: req.UnversionedPAN, version: &r.LiveVersion}, Journal: j, Now: now})
+	transport := &readSession{Session: s, unversioned: req.UnversionedPAN, version: &r.LiveVersion}
+	r.Record, err = apply.Run(ctx, apply.Request[*firemon.Firewall]{Mode: apply.ModeDryRun, Plan: &v, Session: transport, Journal: j, Now: now})
 	if v.observed != "" {
 		r.Record.Observed = v.observed
 		r.Record.Unconfirmed = true
@@ -74,6 +75,28 @@ func observe(ctx context.Context, s Session, j apply.Journal, req Request, p *ch
 	r.Readback = Confirmed
 	if err != nil {
 		r.Readback = Unconfirmed
+	}
+	if pub := req.Publication; v.observed != "" && pub != nil {
+		fw, raw, at := s.Readback()
+		if fw == nil || fw != transport.raw || raw == "" || at.IsZero() {
+			return errors.Join(err, ErrSnapshot)
+		}
+		r.ObservedAt = at
+		persistence := Unconfirmed
+		if v.observed == p.expected {
+			persistence = r.Persistence
+		}
+		pctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), apply.DefaultPersistTimeout)
+		defer cancel()
+		r.SnapshotName, r.Environment = pub.Name, pub.Environment
+		if pub.Begin != nil {
+			if beginErr := pub.Begin(pctx, fw, raw, at, at); beginErr != nil {
+				return errors.Join(err, ErrSnapshot, beginErr)
+			}
+		}
+		p.observed = fw
+		step := progress{session: s, receipt: r, plan: p, publication: pub}
+		return errors.Join(err, step.publish(pctx, persistence))
 	}
 	return err
 }
