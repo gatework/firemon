@@ -4,6 +4,8 @@ All notable changes are documented here, following [Keep a Changelog](https://ke
 
 ## [Unreleased]
 
+## v0.15.0（2026-12-02）
+
 - 策略查询按 PAN-OS 地址族、用户身份及 HIP 条件复核首条策略。已知两端二层区域的透明设备可在无路由表时查询。解析模型升至 13，旧方案需重新生成。
 - NAT 查询保留首条豁免的原生规则、顺序和范围。部分豁免的流量可与后续 PAT 并列核查。
 - 变更后按物理成员发布实际回读的配置。整单复核采用更新的同成员观测；已放通的工单也能导出并核验。
