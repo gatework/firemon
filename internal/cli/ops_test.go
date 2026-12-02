@@ -220,10 +220,17 @@ func TestSearch_MixedSourceOutputLevels(t *testing.T) {
 					t.Fatalf("%s %v missing %q: %s", format, detail, value, out)
 				}
 			}
+			lastBlock := -1
 			for _, lines := range [][]string{device.Rules[0].Lines, device.Rules[1].Lines, script.Commands, script.Rollback} {
-				if len(lines) == 0 || strings.Count(out, strings.Join(lines, "\n")+"\n") != 1 {
-					t.Fatalf("%s %v: section missing, duplicated or changed: %q\n%s", format, detail, lines, out)
+				block := strings.Join(lines, "\n") + "\n"
+				at := strings.Index(out, block)
+				if len(lines) == 0 || strings.Count(out, block) != 1 || at <= lastBlock {
+					t.Fatalf("%s %v: section missing, duplicated, out of order, or changed: %q\n%s", format, detail, lines, out)
 				}
+				if format == "text" && (!strings.HasSuffix(out[:at], "\n\n") || !strings.HasPrefix(out[at+len(block):], "\n")) {
+					t.Fatalf("%v: native block lacks a paragraph boundary: %q", detail, lines[0])
+				}
+				lastBlock = at
 			}
 			for _, label := range []string{"变更命令：lab-pa1", "回退命令：lab-pa1"} {
 				if strings.Count(out, label) != 1 {

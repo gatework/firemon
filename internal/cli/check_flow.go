@@ -343,11 +343,13 @@ func configurationEvidence(d inventory.Device) string {
 		parts = append(parts, "导入于 "+e.ImportedAt.Format(time.RFC3339))
 	}
 	parts = append(parts, "指纹 "+e.Fingerprint[:min(16, len(e.Fingerprint))])
+	if len(parts) == 3 {
+		return parts[0] + "\n    " + strings.Join(parts[1:], "，")
+	}
 	return strings.Join(parts, "，")
 }
 
-// haLine names the cluster and the members that receive the change by
-// synchronization.
+// haLine lists the peers registered with the member identified in the device heading.
 func haLine(f report.Firewall) string {
 	if len(f.Devices) < 2 {
 		return ""
@@ -356,7 +358,7 @@ func haLine(f report.Firewall) string {
 	for _, d := range f.Devices[1:] {
 		others = append(others, d.Label())
 	}
-	return "HA 集群 " + f.Cluster + "：本次评估 " + f.Devices[0].Label() + "，其他登记成员 " + strings.Join(others, "、")
+	return "HA 集群 " + f.Cluster + "，其他登记成员 " + strings.Join(others, "、")
 }
 
 // printPlannedRule writes a rule the plan adds or modifies in full.
@@ -373,7 +375,7 @@ func writePlannedRule(p *printer, n int, pr report.PlannedRule, compact bool) {
 		}
 		p.f("    %d. 新增策略 %s（%s）", n, cmp.Or(r.Name, r.Rule), anchor)
 		if compact {
-			p.f("  ID：%s  顺序：第 %d 条", r.Rule, r.Position)
+			p.f("\n      ID：%s  顺序：第 %d 条", r.Rule, r.Position)
 		}
 		p.f("\n")
 	} else {
@@ -390,8 +392,8 @@ func writePlannedRule(p *printer, n int, pr report.PlannedRule, compact bool) {
 		p.f("       修改后策略定义\n")
 	}
 	if pr.Kind == "add" && compact {
-		p.f("       区域：%s → %s  源地址：%s  →  目的地址：%s\n", zoneList(r.From), zoneList(r.To), reviewObjects(r.Source, r.NegateSource), reviewObjects(r.Destination, r.NegateDest))
-		p.f("       服务：%s  应用：%s  时间：%s  日志：%s\n", reviewObjects(r.Services, false), cmp.Or(strings.Join(r.Applications, "、"), "任意"), cmp.Or(timeBound(r), "永久"), strings.TrimPrefix(logText(r.Log), "日志 "))
+		p.f("      区域：%s → %s\n      源地址：%s\n      目的地址：%s\n", zoneList(r.From), zoneList(r.To), reviewObjects(r.Source, r.NegateSource), reviewObjects(r.Destination, r.NegateDest))
+		p.f("      服务：%s  应用：%s\n      时间：%s  日志：%s\n", reviewObjects(r.Services, false), cmp.Or(strings.Join(r.Applications, "、"), "任意"), cmp.Or(timeBound(r), "永久"), strings.TrimPrefix(logText(r.Log), "日志 "))
 		printRuleConditions(p, r)
 	} else {
 		printRuleDetail(p, r)

@@ -463,7 +463,7 @@ func printExistingRules(p *printer, f report.Firewall, v reportView) {
 			return
 		}
 		seen[r.Rule] = true
-		printCurrentRule(p, firewallLabel(f), role, *r, v)
+		printCurrentRule(p, role, *r, v)
 	}
 	for _, r := range f.Rules {
 		var roles []string
@@ -486,9 +486,9 @@ func printExistingRules(p *printer, f report.Firewall, v reportView) {
 	}
 }
 
-func printCurrentRule(p *printer, device, role string, r report.RuleDetail, v reportView) {
+func printCurrentRule(p *printer, role string, r report.RuleDetail, v reportView) {
 	deviceProse(p, v.markdown, func(out *printer) {
-		out.f("    %s\n", role)
+		out.f("\n  %s\n", role)
 		if len(r.ConfigLines) > 0 && !v.detail {
 			printSnapshotSummary(out, r)
 		} else {
@@ -503,7 +503,7 @@ func printCurrentRule(p *printer, device, role string, r report.RuleDetail, v re
 		}
 	})
 	if len(r.ConfigLines) > 0 {
-		nativeBlock(p, v.markdown, "现有策略配置 "+hitLabel(r.Rule, r.Name)+" @ "+device, r.ConfigLines)
+		nativeBlock(p, v.markdown, "配置原文 · "+hitLabel(r.Rule, r.Name), r.ConfigLines)
 	}
 }
 
@@ -516,7 +516,7 @@ func printRuleHeader(p *printer, r report.RuleDetail) {
 	case r.Incomplete != "":
 		state = "配置不完整，设备忽略"
 	}
-	p.f("       ID：%s  名称：%s  顺序：第 %d 条  动作：%s（%s）\n", r.Rule, cmp.Or(r.Name, "未命名"), r.Position, cmp.Or(action, "未知"), state)
+	p.f("    ID：%s  名称：%s  顺序：第 %d 条\n    动作：%s（%s）\n", r.Rule, cmp.Or(r.Name, "未命名"), r.Position, cmp.Or(action, "未知"), state)
 }
 
 // printRuleDetail shows the complete parsed definition when reviewing a model.
@@ -530,20 +530,20 @@ func printRuleDetail(p *printer, r report.RuleDetail) {
 	case firemon.ZoneScopeIntra:
 		zones += "（仅同区域）"
 	}
-	p.f("       区域：%s\n", zones)
-	p.f("       源地址：%s  →  目的地址：%s\n", reviewObjects(r.Source, r.NegateSource), reviewObjects(r.Destination, r.NegateDest))
-	p.f("       服务：%s  应用：%s\n", reviewObjects(r.Services, false), cmp.Or(strings.Join(r.Applications, "、"), "任意"))
+	p.f("    区域：%s\n", zones)
+	p.f("    源地址：%s\n    目的地址：%s\n", reviewObjects(r.Source, r.NegateSource), reviewObjects(r.Destination, r.NegateDest))
+	p.f("    服务：%s  应用：%s\n", reviewObjects(r.Services, false), cmp.Or(strings.Join(r.Applications, "、"), "任意"))
 	printRuleConditions(p, r)
 	when := timeBound(r)
 	if when != "" {
 		when += "（限时策略）"
 	}
-	p.f("       时间：%s  日志：%s\n", cmp.Or(when, "永久"), strings.TrimPrefix(logText(r.Log), "日志 "))
+	p.f("    时间：%s  日志：%s\n", cmp.Or(when, "永久"), strings.TrimPrefix(logText(r.Log), "日志 "))
 	if len(r.Inspection) > 0 {
-		p.f("       安全检查：%s\n", strings.Join(r.Inspection, "、"))
+		p.f("    安全检查：%s\n", strings.Join(r.Inspection, "、"))
 	}
 	if r.Description != "" {
-		p.f("       描述：%s\n", r.Description)
+		p.f("    描述：%s\n", r.Description)
 	}
 }
 

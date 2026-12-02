@@ -98,7 +98,7 @@ func TestAccept_Matrix(t *testing.T) {
 		{"protocol number reads as ip/N", []string{"search", "--src", "10.0.0.5", "--dst", "172.16.0.10", "--service", "proto/47", "--no-design"}, cli.ExitNotAllowed, "172.16.0.10 ip/47", ""},
 		// ADR 0017: flows, full planned rules, premises and input hints.
 		{"each source is a flow", []string{"search", "--src", "10.0.0.5,10.0.0.6", "--dst", "203.0.113.208", "--service", "tcp/80"}, cli.ExitNotAllowed, "10.0.0.6 → 203.0.113.208 tcp/80", ""},
-		{"a new rule is written in full", []string{"search", "-v", "--src", "203.0.113.9", "--dst", "10.0.0.5", "--service", "tcp/80"}, cli.ExitNotAllowed, "       区域：untrust → trust", ""},
+		{"a new rule is written in full", []string{"search", "-v", "--src", "203.0.113.9", "--dst", "10.0.0.5", "--service", "tcp/80"}, cli.ExitNotAllowed, "区域：untrust → trust", ""},
 		{"an unknown criterion stays undecided in strict and default readings", []string{"search", "--strict", "--src", "10.0.0.5", "--dst", "203.0.113.208", "--service", "tcp/443", "--no-design"}, cli.ExitUndecided, "需确认", ""},
 		{"a network address as host is flagged", []string{"search", "--src", "10.0.0.0", "--dst", "203.0.113.208", "--service", "tcp/80", "--no-design"}, cli.ExitNotAllowed, "若指网段请写掩码", ""},
 		{"full-width input", []string{"search", "--src", "１０．０．０．５", "--dst", "203.0.113.208", "--service", "tcp/80", "--no-design"}, cli.ExitNotAllowed, "默认拒绝", "无法识别"},
