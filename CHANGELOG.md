@@ -4,6 +4,10 @@ All notable changes are documented here, following [Keep a Changelog](https://ke
 
 ## [Unreleased]
 
+## v0.10.1 (2026-12-02)
+
+- Validate explicit time zones against the saved snapshot. Date-only ticket deadlines resolve to 23:59 in the device time zone, including daylight saving transitions. An RFC 3339 timestamp retains its original instant.
+
 - Search reports the same decision in the terminal, Markdown, JSON and batch tickets. Unresolved paths request confirmation (exit 4, `needs_review: true`). Brief reports name all premise kinds.
 - Zone suggestions count distinct policies per zone and network, check overlapping outside prefixes and preserve explicitly declared HA roles.
 - Health accepts one configuration or snapshot and identifies the physical members, assessed targets and rule count. Priority commands carry the assessment's source and settings.
