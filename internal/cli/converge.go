@@ -62,10 +62,10 @@ func newConvergeCmd(o *options) *cobra.Command {
 	fl.StringVar(&f.hitsFile, "hits", "", "成员命中计数文件（JSON 或 CSV），按快照审查时默认取库中最新计数")
 	fl.DurationVar(&f.minWindow, "min-window", converge.DefaultMinWindow, "将零命中策略列入人工复核所需的最短观察时长")
 	fl.StringSliceVar(&f.clusters, "cluster", nil, "限定审查的 HA 集群或独立防火墙，多个名称以逗号分隔")
-	fl.CountVarP(&f.verbosity, "verbose", "v", "逐项列出发现编号和证据，在 plan 下用 -vv 查看变更与回退命令")
+	fl.CountVarP(&f.verbosity, "verbose", "v", "逐项列出收敛发现的编号和判定依据")
 	plan := &cobra.Command{
 		Use: "plan", Short: "为可安全清理项生成并验证变更与回退方案",
-		Long:    "在当前配置上验证清理前后的访问判定一致。默认处理所有可安全清理的发现，也可用 --select 指定 converge -v 报告中的编号。默认列出将变更的策略与对象，-vv 显示设备命令与回退。",
+		Long:    "在当前配置上验证清理前后的访问判定一致。默认处理所有可安全清理的发现，也可用 --select 指定 converge -v 报告中的编号。默认按评估的物理成员列出将变更的策略、对象、设备命令和回退命令。可用 --out 保存两份脚本。",
 		Example: "  firemon converge plan --snapshot-name edge-a --out ./cleanup\n  firemon converge plan --snapshot-name edge-a --plan-out ./plans",
 		Args:    args,
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -89,13 +89,14 @@ func newConvergeCmd(o *options) *cobra.Command {
 // review is one firewall reviewed, with its cleanup when planned.
 type review struct {
 	converge.Report
-	HitMembers  []string           `json:"expected_hit_members,omitempty"`
-	HitsSince   time.Time          `json:"hits_since,omitzero"`
-	Cluster     string             `json:"cluster"`
-	NextCommand string             `json:"next_command,omitempty"`
-	Devices     []inventory.Device `json:"devices"`
-	Plan        *design.Plan       `json:"plan,omitempty"`
-	Script      *design.Script     `json:"script,omitempty"`
+	HitMembers   []string           `json:"expected_hit_members,omitempty"`
+	HitsSince    time.Time          `json:"hits_since,omitzero"`
+	Cluster      string             `json:"cluster"`
+	NextCommand  string             `json:"next_command,omitempty"`
+	ReviewReason string             `json:"review_reason,omitempty"`
+	Devices      []inventory.Device `json:"devices"`
+	Plan         *design.Plan       `json:"plan,omitempty"`
+	Script       *design.Script     `json:"script,omitempty"`
 	// Files are where the script and rollback were written.
 	Files []string `json:"files,omitempty"`
 	// PreviousExport retains scripts withdrawn while reviewing this member.
@@ -130,14 +131,8 @@ func (o *options) converge(cmd *cobra.Command, f convergeFlags) error {
 		}
 	}
 	if f.planOut != "" {
-		for i, t := range targets {
-			path, err := o.exportPlan(cmd, f.planOut, t, reviews[i].Plan)
-			if err != nil {
-				return err
-			}
-			if path != "" {
-				reviews[i].Files = append(reviews[i].Files, path)
-			}
+		if err := o.exportCleanupPlans(cmd, f.planOut, targets, reviews); err != nil {
+			return err
 		}
 	}
 	if f.out != "" && f.plan {
@@ -149,8 +144,25 @@ func (o *options) converge(cmd *cobra.Command, f convergeFlags) error {
 		return err
 	}
 	for _, r := range reviews {
-		if r.Plan != nil && !r.Plan.Verified {
+		if r.ReviewReason != "" || r.Plan != nil && !r.Plan.Verified {
 			return errUndecided
+		}
+	}
+	return nil
+}
+
+// exportCleanupPlans writes only the changes rendered for each target member.
+func (o *options) exportCleanupPlans(cmd *cobra.Command, dir string, targets []fleetCluster, reviews []review) error {
+	for i, t := range targets {
+		if reviews[i].Script == nil {
+			continue
+		}
+		path, err := o.exportPlan(cmd, dir, t, reviews[i].Plan)
+		if err != nil {
+			return err
+		}
+		if path != "" {
+			reviews[i].Files = append(reviews[i].Files, path)
 		}
 	}
 	return nil
@@ -345,10 +357,14 @@ func reviewOne(ctx context.Context, t fleetCluster, counters *hits.Snapshot, f c
 		return r, &usageError{fmt.Errorf("%s：%w", t.Label(), err)}
 	}
 	r.Plan = plan
-	if !plan.Verified {
+	if !plan.Ready() {
 		return r, nil
 	}
 	script, err := t.Platform.Render(plan)
+	if errors.Is(err, bootstrap.ErrChangeVirtualSystem) {
+		r.ReviewReason = localizeError(err)
+		return r, nil
+	}
 	if err != nil {
 		return r, err
 	}
@@ -399,7 +415,7 @@ func printReview(p *printer, r review, f convergeFlags) {
 	}
 	switch {
 	case r.Plan != nil:
-		printCleanupPlan(p, r, f.verbosity)
+		printCleanupPlan(p, r)
 	case r.NextCommand != "":
 		p.f("  沿用本次配置和命中证据生成清理方案\n    %s\n", r.NextCommand)
 	}
@@ -528,12 +544,15 @@ func findingText(f converge.Finding) string {
 	return strings.Join(parts, "；")
 }
 
-// printCleanupPlan writes a verified cleanup: the files it went to, or the
-// commands and rollback.
-func printCleanupPlan(p *printer, r review, verbosity int) {
+// printCleanupPlan shows device commands and rollback for a verified cleanup.
+func printCleanupPlan(p *printer, r review) {
 	plan := r.Plan
 	if r.PreviousExport != "" {
 		p.f("  上次导出的清理和回退文件已移至 %s\n", r.PreviousExport)
+	}
+	if r.ReviewReason != "" {
+		p.f("  清理方案需复核：%s\n", r.ReviewReason)
+		return
 	}
 	if !plan.Verified {
 		// Never print commands that are not proven to keep every decision.
@@ -549,12 +568,15 @@ func printCleanupPlan(p *printer, r review, verbosity int) {
 		p.f("    %s\n", changeText(ch))
 	}
 	for _, path := range r.Files {
-		p.f("    %s\n", path)
+		switch {
+		case strings.HasSuffix(path, "-cleanup.txt"):
+			p.f("  清理脚本 %s\n", path)
+		case strings.HasSuffix(path, "-rollback.txt"):
+			p.f("  回退脚本 %s\n", path)
+		default:
+			p.f("  审阅方案 %s\n", path)
+		}
 	}
-	if verbosity >= 2 {
-		p.f("  变更命令：\n    %s\n  回退命令：\n    %s\n", strings.Join(r.Script.Commands, "\n    "), strings.Join(r.Script.Rollback, "\n    "))
-	} else if len(r.Files) == 0 {
-		p.f("  用 -vv 查看设备命令和回退，或用 --out 写出脚本\n")
-	}
+	printNativeScript(p, *r.Script)
 	p.f("  删除策略后可能产生新的未使用对象，下发后请再运行一次 converge\n")
 }

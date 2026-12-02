@@ -29,11 +29,11 @@ func TestSearchRuleReview(t *testing.T) {
 		{"allowed", []string{"--config", hillstoneConf, "--src", "198.51.100.8,198.51.100.9", "--dst", "172.16.0.10", "--service", "tcp/443"}, cli.ExitOK,
 			[]string{"命中放通策略", "ID：1  名称：web-in  顺序：第 2 条", "区域：untrust → dmz", "目的地址：web-servers（172.16.0.10、172.16.0.20-172.16.0.29）", "服务：web（HTTP（tcp/80）、HTTPS（tcp/443）、TCP_8080（tcp/8080））", "应用：任意", "时间：永久", "日志：会话结束"}},
 		{"explicit deny and new policy", []string{"--config", paloaltoConf, "--src", "192.0.2.7", "--dst", "10.0.0.9", "--service", "tcp/443", "--name", "REQ-9"}, cli.ExitNotAllowed,
-			[]string{"命中拒绝策略", "ID：block-bad  名称：block-bad  顺序：第 1 条", "动作：拒绝", "源地址：192.0.2.0/24", "新增策略 REQ-9（置于策略 block-bad 之前）", "ID：REQ-9  名称：REQ-9  顺序：第 1 条", "服务：service-https（tcp/443）", "日志：会话开始+会话结束"}},
+			[]string{"命中拒绝策略", "ID：block-bad  名称：block-bad  顺序：第 1 条", "动作：拒绝", "set rulebase security rules block-bad source 192.0.2.0/24", "新增策略 REQ-9（置于策略 block-bad 之前）", "ID：REQ-9", "服务：service-https（tcp/443）", "日志：会话开始+会话结束"}},
 		{"existing policy extension", []string{"--config", hillstoneConf, "--file", batch}, cli.ExitNotAllowed,
 			[]string{"修改策略 11 A", "修改前源地址：Host_10.0.0.5（10.0.0.5）", "新增源地址成员：Host_10.0.0.6（10.0.0.6）", "修改后策略定义", "源地址：Host_10.0.0.5（10.0.0.5）、Host_10.0.0.6（10.0.0.6）"}},
 		{"uncertain rule", []string{"--config", hillstoneConf, "--src", "10.0.0.5", "--dst", "203.0.113.208", "--service", "tcp/443", "--no-design", "--strict"}, cli.ExitUndecided,
-			[]string{"可能命中，需确认", "ID：9  名称：未命名", "未识别的匹配条件：unknown-keyword 42"}},
+			[]string{"可能命中，需确认", "ID：9  名称：未命名", "  unknown-keyword 42\n"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -50,11 +50,16 @@ func TestSearchRuleReview(t *testing.T) {
 						t.Fatalf("%v expected one %q\n%s", flags, want, out)
 					}
 				}
-				for _, raw := range []string{"变更命令：", "回退命令：", "未选择修改", "现有策略配置 "} {
-					if strings.Contains(out, raw) {
-						t.Errorf("%v should show %q only at -vv", flags, raw)
+				if strings.Contains(out, "未选择修改") {
+					t.Errorf("%v includes rejected candidates", flags)
+				}
+				planned := tc.name == "explicit deny and new policy" || tc.name == "existing policy extension"
+				for _, section := range []string{"变更命令：", "回退命令："} {
+					if strings.Contains(out, section) != planned {
+						t.Errorf("%v incorrect %q output: %s", flags, section, out)
 					}
 				}
+
 			}
 		})
 	}
@@ -118,4 +123,35 @@ func TestReviewNestedGroupsAndInsertionAnchor(t *testing.T) {
 		t.Fatalf("cycle was not identified as uncertain: %d %s%s", code, out, diag)
 	}
 
+}
+
+func TestSearchPrintsUnmatchedExtensionBaselineOnce(t *testing.T) {
+	t.Parallel()
+	body, err := os.ReadFile(hillstoneConf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const original = `rule id 11
+  name "REQ-EXT"
+  action permit
+  src-zone "trust"
+  dst-zone "untrust"
+  src-ip 10.0.0.5/32
+  dst-ip 203.0.113.208/32
+  service "HTTP"
+exit
+`
+	path := filepath.Join(t.TempDir(), "edge.conf")
+	if err := os.WriteFile(path, append(body, original...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, src := range []string{"10.0.0.6", "10.0.0.5,10.0.0.6"} {
+		for _, flags := range [][]string{nil, {"-v"}, {"--format", "markdown"}} {
+			args := []string{"search", "--config", path, "--src", src, "--dst", "203.0.113.208", "--service", "tcp/80", "--timezone", "UTC"}
+			code, out, diag := run(t, "", append(args, flags...)...)
+			if code != cli.ExitNotAllowed || strings.Count(out, original) != 1 || !strings.Contains(out, "修改前源地址：10.0.0.5") || !strings.Contains(out, "新增源地址成员：") || !strings.Contains(out, `  no src-addr "Host_10.0.0.6"`) {
+				t.Fatalf("extension %s %v: %d %s%s", src, flags, code, out, diag)
+			}
+		}
+	}
 }

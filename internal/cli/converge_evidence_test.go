@@ -28,9 +28,9 @@ func TestConvergeReviewWithdrawsUnverifiedCleanup(t *testing.T) {
 	}
 	for _, flags := range [][]string{nil, {"-v"}, {"-vv"}} {
 		code, out, diag := run(t, "", append(args, flags...)...)
-		detailed := slices.Contains(flags, "-vv")
-		if code != cli.ExitOK || !strings.Contains(out, "已验证全部判定不变") || strings.Contains(out, "变更命令：") != detailed ||
-			strings.Contains(out, "回退命令：") != detailed || !strings.Contains(out, "-cleanup.txt") {
+		if code != cli.ExitOK || !strings.Contains(out, "已验证全部判定不变") ||
+			!strings.Contains(out, "变更命令：\ndelete address-group spare") || !strings.Contains(out, "回退命令：\nset address web ip-netmask 192.0.2.1") ||
+			!strings.Contains(out, "清理脚本 "+filepath.Join(dir, "firewall-cleanup.txt")) || !strings.Contains(out, "回退脚本 "+filepath.Join(dir, "firewall-rollback.txt")) {
 			t.Fatalf("plan detail %v: exit %d, %s%s", flags, code, out, diag)
 		}
 	}
@@ -55,6 +55,21 @@ func TestConvergeReviewWithdrawsUnverifiedCleanup(t *testing.T) {
 	}
 	if code, out, _ := run(t, "", selected...); code != cli.ExitUndecided || !strings.Contains(out, "验证未通过") {
 		t.Fatalf("text review: %d %s", code, out)
+	}
+	if code, _, diag := run(t, "", args...); code != cli.ExitOK {
+		t.Fatal(diag)
+	}
+	if err := os.WriteFile(path, []byte("set vsys vsys2 address web ip-netmask 192.0.2.1\nset vsys vsys2 address-group spare static [ web ]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, out, diag = run(t, "", append(args, "--plan-out", t.TempDir())...)
+	if code != cli.ExitUndecided || !strings.Contains(out, "清理方案需复核") || !strings.Contains(out, "虚拟系统") || strings.Contains(out, "变更命令：") || !strings.Contains(out, "上次导出的清理和回退文件已移至") {
+		t.Fatalf("foreign namespace: exit %d, %s%s", code, out, diag)
+	}
+	for _, file := range first[0].Files {
+		if _, err := os.Stat(file); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("previous namespace scripts still current: %v", err)
+		}
 	}
 }
 
@@ -89,7 +104,8 @@ func TestConvergencePlanFollowup(t *testing.T) {
 			}
 		}
 		code, out, diag = run(t, "", followup...)
-		if code != cli.ExitOK || !strings.Contains(out, "评估 1 份配置") || !strings.Contains(out, "删除地址对象 "+r.Cluster+"-spare") || strings.Contains(out, "变更命令：") {
+		if code != cli.ExitOK || !strings.Contains(out, "评估 1 份配置") || !strings.Contains(out, "删除地址对象 "+r.Cluster+"-spare") ||
+			!strings.Contains(out, "变更命令：\ndelete address "+r.Cluster+"-spare") || !strings.Contains(out, "回退命令：\nset address "+r.Cluster+"-spare") {
 			t.Fatalf("replay of %s: exit %d, stdout %s, stderr %s", r.Next, code, out, diag)
 		}
 	}

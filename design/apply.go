@@ -96,6 +96,8 @@ func apply(cfg *firemon.Config, ch Change) error {
 		default:
 			return fmt.Errorf("design: extend rule %q: invalid field %v", c.RuleID, c.Field)
 		}
+		// A simulated field change has no corresponding line in the device snapshot.
+		delete(cfg.Source, firemon.SourceKey(firemon.SourceRule, c.RuleID))
 	case AddNAT:
 		return applyNAT(cfg, c)
 	case AddStaticNAT:

@@ -18,8 +18,9 @@ import (
 
 // reportView is what printing the check report needs besides the report.
 type reportView struct {
-	dependsOn []string
-	fws       map[string]*firemon.Firewall
+	dependsOn   []string
+	markdown    bool
+	needsReview bool
 	// detail (-v) prints the reasoning: rule details, premises in full,
 	// risks and candidates; verbose (-vv) adds paths, NAT and objects and
 	// lifts the list bounds. Neither prints the brief answer.
@@ -109,7 +110,7 @@ func printFirewall(p *printer, f report.Firewall, v reportView) {
 		verdict = flowVerdict(f)
 	}
 	p.f("\n■ %s：%s\n", firewallLabel(f), verdict)
-	printFirewallDetails(p, f, v)
+	printDeviceWorkflow(p, f, v)
 }
 
 func printFirewallDetails(p *printer, f report.Firewall, v reportView) {
@@ -134,21 +135,9 @@ func printFirewallDetails(p *printer, f report.Firewall, v reportView) {
 	if !v.verbose {
 		printNATSummary(p, f.Paths)
 	}
-	if v.verbose && len(f.Rules) > 0 && v.fws[f.Cluster] != nil {
-		cfg := v.fws[f.Cluster].Config()
-		for _, r := range f.Rules {
-			if lines, ok := cfg.RuleSource(r.Rule); ok {
-				p.f("  现有策略配置 %s：\n", hitLabel(r.Rule, r.Name))
-				for _, line := range lines {
-					p.f("    %s\n", line)
-				}
-			}
-		}
-	}
 	if !v.flows {
 		printFlows(p, f)
 	}
-	printExistingRules(p, f)
 	if f.Unrouted != "" {
 		p.f("  无路由（会被丢弃）的目的：%s\n", f.Unrouted)
 	}
@@ -161,7 +150,6 @@ func printFirewallDetails(p *printer, f report.Firewall, v reportView) {
 	if v.verbose {
 		printCandidates(p, f.Candidates)
 	}
-	printAction(p, f, v)
 }
 
 // firewallVerdict is the verdict with its reason: what blocks the request
@@ -358,7 +346,6 @@ func printAction(p *printer, f report.Firewall, v reportView) {
 	}
 	p.f("  处置：%s，目标设备 %s%s（已验证只放通本次请求）\n", actionSummary(plan), firewallLabel(f), haNote(f.Devices, f.Firewall))
 	printChanges(p, f.Planned, plan.Changes, v.verbose)
-	printPlanAnchors(p, f.Planned, f.Rules)
 	printRisks(p, f.Risks)
 	if v.verbose {
 		printRejected(p, f, f.Planned)
@@ -366,19 +353,6 @@ func printAction(p *printer, f report.Firewall, v reportView) {
 	if f.Artifact != "" {
 		p.f("    方案文件 %s\n", f.Artifact)
 	}
-	if v.verbose {
-		for _, script := range f.Scripts {
-			p.f("    变更命令：\n")
-			for _, c := range script.Commands {
-				p.f("      %s\n", c)
-			}
-			p.f("    回退命令：\n")
-			for _, c := range script.Rollback {
-				p.f("      %s\n", c)
-			}
-		}
-	}
-
 }
 
 // printChanges numbers the changes of a plan: the rules it adds or
@@ -482,7 +456,15 @@ func logText(l firemon.Logging) string {
 
 // printExistingRules shows each configured rule once per device, even when
 // several flows match. A possible or fallback match is labelled as such.
-func printExistingRules(p *printer, f report.Firewall) {
+func printExistingRules(p *printer, f report.Firewall, v reportView) {
+	seen := make(map[string]bool)
+	show := func(role string, r *report.RuleDetail) {
+		if r == nil || seen[r.Rule] {
+			return
+		}
+		seen[r.Rule] = true
+		printCurrentRule(p, firewallLabel(f), role, *r, v)
+	}
 	for _, r := range f.Rules {
 		var roles []string
 		for _, set := range []struct {
@@ -496,13 +478,36 @@ func printExistingRules(p *printer, f report.Firewall) {
 				roles = append(roles, set.label)
 			}
 		}
-		p.f("    %s\n", cmp.Or(strings.Join(roles, "、"), "现有策略"))
-		printRuleDetail(p, r)
+		show(cmp.Or(strings.Join(roles, "、"), "现有策略"), &r)
+	}
+	for _, pr := range f.Planned {
+		show("拟修改策略（修改前）", pr.Original)
+		show("插入位置参照策略（原配置）", pr.Anchor)
 	}
 }
 
-// printRuleDetail is shared by current and proposed policies in all views.
-func printRuleDetail(p *printer, r report.RuleDetail) {
+func printCurrentRule(p *printer, device, role string, r report.RuleDetail, v reportView) {
+	deviceProse(p, v.markdown, func(out *printer) {
+		out.f("    %s\n", role)
+		if len(r.ConfigLines) > 0 && !v.detail {
+			printSnapshotSummary(out, r)
+		} else {
+			printRuleDetail(out, r)
+		}
+		if len(r.ConfigLines) == 0 {
+			if len(v.dependsOn) > 0 {
+				out.f("       按前置工单模拟，现场快照中无此版本的策略原文。\n")
+			} else {
+				out.f("       快照仅含解析模型，未记录该策略的设备原文。\n")
+			}
+		}
+	})
+	if len(r.ConfigLines) > 0 {
+		nativeBlock(p, v.markdown, "现有策略配置 "+hitLabel(r.Rule, r.Name)+" @ "+device, r.ConfigLines)
+	}
+}
+
+func printRuleHeader(p *printer, r report.RuleDetail) {
 	action := map[firemon.Action]string{firemon.ActionPermit: "放通", firemon.ActionDeny: "拒绝"}[r.Action]
 	state := "已启用"
 	switch {
@@ -512,6 +517,11 @@ func printRuleDetail(p *printer, r report.RuleDetail) {
 		state = "配置不完整，设备忽略"
 	}
 	p.f("       ID：%s  名称：%s  顺序：第 %d 条  动作：%s（%s）\n", r.Rule, cmp.Or(r.Name, "未命名"), r.Position, cmp.Or(action, "未知"), state)
+}
+
+// printRuleDetail shows the complete parsed definition when reviewing a model.
+func printRuleDetail(p *printer, r report.RuleDetail) {
+	printRuleHeader(p, r)
 	zones := zoneList(r.From) + " → " + zoneList(r.To)
 	switch r.Scope {
 	case firemon.ZoneScopeAny:
@@ -523,14 +533,7 @@ func printRuleDetail(p *printer, r report.RuleDetail) {
 	p.f("       区域：%s\n", zones)
 	p.f("       源地址：%s  →  目的地址：%s\n", reviewObjects(r.Source, r.NegateSource), reviewObjects(r.Destination, r.NegateDest))
 	p.f("       服务：%s  应用：%s\n", reviewObjects(r.Services, false), cmp.Or(strings.Join(r.Applications, "、"), "任意"))
-	for _, cond := range r.Conditions {
-		label := map[firemon.ConditionKind]string{firemon.ConditionUser: "用户", firemon.ConditionURLCategory: "URL 分类", firemon.ConditionDomain: "域名"}[cond.Kind]
-		value := cmp.Or(cond.Raw, strings.Join(cond.Values, "、"), "未知")
-		if raw, ok := strings.CutPrefix(value, "unrecognized "); ok {
-			label, value = "未识别的匹配条件", raw
-		}
-		p.f("       %s：%s\n", cmp.Or(label, "附加匹配条件"), value)
-	}
+	printRuleConditions(p, r)
 	when := timeBound(r)
 	if when != "" {
 		when += "（限时策略）"
@@ -541,6 +544,17 @@ func printRuleDetail(p *printer, r report.RuleDetail) {
 	}
 	if r.Description != "" {
 		p.f("       描述：%s\n", r.Description)
+	}
+}
+
+func printRuleConditions(p *printer, r report.RuleDetail) {
+	for _, cond := range r.Conditions {
+		label := map[firemon.ConditionKind]string{firemon.ConditionUser: "用户", firemon.ConditionURLCategory: "URL 分类", firemon.ConditionDomain: "域名"}[cond.Kind]
+		value := cmp.Or(cond.Raw, strings.Join(cond.Values, "、"), "未知")
+		if raw, ok := strings.CutPrefix(value, "unrecognized "); ok {
+			label, value = "未识别的匹配条件", raw
+		}
+		p.f("       %s：%s\n", cmp.Or(label, "附加匹配条件"), value)
 	}
 }
 

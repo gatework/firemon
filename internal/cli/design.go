@@ -109,3 +109,8 @@ func printProposal(p *printer, plan *design.Plan, fw *firemon.Firewall, verbosit
 		}
 	}
 }
+
+// printNativeScript preserves the vendor renderer's order and indentation in both directions.
+func printNativeScript(p *printer, script design.Script) {
+	p.f("  变更命令：\n%s  回退命令：\n%s", commandText(script.Commands), commandText(script.Rollback))
+}

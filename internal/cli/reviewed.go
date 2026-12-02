@@ -110,10 +110,8 @@ func previewReview(cmd *cobra.Command, asJSON bool, verbosity int, d *planfile.D
 	if verbosity > 0 {
 		p.f("方案摘要 %s\n配置基线 %s\n预期配置指纹 %s\n", d.Digest(), d.Baseline(), d.Expected())
 	}
-	if verbosity >= 2 {
-		printCommands(p, "下发命令", script.Commands)
-		printCommands(p, "回退命令", script.Rollback)
-	}
+	printCommands(p, "下发命令", script.Commands)
+	printCommands(p, "回退命令", script.Rollback)
 	return p.err
 }
 

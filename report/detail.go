@@ -15,7 +15,9 @@ import (
 // with the device line by line.
 type RuleDetail struct {
 	Rule string `json:"rule"`
-	Name string `json:"name,omitempty"`
+	// ConfigLines are the rule statements recorded in the configuration snapshot.
+	ConfigLines []string `json:"configuration_lines,omitempty"`
+	Name        string   `json:"name,omitempty"`
 	// Position is the one-based place in the rule list: rules match in
 	// order, the first that matches decides.
 	Position     int                 `json:"position"`
@@ -69,7 +71,8 @@ func details(fw *firemon.Firewall, ids []string, decided map[string]traffic.Spac
 	if fw == nil || len(ids) == 0 {
 		return nil
 	}
-	x := newExpander(fw)
+	cfg := fw.Config()
+	x := newExpander(fw, cfg)
 	var out []RuleDetail
 	for _, r := range fw.Rules() {
 		if !slices.Contains(ids, r.ID()) {
@@ -77,7 +80,7 @@ func details(fw *firemon.Firewall, ids []string, decided map[string]traffic.Spac
 		}
 		s := r.Spec()
 		d := RuleDetail{
-			Rule: s.ID, Name: s.Name, Position: r.Position() + 1, Action: s.Action,
+			Rule: s.ID, ConfigLines: cfg.Source[firemon.SourceKey(firemon.SourceRule, s.ID)], Name: s.Name, Position: r.Position() + 1, Action: s.Action,
 			From: s.From, To: s.To, Scope: s.Scope, Incomplete: s.Incomplete, NegateSource: s.NegateSource, NegateDest: s.NegateDestination,
 			Applications: s.Applications(), Inspection: s.Inspection, Disabled: s.Disabled, Description: s.Description, Log: s.Log,
 		}
@@ -129,8 +132,7 @@ type expander struct {
 	schedules map[string]firemon.Schedule
 }
 
-func newExpander(fw *firemon.Firewall) expander {
-	cfg := fw.Config()
+func newExpander(fw *firemon.Firewall, cfg *firemon.Config) expander {
 	x := expander{fw: fw,
 		addrs: map[string]firemon.Address{}, addrGrps: map[string]firemon.AddressGroup{},
 		svcs: map[string]firemon.Service{}, svcGrps: map[string]firemon.ServiceGroup{}, schedules: map[string]firemon.Schedule{},

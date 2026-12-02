@@ -39,7 +39,6 @@ type ticketResult struct {
 	Error  string        `json:"error,omitempty"`
 	// DependsOn names the prior changes used by this ticket's verdict or plan.
 	DependsOn []string `json:"depends_on,omitempty"`
-	fws       map[string]*firemon.Firewall
 }
 
 // readTickets reads a CSV batch file: ticket, source, destination,
@@ -123,9 +122,6 @@ func (o *options) batch(cmd *cobra.Command, f checkFlags, format string, inv *in
 		fws := clusterFirewalls(inv)
 		a, err := o.answer(cmd, tf, inv, platforms, fws, inputs)
 		res := ticketResult{Ticket: t}
-		if f.verbosity > 0 && format != formatJSON {
-			res.fws = fws
-		}
 		if err != nil {
 			if _, usage := errors.AsType[*usageError](err); !usage {
 				return fmt.Errorf("工单 %s（第 %d 行）：%w", t.ID, t.Line, err)
@@ -266,7 +262,6 @@ func (o *options) writeBatch(cmd *cobra.Command, format string, results []ticket
 			continue
 		}
 		view := base
-		view.fws = r.fws
 		view.dependsOn = r.DependsOn
 		if md {
 			p.f("\n---\n\n# 工单 %s\n\n", r.Ticket.ID)

@@ -437,6 +437,17 @@ func TestRun_CheckFullMatch(t *testing.T) {
        源地址：Any（0.0.0.0/0、::/0）  →  目的地址：web-servers（172.16.0.10、172.16.0.20-172.16.0.29）
        服务：web（HTTP（tcp/80）、HTTPS（tcp/443）、TCP_8080（tcp/8080））  应用：任意
        时间：永久  日志：会话结束
+  现有策略配置 策略 1 web-in @ lab-fw1
+rule id 1
+  action permit
+  log session-end
+  src-zone "untrust"
+  dst-zone "dmz"
+  src-addr "Any"
+  dst-addr "web-servers"
+  service "web"
+  name "web-in"
+exit
   处置：无需变更
 `
 	if code != cli.ExitOK || regexp.MustCompile(`指纹 [0-9a-f]{16}\n`).ReplaceAllString(out, "指纹 <hash>\n") != want {
@@ -476,18 +487,16 @@ func TestRun_NAT(t *testing.T) {
 // before the first rule that may match it.
 func TestRun_Block(t *testing.T) {
 	t.Parallel()
-	args := []string{"block", "--config", paloaltoConf, "--dst", "172.16.0.10", "--service", "443"}
-	for _, tc := range []struct {
-		flags        []string
-		want, absent string
-	}{
-		{nil, "新增策略 B-20261117-001（置于策略", "set rulebase"},
-		{[]string{"-v"}, "新增策略 B-20261117-001", "set rulebase"},
-		{[]string{"-vv"}, "move rulebase security rules B-20261117-001 before", ""},
-	} {
-		code, out, diag := run(t, "", slices.Concat(args, tc.flags)...)
-		if code != cli.ExitNotAllowed || !strings.Contains(out, tc.want) || tc.absent != "" && strings.Contains(out, tc.absent) {
-			t.Errorf("%v: code %d\n%s%s", tc.flags, code, out, diag)
+	args := []string{"block", "--config", paloaltoConf, "--host", "192.0.2.88", "--dst", "172.16.0.10", "--service", "443"}
+	for _, flags := range [][]string{nil, {"-v"}, {"-vv"}} {
+		code, out, diag := run(t, "", slices.Concat(args, flags)...)
+		if code != cli.ExitNotAllowed {
+			t.Fatalf("block %v: code %d, %s", flags, code, diag)
+		}
+		for _, want := range []string{"目标设备 lab-pa1(192.0.2.88)", "新增策略 B-20261117-001（置于策略", "变更命令：", "move rulebase security rules B-20261117-001 before", "回退命令：", "delete rulebase security rules B-20261117-001"} {
+			if !strings.Contains(out, want) {
+				t.Errorf("block %v missing %q: %s", flags, want, out)
+			}
 		}
 	}
 	if code, _, _ := run(t, "", "block", "--config", paloaltoConf); code != cli.ExitUsage {
@@ -649,11 +658,11 @@ func TestReviewedPlanCLI(t *testing.T) {
 				want, absent string
 			}{
 				{nil, "离线预览", "配置基线"},
-				{[]string{"-v"}, "配置基线", "\ncommit\n"},
+				{[]string{"-v"}, "配置基线", ""},
 				{[]string{"-vv"}, "\ncommit\n", ""},
 			} {
 				code, out, diag := run(t, "", slices.Concat(preview, tc.flags)...)
-				if code != cli.ExitOK || !strings.Contains(out, "192.0.2.88") || !strings.Contains(out, tc.want) || tc.absent != "" && strings.Contains(out, tc.absent) {
+				if code != cli.ExitOK || !strings.Contains(out, "192.0.2.88") || !strings.Contains(out, tc.want) || !strings.Contains(out, "下发命令") || !strings.Contains(out, "回退命令") || strings.Count(out, "\ncommit\n") != 2 || tc.absent != "" && strings.Contains(out, tc.absent) {
 					t.Errorf("preview %v: exit %d\n%s%s", tc.flags, code, out, diag)
 				}
 			}

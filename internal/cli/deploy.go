@@ -33,9 +33,9 @@ func newDeployCmd(o *options) *cobra.Command {
 		Use:   "deploy",
 		Short: "预览设备变更方案，核验目标和配置基线后执行下发",
 		Long: "用 --plan-file 离线审阅已导出的设备方案，或用 --host 和访问条件读取设备配置并设计变更。\n" +
-			"默认仅预览。指定 --apply 时先列出目标和完整下发命令，确认后再执行。设备配置基线已变化时停止。\n" +
+			"默认预览目标设备、完整下发命令和回退命令。指定 --apply 后核对设备配置基线，并在确认后执行。\n" +
 			"StoneOS 写入后回读并保存；PAN-OS 提交后回读。执行回执分别记录写入、回读、保存或提交及快照更新结果。",
-		Example: "  firemon deploy --plan-file plans/edge.json -vv\n" +
+		Example: "  firemon deploy --plan-file plans/edge.json\n" +
 			"  firemon deploy --plan-file plans/edge.json --ssh-user netops --apply\n" +
 			"  firemon deploy --host 192.0.2.1 --vendor hillstone --ssh-user netops --src 10.0.0.5 --dst 172.16.0.10 --service tcp/443",
 		Args: usageArgs(cobra.NoArgs),
@@ -89,7 +89,7 @@ func newDeployCmd(o *options) *cobra.Command {
 	f := cmd.Flags()
 	f.StringVar(&planPath, "plan-file", "", "读取 search、block 或 converge plan 导出的单设备方案（JSON）")
 	f.StringVar(&refresh, "refresh-snapshot", "", "执行成功后将设备回读配置写入此快照；省略时更新与管理地址及厂商唯一匹配的已有快照")
-	f.CountVarP(&verbosity, "verbose", "v", "显示方案基线和变更明细；-vv 再列出完整下发与回退命令")
+	f.CountVarP(&verbosity, "verbose", "v", "显示配置基线，使用 --plan-file 时另列方案摘要和预期配置指纹")
 	f.BoolVar(&apply, "apply", false, "核对配置基线并将变更下发到目标设备")
 	f.BoolVar(&yes, "yes", false, "加 --apply 时不再询问确认")
 	f.StringVar(&journalRoot, "journal", "", "下发日志目录（默认 ~/.local/share/gatework/firemon/deploy）")
@@ -154,10 +154,8 @@ func previewDeployment(cmd *cobra.Command, asJSON, apply bool, verbosity int, pr
 	}
 	p.f("目标设备 %s（%s）\n", target.Label(), platform.Vendor)
 	printProposal(p, prop.Plan, loaded.Firewall, verbosity)
-	if confirm || verbosity >= 2 {
-		printCommands(p, "下发命令", script.Commands)
-	}
-	if verbosity >= 2 {
+	printCommands(p, "下发命令", script.Commands)
+	if !confirm || verbosity >= 2 {
 		printCommands(p, "回退命令", script.Rollback)
 	}
 	return p.err

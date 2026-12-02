@@ -5,7 +5,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"strings"
 	"testing"
 
@@ -109,7 +108,7 @@ func TestAccept_Matrix(t *testing.T) {
 		{"unreadable source", []string{"search", "--src", "bogus", "--dst", "172.16.0.10", "--service", "tcp/443"}, cli.ExitUsage, "无法识别", "已忽略"},
 		{"IPv4 to IPv6", []string{"search", "--src", "10.0.0.5", "--dst", "2001:db8::1", "--service", "tcp/443"}, cli.ExitUsage, "", ""},
 		// NAT and ACL decisions describe the whole request.
-		{"publication with existing ACL needs only NAT", []string{"search", "--src", "203.0.113.9", "--dst", "172.16.0.10", "--service", "tcp/8080", "--nat", "dnat", "--nat-ip", "198.51.100.82", "--nat-port", "9000"}, cli.ExitNotAllowed, "新增 1 条 NAT", "回退命令"},
+		{"publication with existing ACL needs only NAT", []string{"search", "--src", "203.0.113.9", "--dst", "172.16.0.10", "--service", "tcp/8080", "--nat", "dnat", "--nat-ip", "198.51.100.82", "--nat-port", "9000"}, cli.ExitNotAllowed, "新增 1 条 NAT", ""},
 		{"publication needs a public address", []string{"search", "--src", "203.0.113.9", "--dst", "172.16.0.120", "--service", "tcp/8080", "--nat", "dnat"}, cli.ExitUndecided, "172.16.0.120 缺少可用公网地址，请用 --nat-ip 指定", "结论：需要新增策略"},
 		{"occupied publication needs review", []string{"search", "--format", "markdown", "--src", "203.0.113.9", "--dst", "172.16.0.120", "--service", "tcp/8080", "--nat", "dnat", "--nat-ip", "198.51.100.80", "--nat-port", "80"}, cli.ExitUndecided, "198.51.100.80 tcp/80 已发布到 172.16.0.10，请核对 --nat-ip 或 --nat-port", "**结论**：需要新增策略"},
 		// NAT both ways.
@@ -159,7 +158,7 @@ func isCommand(line string) bool {
 		return true // a script block: device syntax
 	}
 	trimmed := strings.TrimSpace(line)
-	for _, p := range []string{"address ", "rule id", "action ", "src-", "dst-", "service ", "name ", "description ", "log ", "exit", "no ", "ip ", "set ", "delete "} {
+	for _, p := range []string{"address ", "rule id", "action ", "src-", "dst-", "service ", "service-rule ", "name ", "description ", "log ", "exit", "no ", "ip ", "set ", "delete "} {
 		if strings.HasPrefix(trimmed, p) {
 			return true
 		}
@@ -286,7 +285,7 @@ func TestAccept_BatchPartialPlan(t *testing.T) {
 		t.Fatalf("batch: exit %d, %v %s", code, err, stderr)
 	}
 	for i, r := range got {
-		if r.Report.NeedsReview != (i == 0) || r.Report.Status != "need-new" || len(r.Report.Firewalls) != 1 || len(r.Report.Firewalls[0].Scripts) == 0 {
+		if r.Report.NeedsReview != (i == 0) || r.Report.Status != "need-new" || len(r.Report.Firewalls) != 1 || (len(r.Report.Firewalls[0].Scripts) > 0) != (i == 1) {
 			t.Errorf("ticket %d: status %s, needs_review %v or missing verified script", i+1, r.Report.Status, r.Report.NeedsReview)
 		}
 	}
@@ -367,7 +366,7 @@ func TestAccept_NewPublication(t *testing.T) {
 				t.Errorf("%v missing %q: %s", opts, want, out)
 			}
 		}
-		if strings.Contains(out, "回退命令") != slices.Contains(opts, "-vv") {
+		if strings.Count(out, "回退命令：lab-fw1") != 1 {
 			t.Errorf("%v: unexpected command detail level: %s", opts, out)
 		}
 	}

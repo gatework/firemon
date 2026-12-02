@@ -361,13 +361,21 @@ func haLine(f report.Firewall) string {
 
 // printPlannedRule writes a rule the plan adds or modifies in full.
 func printPlannedRule(p *printer, n int, pr report.PlannedRule) {
+	writePlannedRule(p, n, pr, false)
+}
+
+func writePlannedRule(p *printer, n int, pr report.PlannedRule, compact bool) {
 	r := pr.Rule
 	if pr.Kind == "add" {
 		anchor := "置于策略末尾"
 		if pr.Before != "" {
 			anchor = "置于策略 " + pr.Before + " 之前"
 		}
-		p.f("    %d. 新增策略 %s（%s）\n", n, cmp.Or(r.Name, r.Rule), anchor)
+		p.f("    %d. 新增策略 %s（%s）", n, cmp.Or(r.Name, r.Rule), anchor)
+		if compact {
+			p.f("  ID：%s  顺序：第 %d 条", r.Rule, r.Position)
+		}
+		p.f("\n")
 	} else {
 		p.f("    %d. 修改%s\n", n, hitLabel(r.Rule, r.Name))
 		if before := pr.Original; before != nil {
@@ -381,7 +389,13 @@ func printPlannedRule(p *printer, n int, pr report.PlannedRule) {
 		}
 		p.f("       修改后策略定义\n")
 	}
-	printRuleDetail(p, r)
+	if pr.Kind == "add" && compact {
+		p.f("       区域：%s → %s  源地址：%s  →  目的地址：%s\n", zoneList(r.From), zoneList(r.To), reviewObjects(r.Source, r.NegateSource), reviewObjects(r.Destination, r.NegateDest))
+		p.f("       服务：%s  应用：%s  时间：%s  日志：%s\n", reviewObjects(r.Services, false), cmp.Or(strings.Join(r.Applications, "、"), "任意"), cmp.Or(timeBound(r), "永久"), strings.TrimPrefix(logText(r.Log), "日志 "))
+		printRuleConditions(p, r)
+	} else {
+		printRuleDetail(p, r)
+	}
 	if len(pr.Created) > 0 {
 		p.f("       需新建对象：%s\n", strings.Join(pr.Created, "、"))
 	}

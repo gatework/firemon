@@ -200,6 +200,28 @@ func TestApply_UnknownRule(t *testing.T) {
 	}
 }
 
+func TestApplyDistinguishesRecordedAndSimulatedRules(t *testing.T) {
+	t.Parallel()
+	original := lab(rule("1", firemon.ActionPermit, "trust", "dmz", []firemon.AddressRef{firemon.NamedAddress("ops"), firemon.NamedAddress("web")}, nil))
+	original.AddSource(firemon.SourceRule, "1", "rule id 1", "src-addr ops", "src-addr web", "exit")
+	for _, change := range []design.Change{
+		design.ExtendRule{RuleID: "1", Field: design.FieldSource, Names: []string{"extra"}},
+		design.ReduceRule{RuleID: "1", Field: design.FieldSource, Names: []string{"ops"}},
+		design.DeleteRule{Rule: original.Rules[0]},
+	} {
+		cfg := original.Clone()
+		if err := design.Apply(cfg, []design.Change{change}); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := cfg.Source[firemon.SourceKey(firemon.SourceRule, "1")]; ok {
+			t.Fatalf("obsolete device text retained after %s", change)
+		}
+	}
+	if _, ok := original.RuleSource("1"); !ok {
+		t.Fatal("simulation discarded baseline evidence")
+	}
+}
+
 func TestApplyFailedReductionPreservesBaseline(t *testing.T) {
 	t.Parallel()
 	cfg := lab(rule("1", firemon.ActionPermit, "trust", "dmz", []firemon.AddressRef{firemon.NamedAddress("ops")}, nil))

@@ -32,11 +32,7 @@ func printBrief(w io.Writer, result searchReport, v reportView) error {
 	}
 	for _, f := range rep.Firewalls {
 		p.f("\n■ %s：%s\n", firewallLabel(f), firewallVerdict(f))
-		for _, conflict := range f.ZoneConflicts {
-			p.f("  %s\n", zoneConflictText(conflict))
-		}
-		printExistingRules(p, f)
-		briefChange(p, f)
+		printDeviceWorkflow(p, f, v)
 	}
 	return p.err
 }
@@ -59,19 +55,28 @@ func briefWarnings(p *printer, rep report.Report, v reportView) {
 
 func briefChange(p *printer, f report.Firewall) {
 	if f.Plan == nil {
+		if f.Status == report.StatusFullMatch {
+			p.f("  处置：该设备已放通，无需变更或回退。\n")
+		} else {
+			p.f("  处置：仅核查现状；需要方案时去掉 --no-design。\n")
+		}
 		return
 	}
 	if f.Plan.NAT != nil {
 		p.f("  NAT 设计：%s\n", natOutcomeText(f.Plan.NAT))
 	}
 	if !f.Plan.Ready() {
+		if f.Status == report.StatusFullMatch && firewallReview(f, true) == "" {
+			p.f("  处置：该设备已放通，无需变更或回退。\n")
+		} else if why := firewallReview(f, true); why != "" {
+			p.f("  处置：需确认。%s\n", why)
+		}
 		return
 	}
 	p.f("  拟议变更：%s\n", actionSummary(f.Plan))
 	for i, pr := range f.Planned {
-		printPlannedRule(p, i+1, pr)
+		writePlannedRule(p, i+1, pr, true)
 	}
-	printPlanAnchors(p, f.Planned, f.Rules)
 	for _, r := range f.Risks {
 		if r.Level >= design.RiskHigh || r.Code == design.RiskBypassDeny {
 			p.f("  风险：%s\n", cut(riskText(r), false))

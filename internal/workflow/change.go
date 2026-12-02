@@ -29,6 +29,9 @@ func Propose(ctx context.Context, fw *firemon.Firewall, p bootstrap.Platform, in
 	if err != nil {
 		return Proposal{}, err
 	}
+	if !plan.Ready() {
+		return Proposal{Plan: plan}, nil
+	}
 	script, err := p.Render(plan)
 	if err != nil {
 		return Proposal{}, err

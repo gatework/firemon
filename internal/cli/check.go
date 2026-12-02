@@ -54,14 +54,14 @@ func newCheckCmd(o *options) *cobra.Command {
 		Use:   "search (--src 源地址 --dst 目的地址 --service 服务 | --file 工单.csv)",
 		Short: "核查访问申请经过的防火墙、命中策略及所需变更",
 		Long: "按源、目的地址逐项核查申请的服务。根据安全区域保护的网段、路由和接口定位防火墙，逐台核对地址转换，并按设备上的策略顺序判定访问结果。透明或混合部署可在清单中绑定区域网段，也可指定已知的入、出区域。\n\n" +
-			"先看整单结论和每条流的判定，再按防火墙核对命中的放通或拒绝策略、拟修改策略的差异、新增策略的完整定义及插入位置。变更在配置副本上验证。加 --no-design 仅核查现状。\n" +
+			"先看整单结论和每条流的判定，再按防火墙核对命中的放通或拒绝策略、拟修改策略的差异、新增策略的完整定义及插入位置。已验证方案按操作设备列出变更命令和回退命令。加 --no-design 仅查看命中依据及现有配置。\n" +
 			"退出码 0 表示无需变更，3 表示需要变更，4 表示路径、匹配条件或方案仍需核实，2 表示输入或参数错误，1 表示运行失败。",
 		Example: "  # 核查两个源地址访问同一目的的 TCP 端口（使用已配置的快照和设备清单）\n" +
 			"  firemon search --src 192.0.2.5,198.51.100.3 --dst 203.0.113.10 --service 8011\n" +
 			"  # 使用配置备份核对透明防火墙的区域间访问\n" +
 			"  firemon search --config edge.txt --from-zone trust --to-zone dmz --src 10.0.0.5 --dst 172.16.0.10 --service tcp/443 --no-design -v\n" +
-			"  # 按 CSV 顺序评估工单，在 Markdown 报告中列出变更与回退命令\n" +
-			"  firemon search --file tickets.csv --format markdown -vv",
+			"  # 按 CSV 顺序评估工单，输出带现有策略和变更、回退命令的 Markdown 工单\n" +
+			"  firemon search --file tickets.csv --format markdown",
 		Args: func(_ *cobra.Command, args []string) error {
 			if len(args) > 0 {
 				return &usageError{fmt.Errorf("不接受位置参数 %q：请用 --src 源地址 --dst 目的地址 --service 服务", args)}
@@ -110,7 +110,7 @@ func newCheckCmd(o *options) *cobra.Command {
 	fl.BoolVar(&f.strict, "strict", false, "按严格模式核查；对无法判定的匹配条件保留可能命中，不采用默认推断")
 	fl.StringSliceVar(&f.users, "user", nil, "访问流量的源用户、用户组或角色，多个值用逗号分隔（设备登录用户用 --ssh-user）")
 	fl.StringSliceVar(&f.urlCategories, "url-category", nil, "请求的 URL 分类，用于判定按 URL 分类匹配的策略")
-	fl.CountVarP(&f.verbosity, "verbose", "v", "-v 补充区域判定、NAT、前提及变更依据；-vv 增加路径细节、候选策略和设备变更与回退命令")
+	fl.CountVarP(&f.verbosity, "verbose", "v", "-v 补充区域判定、NAT、前提及变更依据；-vv 展开完整路径和候选策略")
 	f.nat.register(fl)
 	return cmd
 }
@@ -138,7 +138,7 @@ func (o *options) check(cmd *cobra.Command, f checkFlags) error {
 			}
 		}
 	}
-	view := reportView{fws: fws, detail: f.verbosity >= 1, verbose: f.verbosity >= 2, single: o.single()}
+	view := reportView{detail: f.verbosity >= 1, verbose: f.verbosity >= 2, single: o.single()}
 	if err := o.writeReport(cmd, f.format, a.rep, view); err != nil {
 		return err
 	}
@@ -218,12 +218,12 @@ func (o *options) answer(cmd *cobra.Command, f checkFlags, inv *inventory.Invent
 	}
 	rep := report.Build(in.Notes, tr, fws, plans)
 	rep = rep.WithFlows(locatedFlows(tr, fws, in, located))
-	if f.format == formatJSON || f.verbosity >= 2 {
-		if err := attachScripts(&rep, platforms); err != nil {
+	result := newSearchReport(rep, f.plan)
+	if !result.NeedsReview {
+		if err := attachScripts(&result.Report, platforms); err != nil {
 			return answer{}, err
 		}
 	}
-	result := newSearchReport(rep, f.plan)
 	result.EvaluatedAt = req.At
 	return answer{rep: result, plans: plans, trace: tr}, nil
 }
@@ -247,6 +247,7 @@ const (
 
 // writeReport writes one report in the chosen format.
 func (o *options) writeReport(cmd *cobra.Command, format string, rep searchReport, view reportView) error {
+	view.needsReview = rep.NeedsReview
 	switch format {
 	case formatJSON:
 		return o.writeReadResult(cmd, rep)
@@ -260,7 +261,7 @@ func (o *options) writeReport(cmd *cobra.Command, format string, rep searchRepor
 	}
 }
 
-// attachScripts renders each ready device plan once for JSON or an expanded report.
+// attachScripts renders each verified plan once for the ticket and all output formats.
 func attachScripts(rep *report.Report, platforms map[string]bootstrap.Platform) error {
 	for i := range rep.Firewalls {
 		f := &rep.Firewalls[i]

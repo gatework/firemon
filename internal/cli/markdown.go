@@ -38,30 +38,10 @@ func printMarkdown(w io.Writer, result searchReport, v reportView) error {
 		}
 	}
 	mdFlows(p, rep)
+	v.markdown, v.flows = true, true
 	for _, f := range rep.Firewalls {
-		var evidence strings.Builder
-		device := &printer{w: &evidence}
-		if v.detail {
-			v.flows = true // the Markdown flow table already identifies the deciding rules
-			printFirewallDetails(device, f, v)
-		} else {
-			for _, conflict := range f.ZoneConflicts {
-				device.f("%s\n", zoneConflictText(conflict))
-			}
-			printExistingRules(device, f)
-			briefChange(device, f)
-		}
 		p.f("\n### %s\n\n%s  \n", mdText(firewallLabel(f)), mdText(firewallVerdict(f)))
-		body := strings.TrimSpace(evidence.String())
-		if v.verbose {
-			mdCode(p, body)
-		} else {
-			for line := range strings.SplitSeq(body, "\n") {
-				if line = strings.TrimSpace(line); line != "" {
-					p.f("%s  \n", mdText(line))
-				}
-			}
-		}
+		printDeviceWorkflow(p, f, v)
 	}
 	input := rep.Notes
 	if !v.verbose {

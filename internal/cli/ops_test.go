@@ -33,7 +33,7 @@ func TestSearch_Operations(t *testing.T) {
 			cli.ExitNotAllowed, []string{"expire-time 12/31/2026 23:59:00", "时间：有效期 至 2026-12-31"}, ""},
 		{"an end in the past is refused", []string{"search", "--src", "10.0.0.5", "--dst", "203.0.113.208", "--service", "tcp/80", "--until", "2026-01-01"}, cli.ExitUsage, []string{"已经过去"}, ""},
 		{"markdown for a ticket", []string{"search", "--format", "markdown", "--src", "10.0.0.5,10.0.0.6", "--dst", "203.0.113.208", "--service", "tcp/80"},
-			cli.ExitNotAllowed, []string{"**结论**", "| # | 源 | 目的 |", "拟议变更"}, "回退命令"},
+			cli.ExitNotAllowed, []string{"**结论**", "| # | 源 | 目的 |", "拟议变更", "回退命令："}, ""},
 		{"batch tickets: summary, then each on the one before", []string{"search", "-v", "--file", batch},
 			cli.ExitNotAllowed, []string{"批量工单汇总（2 单）", "新增策略 T-1", "修改策略 11 T-1", "工单 T-1 执行后：需要变更"}, ""},
 	} {
@@ -194,6 +194,21 @@ func TestSearch_BatchRuleIDs(t *testing.T) {
 func TestSearch_MixedSourceOutputLevels(t *testing.T) {
 	t.Parallel()
 	args := []string{"search", "--config", paloaltoConf, "--src", "203.0.113.9,192.0.2.7", "--dst", "198.51.100.80", "--service", "80", "--name", "REQ-MIXED"}
+	code, out, diag := run(t, "", append(args, "--json")...)
+	var ticket struct {
+		Firewalls []struct {
+			Rules []struct {
+				ID    string   `json:"rule"`
+				Lines []string `json:"configuration_lines"`
+			}
+			Scripts []struct{ Commands, Rollback []string }
+		}
+	}
+	if err := json.Unmarshal([]byte(out), &ticket); err != nil || code != cli.ExitNotAllowed || len(ticket.Firewalls) != 1 || len(ticket.Firewalls[0].Scripts) != 1 || len(ticket.Firewalls[0].Rules) != 2 {
+		t.Fatalf("missing raw ticket evidence: %v %s", err, diag)
+	}
+	device := ticket.Firewalls[0]
+	script := device.Scripts[0]
 	for _, format := range []string{"text", "markdown"} {
 		for _, detail := range [][]string{nil, {"-v"}, {"-vv"}} {
 			code, out, diag := run(t, "", slices.Concat(args, []string{"--format", format}, detail)...)
@@ -205,9 +220,14 @@ func TestSearch_MixedSourceOutputLevels(t *testing.T) {
 					t.Fatalf("%s %v missing %q: %s", format, detail, value, out)
 				}
 			}
-			for _, raw := range []string{"set rulebase security rules web-in ", "set rulebase security rules REQ-MIXED ", "回退命令"} {
-				if strings.Contains(out, raw) != slices.Contains(detail, "-vv") {
-					t.Fatalf("%s %v: unexpected detail for %q: %s", format, detail, raw, out)
+			for _, lines := range [][]string{device.Rules[0].Lines, device.Rules[1].Lines, script.Commands, script.Rollback} {
+				if len(lines) == 0 || strings.Count(out, strings.Join(lines, "\n")+"\n") != 1 {
+					t.Fatalf("%s %v: section missing, duplicated or changed: %q\n%s", format, detail, lines, out)
+				}
+			}
+			for _, label := range []string{"变更命令：lab-pa1", "回退命令：lab-pa1"} {
+				if strings.Count(out, label) != 1 {
+					t.Errorf("%s %v missing operation target %q", format, detail, label)
 				}
 			}
 		}
