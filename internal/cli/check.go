@@ -180,7 +180,7 @@ func (o *options) answer(cmd *cobra.Command, f checkFlags, inv *inventory.Invent
 			return answer{}, err
 		}
 	}
-	until, err := o.untilTime(f.until)
+	until, err := o.untilTime(f.until, fws, tr.Crossings)
 	if err != nil {
 		return answer{}, err
 	}
@@ -546,40 +546,4 @@ func reusedPublication(plans []inventory.ClusterPlan) netip.Addr {
 		addr = a
 	}
 	return addr
-}
-
-// untilTime reads --until in the device time zone: a day means its end
-// (23:59), a minute that minute. It must lie in the future.
-func (o *options) untilTime(text string) (time.Time, error) {
-	if text == "" {
-		return time.Time{}, nil
-	}
-	loc := time.Local
-	if o.timezone != "" {
-		if l, err := time.LoadLocation(o.timezone); err == nil {
-			loc = l
-		}
-	}
-	var t time.Time
-	var err error
-	for _, layout := range []string{"2006-01-02T15:04", "2006-01-02 15:04", time.RFC3339} {
-		if t, err = time.ParseInLocation(layout, text, loc); err == nil {
-			break
-		}
-	}
-	if err != nil {
-		day, derr := time.ParseInLocation("2006-01-02", text, loc)
-		if derr != nil {
-			return time.Time{}, &usageError{fmt.Errorf("--until %q 不是日期或时刻：例如 2026-12-31 或 2026-12-31T18:00", text)}
-		}
-		t = day.Add(24*time.Hour - time.Minute)
-	}
-	now := time.Now
-	if o.deps.Now != nil {
-		now = o.deps.Now
-	}
-	if !t.After(now()) {
-		return time.Time{}, &usageError{fmt.Errorf("--until %s 已经过去", t.Format("2006-01-02 15:04"))}
-	}
-	return t, nil
 }

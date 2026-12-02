@@ -192,3 +192,49 @@ func TestConvergeAndAudit_SummaryByDefault(t *testing.T) {
 		}
 	}
 }
+
+func TestSnapshotDeadlineUsesRecordedZone(t *testing.T) {
+	t.Parallel()
+	store := t.TempDir()
+	source := []string{"--snapshot-name", "clock", "--snapshot-store", store}
+	code, _, diag := run(t, "", "snapshot", "import", "--name", "clock", "--snapshot-store", store, "--config", hillstoneConf, "--timezone", "America/New_York")
+	if code != cli.ExitOK {
+		t.Fatal(diag)
+	}
+	for _, tc := range []struct{ until, want string }{
+		{"2027-03-13", "3/13/2027 23:59:00"},
+		{"2027-03-14", "3/14/2027 23:59:00"},
+		{"2027-11-07", "11/7/2027 23:59:00"},
+		{"2027-03-15T03:59:00Z", "3/14/2027 23:59:00"},
+	} {
+		args := append([]string{"search", "--src", "10.0.0.5", "--dst", "203.0.113.208", "--service", "tcp/80", "--until", tc.until}, source...)
+		code, out, diag := runEnv(t, map[string]string{"FIREMON_TIMEZONE": "UTC"}, "", args...)
+		if code != cli.ExitNotAllowed || !strings.Contains(out, "expire-time "+tc.want) {
+			t.Errorf("--until %s: exit %d %s%s", tc.until, code, out, diag)
+		}
+	}
+	for _, tc := range []struct {
+		zone string
+		want int
+	}{
+		{"America/New_York", cli.ExitOK}, {"UTC", cli.ExitUsage}, {"Invalid/OperatorTimeZone", cli.ExitUsage},
+	} {
+		code, _, diag := run(t, "", append([]string{"parse", "--timezone", tc.zone}, source...)...)
+		if code != tc.want {
+			t.Errorf("--timezone %s: exit %d %s", tc.zone, code, diag)
+		}
+	}
+}
+
+func TestSettingsValidateTimezone(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "settings.yml")
+	if err := os.WriteFile(path, []byte("timezone: Invalid/OperatorTimeZone\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"settings", "validate", path}, {"parse", "--settings", path, "--config", hillstoneConf}} {
+		if code, out, _ := run(t, "", args...); code != cli.ExitUsage || out != "" {
+			t.Errorf("%v: exit %d %s", args, code, out)
+		}
+	}
+}

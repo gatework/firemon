@@ -187,8 +187,19 @@ func defaultStore(getenv func(string) string) string {
 // reparsed from its original text in memory. The stored evidence stays intact.
 func (o *options) loadStored(ctx context.Context, store *filestore.Store, name string) (filestore.Snapshot, error) {
 	snap, err := store.Load(ctx, name)
-	if !errors.Is(err, filestore.ErrStale) {
+	stale := errors.Is(err, filestore.ErrStale)
+	if err != nil && !stale {
 		return snap, err
+	}
+	zone := snap.TimeZone
+	if snap.Config != nil {
+		zone = cmp.Or(snap.Config.TimeZone, zone)
+	}
+	if o.timezoneExplicit && zone != "" && zone != o.timezone {
+		return filestore.Snapshot{}, &usageError{fmt.Errorf("--timezone %s 与快照 %s 记录的时区 %s 不符", o.timezone, name, zone)}
+	}
+	if !stale {
+		return snap, nil
 	}
 	if snap.Raw == "" {
 		return filestore.Snapshot{}, fmt.Errorf("%w: 快照 %s 缺少原始配置，无法重新解析", filestore.ErrCorrupt, name)

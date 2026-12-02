@@ -4,6 +4,10 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
+
+	"github.com/gatework/firemon"
+	"github.com/gatework/firemon/inventory"
 
 	"github.com/spf13/cobra"
 )
@@ -54,5 +58,37 @@ func TestLayout(t *testing.T) {
 	}
 	if got := o.deps.Getenv("FIREMON_ENABLE_PASSWORD"); got != "file" {
 		t.Errorf("credentials file not overlaid, got %q", got)
+	}
+}
+
+func TestTicketDeadlineAcrossTimezones(t *testing.T) {
+	t.Parallel()
+	firewalls := make(map[string]*firemon.Firewall)
+	for _, zone := range []string{"Asia/Tokyo", "Europe/London"} {
+		location, err := time.LoadLocation(zone)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fw, err := firemon.Compile(&firemon.Config{Vendor: firemon.VendorHillstone, Location: location})
+		if err != nil {
+			t.Fatal(err)
+		}
+		firewalls[zone] = fw
+	}
+	operator := options{timezone: "UTC", deps: &Deps{Now: func() time.Time { return time.Unix(0, 0) }}}
+	tokyo := inventory.Crossing{Cluster: "Asia/Tokyo"}
+	both := []inventory.Crossing{tokyo, {Cluster: "Europe/London"}}
+	for _, tc := range []struct {
+		text, utc string
+		crossings []inventory.Crossing
+	}{
+		{"2027-03-15", "2027-03-15T14:59:00Z", []inventory.Crossing{tokyo}},
+		{"2027-03-15", "2027-03-15T23:59:00Z", both},
+		{"2027-03-15T12:30:00-03:00", "2027-03-15T15:30:00Z", both},
+	} {
+		got, err := operator.untilTime(tc.text, firewalls, tc.crossings)
+		if err != nil || got.UTC().Format(time.RFC3339) != tc.utc {
+			t.Errorf("%s on %d crossings: %s, %v", tc.text, len(tc.crossings), got.UTC(), err)
+		}
 	}
 }

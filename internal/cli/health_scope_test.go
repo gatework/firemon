@@ -195,7 +195,11 @@ set rulebase security rules incomplete-address action deny
 		}
 		next := report.Priorities[0].Next
 		replay := healthFollowupArgs(t, next)
-		want := []string{"parse", "--settings", settings, "--timezone", "UTC", "--predefined-service", book}
+		want := []string{"parse", "--settings", settings}
+		if source[0] == "--backup-dir" {
+			want = append(want, "--timezone", "UTC")
+		}
+		want = append(want, "--predefined-service", book)
 		if source[0] == "--backup-dir" {
 			want = append(want, "--host", "192.0.2.5", "--config", config)
 		} else {

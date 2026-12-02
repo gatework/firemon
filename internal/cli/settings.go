@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -84,11 +85,15 @@ func (o *options) resolveDefaults(cmd *cobra.Command) error {
 	if err := o.resolveInventory(cmd, expandHome(cmp.Or(getenv(envInventory), settings.Inventory))); err != nil {
 		return err
 	}
-	if !flags.Changed("timezone") {
+	o.timezoneExplicit = flags.Changed("timezone")
+	if !o.timezoneExplicit {
 		o.timezone = cmp.Or(getenv(envTimezone), settings.Timezone)
 		// Nothing chosen: the configuration's own time zone, else local.
 		o.timezoneDefault = o.timezone == ""
 		o.timezone = cmp.Or(o.timezone, "Local")
+	}
+	if _, err := time.LoadLocation(o.timezone); err != nil || o.timezone == "" {
+		return &usageError{fmt.Errorf("时区 %q 无效，请用 --timezone 指定 IANA 名称，例如 Asia/Shanghai", o.timezone)}
 	}
 	if !flags.Changed("snapshot-store") {
 		o.store = cmp.Or(expandHome(getenv(envStore)), o.inventoryStore(), expandHome(settings.Store), defaultStore(getenv))

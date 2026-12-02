@@ -135,7 +135,8 @@ type options struct {
 
 	// timezoneDefault reports no time zone chosen by flag, environment or
 	// settings: a configuration that names its own is read in it.
-	timezoneDefault bool
+	timezoneDefault  bool
+	timezoneExplicit bool
 	// logSetting is the log forwarding profile of new rules (settings file).
 	logSetting string
 	device     deviceFlags
@@ -185,7 +186,10 @@ func newRoot(ctx context.Context, deps *Deps) *cobra.Command {
 		return o.resolveDefaults(cmd)
 	}
 	root.SetContext(ctx)
-	root.AddCommand(settings.Command(gatework(deps.Getenv), settings.Schema[yamlfile.Settings]))
+	root.AddCommand(settings.Command(gatework(deps.Getenv), func(body []byte) error {
+		_, err := yamlfile.ParseSettings(body)
+		return err
+	}))
 	root.AddCommand(newCacheCmd(o), newCheckCmd(o), newNATCmd(o), newBlockCmd(o), newDeployCmd(o), newCollectCmd(o), newSnapshotCmd(o), newHitsCmd(o), newConvergeCmd(o), newHealthCmd(o), newZonesCmd(o), newAuditCmd(o), newMigrateCmd(o), newParseCmd(o), newServicesCmd(o), newUsageCmd(o)) //nolint:contextcheck // cobra hands the context to RunE through cmd.Context()
 	groupCommands(root)
 	return root

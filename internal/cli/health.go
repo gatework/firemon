@@ -223,7 +223,7 @@ func (o *options) healthCommand(pr health.Priority, member inventory.Device) str
 	} else {
 		add("--settings", o.settings)
 	}
-	if !o.timezoneDefault {
+	if o.timezoneExplicit || !o.timezoneDefault && member.Evidence.Snapshot == "" {
 		add("--timezone", o.timezone)
 	}
 	add("--predefined-service", o.book)
