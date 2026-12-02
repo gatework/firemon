@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -34,10 +35,15 @@ func newOrderCmd(o *options) *cobra.Command {
 	group := &cobra.Command{Use: "order", Short: "复核整张访问工单及参与设备的证据"}
 	cmd := &cobra.Command{
 		Use: "verify FILE", Short: "按原请求、物理成员回执与本地运行配置复核整单",
-		Long:    "读取 search --plan-out 导出的 .order。逐跳核对访问、NAT、前序依赖以及设备写入、回读和保存或提交回执。可指定变更后采集的配置快照。全部核实返回 0，证据待核实返回 4。\n旧入口 verify --order FILE 已迁至 order verify FILE。可复核模型 13 工单，用 --journal DIR 指定原执行目录。模型 12 工单须从配置原文重新导出并审阅。",
+		Long:    "读取 search --plan-out 导出的 .order 或 .cloudplan。云工单检查已保存的控制面回读与实际流量证据。逐跳核对访问、NAT、前序依赖以及设备写入、回读和保存或提交回执。可指定变更后采集的配置快照。全部核实返回 0，证据待核实返回 4。\n旧入口 verify --order FILE 已迁至 order verify FILE。可复核模型 13 工单，用 --journal DIR 指定原执行目录。模型 12 工单须从配置原文重新导出并审阅。",
 		Example: "  firemon order verify ./plans/ORDER.order --environment lab --snapshot ID --json",
 		Args:    usageArgs(cobra.ExactArgs(1)),
-		RunE:    func(cmd *cobra.Command, args []string) error { return o.verifyOrder(cmd, args[0]) },
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if strings.HasSuffix(args[0], ".cloudplan") {
+				return o.verifyCloudOrder(cmd, args[0])
+			}
+			return o.verifyOrder(cmd, args[0])
+		},
 	}
 	cmd.Flags().String("journal", "", "执行时使用的本地回执目录")
 	group.AddCommand(cmd)

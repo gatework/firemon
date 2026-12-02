@@ -19,7 +19,7 @@ func newAuditCmd(o *options) *cobra.Command {
 		Example: "  firemon audit --environment lab --select id=edge-a --offline -v",
 		Args:    usageArgs(cobra.NoArgs),
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			loaded, _, err := o.load(cmd.Context())
+			loaded, err := o.inspectionModel(cmd)
 			if err != nil {
 				return err
 			}

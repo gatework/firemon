@@ -25,10 +25,13 @@ import (
 
 	"github.com/gatework/firemon/internal/bootstrap"
 	"github.com/gatework/firemon/internal/workflow"
+	cloud "github.com/gatework/firemon/vendors/aliyuncloudfw"
 )
 
 // Deps are the process resources the commands use.
 type Deps struct {
+	// CloudClient supplies a scoped Cloud Firewall client. A nil factory uses the signed official SDK.
+	CloudClient func(region string) (workflow.CloudAPI, error)
 	Interactive bool
 	Environ     map[string]string
 	Stdin       io.Reader
@@ -127,6 +130,10 @@ func (e *usageError) Is(target error) bool { return target == ncli.ErrUsage }
 
 // options are the flags shared by every command.
 type options struct {
+	topology         *yamlfile.File
+	discoveredCloud  *cloud.Snapshot
+	cloudTarget      string
+	cloudSnapshot    string
 	environmentName  string
 	toolDir          string
 	hitsDirectory    string
@@ -164,8 +171,8 @@ func (o *options) root(ctx context.Context) *cobra.Command {
 	deps := o.deps
 	root := &cobra.Command{
 		Use:           "firemon",
-		Short:         "防火墙策略查询、设计、收敛、迁移与下发（山石 StoneOS、Palo Alto PAN-OS）",
-		Long:          "用 StoneOS 或 PAN-OS 配置核查访问路径、设计和执行变更、收敛及迁移策略。\n从 search 核对访问。用 change show 审阅设备方案，用 order verify 离线复核整张工单。",
+		Short:         "防火墙策略查询、设计、收敛、迁移与下发（StoneOS、PAN-OS、阿里云云防火墙）",
+		Long:          "用设备配置或阿里云云防火墙策略表核查访问路径、设计和执行变更、收敛及迁移策略。\n从 search 核对访问。用 change show 审阅设备方案，用 order verify 离线复核整张工单。",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}
@@ -210,6 +217,7 @@ func (o *options) root(ctx context.Context) *cobra.Command {
 	root.AddCommand(settingsCmd)
 	root.AddCommand(newCacheCmd(o, cachecmd.Command), newCacheCmd(o, cachecmd.Snapshots), newCheckCmd(o), newNATCmd(o), newBlockCmd(o), newChangeCmd(o), newOrderCmd(o), newCollectCmd(o), newHitsCmd(o), newConvergeCmd(o), newHealthCmd(o), newZonesCmd(o), newAuditCmd(o), newMigrateCmd(o), newParseCmd(o), newServicesCmd(o), newUsageCmd(o)) //nolint:contextcheck // cobra hands the context to RunE through cmd.Context()
 	o.bindOperationFlags(root)
+	o.bindCloudCommands(root) //nolint:contextcheck // Registered Cobra callbacks consume the execution context from cmd.Context().
 	ncli.ApplySections(root,
 		ncli.Section{ID: "baseline", Title: "配置与设备基线", Commands: []string{"cache", "collect", "parse", "settings", "snapshot"}},
 		ncli.Section{ID: "access", Title: "访问核查与路径定位", Commands: []string{"search", "nat", "usage", "zones", "predefined-service"}},

@@ -6,12 +6,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/netip"
 	"os"
 
 	"go.yaml.in/yaml/v3"
 
 	"github.com/gatework/firemon/inventory"
+	cloud "github.com/gatework/firemon/vendors/aliyuncloudfw"
 )
 
 // Firewall is one inventory entry.
@@ -55,7 +57,8 @@ type Protected struct {
 
 // File is a decoded inventory file.
 type File struct {
-	Firewalls []Firewall `yaml:"firewalls"`
+	Firewalls    []Firewall     `yaml:"firewalls"`
+	CloudTargets []cloud.Target `yaml:"cloud_targets,omitempty"`
 }
 
 // Load reads and validates an inventory file. Unknown keys are errors, so
@@ -76,6 +79,9 @@ func Parse(raw []byte) (*File, error) {
 	if err := dec.Decode(&f); err != nil {
 		return nil, fmt.Errorf("yamlfile: %w", err)
 	}
+	if err := dec.Decode(new(any)); !errors.Is(err, io.EOF) {
+		return nil, errors.New("yamlfile: topology must contain a single YAML document")
+	}
 	seen := map[string]bool{}
 	for _, fw := range f.Firewalls {
 		if fw.Name == "" {
@@ -91,6 +97,25 @@ func Parse(raw []byte) (*File, error) {
 		if _, err := fw.bindings(); err != nil {
 			return nil, err
 		}
+	}
+	scopes := map[cloud.Target]string{}
+	for _, target := range f.CloudTargets {
+		if err := target.Validate(); err != nil {
+			return nil, fmt.Errorf("yamlfile: cloud_targets: %w", err)
+		}
+		if seen[target.ID] {
+			return nil, fmt.Errorf("yamlfile: duplicate firewall or cloud target %q", target.ID)
+		}
+		scope := target
+		scope.ID = ""
+		if scope.Boundary == "vpc" && scope.Direction == "both" {
+			scope.Direction = ""
+		}
+		if other, ok := scopes[scope]; ok {
+			return nil, fmt.Errorf("yamlfile: %q and %q refer to the same cloud policy table", other, target.ID)
+		}
+		scopes[scope] = target.ID
+		seen[target.ID] = true
 	}
 	return &f, nil
 }

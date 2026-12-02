@@ -114,6 +114,8 @@ func For(vendor firemon.Vendor, opts Options) (Platform, error) {
 			},
 			HAStateCommand: paloalto.HAStateCommand, HARole: paloalto.HARole, Capabilities: paloalto.Capabilities(),
 		}, nil
+	case firemon.VendorAliyunCloudFW:
+		return Platform{}, fmt.Errorf("%w: managed cloud firewall requires a scoped API target", ErrVendor)
 	case firemon.VendorUnset:
 		return Platform{}, fmt.Errorf("%w: vendor required", ErrVendor)
 	default:

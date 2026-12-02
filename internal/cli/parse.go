@@ -24,7 +24,7 @@ func newParseCmd(o *options) *cobra.Command {
 			if full && cmd.Flags().Changed("format") && !o.json {
 				return &usageError{errors.New("--dump 以 JSON 输出完整配置，请移除 --format text 或指定 --format json")}
 			}
-			loaded, _, err := o.load(cmd.Context())
+			loaded, err := o.inspectionModel(cmd)
 			if err != nil {
 				return err
 			}

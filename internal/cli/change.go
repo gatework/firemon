@@ -109,13 +109,24 @@ func newChangeCmd(o *options) *cobra.Command {
 	group.PersistentFlags().StringVar(&root, "journal", "", "计划与执行记录的私有目录")
 	state := func() string { return cmp.Or(root, filepath.Join(o.toolDir, "deploy")) }
 	var in intentFlags
-	plan := &cobra.Command{Use: "plan", Short: "生成设备变更方案，或重放并保存已导出的审批文件", Args: usageArgs(cobra.NoArgs), RunE: func(cmd *cobra.Command, _ []string) error { return o.issuePlan(cmd, in, state(), path, verbosity) }}
+	plan := &cobra.Command{Use: "plan", Short: "生成设备变更方案，或重放并保存已导出的审批文件", Args: usageArgs(cobra.NoArgs), RunE: func(cmd *cobra.Command, _ []string) error {
+		if o.cloudInput() || cloudArtifactCommand(cmd) {
+			return o.cloudPlan(cmd)
+		}
+		if cmd.Flags().Changed("require-explicit") {
+			return &usageError{errors.New("--require-explicit 需要云策略表")}
+		}
+		return o.issuePlan(cmd, in, state(), path, verbosity)
+	}}
 	in.register(plan)
 	o.read.Bind(plan)
 	plan.Flags().StringVar(&path, "plan-file", "", "重放 search、block 或 converge plan 导出的单设备 JSON 方案")
 	plan.Flags().CountVarP(&verbosity, "verbose", "v", "显示设计依据和配置指纹")
 	show := &cobra.Command{Use: "show <ref>", Short: "离线查看方案摘要、导出的方案文件或执行 ID", Args: usageArgs(cobra.ExactArgs(1)), RunE: func(cmd *cobra.Command, args []string) error {
 		ref := args[0]
+		if ok, err := o.showCloud(cmd, ref); ok || err != nil {
+			return err
+		}
 		switch {
 		case evidence.Digest(ref).Valid():
 			p, err := workflow.LoadPlan(cmd.Context(), state(), ref)
@@ -163,6 +174,9 @@ func (o *options) changeRun(state func() string, verify bool) *cobra.Command {
 	var ttl time.Duration
 	cmd := &cobra.Command{Use: use, Short: short, Args: usageArgs(cobra.ExactArgs(1)), RunE: func(cmd *cobra.Command, args []string) error {
 		root := state()
+		if ok, err := o.runCloudChange(cmd, args[0], verify); ok || err != nil {
+			return err
+		}
 		for _, flag := range []string{"snapshot", "topology", "predefined-service", "timezone"} {
 			if cmd.Flags().Changed(flag) {
 				return &usageError{fmt.Errorf("方案已固定配置与解析选项，请在 change plan 时指定 --%s", flag)}

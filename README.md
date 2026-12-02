@@ -6,6 +6,8 @@ Module `github.com/gatework/firemon`, Go 1.26 or later.
 
 For operators and product owners, the Chinese [capability inventory and roadmap](docs/product-roadmap.md) tracks policy search, NAT investigation, change design, and the evidence required to pilot each capability.
 
+Alibaba Cloud Firewall internet, VPC and NAT ACL tables can be searched, reviewed as editable Firemon scripts, applied and verified through the official SDK. The operator guide includes a complete offline example and the distinction between ACLs and gateway NAT mappings. [Alibaba Cloud Firewall operations](docs/aliyun-cloudfw.md)
+
 ## Install
 
 ```sh

@@ -57,7 +57,12 @@ func newConvergeCmd(o *options) *cobra.Command {
 			"命中计数用于判断观察期内的使用情况。HA 集群需要逐个核对成员计数与配置，零命中策略列入人工复核。",
 		Example: "  firemon converge --environment lab --snapshot ID --select id=edge-a -v\n  firemon converge --environment lab --snapshot ID --topology fleet.yml --cluster edge",
 		Args:    args,
-		RunE:    func(cmd *cobra.Command, _ []string) error { return o.converge(cmd, f) },
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if o.cloudInput() {
+				return o.cloudConverge(cmd)
+			}
+			return o.converge(cmd, f)
+		},
 	}
 	fl := cmd.PersistentFlags()
 	fl.StringVar(&f.hitsFile, "hits", "", "成员命中计数文件（JSON 或 CSV），按快照审查时默认取库中最新计数")

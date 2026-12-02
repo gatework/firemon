@@ -68,30 +68,7 @@ func newCheckCmd(o *options) *cobra.Command {
 			}
 			return nil
 		},
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			if cmd.Flags().Changed("flow-page") && f.flowPage < 1 {
-				return &usageError{errors.New("--flow-page 从 1 开始，请指定正整数页码")}
-			}
-			if f.file == "" && (f.src == "" || f.dst == "" || f.service == "") {
-				return &usageError{errors.New("需要 --src 源地址、--dst 目的地址和 --service 服务")}
-			}
-			if f.file != "" {
-				for _, flag := range []string{"src", "dst", "service", "name"} {
-					if cmd.Flags().Changed(flag) {
-						return &usageError{fmt.Errorf("--file 从 CSV 读取每单请求，请在工单行中填写 --%s 对应的值", flag)}
-					}
-				}
-			}
-			f.plan = !f.noDesign && f.at == ""
-			if !f.plan {
-				for _, flag := range []string{"plan-out", "name", "description", "no-log", "schedule", "until", "nat", "nat-ip", "nat-port", "egress"} {
-					if cmd.Flags().Changed(flag) {
-						return &usageError{fmt.Errorf("--%s 用于设计变更，%s 仅核查现有配置，请选择一种操作", flag, f.queryOnlyFlag())}
-					}
-				}
-			}
-			return o.check(cmd, f)
-		},
+		RunE: func(cmd *cobra.Command, _ []string) error { return o.runSearch(cmd, f) },
 	}
 	fl := cmd.Flags()
 	fl.StringVar(&f.src, "src", "", "源 IP、CIDR 网段、地址范围或“IP 掩码”；多个地址可用逗号分隔")
@@ -104,7 +81,7 @@ func newCheckCmd(o *options) *cobra.Command {
 	fl.StringVar(&f.schedule, "schedule", "", "新建策略使用的已有时间计划")
 	fl.StringVar(&f.file, "file", "", "批量工单：CSV 文件，每行 工单号,源,目的,服务[,源区域,目的区域,有效期,描述]，首行可为表头；按行评估，后续工单以此前已验证的变更为基础")
 	fl.IntVar(&f.flowPage, "flow-page", 0, "逐对核对源目组合的页码，从 1 开始，每页最多 64 对；工单结论和变更方案涵盖整个请求")
-	fl.StringVar(&f.planOut, "plan-out", "", "为已判定的申请导出供 order verify 复核的 .order 工单，需要变更的成员另附设备方案")
+	fl.StringVar(&f.planOut, "plan-out", "", "审批输出目录。物理设备导出 .order 及成员方案，云策略变更导出 .cloudplan、.fw 和回退脚本")
 	fl.StringVar(&f.until, "until", "", "限时开通：新建策略到该时刻失效，如 2026-12-31（当天 23:59 止）或 2026-12-31T18:00")
 	fl.BoolVar(&f.noLog, "no-log", false, "新建策略不开启日志（默认记录会话开始和结束）")
 	fl.StringVar(&f.name, "name", "", "新建策略名称，例如工单号（默认按日期和序号生成）")
@@ -117,6 +94,44 @@ func newCheckCmd(o *options) *cobra.Command {
 	fl.CountVarP(&f.verbosity, "verbose", "v", "-v 展开引用对象、组成员和解析后的策略字段，补充配置来源、HA 成员及判定依据。-vv 再显示逐跳路径、NAT 和候选策略")
 	f.nat.register(fl)
 	return cmd
+}
+
+func (o *options) runSearch(cmd *cobra.Command, f checkFlags) error {
+
+	if o.cloudInput() && o.file != "" {
+		return o.hybridSearch(cmd, f)
+	}
+	if o.cloudInput() {
+		return o.cloudAccess(cmd)
+	}
+	if ok, err := o.discoverCloudSearch(cmd, f); ok || err != nil {
+		return err
+	}
+	if cmd.Flags().Changed("require-explicit") {
+		return &usageError{errors.New("--require-explicit 需要选择阿里云策略表")}
+	}
+	if cmd.Flags().Changed("flow-page") && f.flowPage < 1 {
+		return &usageError{errors.New("--flow-page 从 1 开始，请指定正整数页码")}
+	}
+	if f.file == "" && (f.src == "" || f.dst == "" || f.service == "") {
+		return &usageError{errors.New("需要 --src 源地址、--dst 目的地址和 --service 服务")}
+	}
+	if f.file != "" {
+		for _, flag := range []string{"src", "dst", "service", "name"} {
+			if cmd.Flags().Changed(flag) {
+				return &usageError{fmt.Errorf("--file 从 CSV 读取每单请求，请在工单行中填写 --%s 对应的值", flag)}
+			}
+		}
+	}
+	f.plan = !f.noDesign && f.at == ""
+	if !f.plan {
+		for _, flag := range []string{"plan-out", "name", "description", "no-log", "schedule", "until", "nat", "nat-ip", "nat-port", "egress"} {
+			if cmd.Flags().Changed(flag) {
+				return &usageError{fmt.Errorf("--%s 用于设计变更，%s 仅核查现有配置，请选择一种操作", flag, f.queryOnlyFlag())}
+			}
+		}
+	}
+	return o.check(cmd, f)
 }
 
 func (o *options) check(cmd *cobra.Command, f checkFlags) error {

@@ -22,7 +22,7 @@ func newNATCmd(o *options) *cobra.Command {
 		Use:   "nat --ip 地址 [--service 服务] [--virtual-router 路由器]",
 		Short: "追查内外地址的源 NAT、目的 NAT 和静态映射",
 		Long: "从内部地址查出访转换或发布地址，从公网地址查后端服务器或源地址池。公网地址配转换前服务，内部服务器配转换后服务。按虚拟路由器逐表核查，并结合清单中的受保护网段与安全区域判定映射。\n\n" +
-			"用 --src、--dst 限定转换前的连接，配合 --service 核查端口和遮蔽范围。实际访问是否放通由 search 核查。-v 展开规则配置原文和复核依据。",
+			"用 --src、--dst 限定转换前的连接，配合 --service 核查端口和遮蔽范围。实际访问是否放通由 search 核查。-v 展开规则配置原文和复核依据。阿里云 NAT 边界通过 VPC 网关的 SNAT、DNAT 表核查地址及端口。",
 		Example: "  firemon nat --device-config edge.conf --ip 172.16.0.10\n  firemon nat --environment lab --offline --topology fleet.yml --ip 198.51.100.80 --service tcp/80",
 		Args: func(_ *cobra.Command, args []string) error {
 			if len(args) > 0 {
@@ -54,6 +54,9 @@ func newNATCmd(o *options) *cobra.Command {
 				if scope.Dst, err = traffic.ParseAddressSet(dst); err != nil {
 					return &usageError{errors.New("--dst 无法识别：请指定转换前的目的 IP、网段或范围")}
 				}
+			}
+			if o.cloudInput() {
+				return o.cloudNAT(cmd, addr)
 			}
 			return o.natLookup(cmd, addr, scope, verbose)
 		},
