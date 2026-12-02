@@ -40,7 +40,7 @@ func (o *options) cloudJournal(cmd *cobra.Command) string {
 
 func (o *options) bindCloudCommands(root *cobra.Command) {
 	o.bindCloudCache(root)
-	for _, path := range []string{"collect", "search", "block", "nat", "parse", "audit", "converge", "hits collect", "change plan"} {
+	for _, path := range []string{"collect", "search", "block", "nat", "parse", "audit", "converge", "hits collect", "change"} {
 		cmd, _, _ := root.Find(strings.Fields(path))
 		if cmd.Flag("journal") == nil {
 			cmd.Flags().String("journal", "", "云策略表的观测与执行记录目录（默认使用环境目录）")
@@ -58,8 +58,8 @@ func (o *options) bindCloudCommands(root *cobra.Command) {
 	collect, _, _ := root.Find([]string{"collect"})
 	collect.Example += "\n  firemon collect --topology fleet.yaml --cloud-target internet-in --snapshot-out internet-in.json"
 	collect.Flags().String("snapshot-out", "", "另存完整的云配置观测 JSON，供 --cloud-snapshot 核对")
-	plan, _, _ := root.Find([]string{"change", "plan"})
-	plan.Example += "\n  firemon change plan --plan-file plans/original.cloudplan --script revised.fw --offline"
+	plan, _, _ := root.Find([]string{"change"})
+	plan.Example += "\n  firemon change --plan --plan-file plans/original.cloudplan --script revised.fw --offline"
 	plan.Flags().Bool("require-explicit", false, "为默认放通的云边界设计显式策略")
 	plan.Flags().String("script", "", "重放经人工编辑的云策略 .fw 脚本，重新校验原工单范围")
 	plan.Flags().String("rollback-of", "", "根据云端实际执行回执编制反向方案（原方案摘要）")
@@ -70,7 +70,7 @@ func cloudFlags(cmd *cobra.Command, allowed ...string) error {
 	common := []string{"cloud-target", "cloud-snapshot", "topology", "environment", "journal", "snapshot", "offline", "live", "settings", "no-settings", "format", "json"}
 	var wrong []string
 	cmd.Flags().Visit(func(f *pflag.Flag) {
-		if !slices.Contains(common, f.Name) && !slices.Contains(allowed, f.Name) {
+		if f.Name != changeAction(cmd) && !slices.Contains(common, f.Name) && !slices.Contains(allowed, f.Name) {
 			wrong = append(wrong, "--"+f.Name)
 		}
 	})

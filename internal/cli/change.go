@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -102,134 +103,245 @@ func (o *options) changeCredentials(cmd *cobra.Command, p *workflow.StoredPlan) 
 	return o.overlayCredentials(cmd.Context(), cmp.Or(o.settings, layout.ConfigPath()), envFile, getenv)
 }
 
+type changeFlags struct {
+	plan                           bool
+	show, apply, verify            string
+	root, planFile, confirm, authz string
+	verbosity                      int
+	leaseTTL                       time.Duration
+	intent                         intentFlags
+}
+
 func newChangeCmd(o *options) *cobra.Command {
-	group := &cobra.Command{Use: "change", Short: "审阅防火墙变更、执行及回读"}
-	var root, path string
-	var verbosity int
-	group.PersistentFlags().StringVar(&root, "journal", "", "计划与执行记录的私有目录")
-	state := func() string { return cmp.Or(root, filepath.Join(o.toolDir, "deploy")) }
-	var in intentFlags
-	plan := &cobra.Command{Use: "plan", Short: "生成设备变更方案，或重放并保存已导出的审批文件", Args: usageArgs(cobra.NoArgs), RunE: func(cmd *cobra.Command, _ []string) error {
-		if o.cloudInput() || cloudArtifactCommand(cmd) {
-			return o.cloudPlan(cmd)
+	var f changeFlags
+	cmd := &cobra.Command{
+		Use: "change", Short: "审阅防火墙变更、执行及回读",
+		Example: "  firemon change --plan --snapshot SNAPSHOT --select id=edge --src 192.0.2.1 --dst 198.51.100.2 --service tcp/443\n  firemon change --show REF\n  firemon change --apply PLAN_ID --confirm DIGEST\n  firemon change --verify ATTEMPT",
+		Args:    f.validate,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			root := cmp.Or(f.root, filepath.Join(o.toolDir, "deploy"))
+			switch changeAction(cmd) {
+			case "plan":
+				if o.cloudInput() || cloudArtifactCommand(cmd) {
+					return o.cloudPlan(cmd)
+				}
+				return o.issuePlan(cmd, f.intent, root, f.planFile, f.verbosity)
+			case "show":
+				if ok, err := o.showCloud(cmd, f.show); ok || err != nil {
+					return err
+				}
+				return o.showChange(cmd, root, f.show, f.verbosity)
+			case "apply":
+				if ok, err := o.runCloudChange(cmd, f.apply, false); ok || err != nil {
+					return err
+				}
+				p, err := o.approvedPlan(cmd, root, f.apply, f.planFile, f.confirm)
+				if err != nil {
+					return err
+				}
+				return o.executeChange(cmd, p, root, "", f)
+			default:
+				return o.verifyChange(cmd, root, f)
+			}
+		},
+	}
+	flags := cmd.Flags()
+	flags.BoolVar(&f.plan, "plan", false, "生成并保存已验证的方案，可用 --plan-file 导入审批文件")
+	flags.StringVar(&f.show, "show", "", "离线审阅方案摘要、审批文件或执行记录 REF")
+	flags.StringVar(&f.apply, "apply", "", "执行指定摘要的方案，须用 --confirm 确认完整方案摘要")
+	flags.StringVar(&f.verify, "verify", "", "按原下发执行 ID 回读复核；旧版云回执可使用原方案摘要")
+	flags.StringVar(&f.root, "journal", "", "计划与执行记录的私有目录")
+	flags.StringVar(&f.planFile, "plan-file", "", "规划或执行时核对已导出的单设备 JSON 审批文件")
+	flags.StringVar(&f.confirm, "confirm", "", "确认已审阅的完整方案摘要")
+	flags.StringVar(&f.authz, "authz", "", "设备授权策略文件")
+	flags.DurationVar(&f.leaseTTL, "lease-ttl", time.Hour, "设备租约时长，执行期间自动续约")
+	flags.CountVarP(&f.verbosity, "verbose", "v", "显示设计依据和配置指纹")
+	f.intent.register(cmd)
+	o.read.Bind(cmd)
+	cmd.MarkFlagsMutuallyExclusive("plan", "show", "apply", "verify")
+	return cmd
+}
+
+// changeAction retains the original action-specific report schemas and settings.
+func changeAction(cmd *cobra.Command) string {
+	if cmd.Name() == "change" {
+		for _, name := range []string{"plan", "show", "apply", "verify"} {
+			if cmd.Flags().Changed(name) {
+				return name
+			}
 		}
-		if cmd.Flags().Changed("require-explicit") {
-			return &usageError{errors.New("--require-explicit 需要云策略表")}
+	}
+	return ""
+}
+
+const intentOptions = "src dst service from-zone to-zone virtual-router name description schedule no-log nat nat-ip nat-port egress"
+
+func (f *changeFlags) validate(cmd *cobra.Command, args []string) error {
+	if err := usageArgs(cobra.NoArgs)(cmd, args); err != nil {
+		return err
+	}
+	if err := cmd.ValidateFlagGroups(); err != nil {
+		return &usageError{err}
+	}
+	action := changeAction(cmd)
+	if action == "" || !f.plan && strings.TrimSpace(f.show) == "" && f.apply == "" && f.verify == "" {
+		return &usageError{errors.New("请选择 --plan、--show REF、--apply PLAN_ID 或 --verify ATTEMPT")}
+	}
+	if err := f.validateOptions(cmd, action); err != nil {
+		return err
+	}
+	for _, name := range []string{"journal", "authz", "plan-file", "script", "rollback-of", "cloud-target", "cloud-snapshot", "topology"} {
+		if flag := cmd.Flags().Lookup(name); flag.Changed && strings.TrimSpace(flag.Value.String()) == "" {
+			return &usageError{fmt.Errorf("--%s 需要非空路径", name)}
 		}
-		return o.issuePlan(cmd, in, state(), path, verbosity)
-	}}
-	in.register(plan)
-	o.read.Bind(plan)
-	plan.Flags().StringVar(&path, "plan-file", "", "重放 search、block 或 converge plan 导出的单设备 JSON 方案")
-	plan.Flags().CountVarP(&verbosity, "verbose", "v", "显示设计依据和配置指纹")
-	show := &cobra.Command{Use: "show <ref>", Short: "离线查看方案摘要、导出的方案文件或执行 ID", Args: usageArgs(cobra.ExactArgs(1)), RunE: func(cmd *cobra.Command, args []string) error {
-		ref := args[0]
-		if ok, err := o.showCloud(cmd, ref); ok || err != nil {
+	}
+	if f.leaseTTL <= 0 {
+		return &usageError{errors.New("--lease-ttl 需要正时长")}
+	}
+	switch action {
+	case "plan":
+		if err := f.validateCloudPlan(cmd); err != nil {
 			return err
 		}
-		switch {
-		case evidence.Digest(ref).Valid():
-			p, err := workflow.LoadPlan(cmd.Context(), state(), ref)
-			if err != nil {
-				return err
-			}
-			return o.printPlan(cmd, p.Document, p.Binding, verbosity)
-		case isAttemptID(ref):
-			r, err := workflow.ShowAttempt(cmd.Context(), state(), ref)
-			if err != nil {
-				return err
-			}
-			p, err := workflow.LoadPlan(cmd.Context(), state(), r.Plan)
-			if err != nil {
-				return err
-			}
-			return o.printAttempt(cmd, r, p.Document)
-		default:
-			doc, err := o.readReview(cmd, ref)
-			if err != nil {
-				return err
-			}
-			return previewReview(cmd, o.json, verbosity, doc)
+		if f.planFile == "" && !cmd.Flags().Changed("rollback-of") && (f.intent.src == "" || f.intent.dst == "" || f.intent.service == "") {
+			return &usageError{errors.New("请指定 --src、--dst 和 --service，或用 --plan-file 导入已审阅方案")}
 		}
-	}}
-	show.Flags().CountVarP(&verbosity, "verbose", "v", "显示配置基线和预期配置指纹")
-	group.AddCommand(plan, show, o.changeRun(state, false), o.changeRun(state, true))
-	return group
+	case "show":
+		if strings.HasPrefix(f.show, "-") {
+			return &usageError{errors.New("--show 需要方案、执行 ID 或文件路径；以 - 起始的文件名请使用 ./ 路径")}
+		}
+	case "apply":
+		if !evidence.Digest(f.apply).Valid() {
+			return &usageError{errors.New("--apply 需要已审阅的完整方案摘要")}
+		}
+		if err := ncli.ConfirmDigest(evidence.Digest(f.apply), f.confirm); err != nil {
+			return &usageError{err}
+		}
+	case "verify":
+		if !isAttemptID(f.verify) && !evidence.Digest(f.verify).Valid() {
+			return &usageError{errors.New("--verify 需要完整的原下发执行 ID")}
+		}
+	}
+	return nil
+}
+
+func (f *changeFlags) validateCloudPlan(cmd *cobra.Command) error {
+	flags := cmd.Flags()
+	cloudSource := flags.Changed("cloud-target") || flags.Changed("cloud-snapshot")
+	if flags.Changed("rollback-of") {
+		if !evidence.Digest(stringFlag(cmd, "rollback-of")).Valid() || f.planFile != "" || flags.Changed("script") || cloudSource || cloudScopeFlags(cmd) {
+			return &usageError{errors.New("--rollback-of 仅接受已执行的云方案摘要")}
+		}
+	}
+	if flags.Changed("script") && !strings.HasSuffix(f.planFile, ".cloudplan") {
+		return &usageError{errors.New("--script 需要 --plan-file 指定原 .cloudplan 审批文件")}
+	}
+	if flags.Changed("require-explicit") && !cloudSource {
+		return &usageError{errors.New("--require-explicit 需要云策略表")}
+	}
+	return nil
+}
+
+func (f *changeFlags) validateOptions(cmd *cobra.Command, action string) error {
+	for _, group := range []struct {
+		accepted bool
+		options  string
+	}{
+		{action == "plan" && f.planFile == "", intentOptions},
+		{action == "plan", "select exclude live offline snapshot timezone predefined-service topology cloud-snapshot cloud-target script rollback-of require-explicit"},
+		{action == "plan" || action == "show", "verbose"},
+		{action == "apply" || action == "plan", "plan-file"},
+		{action == "apply", "confirm"},
+		{action == "apply" || action == "verify", "authz lease-ttl"},
+		{action != "show", "host vendor ssh-user port known-hosts command-timeout env-file"},
+	} {
+		if group.accepted {
+			continue
+		}
+		for name := range strings.FieldsSeq(group.options) {
+			if cmd.Flags().Changed(name) {
+				return &usageError{fmt.Errorf("--%s 不适用于所选变更操作", name)}
+			}
+		}
+	}
+	return nil
+}
+
+func (o *options) showChange(cmd *cobra.Command, root, ref string, verbosity int) error {
+	switch {
+	case evidence.Digest(ref).Valid():
+		p, err := workflow.LoadPlan(cmd.Context(), root, ref)
+		if err != nil {
+			return err
+		}
+		return o.printPlan(cmd, p.Document, p.Binding, verbosity)
+	case isAttemptID(ref):
+		r, err := workflow.ShowAttempt(cmd.Context(), root, ref)
+		if err != nil {
+			return err
+		}
+		p, err := workflow.LoadPlan(cmd.Context(), root, r.Plan)
+		if err != nil {
+			return err
+		}
+		return o.printAttempt(cmd, r, p.Document)
+	default:
+		doc, err := o.readReview(cmd, ref)
+		if err != nil {
+			return err
+		}
+		return previewReview(cmd, o.json, verbosity, doc)
+	}
 }
 
 func isAttemptID(ref string) bool {
-	if len(ref) != 32 {
+	if len(ref) != 32 || ref != strings.ToLower(ref) {
 		return false
 	}
 	_, err := hex.DecodeString(ref)
 	return err == nil
 }
 
-func (o *options) changeRun(state func() string, verify bool) *cobra.Command {
-	use, short := "apply <plan>", "核验设备、审批摘要与配置基线后下发"
-	if verify {
-		use, short = "verify <attempt>", "回读原下发的设备并复核审批范围"
+func (o *options) executeChange(cmd *cobra.Command, p *workflow.StoredPlan, root, source string, f changeFlags) error {
+	if err := o.matchEndpoint(cmd, p); err != nil {
+		return err
 	}
-	var confirm, authz, approvalFile string
-	var ttl time.Duration
-	cmd := &cobra.Command{Use: use, Short: short, Args: usageArgs(cobra.ExactArgs(1)), RunE: func(cmd *cobra.Command, args []string) error {
-		root := state()
-		if ok, err := o.runCloudChange(cmd, args[0], verify); ok || err != nil {
-			return err
-		}
-		for _, flag := range []string{"snapshot", "topology", "predefined-service", "timezone"} {
-			if cmd.Flags().Changed(flag) {
-				return &usageError{fmt.Errorf("方案已固定配置与解析选项，请在 change plan 时指定 --%s", flag)}
-			}
-		}
-		var p *workflow.StoredPlan
-		var source string
-		var err error
-		if verify {
-			source = args[0]
-			r, e := workflow.ShowAttempt(cmd.Context(), root, source)
-			if e != nil {
-				return e
-			}
-			if r.Operation != "apply" {
-				return &usageError{errors.New("请指定原下发记录的执行 ID")}
-			}
-			p, err = workflow.LoadPlan(cmd.Context(), root, r.Plan)
-		} else {
-			p, err = o.approvedPlan(cmd, root, args[0], approvalFile, confirm)
-		}
-		if err != nil {
-			return err
-		}
-		if err := o.matchEndpoint(cmd, p); err != nil {
-			return err
-		}
-		return o.runChange(cmd, p, root, source, evidence.Digest(confirm), authz, ttl)
-	}}
-	if !verify {
-		cmd.Flags().StringVar(&confirm, "confirm", "", "确认已审阅的完整方案摘要")
-		cmd.Flags().StringVar(&approvalFile, "plan-file", "", "核对审批文件与指定的方案摘要")
+	return o.runChange(cmd, p, root, source, evidence.Digest(f.confirm), f.authz, f.leaseTTL)
+}
+
+func (o *options) verifyChange(cmd *cobra.Command, root string, f changeFlags) error {
+	if ok, err := o.runCloudChange(cmd, f.verify, true); ok || err != nil {
+		return err
 	}
-	cmd.Flags().StringVar(&authz, "authz", "", "设备授权策略文件")
-	cmd.Flags().DurationVar(&ttl, "lease-ttl", time.Hour, "设备变更租约时长，执行期间自动续约")
-	return cmd
+	if !isAttemptID(f.verify) {
+		return &usageError{errors.New("--verify 需要原下发执行 ID，旧云回执可使用其完整摘要")}
+	}
+	r, err := workflow.ShowAttempt(cmd.Context(), root, f.verify)
+	if err != nil {
+		return err
+	}
+	if r.Operation != "apply" {
+		return &usageError{errors.New("请指定原下发记录的执行 ID")}
+	}
+	p, err := workflow.LoadPlan(cmd.Context(), root, r.Plan)
+	if err != nil {
+		return err
+	}
+	return o.executeChange(cmd, p, root, f.verify, f)
 }
 
 // approvedPlan compares both inputs with the operator's confirmation before creating state.
 func (o *options) approvedPlan(cmd *cobra.Command, root, ref, path, confirm string) (*workflow.StoredPlan, error) {
-	if path != "" && !evidence.Digest(ref).Valid() {
-		return nil, &usageError{errors.New("指定 --plan-file 时位置参数须为方案摘要")}
-	}
 	var portable *planfile.Document
-	if path != "" || !evidence.Digest(ref).Valid() {
-		doc, err := o.readReview(cmd, cmp.Or(path, ref))
+	if path != "" {
+		doc, err := o.readReview(cmd, path)
 		if err != nil {
 			return nil, err
 		}
-		if path != "" && string(doc.Digest()) != ref {
+		if string(doc.Digest()) != ref {
 			return nil, &usageError{errors.New("--plan-file 与指定摘要不一致")}
 		}
-		ref, portable = string(doc.Digest()), doc
+		portable = doc
 	}
 	if err := ncli.ConfirmDigest(evidence.Digest(ref), confirm); err != nil {
 		return nil, err

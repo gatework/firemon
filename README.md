@@ -59,7 +59,7 @@ At `-vv` the report also identifies alternative rules considered for extension a
 
 Per firewall search lists the request flow by flow — permitted and by which rule, denied and by which rule, or permitted by nothing — then one action: the rules to add or modify, with native commands and rollback in the default report; every part of the request crossing one firewall is designed together, numbered on. `block` checks every firewall of the inventory: traffic its deny rules already decide between every pair of zones is reported blocked by them; otherwise one deny rule for any zone (named B-YYYYMMDD-NNN, logging denies) goes before the first rule that may match the traffic, verified to deny it everywhere and change nothing else. After a manual change, use `collect` for a fresh configuration. An imported snapshot retains its original evidence.
 
-Export a single request or CSV batch with `search --plan-out DIR`. Use `change show FILE` to review each device plan and `change verify ATTEMPT` for a fresh read against one execution. Use `order verify FILE --environment lab` for the whole order, or add `--snapshot ID` to select a post-change configuration capture. This offline check requires every changed member’s persistence receipt and current policy evidence. It returns 4 while any member or dependent request needs review.
+Export a single request or CSV batch with `search --plan-out DIR`. Use `change --show FILE` to review each device plan and `change --verify ATTEMPT` for a fresh read against one execution. Use `order verify FILE --environment lab` for the whole order, or add `--snapshot ID` to select a post-change configuration capture. This offline check requires every changed member’s persistence receipt and current policy evidence. It returns 4 while any member or dependent request needs review.
 
 Set the tool defaults with `--settings FILE`. Firemon otherwise reads `$FIREMON_CONFIG`, `./firemon.yml`, or `~/.gatework/firemon.yml`. Paths in settings resolve relative to the settings file. Use `--environment lab` to choose an inventory and shared cache. The environment can also be selected by `GATEWORK_ENVIRONMENT` or the settings field `environment`. The optional Firemon topology supplies HA roles and security-zone ownership. Direct SSH credentials can be read from an explicit `--env-file` or the adjacent private dotenv file.
 
@@ -147,7 +147,7 @@ firemon migrate --environment lab --select id=fw1 --offline --to paloalto --init
 firemon migrate --environment lab --select id=fw1 --offline --to paloalto --mapping map.yaml --out pa-migration
 
 # Plan the change for the selected member
-firemon change plan --environment lab --select id=fw1 --src 10.1.0.5 --dst 192.0.2.10 --service tcp/8443
+firemon change --plan --environment lab --select id=fw1 --src 10.1.0.5 --dst 192.0.2.10 --service tcp/8443
 ```
 
 Built-in services differ by vendor, model and release. `firemon predefined-service --vendor hillstone` prints the default book. Pass a corrected JSON book such as `{"MODEL-PORTS": ["tcp/8080"]}` with `--predefined-service` when reading a device or collecting a snapshot. `firemon predefined-service --environment lab --select id=MEMBER --snapshot ID` prints the effective definitions for that member under the selected parser settings. If devices give a requested name different meanings, use an explicit service such as `tcp/8080`. A rule with a missing service name can still decide traffic covered by a known service in that rule. Other traffic remains a possible match (see ADR 0007).
@@ -172,11 +172,11 @@ From a configured lab environment, use an imported PAN-OS snapshot to generate a
   test "$rc" -eq 3
   plan=$(jq -er '.result | select(length == 1) | .[0].artifact' "$review/ticket.json")
   jq '{target, baseline, digest, script}' "$plan"
-  firemon change plan --environment lab --snapshot "$snapshot" --host 192.0.2.80 --plan-file "$plan"
+  firemon change --plan --environment lab --snapshot "$snapshot" --host 192.0.2.80 --plan-file "$plan"
 )
 ```
 
-`change plan --plan-file FILE` reviews the exported change against the selected evidence and stores the plan. Inspect it with `change show DIGEST`. During the change window use `change apply DIGEST --confirm DIGEST` and retain the execution ID for `change verify EXECUTION_ID`. Execution checks physical identity, required HA role, current configuration, and the exact reviewed commands. The receipt distinguishes dispatch, readback, persistence and uncertainty.
+`change --plan --plan-file FILE` reviews the exported change against the selected evidence and stores the plan. Inspect it with `change --show DIGEST`. During the change window use `change --apply DIGEST --confirm DIGEST` and retain the execution ID for `change --verify EXECUTION_ID`. Execution checks physical identity, required HA role, current configuration, and the exact reviewed commands. The receipt distinguishes dispatch, readback, persistence and uncertainty.
 
 The seven operational workflows and their acceptance criteria are described in the [运维生命周期与验收](docs/operations-lifecycle.md).
 

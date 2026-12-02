@@ -47,7 +47,7 @@ func (o *options) bindSources(c *cobra.Command, bind func(*cobra.Command, ...str
 	case "firemon hits import", "firemon zones suggest":
 		o.read.Bind(c)
 		bind(c, "snapshot", "vendor", "timezone", "predefined-service")
-	case "firemon change plan":
+	case "firemon change":
 		bind(c, "snapshot", "vendor", "timezone", "predefined-service")
 	case "firemon order verify":
 		bind(c, "snapshot", "timezone", "predefined-service")
@@ -58,7 +58,7 @@ func (o *options) bindSources(c *cobra.Command, bind func(*cobra.Command, ...str
 	case "firemon hits collect":
 		o.read.Bind(c)
 		o.device.register(c)
-	case "firemon change plan", "firemon change apply", "firemon change verify":
+	case "firemon change":
 		o.device.register(c)
 	}
 	for _, sub := range c.Commands() {

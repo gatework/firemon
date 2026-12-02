@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 
 	"github.com/spf13/cobra"
 
@@ -118,7 +119,7 @@ func reviewTarget(inv *inventory.Inventory, platforms map[string]bootstrap.Platf
 
 // readReview binds the CLI to the envelope before opening a transport.
 func (o *options) readReview(cmd *cobra.Command, path string) (*planfile.Document, error) {
-	for _, flag := range []string{"src", "dst", "service", "from-zone", "to-zone", "virtual-router", "name", "description", "schedule", "no-log", "nat", "nat-ip", "nat-port", "egress"} {
+	for flag := range strings.FieldsSeq(intentOptions) {
 		if cmd.Flags().Changed(flag) {
 			return nil, &usageError{fmt.Errorf("--plan-file 已固定变更范围，不能同时指定 --%s", flag)}
 		}

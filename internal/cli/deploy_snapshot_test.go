@@ -74,18 +74,18 @@ func TestApplyPreviewShowsTargetAndTransactionBeforeWriting(t *testing.T) {
 				Digest, Vendor string
 				Script         change.Script
 			}
-			code, out, diag := call("plan", "--snapshot", id, "--select", "id=edge", "--src", "10.0.5.1", "--dst", "172.16.0.40", "--service", "tcp/8443", "--json")
+			code, out, diag := call("--plan", "--snapshot", id, "--select", "id=edge", "--src", "10.0.5.1", "--dst", "172.16.0.40", "--service", "tcp/8443", "--json")
 			var plan, shown review
 			if code != cli.ExitOK || json.Unmarshal(resultJSON(t, "change.plan", out), &plan) != nil || len(plan.Digest) != 64 ||
 				plan.Target.ID != "edge" || plan.Target.Mgmt.String() != "192.0.2.1" || plan.Vendor != tc.vendor || len(plan.Script.Commands) < 2 || len(plan.Script.Rollback) == 0 {
 				t.Fatalf("plan: %d %s%s", code, out, diag)
 			}
-			code, out, diag = call("show", plan.Digest, "--json")
+			code, out, diag = call("--show", plan.Digest, "--json")
 			if code != cli.ExitOK || json.Unmarshal(resultJSON(t, "change.show", out), &shown) != nil || shown.Target.Label() != "edge(192.0.2.1)" || shown.Digest != plan.Digest ||
 				!slices.Equal(shown.Script.Commands, plan.Script.Commands) || !slices.Equal(shown.Script.Rollback, plan.Script.Rollback) {
 				t.Fatalf("structured preview: %d %s%s", code, out, diag)
 			}
-			code, out, diag = call("show", plan.Digest)
+			code, out, diag = call("--show", plan.Digest)
 			if code != cli.ExitOK || !strings.Contains(out, "edge(192.0.2.1)") || !strings.Contains(out, plan.Digest) {
 				t.Fatalf("target preview: %d %s%s", code, out, diag)
 			}
@@ -109,7 +109,7 @@ func TestChangeRejectsUnknownApplicationBeforeDesign(t *testing.T) {
 	t.Parallel()
 	env, id := importFirewallFiles(t, "edge", paloaltoConf)
 	root := t.TempDir()
-	code, out, diag := runEnv(t, env, "", "change", "plan", "--journal", root, "--snapshot", id, "--select", "edge", "--src", "192.0.2.1", "--dst", "192.0.2.20", "--service", "app:unknown-app")
+	code, out, diag := runEnv(t, env, "", "change", "--plan", "--journal", root, "--snapshot", id, "--select", "edge", "--src", "192.0.2.1", "--dst", "192.0.2.20", "--service", "app:unknown-app")
 	files, err := os.ReadDir(root)
 	if code != cli.ExitUsage || !strings.Contains(diag, "app:unknown-app") || len(files) != 0 || err != nil {
 		t.Fatalf("invalid application: %d %s%s, ledger %v, %v", code, out, diag, files, err)

@@ -72,6 +72,13 @@ func (o *options) importCloud(cmd *cobra.Command, path string) (workflow.CloudOr
 
 func (o *options) showCloud(cmd *cobra.Command, ref string) (bool, error) {
 	root := o.cloudJournal(cmd)
+	if isAttemptID(ref) {
+		r, found, err := workflow.ShowCloudAttempt(cmd.Context(), root, ref)
+		if err != nil || !found {
+			return found, err
+		}
+		return true, o.printCloudResult(cmd, r)
+	}
 	var order workflow.CloudOrder
 	var err error
 	if strings.HasSuffix(ref, ".cloudplan") {
@@ -106,49 +113,64 @@ func (o *options) printCloudOrder(cmd *cobra.Command, order workflow.CloudOrder)
 	return p.err
 }
 
-func (o *options) runCloudChange(cmd *cobra.Command, ref string, verify bool) (bool, error) {
-	root := o.cloudJournal(cmd)
-	exists, err := workflow.CloudOrderExists(cmd.Context(), root, ref)
-	if err != nil || !exists {
-		return false, err
-	}
-	for _, flag := range []string{"cloud-target", "cloud-snapshot", "topology", "snapshot", "offline", "live"} {
-		if cmd.Flags().Changed(flag) {
-			return true, &usageError{fmt.Errorf("审批文件已固定策略表，执行时不能另传 --%s", flag)}
+func (o *options) cloudExecutionPlan(cmd *cobra.Command, ref string, verify bool) (workflow.CloudOrder, bool, error) {
+	ctx, root := cmd.Context(), o.cloudJournal(cmd)
+	digest := ref
+	var found bool
+	var err error
+	path := stringFlag(cmd, "plan-file")
+	if verify {
+		source, ok, err := workflow.CloudVerificationSource(ctx, root, ref)
+		if errors.Is(err, workflow.ErrCloudVerificationSource) {
+			return workflow.CloudOrder{}, true, &usageError{err}
+		}
+		if !ok || err != nil {
+			return workflow.CloudOrder{}, ok, err
+		}
+		digest, found = source.Digest, true
+	} else {
+		found, err = workflow.CloudOrderExists(ctx, root, ref)
+		if err != nil || (!found && !strings.HasSuffix(path, ".cloudplan")) {
+			return workflow.CloudOrder{}, found, err
 		}
 	}
 	if err := cloudFlags(cmd, "confirm", "journal", "plan-file"); err != nil {
-		return true, err
+		return workflow.CloudOrder{}, true, err
 	}
-	order, err := workflow.ReviewCloud(cmd.Context(), root, ref, "")
-	if err != nil {
-		return true, err
-	}
-	if path := stringFlag(cmd, "plan-file"); path != "" {
+	if path != "" {
 		approved, err := o.readCloudOrder(cmd, path)
 		if err != nil {
-			return true, err
+			return workflow.CloudOrder{}, true, err
 		}
 		if approved.Digest != ref {
-			return true, &usageError{errors.New("云审批文件与指定摘要不同")}
+			return workflow.CloudOrder{}, true, &usageError{errors.New("云审批文件与指定摘要不同")}
 		}
+		if !found {
+			order, err := workflow.ImportCloud(ctx, root, approved)
+			return order, true, err
+		}
+	}
+	order, err := workflow.ReviewCloud(ctx, root, digest, "")
+	return order, true, err
+}
+
+func (o *options) runCloudChange(cmd *cobra.Command, ref string, verify bool) (bool, error) {
+	order, ok, err := o.cloudExecutionPlan(cmd, ref, verify)
+	if err != nil || !ok {
+		return ok, err
 	}
 	action, confirm := "apply", stringFlag(cmd, "confirm")
 	if verify {
 		action = "verify"
-	} else {
-		if confirm != ref {
-			return true, &usageError{errors.New("请用 --confirm 提供已审阅的完整云方案摘要")}
-		}
-		if order.Original != "" {
-			action = "rollback"
-		}
+	} else if order.Original != "" {
+		action = "rollback"
 	}
-	api, err := o.openCloud(order.Baseline.Target.Region)
-	if err != nil {
-		return true, err
+	r, runErr := workflow.RunCloudWithClient(cmd.Context(), o.cloudJournal(cmd), ref, action, confirm, func() (workflow.CloudAPI, error) {
+		return o.openCloud(order.Baseline.Target.Region)
+	})
+	if runErr != nil && r.ID == "" {
+		return true, runErr
 	}
-	r, runErr := workflow.RunCloud(cmd.Context(), root, ref, action, confirm, api)
 	if runErr == nil && r.ControlPlane == "confirmed" && r.Snapshot != "" {
 		if err := o.cacheCloudReadback(cmd, r, order.Baseline.Target); err != nil {
 			runErr = fmt.Errorf("云端已回读，本地解析失败：%w", err)
@@ -170,9 +192,19 @@ func (o *options) printCloudResult(cmd *cobra.Command, r workflow.CloudResult) e
 	if o.json {
 		return writeJSON(cmd, r)
 	}
-	status := map[string]string{"confirmed": "已确认", "pending": "待核实", "partial": "部分执行", "rolled_back": "已回退", "rolling_back": "回退中"}
-	_, err := fmt.Fprintf(cmd.OutOrStdout(), "方案 %s　执行 %s\n控制面配置回读　%s\n数据面流量证据　%s\n", r.Digest, cmp.Or(status[r.Status], r.Status), cmp.Or(status[r.ControlPlane], r.ControlPlane), cmp.Or(status[r.DataPlane], r.DataPlane))
-	return err
+	status := map[string]string{"confirmed": "已确认", "pending": "待核实", "partial": "部分执行", "rolled_back": "已回退", "rolling_back": "回退中", "not_sent": "未发送", "incomplete": "未完成"}
+	p := &printer{w: cmd.OutOrStdout()}
+	if r.ID != "" {
+		p.f("执行 ID　%s\n", r.ID)
+	}
+	if r.Source != "" {
+		p.f("原下发记录　%s\n", r.Source)
+	}
+	p.f("方案 %s　执行 %s\n控制面配置回读　%s\n数据面流量证据　%s\n", r.Digest, cmp.Or(status[r.Status], r.Status), cmp.Or(status[r.ControlPlane], r.ControlPlane), cmp.Or(status[r.DataPlane], r.DataPlane))
+	if r.Failure != "" {
+		p.f("失败原因　%s\n", r.Failure)
+	}
+	return p.err
 }
 
 func (o *options) verifyCloudOrder(cmd *cobra.Command, path string) error {

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/failure"
 	"github.com/gatework/netops/store"
 
 	"github.com/gatework/firemon/adapter/aliyun"
@@ -34,19 +35,24 @@ type CloudStep struct {
 
 // CloudResult keeps control-plane readback and data-plane evidence distinct.
 type CloudResult struct {
-	Digest       string      `json:"digest"`
-	Action       string      `json:"action"`
-	Status       string      `json:"status"`
-	ControlPlane string      `json:"control_plane"`
-	DataPlane    string      `json:"data_plane"`
-	Snapshot     string      `json:"snapshot,omitempty"`
-	StartedAt    time.Time   `json:"started_at"`
-	ConfirmedAt  time.Time   `json:"confirmed_at,omitzero"`
-	Steps        []CloudStep `json:"steps"`
-	Previous     bool        `json:"previous,omitempty"`
-	NotSent      *CloudStep  `json:"not_sent,omitempty"`
-	ReversedBy   string      `json:"reversed_by,omitempty"`
-	Log          *aliyun.Log `json:"traffic_log,omitempty"`
+	Failure      failure.Code `json:"failure,omitempty"`
+	ID           string       `json:"execution_id,omitempty"`
+	Operation    string       `json:"operation,omitempty"`
+	Source       string       `json:"source_execution_id,omitempty"`
+	Origin       string       `json:"origin_execution_id,omitempty"`
+	Digest       string       `json:"digest"`
+	Action       string       `json:"action"`
+	Status       string       `json:"status"`
+	ControlPlane string       `json:"control_plane"`
+	DataPlane    string       `json:"data_plane"`
+	Snapshot     string       `json:"snapshot,omitempty"`
+	StartedAt    time.Time    `json:"started_at"`
+	ConfirmedAt  time.Time    `json:"confirmed_at,omitzero"`
+	Steps        []CloudStep  `json:"steps"`
+	Previous     bool         `json:"previous,omitempty"`
+	NotSent      *CloudStep   `json:"not_sent,omitempty"`
+	ReversedBy   string       `json:"reversed_by,omitempty"`
+	Log          *aliyun.Log  `json:"traffic_log,omitempty"`
 }
 
 func cloudAction(p CloudOrder) string {
@@ -57,6 +63,16 @@ func cloudAction(p CloudOrder) string {
 }
 
 func cloudResultPath(digest string) string { return "cloud/plans/" + digest + "/result.json" }
+
+// missingCloudResultError identifies the approval whose own receipt is absent.
+// Missing a readback or a linked rollback receipt cannot authorize another write.
+type missingCloudResultError struct{ digest string }
+
+func (e missingCloudResultError) Error() string {
+	return fmt.Sprintf("%s: %v", cloudResultPath(e.digest), store.ErrNotFound)
+}
+
+func (missingCloudResultError) Unwrap() error { return store.ErrNotFound }
 
 // CloudHistory reads a receipt without contacting the provider.
 func CloudHistory(ctx context.Context, root, digest, action string) (CloudResult, error) {
@@ -104,6 +120,9 @@ func reversePath(digest string) string { return "cloud/plans/" + digest + "/reve
 func readCloudResult(ctx context.Context, files *store.Store, p CloudOrder, action string) (CloudResult, error) {
 	var r CloudResult
 	if err := files.ReadJSON(ctx, cloudResultPath(p.Digest), cloudFileLimit, &r); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return r, missingCloudResultError{p.Digest}
+		}
 		return r, err
 	}
 	if r.Digest != p.Digest || r.Action != cloudAction(p) || (action != "" && action != "verify" && action != r.Action) {
@@ -151,23 +170,45 @@ type cloudRun struct {
 	script v.Script
 	result CloudResult
 	marker string
+	origin string
 }
 
-// RunCloud dispatches only a sealed, explicitly confirmed write. Repetitions
-// return the original receipt. Verify only reads the cloud configuration/logs.
-func RunCloud(ctx context.Context, root, digest, action, confirm string, api CloudAPI) (CloudResult, error) {
+// RunCloud dispatches explicitly confirmed writes and records each invocation.
+func RunCloud(ctx context.Context, root, ref, action, confirm string, api CloudAPI) (CloudResult, error) {
+	return RunCloudWithClient(ctx, root, ref, action, confirm, func() (CloudAPI, error) { return api, nil })
+}
+
+// RunCloudWithClient binds the invocation before opening a provider client.
+// A repeated write returns the original provider evidence without opening one.
+func RunCloudWithClient(ctx context.Context, root, ref, action, confirm string, open func() (CloudAPI, error)) (CloudResult, error) {
+	digest, source := ref, ""
+	if action == "verify" {
+		r, found, err := CloudVerificationSource(ctx, root, ref)
+		if err != nil {
+			return CloudResult{}, err
+		}
+		if !found {
+			return CloudResult{}, ErrCloudVerificationSource
+		}
+		digest, source = r.Digest, ref
+	}
 	p, err := readCloudOrder(ctx, root, digest)
 	if err != nil {
 		return CloudResult{}, err
 	}
-	verify := action == "verify"
-	if !verify && (action != cloudAction(p) || confirm != digest) {
+	if source == "" && (action != cloudAction(p) || confirm != digest) {
 		return CloudResult{}, errors.New("cloud change: confirm the digest of the reviewed action")
 	}
 	files, err := store.OpenExisting(root)
 	if err != nil {
 		return CloudResult{}, err
 	}
+	return recordCloudAttempt(ctx, files, p, source, func(id string) (CloudResult, error) {
+		return runCloudAction(ctx, files, p, id, action, open)
+	})
+}
+
+func runCloudAction(ctx context.Context, files *store.Store, p CloudOrder, id, action string, open func() (CloudAPI, error)) (CloudResult, error) {
 	// Address books can be shared by multiple rule groups or local aliases.
 	marker := cloudPendingPath(p.Baseline.Target.AccountID)
 	lock, err := files.Lock(ctx, marker, 30*time.Second)
@@ -176,8 +217,9 @@ func RunCloud(ctx context.Context, root, digest, action, confirm string, api Clo
 	}
 	defer lock.Close()
 
-	run := cloudRun{files: files, order: p, api: api, marker: marker}
-	r, err := CloudHistory(ctx, root, digest, action)
+	verify := action == "verify"
+	run := cloudRun{files: files, order: p, marker: marker, origin: id}
+	r, err := CloudHistory(ctx, files.Root(), p.Digest, action)
 	switch {
 	case err == nil && !verify:
 		r.Previous = true
@@ -188,13 +230,23 @@ func RunCloud(ctx context.Context, root, digest, action, confirm string, api Clo
 	case err == nil && r.ReversedBy != "":
 		return r, fmt.Errorf("cloud change: original execution superseded by rollback %s", r.ReversedBy)
 	case err == nil:
+		// Retain the write identity and its time window. This verification's
+		// evidence comes from its own configuration read and traffic-log query.
+		r.Status, r.ControlPlane, r.DataPlane = "pending", "pending", "pending"
+		r.Log, r.Snapshot = nil, ""
 		run.result = r
-	case verify || !errors.Is(err, store.ErrNotFound):
+	case verify || !errors.Is(err, missingCloudResultError{p.Digest}):
 		return CloudResult{}, err
 	}
 
-	if api == nil {
-		return CloudResult{}, errors.New("cloud change: provider connection required")
+	if open == nil {
+		return run.result, errors.New("cloud change: provider connection required")
+	}
+	if run.api, err = open(); err != nil {
+		return run.result, err
+	}
+	if run.api == nil {
+		return run.result, errors.New("cloud change: provider connection required")
 	}
 	if run.script, err = v.ParseScript(p.Forward); err != nil {
 		return run.result, err
@@ -211,8 +263,18 @@ func (r *cloudRun) persist(ctx context.Context) error {
 	// An acknowledged write still needs its receipt when the caller cancels.
 	save, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	_, err := r.files.WriteJSON(save, cloudResultPath(r.order.Digest), r.result)
-	return err
+	if _, err := r.files.WriteJSON(save, cloudResultPath(r.order.Digest), r.result); err != nil {
+		return err
+	}
+	if r.origin != "" && r.result.ID == r.origin {
+		// Keep the dispatching invocation's last progress even across a crash.
+		// A later verification updates the canonical evidence and its own receipt.
+		progress := r.result
+		progress.Operation, progress.Origin = "apply", r.origin
+		_, err := r.files.WriteJSON(save, "cloud/"+attemptPath(r.origin), progress)
+		return err
+	}
+	return nil
 }
 
 func (r *cloudRun) pending(ctx context.Context) (string, error) {
@@ -249,7 +311,7 @@ func (r *cloudRun) apply(ctx context.Context) error {
 			return err
 		}
 	}
-	r.result = CloudResult{Digest: p.Digest, Action: cloudAction(p), Status: "pending", ControlPlane: "pending", DataPlane: "pending", StartedAt: time.Now().UTC(), Snapshot: r.result.Snapshot}
+	r.result = CloudResult{ID: r.origin, Digest: p.Digest, Action: cloudAction(p), Status: "pending", ControlPlane: "pending", DataPlane: "pending", StartedAt: time.Now().UTC(), Snapshot: r.result.Snapshot}
 	if err := r.persist(ctx); err != nil {
 		return err
 	}

@@ -167,12 +167,12 @@ func TestOrderVerifyUsesOnlyLocalMemberEvidence(t *testing.T) {
 
 func TestDomainHelpPaths(t *testing.T) {
 	t.Parallel()
-	for _, args := range [][]string{{"verify", "--order", "old.order"}, {"verify", "--help"}, {"deploy", "--help"}, {"order", "unknown", "--help"}, {"change", "unknown", "-h"}} {
+	for _, args := range [][]string{{"verify", "--order", "old.order"}, {"verify", "--help"}, {"deploy", "--help"}, {"order", "unknown", "--help"}, {"change", "unknown"}, {"help", "change", "unknown"}} {
 		if code, out, diag := run(t, "", args...); code != 2 || out != "" || diag == "" {
 			t.Fatalf("%v: %d, %q, %q", args, code, out, diag)
 		}
 	}
-	for _, topic := range [][]string{{"block"}, {"converge", "plan"}, {"order", "verify"}} {
+	for _, topic := range [][]string{{"block"}, {"change"}, {"converge", "plan"}, {"order", "verify"}} {
 		code, out, diag := run(t, "", append(slices.Clone(topic), "--help")...)
 		other, named, _ := run(t, "", append([]string{"help"}, topic...)...)
 		if code != 0 || other != 0 || out != named || strings.Contains(out, "firemon deploy") || diag != "" {

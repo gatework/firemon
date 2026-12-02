@@ -12,7 +12,6 @@ import (
 	"github.com/gatework/firemon/adapter/netconnector"
 	"github.com/gatework/firemon/deploy"
 	"github.com/gatework/netops/cache"
-	ncli "github.com/gatework/netops/cli"
 	"github.com/gatework/netops/cli/cachecmd"
 	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/evidence"
@@ -185,12 +184,12 @@ func (o *options) parseObservation(ctx context.Context, p bootstrap.Platform, ob
 
 func (o *options) writeReadResult(cmd *cobra.Command, v any) error {
 	if len(o.fleetEvidence) > 0 {
-		return ncli.WriteCommandResult(cmd, v, o.fleetEvidence)
+		return writeResult(cmd, v, o.fleetEvidence)
 	}
 	if o.evidence == nil {
 		return writeJSON(cmd, v)
 	}
-	return ncli.WriteCommandResult(cmd, v, []*readEvidence{o.evidence})
+	return writeResult(cmd, v, []*readEvidence{o.evidence})
 }
 
 // evidenceReadError retains acquisition evidence even when there is no query result.

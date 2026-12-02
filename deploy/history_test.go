@@ -76,7 +76,7 @@ func assertOfflineReceipt(t *testing.T, reviewPath, dir string, success bool, pe
 	if err != nil {
 		t.Fatal(err)
 	}
-	code := cli.Run(t.Context(), []string{"change", "apply", reviewPath, "--confirm", string(doc.Digest()), "--no-settings", "--json", "--journal", dir}, cli.Deps{
+	code := cli.Run(t.Context(), []string{"change", "--apply", string(doc.Digest()), "--plan-file", reviewPath, "--confirm", string(doc.Digest()), "--no-settings", "--json", "--journal", dir}, cli.Deps{
 		Stdout: &out, Stderr: &stderr, Getenv: func(string) string { return "" }, Now: func() time.Time { return now },
 	})
 	var result struct {
@@ -239,7 +239,7 @@ func TestReviewedHistoryWithOlderInventoryID(t *testing.T) {
 		t.Errorf("matched the wrong approval: found %t, error %v", found, err)
 	}
 	var out, stderr bytes.Buffer
-	code := cli.Run(t.Context(), []string{"change", "apply", otherPath, "--confirm", string(other.Digest()), "--no-settings", "--json", "--journal", dir},
+	code := cli.Run(t.Context(), []string{"change", "--apply", string(other.Digest()), "--plan-file", otherPath, "--confirm", string(other.Digest()), "--no-settings", "--json", "--journal", dir},
 		cli.Deps{Stdout: &out, Stderr: &stderr, Getenv: func(string) string { return "" }})
 	var result struct {
 		Result struct {

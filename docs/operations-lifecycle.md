@@ -19,7 +19,7 @@ Firemon 的工作单元是一笔访问需求、一台物理设备和该设备的
 
 `firemon search --plan-out ./plans` 随查询导出一个以内容摘要命名的 `.order` 文件。批量 CSV 的行号、前序依赖、每一跳参与评估的物理成员和已审阅的 NAT 参数都在文件中。需要变更的成员还有同目录的设备方案 JSON。保留文件名和同批次的这些文件。导出后可按以下顺序复核。
 
-1. 用 `firemon change show FILE` 审阅设备方案。执行 `firemon change apply FILE --confirm DIGEST --environment lab` 时使用完整审批摘要。对某次下发有疑问，用 `firemon change verify ATTEMPT` 按原审批及物理目标发起独立回读。
+1. 用 `firemon change --show FILE` 审阅设备方案。执行 `firemon change --apply DIGEST --confirm DIGEST --plan-file FILE --environment lab` 时使用完整审批摘要。对某次下发有疑问，用 `firemon change --verify ATTEMPT` 按原审批及物理目标发起独立回读。
 2. 变更后按设备采集运行配置，或导入带采集回执的配置备份。用 `firemon order verify FILE --environment lab --json` 复核最新本地采集，也可显式传入 `--snapshot ID` 复核固定输入。整单复核只读取本地证据。
 3. 输出逐项列出设备回执、观测指纹、每一跳的策略判定与 NAT。已变更的成员需要对应审批的写入、回读和持久化回执。StoneOS 的保存或 PAN-OS 的提交未确认时，即使运行配置已经吻合，工单仍返回 4。HA 对端、文件修改时间、工单之前的观测或尚未复核的前序行均不能代替相应证据。所有行及其依赖通过才返回 0。
 
@@ -31,7 +31,7 @@ Firemon 的工作单元是一笔访问需求、一台物理设备和该设备的
 
 | 旧位置（相对于数据根目录） | 新位置 | 核对内容 |
 | --- | --- | --- |
-| `firemon/deploy/` | `environments/lab/tools/firemon/deploy/` | 整个审批、执行、待复核标记及补充回执目录。用 `change show DIGEST`、`change show ATTEMPT` 复核原记录。 |
+| `firemon/deploy/` | `environments/lab/tools/firemon/deploy/` | 整个审批、执行、待复核标记及补充回执目录。用 `change --show DIGEST`、`change --show ATTEMPT` 复核原记录。 |
 | `firemon/hits/` | `environments/lab/tools/firemon/hits/` | 已知环境的物理成员、规则身份、计数和观测窗口。可用 `hits show --name NAME` 核对。 |
 | `cache/lab/configurations/`、`cache/lab/firemon/publications/` | `environments/lab/cache/` 下的同名子目录 | 一并保留环境的配置观测、待复核写入和持久化标记。 |
 | `cache/lab/snapshots/` | `environments/lab/snapshots/` | 按原 ID 复制整套不可变快照，用 `snapshot show ID` 核对清单与成员内容。 |
@@ -68,7 +68,7 @@ Firemon 的工作单元是一笔访问需求、一台物理设备和该设备的
 ## 配置下发
 
 - **封存审阅内容。** `planfile.Seal` 写入物理目标、模型版本、初始和预期指纹、可重建的工单或安全清理项，以及完整正向、回退命令。SDK 的 `deploy.Review` 可直接接收解码后的 `*planfile.Document`。厂商驱动通过 `deploy.Writer` 返回包含事务边界的两套命令。
-- **执行前复查。** `change show FILE` 离线展示目标、变更摘要、下发与回退命令。显式执行时先查历史回执，在单设备租约内重查基线、目标与同一会话的 HA 角色。已有待提交的候选变更、未确认的活动成员、变化的基线或不同的命令序列都会阻止写入。
+- **执行前复查。** `change --show FILE` 离线展示目标、变更摘要、下发与回退命令。显式执行时先查历史回执，在单设备租约内重查基线、目标与同一会话的 HA 角色。已有待提交的候选变更、未确认的活动成员、变化的基线或不同的命令序列都会阻止写入。
 - **判读回执。** 分别查看已发送命令、回读、PAN-OS 提交或 StoneOS 保存、会话结束以及本地快照刷新。遇到已发送或可能已发送的旧批次记录，依据回执核对设备。若设备已经持久化但快照刷新失败，重新采集即可补充本地记录。
 - **复查物理成员。** 同一管理地址的多个设备清单别名共用执行记录。PAN-OS 提交前在同一会话复查基线和 HA 角色，StoneOS 保存前复查角色。另一次审阅遇到旧回执时，按原回执展示已经发送的命令。回滚脚本须与原审阅摘要相符。历史回执的实测配置指纹必须等于审阅方案的预期指纹。缺少证明或指纹不一致时，离线查询和加锁执行入口均将该批次视为待核实。
 
@@ -118,21 +118,21 @@ firemon converge plan --environment lab --snapshot "$SNAPSHOT" --select id=edge 
 导出文件名包含成员名和完整摘要。每个文件对应一台设备，批量工单在这台设备上共享原始基线，并按工单顺序复验。把需要执行的文件路径赋给 `PLAN`，先预览，再在变更窗口内执行。
 
 ```sh
-firemon change show "$PLAN" -vv
-firemon change plan --environment lab --snapshot "$SNAPSHOT" --select id=edge --plan-file "$PLAN"
-firemon change apply "$DIGEST" --confirm "$DIGEST"
-firemon change verify "$ATTEMPT"
+firemon change --show "$PLAN" -vv
+firemon change --plan --environment lab --snapshot "$SNAPSHOT" --select id=edge --plan-file "$PLAN"
+firemon change --apply "$DIGEST" --confirm "$DIGEST"
+firemon change --verify "$ATTEMPT"
 ```
 
 摘要用于比对工单中审阅的文件。设备登录、执行确认和可选的 `--authz` 授权策略负责控制操作权限。若运行配置已经改变，重新导出并审阅新方案。回执分别记录命令写入、配置回读、设备保存或提交、会话收尾和本地快照刷新。同一份已发送的方案再次提交时，可以查看已记录的结果。快照或环境归档发布失败，可用回执中的 collect 命令重新采集；原下发方案的再次提交只返回此前的执行记录。
 
-对于可判定的访问申请，包括所有成员已经放通的申请，`search --plan-out DIR` 生成一份以内容摘要命名的 `.order` 文件。保留原文件名及同目录内它引用的成员方案。复核时使用执行 `change apply` 所用的回执目录。单笔查询的 JSON 字段 `work_order` 和 CSV 每行的 `report.work_order` 给出路径。这些字段位于统一 JSON 文档的 `result` 内。一次导出中需要人工复核的工单应先补齐条件。
+对于可判定的访问申请，包括所有成员已经放通的申请，`search --plan-out DIR` 生成一份以内容摘要命名的 `.order` 文件。保留原文件名及同目录内它引用的成员方案。复核时使用执行 `change --apply` 所用的回执目录。单笔查询的 JSON 字段 `work_order` 和 CSV 每行的 `report.work_order` 给出路径。这些字段位于统一 JSON 文档的 `result` 内。一次导出中需要人工复核的工单应先补齐条件。
 
 ```sh
 firemon order verify "$order" --journal "$journal"
 ```
 
-`order verify` 只读本地资料。每个参与变更的物理成员都要有同一方案的写入、回读、保存或提交回执，以及与预期指纹一致的运行配置快照。对于此前已放通的成员，工单只记录核验目标。导出后用 `collect` 取得同一物理成员及配置视图的新观测，再运行 `order verify FILE`。在线 `change verify` 回读到漂移时会发布实际配置，后续离线查询和整单复核可见该变化。设备已经确认保存或提交，但当时本地快照写入失败时，可重新采集同一成员，用新观测复核；历史回执保留当时的失败记录。它按原工单送达各跳的地址、服务、区域和已选的 NAT 地址复核访问，逐行核对 CSV 依赖。退出 0 可按这些成员的观测结单。退出 4 时从成员区查看缺失回执、部分写入、快照过期或指纹漂移，再看受影响的流量和前序工单行。在每条工单的 `tickets[].checks[].paths` 中可以核对到达报文（`arrival`）、策略实际匹配的报文（`policy_packet`）和首条决定规则（`decisions`）。端口发布时可直接对照外部端口与后端端口。查看同一份 `.order` 可重复取得当前证据。HA 备用成员的配置、现场会话及后续拓扑变化需独立复核。
+`order verify` 只读本地资料。每个参与变更的物理成员都要有同一方案的写入、回读、保存或提交回执，以及与预期指纹一致的运行配置快照。对于此前已放通的成员，工单只记录核验目标。导出后用 `collect` 取得同一物理成员及配置视图的新观测，再运行 `order verify FILE`。在线 `change --verify` 回读到漂移时会发布实际配置，后续离线查询和整单复核可见该变化。设备已经确认保存或提交，但当时本地快照写入失败时，可重新采集同一成员，用新观测复核；历史回执保留当时的失败记录。它按原工单送达各跳的地址、服务、区域和已选的 NAT 地址复核访问，逐行核对 CSV 依赖。退出 0 可按这些成员的观测结单。退出 4 时从成员区查看缺失回执、部分写入、快照过期或指纹漂移，再看受影响的流量和前序工单行。在每条工单的 `tickets[].checks[].paths` 中可以核对到达报文（`arrival`）、策略实际匹配的报文（`policy_packet`）和首条决定规则（`decisions`）。端口发布时可直接对照外部端口与后端端口。查看同一份 `.order` 可重复取得当前证据。HA 备用成员的配置、现场会话及后续拓扑变化需独立复核。
 
 
 ## 对象级自查

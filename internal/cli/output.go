@@ -14,7 +14,14 @@ import (
 )
 
 func writeJSON(cmd *cobra.Command, v any) error {
-	return ncli.WriteCommandResult(cmd, v, nil)
+	return writeResult(cmd, v, nil)
+}
+
+func writeResult(cmd *cobra.Command, v, freshness any) error {
+	if action := changeAction(cmd); action != "" {
+		return ncli.WriteResult(cmd.OutOrStdout(), "firemon.change."+action+".v1", v, freshness)
+	}
+	return ncli.WriteCommandResult(cmd, v, freshness)
 }
 
 // printer accumulates text output and reports the first write error.

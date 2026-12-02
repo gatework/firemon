@@ -81,7 +81,7 @@ func Run(ctx context.Context, args []string, deps Deps) int {
 		format, _ := cmd.Flags().GetString("format")
 		dump, _ := cmd.Flags().GetBool("dump")
 		if jsonOutput || format == "json" || dump {
-			err = errors.Join(err, ncli.WriteCommandResult(cmd, nil, []any{read.freshness}))
+			err = errors.Join(err, writeResult(cmd, nil, []any{read.freshness}))
 		}
 	}
 	code := ncli.ExitCode(err)
@@ -172,7 +172,7 @@ func (o *options) root(ctx context.Context) *cobra.Command {
 	root := &cobra.Command{
 		Use:           "firemon",
 		Short:         "防火墙策略查询、设计、收敛、迁移与下发（StoneOS、PAN-OS、阿里云云防火墙）",
-		Long:          "用设备配置或阿里云云防火墙策略表核查访问路径、设计和执行变更、收敛及迁移策略。\n从 search 核对访问。用 change show 审阅设备方案，用 order verify 离线复核整张工单。",
+		Long:          "用设备配置或阿里云云防火墙策略表核查访问路径、设计和执行变更、收敛及迁移策略。\n从 search 核对访问。用 change --show 审阅设备方案，用 order verify 离线复核整张工单。",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}

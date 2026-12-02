@@ -43,7 +43,7 @@ func TestCloudOperatorLifecycle(t *testing.T) {
 	if err != nil || len(files) != 1 {
 		t.Fatalf("plan files %v %v", files, err)
 	}
-	run(0, "change", "show", files[0])
+	run(0, "change", "--show", files[0])
 	base := strings.TrimSuffix(files[0], ".cloudplan")
 	edit, err := os.ReadFile(base + ".fw")
 	if err != nil {
@@ -53,7 +53,7 @@ func TestCloudOperatorLifecycle(t *testing.T) {
 	if err = os.WriteFile(revised, []byte(strings.Replace(string(edit), "Firemon ACL", "OPS-183 HTTPS", 1)), 0600); err != nil {
 		t.Fatal(err)
 	}
-	edited := run(0, "change", "plan", "--plan-file", files[0], "--script", revised, "--offline", "--json")
+	edited := run(0, "change", "--plan", "--plan-file", files[0], "--script", revised, "--offline", "--json")
 	var plan struct{ Result struct{ Digest string } }
 	if err = json.Unmarshal([]byte(edited), &plan); err != nil || plan.Result.Digest == "" || plan.Result.Digest == filepath.Base(base) {
 		t.Fatalf("edited digest %v: %s", err, edited)
@@ -61,11 +61,11 @@ func TestCloudOperatorLifecycle(t *testing.T) {
 	if err = os.WriteFile(revised, []byte(strings.Replace(string(edit), "192.0.2.45/32", "192.0.2.0/24", 1)), 0600); err != nil {
 		t.Fatal(err)
 	}
-	code, _, _ := runEnv(t, env, "", "change", "plan", "--plan-file", files[0], "--script", revised, "--offline")
+	code, _, _ := runEnv(t, env, "", "change", "--plan", "--plan-file", files[0], "--script", revised, "--offline")
 	if code == 0 {
 		t.Fatal("edited plan widened source")
 	}
-	run(2, "change", "apply", plan.Result.Digest, "--confirm", filepath.Base(base))
+	run(2, "change", "--apply", plan.Result.Digest, "--confirm", filepath.Base(base))
 	run(4, "order", "verify", files[0])
 }
 

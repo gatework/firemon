@@ -23,7 +23,7 @@ func newBlockCmd(o *options) *cobra.Command {
 		Short: "核查指定流量是否已被显式拒绝，并设计封堵策略",
 		Long: "指定威胁来源（--src）或受保护目的地址（--dst），可用 --service 限定服务。\n" +
 			"对每台独立设备或每个 HA 集群，核查所有安全区域对的显式拒绝策略。仅由默认动作拒绝时，仍设计显式封堵。\n" +
-			"已显式封堵时显示命中拒绝策略的配置原文。需要新增时，列出目标设备、插入位置、变更命令和回退命令。插在已有策略之前时，可同时核对该策略原文。用 --plan-out 导出方案供 change show 审阅。\n" +
+			"已显式封堵时显示命中拒绝策略的配置原文。需要新增时，列出目标设备、插入位置、变更命令和回退命令。插在已有策略之前时，可同时核对该策略原文。用 --plan-out 导出方案供 change --show 审阅。\n" +
 			"退出码 0 表示已全部封堵，3 表示已有待执行方案，4 表示至少一项需复核。",
 		Example: "  firemon block --dst 203.0.113.66\n" +
 			"  firemon block --environment lab --select id=edge-a --offline --src 198.51.100.7 --service tcp/445 --plan-out plans",

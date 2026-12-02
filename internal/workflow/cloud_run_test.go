@@ -1,6 +1,7 @@
 package workflow
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -10,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/gatework/netops/store"
 
 	"github.com/gatework/firemon/adapter/aliyun"
 	v "github.com/gatework/firemon/vendors/aliyuncloudfw"
@@ -101,13 +104,20 @@ func TestCloudApplyVerifyAndRollback(t *testing.T) {
 	if err != nil || r.Status != "confirmed" || r.DataPlane != "pending" || len(r.Steps) != 1 {
 		t.Fatalf("apply: %+v %v", r, err)
 	}
+	first := r.ID
+	if len(first) != 32 || r.Origin != first || r.Operation != "apply" {
+		t.Fatalf("missing provider execution binding: %+v", r)
+	}
 	cached, err := LoadCloudSnapshot(ctx, root, p.Baseline.Target)
 	if err != nil || len(cached.Rules) != 1 || cached.Rules[0].UUID != r.Steps[0].UUID {
 		t.Fatalf("cached actual readback: %+v, %v", cached, err)
 	}
 	repeat, err := RunCloud(ctx, root, p.Digest, "apply", p.Digest, nil)
-	if err != nil || !repeat.Previous || api.writes != 1 {
+	if err != nil || !repeat.Previous || repeat.Origin != first || len(repeat.ID) != 32 || first == repeat.ID || api.writes != 1 {
 		t.Fatalf("repeated apply: %+v %v", repeat, err)
+	}
+	if _, _, err := CloudVerificationSource(ctx, root, p.Digest); !errors.Is(err, ErrCloudVerificationSource) {
+		t.Fatalf("new approval digest authorized a verification: %v", err)
 	}
 	for _, bad := range []func(*aliyun.Log){
 		func(log *aliyun.Log) { log.RuleID = "other-rule" },
@@ -116,16 +126,39 @@ func TestCloudApplyVerifyAndRollback(t *testing.T) {
 		func(log *aliyun.Log) { log.Action = "accept" },
 	} {
 		api.logMutation = bad
-		r, err = RunCloud(ctx, root, p.Digest, "verify", "", api)
+		r, err = RunCloud(ctx, root, first, "verify", "", api)
 		if err != nil || r.DataPlane != "pending" {
 			t.Fatalf("unbound log: %+v %v", r, err)
 		}
 	}
 	api.logMutation = nil
-	r, err = RunCloud(ctx, root, p.Digest, "verify", "", api)
-	if err != nil || r.DataPlane != "confirmed" || r.Log == nil {
+	r, err = RunCloud(ctx, root, repeat.ID, "verify", "", api)
+	if err != nil || r.DataPlane != "confirmed" || r.Log == nil || len(r.ID) != 32 || r.Source != repeat.ID || r.Origin != first || r.Operation != "verify" || r.ID == repeat.ID {
 		t.Fatalf("verified traffic: %+v %v", r, err)
 	}
+	for _, id := range []string{first, repeat.ID, r.ID} {
+		shown, found, err := ShowCloudAttempt(ctx, root, id)
+		if err != nil || !found || shown.ID != id || shown.Origin != first || (shown.DataPlane == "confirmed") != (id == r.ID) {
+			t.Fatalf("lost execution-specific evidence: %+v, %v", shown, err)
+		}
+	}
+	if _, _, err := CloudVerificationSource(ctx, root, r.ID); !errors.Is(err, ErrCloudVerificationSource) {
+		t.Fatalf("a verify receipt was accepted as a write: %v", err)
+	}
+	failed, err := RunCloud(ctx, root, first, "verify", "", nil)
+	if err == nil || failed.Source != first || failed.ControlPlane != "pending" || failed.DataPlane != "pending" || failed.Log != nil || failed.Snapshot != "" {
+		t.Fatalf("failed verification reused previous evidence: %+v, %v", failed, err)
+	}
+	api.logMutation = func(row *aliyun.Log) { row.RuleID = "other-rule" }
+	current, err := RunCloud(ctx, root, first, "verify", "", api)
+	if err != nil || current.ControlPlane != "confirmed" || current.DataPlane != "pending" || current.Log != nil || api.writes != 1 {
+		t.Fatalf("verification with no matching traffic: %+v, %v", current, err)
+	}
+	previous, found, err := ShowCloudAttempt(ctx, root, r.ID)
+	if err != nil || !found || previous.DataPlane != "confirmed" {
+		t.Fatalf("lost historical verification: %+v, %v", previous, err)
+	}
+	api.logMutation = nil
 	rollback, err := PlanCloudRollback(ctx, root, p.Digest)
 	if err != nil || rollback.Digest == p.Digest || !strings.Contains(rollback.Forward, r.Steps[0].UUID) {
 		t.Fatalf("rollback approval: %+v %v", rollback, err)
@@ -142,6 +175,59 @@ func TestCloudApplyVerifyAndRollback(t *testing.T) {
 		t.Fatalf("superseded approval: %+v %v", original, err)
 	}
 
+}
+
+func TestCloudExistingReceiptBlocksReplayWithMissingEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		rollback bool
+		missing  string
+	}{
+		{"forward readback", false, "readback-1.json"},
+		{"linked rollback receipt", true, "result.json"},
+		{"linked rollback readback", true, "readback-1.json"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root, api, plan := cloudScenario(t)
+			ctx := t.Context()
+			if _, err := RunCloud(ctx, root, plan.Digest, "apply", plan.Digest, api); err != nil {
+				t.Fatal(err)
+			}
+			evidencePlan := plan
+			if tc.rollback {
+				rollback, err := PlanCloudRollback(ctx, root, plan.Digest)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := RunCloud(ctx, root, rollback.Digest, "rollback", rollback.Digest, api); err != nil {
+					t.Fatal(err)
+				}
+				evidencePlan = rollback
+			}
+			receipt := filepath.Join(root, cloudResultPath(plan.Digest))
+			before, err := os.ReadFile(receipt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(filepath.Join(root, "cloud", "plans", evidencePlan.Digest, tc.missing)); err != nil {
+				t.Fatal(err)
+			}
+			api.live = plan.Baseline
+			writes := api.writes
+			opened := false
+			_, err = RunCloudWithClient(ctx, root, plan.Digest, "apply", plan.Digest, func() (CloudAPI, error) {
+				opened = true
+				return api, nil
+			})
+			if err == nil || opened || api.writes != writes {
+				t.Errorf("replayed with missing evidence: opened %t, writes %d -> %d, err %v", opened, writes, api.writes, err)
+			}
+			after, err := os.ReadFile(receipt)
+			if err != nil || !bytes.Equal(before, after) {
+				t.Fatalf("original receipt changed: %v", err)
+			}
+		})
+	}
 }
 
 func TestCloudOrderTamperingAndDrift(t *testing.T) {
@@ -192,13 +278,14 @@ func TestCloudLostCreateNeverAdoptsMatchingRule(t *testing.T) {
 			root, api, p := cloudScenario(t)
 			api.loseReceipt, api.wrongUUID = tt.lost, tt.wrongID
 			ctx := t.Context()
-			if _, err := RunCloud(ctx, root, p.Digest, "apply", p.Digest, api); err == nil {
-				t.Fatal("missing identity accepted")
+			r, err := RunCloud(ctx, root, p.Digest, "apply", p.Digest, api)
+			if err == nil || len(r.ID) != 32 {
+				t.Fatal("missing identity accepted or lost invocation")
 			}
 			if _, err := RunCloud(ctx, root, p.Digest, "apply", p.Digest, api); err == nil || api.writes != 1 {
 				t.Fatal("replayed an uncertain write")
 			}
-			if _, err := RunCloud(ctx, root, p.Digest, "verify", "", api); err == nil || api.writes != 1 {
+			if _, err := RunCloud(ctx, root, r.ID, "verify", "", api); err == nil || errors.Is(err, ErrCloudVerificationSource) || api.writes != 1 {
 				t.Fatal("reconciled from identical rule content without matching identity")
 			}
 			if _, err := PlanCloudRollback(ctx, root, p.Digest); err == nil {
@@ -252,16 +339,75 @@ func TestCloudPartialRollbackUsesOnlyAcknowledgedPrefix(t *testing.T) {
 
 func TestCloudConcurrentAppliesDispatchOnce(t *testing.T) {
 	root, api, p := cloudScenario(t)
-	errs := make(chan error, 2)
-	for range 2 {
-		go func() { _, err := RunCloud(t.Context(), root, p.Digest, "apply", p.Digest, api); errs <- err }()
+	type invocation struct {
+		result CloudResult
+		err    error
 	}
+	attempts := make(chan invocation, 2)
 	for range 2 {
-		if err := <-errs; err != nil {
-			t.Fatal(err)
-		}
+		go func() {
+			r, err := RunCloud(t.Context(), root, p.Digest, "apply", p.Digest, api)
+			attempts <- invocation{r, err}
+		}()
+	}
+	a, b := <-attempts, <-attempts
+	if a.err != nil || b.err != nil || a.result.ID == b.result.ID || a.result.Origin != b.result.Origin || a.result.Previous == b.result.Previous {
+		t.Fatalf("concurrent invocations: %+v %+v", a, b)
 	}
 	if api.writes != 1 {
 		t.Fatalf("wrote %d times", api.writes)
+	}
+}
+
+func TestCloudExecutionIDBeforeDispatchAndLegacyReadback(t *testing.T) {
+	root, api, p := cloudScenario(t)
+	ctx := t.Context()
+	if _, _, err := CloudVerificationSource(ctx, root, p.Digest); !errors.Is(err, ErrCloudVerificationSource) {
+		t.Fatalf("unexecuted approval accepted: %v", err)
+	}
+	bad, err := RunCloudWithClient(ctx, root, p.Digest, "apply", p.Digest, func() (CloudAPI, error) { return nil, errors.New("SDK unavailable") })
+	if err == nil || len(bad.ID) != 32 || bad.Status != "not_sent" || bad.Origin != "" {
+		t.Fatalf("missing failed attempt: %+v, %v", bad, err)
+	}
+	ready, err := RunCloud(ctx, root, p.Digest, "apply", p.Digest, api)
+	if err != nil || api.writes != 1 {
+		t.Fatal(ready, err)
+	}
+	if _, _, err := CloudVerificationSource(ctx, root, bad.ID); !errors.Is(err, ErrCloudVerificationSource) {
+		t.Fatalf("no-write invocation adopted another invocation's write: %v", err)
+	}
+	// Reproduce v0.17 storage: only the plan-scoped provider receipt identifies the write.
+	files, err := store.OpenExisting(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy, err := CloudHistory(ctx, root, p.Digest, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy.ID = ""
+	if _, err := files.WriteJSON(ctx, cloudResultPath(p.Digest), legacy); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(filepath.Join(root, "cloud", "attempts")); err != nil {
+		t.Fatal(err)
+	}
+	got, found, err := CloudVerificationSource(ctx, root, p.Digest)
+	if err != nil || !found || got.Steps[0].UUID != ready.Steps[0].UUID {
+		t.Fatal(got, err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "cloud", "attempts")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatal("historical lookup created an attempt")
+	}
+	verified, err := RunCloud(ctx, root, p.Digest, "verify", "", api)
+	if err != nil || len(verified.ID) != 32 || verified.Origin != p.Digest || verified.Source != p.Digest || verified.DataPlane != "confirmed" || api.writes != 1 {
+		t.Fatalf("legacy provider receipt was lost or replayed: %+v %v", verified, err)
+	}
+	repeat, err := RunCloud(ctx, root, p.Digest, "apply", p.Digest, nil)
+	if err != nil || !repeat.Previous || repeat.Origin != p.Digest || repeat.ID == verified.ID {
+		t.Fatalf("new invocation of a legacy approval: %+v %v", repeat, err)
+	}
+	if _, found, err := CloudVerificationSource(ctx, root, repeat.ID); err != nil || !found {
+		t.Fatalf("repeat lost its historical binding: %v", err)
 	}
 }

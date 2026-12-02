@@ -63,7 +63,8 @@ func (o *options) resolveDefaults(cmd *cobra.Command) error {
 	if local, err := o.localCloudDefaults(cmd, path, settings, getenv); local || err != nil {
 		return err
 	}
-	if cmd.Parent() != nil && cmd.Parent().Name() == "change" && cmd.Name() != "plan" {
+	if cmd.Name() == "change" && changeAction(cmd) != "plan" {
+		// Resolve credentials only after the execution and target have been checked.
 		return o.applyFileDefaults(cmd, path, settings, getenv)
 	}
 	if cmd.Parent() != nil && (cmd.Parent().Name() == "snapshot" || cmd.Parent().Name() == "cache") {

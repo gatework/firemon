@@ -99,6 +99,9 @@ func TestCloudLiveChangeRefreshesOfflineCLI(t *testing.T) {
 		if err := json.Unmarshal(out.Bytes(), &doc); err != nil || len(doc.Result) == 0 {
 			t.Fatalf("%v: %v\n%s", args, err, out.String())
 		}
+		if args[0] == "change" {
+			resultJSON(t, "change."+strings.TrimPrefix(args[1], "--"), out.String())
+		}
 		return doc.Result
 	}
 	selected := []string{"--topology", fixtures + "topology.yaml", "--cloud-target", api.table.Target.ID}
@@ -126,7 +129,7 @@ func TestCloudLiveChangeRefreshesOfflineCLI(t *testing.T) {
 		t.Fatal(prior, path)
 	}
 	var order workflow.CloudOrder
-	if err := json.Unmarshal(run(cli.ExitOK, "change", "plan", "--plan-file", path), &order); err != nil {
+	if err := json.Unmarshal(run(cli.ExitOK, "change", "--plan", "--plan-file", path), &order); err != nil {
 		t.Fatal(err)
 	}
 	if order.Digest == "" || filepath.Base(path) != order.Digest+".cloudplan" || api.writes != 0 {
@@ -140,16 +143,21 @@ func TestCloudLiveChangeRefreshesOfflineCLI(t *testing.T) {
 		}
 		return r
 	}
-	r := receipt(cli.ExitOK, "change", "apply", order.Digest, "--confirm", order.Digest)
-	if r.ControlPlane != "confirmed" || r.DataPlane != "pending" || len(r.Steps) != 1 || r.Steps[0].UUID != liveCloudRuleID || api.writes != 1 {
+	r := receipt(cli.ExitOK, "change", "--apply", order.Digest, "--confirm", order.Digest)
+	if len(r.ID) != 32 || r.Operation != "apply" || r.ControlPlane != "confirmed" || r.DataPlane != "pending" || len(r.Steps) != 1 || r.Steps[0].UUID != liveCloudRuleID || api.writes != 1 {
 		t.Fatalf("apply: %+v", r)
 	}
 	allowed, _ := search(cli.ExitOK, "--no-design")
 	if allowed.Default || allowed.Verdict != "allowed" || !slices.Equal(allowed.Matches, []string{liveCloudRuleID}) {
 		t.Fatalf("post-apply query: %+v", allowed)
 	}
-	r = receipt(cli.ExitOK, "change", "verify", order.Digest)
-	if r.DataPlane != "confirmed" || r.Log == nil || r.Log.RuleID != liveCloudRuleID {
+	applied := r.ID
+	shown := receipt(cli.ExitOK, "change", "--show", applied)
+	if shown.ID != applied || shown.Digest != order.Digest {
+		t.Fatal("apply receipt lookup", shown)
+	}
+	r = receipt(cli.ExitOK, "change", "--verify", applied)
+	if len(r.ID) != 32 || r.ID == applied || r.Source != applied || r.Operation != "verify" || r.DataPlane != "confirmed" || r.Log == nil || r.Log.RuleID != liveCloudRuleID {
 		t.Fatalf("verified session: %+v", r)
 	}
 	r = receipt(cli.ExitOK, "order", "verify", path)
@@ -157,13 +165,13 @@ func TestCloudLiveChangeRefreshesOfflineCLI(t *testing.T) {
 		t.Fatalf("order: %+v", r)
 	}
 	var undo workflow.CloudOrder
-	if err := json.Unmarshal(run(cli.ExitOK, "change", "plan", "--rollback-of", order.Digest), &undo); err != nil {
+	if err := json.Unmarshal(run(cli.ExitOK, "change", "--plan", "--rollback-of", order.Digest), &undo); err != nil {
 		t.Fatal(err)
 	}
 	if undo.Digest == "" || undo.Original != order.Digest || undo.Digest == order.Digest {
 		t.Fatal("rollback identity", undo)
 	}
-	r = receipt(cli.ExitOK, "change", "apply", undo.Digest, "--confirm", undo.Digest)
+	r = receipt(cli.ExitOK, "change", "--apply", undo.Digest, "--confirm", undo.Digest)
 	if r.ControlPlane != "confirmed" || api.writes != 2 {
 		t.Fatalf("rollback: %+v", r)
 	}

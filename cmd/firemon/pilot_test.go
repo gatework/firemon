@@ -32,7 +32,7 @@ func TestBinaryPilot(t *testing.T) {
 			cfg, inventory := pilotFiles(t, p.work, mode.name, policy)
 			id := p.importMember(t, cfg, "hillstone", "LAB")
 			var parsed struct{ Zones []struct{ Name, Mode string } }
-			if code := p.json(t, &parsed, "parse", "--no-settings", "--device-config", cfg, "--dump"); code != 0 {
+			if code := p.json(t, &parsed, "parse", "parse", "--no-settings", "--device-config", cfg, "--dump"); code != 0 {
 				t.Fatalf("parse exit %d", code)
 			}
 			zones := map[string]string{}
@@ -128,7 +128,7 @@ func checkPANPilot(t *testing.T, p binaryProbe, mode string) {
 	}
 	id := p.importMember(t, cfg, "paloalto", "LAB")
 	var parsed struct{ Zones []struct{ Name, Mode string } }
-	if c := p.json(t, &parsed, "parse", "--no-settings", "--device-config", cfg, "--dump"); c != 0 {
+	if c := p.json(t, &parsed, "parse", "parse", "--no-settings", "--device-config", cfg, "--dump"); c != 0 {
 		t.Fatalf("parse exit %d", c)
 	}
 	zones := map[string]string{}
@@ -188,7 +188,7 @@ func (ticket pilotTicket) check(t *testing.T, p binaryProbe, inventory, id, poli
 		}
 		Firewalls []pilotFirewall
 	}
-	code := p.json(t, &result, "search", "--no-settings", "--strict", "--environment", "lab", "--topology", inventory, "--snapshot", id,
+	code := p.json(t, &result, "search", "search", "--no-settings", "--strict", "--environment", "lab", "--topology", inventory, "--snapshot", id,
 		"--src", ticket.src, "--dst", path.dst, "--service", ticket.port, "--name", "T700", "--plan-out", dir)
 	if code != ticket.code || result.NeedsReview != (ticket.code == 4) || len(result.Firewalls) != 1 || len(result.Flows) != 1 {
 		t.Fatalf("search exit %d, review %t, firewalls %d, flows %d", code, result.NeedsReview, len(result.Firewalls), len(result.Flows))
@@ -301,7 +301,7 @@ func (ticket pilotTicket) checkExport(t *testing.T, p binaryProbe, fw pilotFirew
 		Target struct{ Mgmt, Platform string }
 		Script struct{ Commands, Rollback []struct{ Text string } }
 	}
-	if code := p.json(t, &preview, "change", "show", fw.Artifact, "--no-settings"); code != 0 || preview.Target.Mgmt != "192.0.2.30" || preview.Target.Platform != path.platform {
+	if code := p.json(t, &preview, "change.show", "change", "--show", fw.Artifact, "--no-settings"); code != 0 || preview.Target.Mgmt != "192.0.2.30" || preview.Target.Platform != path.platform {
 		t.Fatalf("preview exit %d, target %+v", code, preview.Target)
 	}
 	if path.platform == "hillstone" {

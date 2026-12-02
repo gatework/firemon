@@ -80,7 +80,7 @@ func newConvergeCmd(o *options) *cobra.Command {
 		},
 	}
 	plan.Flags().StringSliceVar(&f.selection, "finding", nil, "选择本次清理的发现编号（逗号分隔，与 converge -v 对应）")
-	plan.Flags().StringVar(&f.planOut, "plan-out", "", "将可执行的已验证方案按评估成员导出为 JSON，供 firemon change show FILE 审阅")
+	plan.Flags().StringVar(&f.planOut, "plan-out", "", "将可执行的已验证方案按评估成员导出为 JSON，供 firemon change --show FILE 审阅")
 	plan.Flags().StringVar(&f.out, "out", "", "按评估成员写入清理与回退脚本的目录")
 	cmd.SetFlagErrorFunc(func(c *cobra.Command, err error) error {
 		if c == cmd {
