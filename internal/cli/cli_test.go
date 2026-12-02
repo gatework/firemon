@@ -431,13 +431,18 @@ func TestRun_CheckFullMatch(t *testing.T) {
 	want := "结论：无需变更。当前配置已放通申请流量\n\n■ lab-fw1：完全命中\n  配置依据：配置文件 " + hillstoneConf + "，指纹 <hash>\n" +
 		`  ✓ 已放通  198.51.100.9 -> 172.16.0.10 tcp/443
       放通策略：策略 1 web-in（第 2 条）
-    命中放通策略
-       ID：1  名称：web-in  顺序：第 2 条  动作：放通（已启用）
-       区域：untrust → dmz
-       源地址：Any（0.0.0.0/0、::/0）  →  目的地址：web-servers（172.16.0.10、172.16.0.20-172.16.0.29）
-       服务：web（HTTP（tcp/80）、HTTPS（tcp/443）、TCP_8080（tcp/8080））  应用：任意
-       时间：永久  日志：会话结束
-  现有策略配置 策略 1 web-in @ lab-fw1
+
+  命中放通策略
+    ID：1  名称：web-in  顺序：第 2 条
+    动作：放通（已启用）
+    区域：untrust → dmz
+    源地址：Any（0.0.0.0/0、::/0）
+    目的地址：web-servers（172.16.0.10、172.16.0.20-172.16.0.29）
+    服务：web（HTTP（tcp/80）、HTTPS（tcp/443）、TCP_8080（tcp/8080））  应用：任意
+    时间：永久  日志：会话结束
+
+  配置原文 · 策略 1 web-in
+
 rule id 1
   action permit
   log session-end
@@ -448,6 +453,7 @@ rule id 1
   service "web"
   name "web-in"
 exit
+
   处置：无需变更
 `
 	if code != cli.ExitOK || regexp.MustCompile(`指纹 [0-9a-f]{16}\n`).ReplaceAllString(out, "指纹 <hash>\n") != want {

@@ -29,7 +29,7 @@ func TestConvergeReviewWithdrawsUnverifiedCleanup(t *testing.T) {
 	for _, flags := range [][]string{nil, {"-v"}, {"-vv"}} {
 		code, out, diag := run(t, "", append(args, flags...)...)
 		if code != cli.ExitOK || !strings.Contains(out, "已验证全部判定不变") ||
-			!strings.Contains(out, "变更命令：\ndelete address-group spare") || !strings.Contains(out, "回退命令：\nset address web ip-netmask 192.0.2.1") ||
+			!strings.Contains(out, "\n\n  变更命令：\ndelete address-group spare") || !strings.Contains(out, "\n\n  回退命令：\nset address web ip-netmask 192.0.2.1") ||
 			!strings.Contains(out, "清理脚本 "+filepath.Join(dir, "firewall-cleanup.txt")) || !strings.Contains(out, "回退脚本 "+filepath.Join(dir, "firewall-rollback.txt")) {
 			t.Fatalf("plan detail %v: exit %d, %s%s", flags, code, out, diag)
 		}

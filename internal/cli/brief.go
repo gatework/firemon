@@ -4,6 +4,8 @@ import (
 	"io"
 	"strings"
 
+	"github.com/gatework/netops/term"
+
 	"github.com/gatework/firemon/design"
 	"github.com/gatework/firemon/query"
 	"github.com/gatework/firemon/report"
@@ -21,13 +23,25 @@ func printBrief(w io.Writer, result searchReport, v reportView) error {
 		p.f("前提：%s（-v 查看说明）\n", premisesShort(rep.Premises))
 	}
 	briefWarnings(p, rep, v)
-	for _, f := range rep.Flows {
-		p.f("\n%s → %s %s  %s\n", anyAddrText(f.Src), anyAddrText(f.Dst), flowServiceText(f), currentFlow(f))
+	if len(rep.Flows) > 0 {
+		p.f("\n访问判定\n")
+	}
+	for i, f := range rep.Flows {
+		if i > 0 {
+			p.f("\n")
+		}
+		p.f("  %s → %s %s  %s\n", anyAddrText(f.Src), anyAddrText(f.Dst), flowServiceText(f), currentFlow(f))
 		if f.Inside != nil {
 			p.f("  %s，区域 %s 同侧\n", f.Inside.Cluster, f.Inside.Zone)
 		}
 		for _, h := range f.PolicyHops() {
-			p.f("  %s  %s  %s\n", h.Device.Label(), zonePair(h.From, h.To), hopDecisions(h))
+			path := strings.TrimSpace(h.Device.Label() + "  " + zonePair(h.From, h.To))
+			decision := hopDecisions(h)
+			if term.Width(path)+term.Width(decision)+6 > 72 {
+				p.f("    %s\n      %s\n", path, decision)
+			} else {
+				p.f("    %s  %s\n", path, decision)
+			}
 		}
 	}
 	for _, f := range rep.Firewalls {
@@ -79,7 +93,7 @@ func briefChange(p *printer, f report.Firewall) {
 	}
 	for _, r := range f.Risks {
 		if r.Level >= design.RiskHigh || r.Code == design.RiskBypassDeny {
-			p.f("  风险：%s\n", cut(riskText(r), false))
+			p.f("\n  风险：%s\n", cut(riskText(r), false))
 		}
 	}
 	if f.Artifact != "" {

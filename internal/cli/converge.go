@@ -578,5 +578,5 @@ func printCleanupPlan(p *printer, r review) {
 		}
 	}
 	printNativeScript(p, *r.Script)
-	p.f("  删除策略后可能产生新的未使用对象，下发后请再运行一次 converge\n")
+	p.f("\n  删除策略后可能产生新的未使用对象，下发后请再运行一次 converge\n")
 }
