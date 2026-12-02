@@ -211,7 +211,7 @@ func (h *attemptHistory) run(ctx context.Context, p *StoredPlan, confirm evidenc
 		}
 	}
 	if r.Source != "" && p.baseline == nil {
-		return fmt.Errorf("%w: verification requires the original model; import its matching snapshot with change plan --plan-file", planfile.ErrReview)
+		return fmt.Errorf("%w: verification requires the original model; import its matching snapshot with change --plan --plan-file", planfile.ErrReview)
 	}
 	platform, err := p.platform()
 	if err != nil {

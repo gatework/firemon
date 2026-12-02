@@ -261,7 +261,7 @@ func TestArchiveAndReviewModeValidation(t *testing.T) {
 		{[]string{"parse", "--host", "edge.example", "--vendor", "hillstone"}, "--host"},
 		{[]string{"parse", "--host", "192.0.2.300", "--device-config", "edge.conf"}, "--host"},
 		{[]string{"--vendor", "unknown", "parse", "--device-config", "edge.conf"}, "--vendor"},
-		{[]string{"change", "apply", strings.Repeat("a", 64), "--port", "65536"}, "--port"},
+		{[]string{"change", "--apply", strings.Repeat("a", 64), "--confirm", strings.Repeat("a", 64), "--port", "65536"}, "--port"},
 		{[]string{"parse", "--host", "192.0.2.10", "--port=0"}, "--port"},
 		{[]string{"hits", "collect", "--name", "edge", "--host", "192.0.2.10", "--vendor", "hillstone", "--command-timeout=-1s"}, "--command-timeout"},
 		{[]string{"hits", "import", "--name", "edge"}, "--file"},

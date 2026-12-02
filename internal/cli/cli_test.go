@@ -130,7 +130,7 @@ func TestRun(t *testing.T) {
 		{"audit", []string{"audit", "--vendor", "hillstone", fixtureDeviceConfig, hillstoneConf}, cli.ExitOK, "未使用的地址对象"},
 		{"unknown vendor", []string{"parse", "--vendor", "acme", fixtureDeviceConfig, hillstoneConf}, cli.ExitUsage, ""},
 		{"vendor conflicts with backup", []string{"parse", "--vendor", "hillstone", fixtureDeviceConfig, paloaltoConf}, cli.ExitUsage, ""},
-		{"change plan rejects unbound files", []string{"change", "plan", "--vendor", "hillstone", "--device-config", hillstoneConf,
+		{"change --plan rejects unbound files", []string{"change", "--plan", "--vendor", "hillstone", "--device-config", hillstoneConf,
 			"--src", "10.0.0.1", "--dst", "10.0.0.2", "--service", "tcp/22"}, cli.ExitUsage, ""},
 		{"missing traffic", []string{"search", "--vendor", "hillstone", fixtureDeviceConfig, hillstoneConf}, cli.ExitUsage, ""},
 	}
@@ -224,7 +224,7 @@ func TestRun_CollectThenQuerySnapshot(t *testing.T) {
 	if code != cli.ExitNotAllowed || !strings.Contains(out, `"snapshot_id": "`+id+`"`) || !strings.Contains(out, `"recorded_at":`) || !strings.Contains(out, `"fingerprint":`) {
 		t.Fatalf("snapshot evidence: %d\n%s%s", code, out, errOut)
 	}
-	code, _, _ = runEnv(t, env, "", "change", "apply", id, "--snapshot", id)
+	code, _, _ = runEnv(t, env, "", "change", "--apply", id, "--snapshot", id)
 	if code != cli.ExitUsage {
 		t.Fatalf("apply cannot take a snapshot as a plan: %d", code)
 	}
@@ -308,7 +308,7 @@ func TestRun_ServiceBook(t *testing.T) {
 	}
 
 	journal := t.TempDir()
-	code, out, diag = call("change", "plan", "--journal", journal, "--snapshot", id, "--select", "id=edge", "--predefined-service", book,
+	code, out, diag = call("change", "--plan", "--journal", journal, "--snapshot", id, "--select", "id=edge", "--predefined-service", book,
 		"--src", "10.0.5.1", "--dst", "172.16.0.40", "--service", "ticket", "--json")
 	type reviewedInputs struct {
 		Digest, Snapshot, Baseline, Timezone string
@@ -328,13 +328,13 @@ func TestRun_ServiceBook(t *testing.T) {
 	if code != cli.ExitOK || !strings.Contains(out, `"result": "tcp/443"`) || !strings.Contains(out, id) {
 		t.Fatalf("reparsed fixed evidence: %d %s%s", code, out, diag)
 	}
-	code, out, diag = call("change", "show", plan.Digest, "--journal", journal, "--json")
+	code, out, diag = call("change", "--show", plan.Digest, "--journal", journal, "--json")
 	var original reviewedInputs
 	if code != cli.ExitOK || json.Unmarshal(resultJSON(t, "change.show", out), &original) != nil || !cmp.Equal(original, plan) {
 		t.Fatalf("book edit changed the reviewed plan: %d %s%s", code, out, diag)
 	}
 	for _, override := range [][]string{{"--predefined-service", book}, {"--timezone", "UTC"}} {
-		code, out, diag := call(append([]string{"change", "apply", plan.Digest, "--confirm", plan.Digest, "--journal", journal}, override...)...)
+		code, out, diag := call(append([]string{"change", "--apply", plan.Digest, "--confirm", plan.Digest, "--journal", journal}, override...)...)
 		if code != cli.ExitUsage || out != "" || !strings.Contains(diag, override[0]) {
 			t.Fatalf("approval accepted a different parser input %v: %d %s%s", override, code, out, diag)
 		}
@@ -748,11 +748,11 @@ func TestReviewedPlanCLI(t *testing.T) {
 			if code != tc.code || err != nil || len(files) != 1 {
 				t.Fatalf("export (%d, %d files): %s %v", code, len(files), e, err)
 			}
-			code, s, e := run(t, "", "change", "show", files[0], "--json")
+			code, s, e := run(t, "", "change", "--show", files[0], "--json")
 			if code != cli.ExitOK || !strings.Contains(s, "192.0.2.88") || !strings.Contains(s, `"rollback"`) || !strings.Contains(s, `"commit"`) {
 				t.Fatalf("offline preview (%d): %s %s", code, s, e)
 			}
-			preview := []string{"change", "show", files[0]}
+			preview := []string{"change", "--show", files[0]}
 			for _, tc := range []struct {
 				flags        []string
 				want, absent string
@@ -772,7 +772,7 @@ func TestReviewedPlanCLI(t *testing.T) {
 				t.Fatal("invalid exported digest", err)
 			}
 			for _, extra := range [][]string{{"--host", "192.0.2.89"}, {"--src", "any"}, {"--vendor", "hillstone"}} {
-				args := append([]string{"change", "apply", export.Digest, "--confirm", export.Digest, "--plan-file", files[0], "--journal", t.TempDir()}, extra...)
+				args := append([]string{"change", "--apply", export.Digest, "--confirm", export.Digest, "--plan-file", files[0], "--journal", t.TempDir()}, extra...)
 				if c, _, _ := run(t, "", args...); c != cli.ExitUsage {
 					t.Fatalf("accepted conflicting flags %v: exit %d", extra, c)
 				}
@@ -822,7 +822,7 @@ func TestOperatorCommandHelp(t *testing.T) {
 		{"health", "--format 文本", "--plan-out "},
 		{"converge", "--min-window 时长", "--plan-out "},
 		{"converge plan", "--plan-out 文本", "--confirm "},
-		{"change apply", "--confirm 文本", "--refresh-snapshot "},
+		{"change", "--confirm 文本", "--refresh-snapshot "},
 		{"settings show", "--format 文本", "--device-config "},
 	} {
 		t.Run(tt.path, func(t *testing.T) {

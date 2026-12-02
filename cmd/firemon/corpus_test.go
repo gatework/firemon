@@ -107,7 +107,7 @@ func testBinary(t *testing.T) string {
 
 type binaryProbe struct{ bin, work string }
 
-func (p binaryProbe) json(t *testing.T, result any, args ...string) int {
+func (p binaryProbe) json(t *testing.T, result any, report string, args ...string) int {
 	t.Helper()
 	out, code := p.run(t, append(args, "--json")...)
 	var doc struct {
@@ -115,11 +115,7 @@ func (p binaryProbe) json(t *testing.T, result any, args ...string) int {
 		Generated string
 		Result    json.RawMessage
 	}
-	command := args[0]
-	if len(args) > 1 && !strings.HasPrefix(args[1], "-") {
-		command += "." + args[1]
-	}
-	if json.Unmarshal(out, &doc) != nil || doc.Schema != "firemon."+command+".v1" || doc.Generated == "" || json.Unmarshal(doc.Result, result) != nil {
+	if json.Unmarshal(out, &doc) != nil || doc.Schema != "firemon."+report+".v1" || doc.Generated == "" || json.Unmarshal(doc.Result, result) != nil {
 		return -1
 	}
 	return code
@@ -168,7 +164,7 @@ func (p binaryProbe) importMember(t *testing.T, path, platform, name string) str
 		}
 	}
 	var r struct{ Snapshot string }
-	if p.json(t, &r, "cache", "import", backups, "--environment", "lab") != 0 || r.Snapshot == "" {
+	if p.json(t, &r, "cache.import", "cache", "import", backups, "--environment", "lab") != 0 || r.Snapshot == "" {
 		t.Fatal("importing configuration snapshot failed")
 	}
 	return r.Snapshot
@@ -182,10 +178,10 @@ func (p binaryProbe) backup(t *testing.T, path, source, target, name string, rou
 	}
 	var file, snap summary
 	id := p.importMember(t, path, source, "member")
-	if p.json(t, &file, "parse", "--device-config", path) != 0 || file.Vendor != source || len(file.Fingerprint) != 64 {
+	if p.json(t, &file, "parse", "parse", "--device-config", path) != 0 || file.Vendor != source || len(file.Fingerprint) != 64 {
 		return 0, "parse"
 	}
-	if p.json(t, &snap, "parse", "--snapshot", id) != 0 || snap != file {
+	if p.json(t, &snap, "parse", "parse", "--snapshot", id) != 0 || snap != file {
 		return file.Counts.Rules, "snapshot"
 	}
 	if !p.sameHealth(t, id, snap.Counts.Rules) {
@@ -203,7 +199,7 @@ func (p binaryProbe) backup(t *testing.T, path, source, target, name string, rou
 		Readback      string   `json:"readback_fingerprint"`
 		ReadbackIssue string   `json:"readback_issue"`
 	}
-	code := p.json(t, &draft, "migrate", "--snapshot", id, "--to", target, "--out", dir)
+	code := p.json(t, &draft, "migrate", "migrate", "--snapshot", id, "--to", target, "--out", dir)
 	needsReview := len(draft.Disabled) > 0 || len(draft.DisabledNATs) > 0 || draft.ReadbackIssue != ""
 	if draft.NeedsReview != needsReview || (code != 0 && code != 4) || (code == 4) != needsReview || (draft.Readback == "" && draft.ReadbackIssue == "") {
 		return file.Counts.Rules, "migration_status"
@@ -242,8 +238,8 @@ func (p binaryProbe) sameHealth(t *testing.T, id string, rules int) bool {
 		Devices []device
 	}
 	var file, snap assessment
-	if p.json(t, &file, "health", "--environment", "lab", "--offline") != 0 ||
-		p.json(t, &snap, "health", "--snapshot", id) != 0 ||
+	if p.json(t, &file, "health", "health", "--environment", "lab", "--offline") != 0 ||
+		p.json(t, &snap, "health", "health", "--snapshot", id) != 0 ||
 		file.Summary != snap.Summary || file.Summary.Members != 1 || file.Summary.Targets != 1 ||
 		file.Summary.Rules != rules || len(file.Devices) != 1 || len(snap.Devices) != 1 {
 		return false
@@ -262,7 +258,7 @@ func (p binaryProbe) cleanup(t *testing.T, id, baseline string) string {
 		Plan     *struct{ Verified bool }
 		Script   *struct{ Commands, Rollback []string }
 	}
-	code := p.json(t, &reports, "converge", "plan", "--snapshot", id, "--out", dir)
+	code := p.json(t, &reports, "converge.plan", "converge", "plan", "--snapshot", id, "--out", dir)
 	if (code != 0 && code != 4) ||
 		len(reports) != 1 || reports[0].Baseline != baseline {
 		return "cleanup_status"

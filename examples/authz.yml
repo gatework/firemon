@@ -1,5 +1,5 @@
 # firemon authorization policy (netops authz), for
-#   firemon change apply "$PLAN" --confirm "$PLAN" --authz examples/authz.yml
+#   firemon change --apply "$PLAN" --confirm "$PLAN" --authz examples/authz.yml
 # The actor is $USER. Scope uses device selectors on the target device:
 # its management address or prefix, or id=/platform=.
 roles:

@@ -35,7 +35,7 @@ func TestChangeCLIRequiresReviewedPlanAndOriginalAttempt(t *testing.T) {
 	runChange := func(args ...string) (int, string, string) {
 		return runEnv(t, env, "", append([]string{"change"}, append(args, "--journal", root, "--json", "--settings", settings)...)...)
 	}
-	code, out, diag := runChange("plan", "--snapshot", id, "--select", "fixture", "--src", "10.0.5.0/24", "--dst", "172.16.0.40", "--service", "tcp/8443")
+	code, out, diag := runChange("--plan", "--snapshot", id, "--select", "fixture", "--src", "10.0.5.0/24", "--dst", "172.16.0.40", "--service", "tcp/8443")
 	var issued struct {
 		Result struct {
 			planfile.Binding
@@ -46,10 +46,12 @@ func TestChangeCLIRequiresReviewedPlanAndOriginalAttempt(t *testing.T) {
 	if code != 0 || json.Unmarshal([]byte(out), &issued) != nil || !issued.Result.Verified || !issued.Result.Digest.Valid() || issued.Result.Environment != "lab" || issued.Result.Target.ID != "fixture" || issued.Result.Snapshot != id {
 		t.Fatal(code, out, diag)
 	}
+	resultJSON(t, "change.plan", out)
 	ref := string(issued.Result.Digest)
-	if code, out, diag = runChange("show", ref); code != 0 || !strings.Contains(out, ref) {
+	if code, out, diag = runChange("--show", ref); code != 0 || !strings.Contains(out, ref) {
 		t.Fatal(code, out, diag)
 	}
+	resultJSON(t, "change.show", out)
 	// A portable copy of a bound approval must not enter another environment's
 	// journal, even when the selection came from the process rather than a flag.
 	stored, err := workflow.LoadPlan(t.Context(), root, ref)
@@ -63,35 +65,37 @@ func TestChangeCLIRequiresReviewedPlanAndOriginalAttempt(t *testing.T) {
 	other := maps.Clone(env)
 	other["GATEWORK_ENVIRONMENT"] = "other"
 	otherJournal := filepath.Join(t.TempDir(), "deploy")
-	if code, _, diag := runEnv(t, other, "", "change", "apply", review, "--confirm", ref, "--journal", otherJournal); code != 2 {
+	if code, _, diag := runEnv(t, other, "", "change", "--apply", ref, "--plan-file", review, "--confirm", ref, "--journal", otherJournal); code != 2 {
 		t.Fatalf("cross-environment approval: %d %s", code, diag)
 	}
 	if _, err := os.Stat(otherJournal); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("foreign approval created journal: %v", err)
 	}
-	for _, args := range [][]string{{"show"}, {"show", "--plan", ref}, {"apply", "--plan", ref, "--confirm", ref}, {"apply", ref, ref, "--confirm", ref}, {"apply", ref, "--confirm", "wrong"}, {"apply", ref, "--confirm", ref, "--host", "192.0.2.2"}, {"verify", "--execution", "example"}} {
+	for _, args := range [][]string{{"--show"}, {"--show", "--plan", ref}, {"--apply", "--plan", ref, "--confirm", ref}, {"--apply", ref, ref, "--confirm", ref}, {"--apply", ref, "--confirm", "wrong"}, {"--apply", ref, "--confirm", ref, "--host", "192.0.2.2"}, {"--verify", "--execution", "example"}} {
 		if code, _, _ = runChange(args...); code != 2 {
 			t.Fatalf("%v exit %d", args, code)
 		}
 	}
-	if code, out, diag = runChange("apply", ref, "--confirm", ref); code == 0 || !strings.Contains(diag, ".env") {
+	if code, out, diag = runChange("--apply", ref, "--confirm", ref); code == 0 || !strings.Contains(diag, ".env") {
 		t.Fatal("invalid credential file allowed", out, diag)
 	}
+	resultJSON(t, "change.apply", out)
 	var applied struct{ Result workflow.AttemptResult }
 	if err := json.Unmarshal([]byte(out), &applied); err != nil || applied.Result.ID == "" || applied.Result.Status != "incomplete" {
 		t.Fatal(out, diag, err)
 	}
-	if code, out, diag = runChange("show", applied.Result.ID); code != 0 || !strings.Contains(out, ref) {
+	if code, out, diag = runChange("--show", applied.Result.ID); code != 0 || !strings.Contains(out, ref) {
 		t.Fatal(code, out, diag)
 	}
-	if code, out, diag = runChange("verify", applied.Result.ID); code == 0 {
+	if code, out, diag = runChange("--verify", applied.Result.ID); code == 0 {
 		t.Fatal("unexpected device access", out, diag)
 	}
+	resultJSON(t, "change.verify", out)
 	var verified struct{ Result workflow.AttemptResult }
 	if err := json.Unmarshal([]byte(out), &verified); err != nil || verified.Result.Source != applied.Result.ID || verified.Result.ID == applied.Result.ID {
 		t.Fatal(out, diag, err)
 	}
-	if code, out, diag = runChange("show", verified.Result.ID); code != 0 || !strings.Contains(out, applied.Result.ID) {
+	if code, out, diag = runChange("--show", verified.Result.ID); code != 0 || !strings.Contains(out, applied.Result.ID) {
 		t.Fatal(code, out, diag)
 	}
 }
@@ -117,7 +121,7 @@ func TestChangeImportsExactPortableApproval(t *testing.T) {
 		return runEnv(t, env, "", append([]string{"change"}, append(args, "--journal", root, "--json")...)...)
 	}
 	ref := string(doc.Digest())
-	code, out, diag = run("plan", "--snapshot", id, "--select", "edge", "--plan-file", paths[0])
+	code, out, diag = run("--plan", "--snapshot", id, "--select", "edge", "--plan-file", paths[0])
 	var r struct {
 		Result struct {
 			Digest   string
@@ -129,13 +133,13 @@ func TestChangeImportsExactPortableApproval(t *testing.T) {
 		t.Fatal(code, out, diag, err)
 	}
 	for _, args := range [][]string{
-		{"plan", "--snapshot", id, "--select", "edge", "--plan-file", paths[0], "--src", "any"},
-		{"apply", paths[0]},
-		{"apply", ref, "--confirm", ref[:12]},
-		{"apply", paths[0], "--confirm", strings.ToUpper(ref)},
-		{"apply", paths[0], "--confirm", string(evidence.DigestString("other"))},
-		{"apply", string(evidence.DigestString("other")), "--plan-file", paths[0], "--confirm", ref},
-		{"apply", ref, "--plan-file", paths[0], "--confirm", ref, "--host", "192.0.2.55"},
+		{"--plan", "--snapshot", id, "--select", "edge", "--plan-file", paths[0], "--src", "any"},
+		{"--apply", paths[0]},
+		{"--apply", ref, "--confirm", ref[:12]},
+		{"--apply", paths[0], "--confirm", strings.ToUpper(ref)},
+		{"--apply", paths[0], "--confirm", string(evidence.DigestString("other"))},
+		{"--apply", string(evidence.DigestString("other")), "--plan-file", paths[0], "--confirm", ref},
+		{"--apply", ref, "--plan-file", paths[0], "--confirm", ref, "--host", "192.0.2.55"},
 	} {
 		if code, _, diag = run(args...); code != 2 {
 			t.Fatal(args, code, diag)
@@ -154,11 +158,39 @@ func TestChangeImportsExactPortableApproval(t *testing.T) {
 	if err := os.WriteFile(file, bad, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if code, _, diag = run("apply", ref, "--plan-file", file, "--confirm", ref); code != 2 {
+	if code, _, diag = run("--apply", ref, "--plan-file", file, "--confirm", ref); code != 2 {
 		t.Fatal(code, diag)
 	}
 	entries, err := os.ReadDir(filepath.Join(root, "attempts"))
 	if !errors.Is(err, os.ErrNotExist) || len(entries) != 0 {
 		t.Fatal("unapproved input created an attempt", entries, err)
+	}
+}
+
+// Invalid arguments are rejected before reading settings or creating the private journal.
+func TestChangeActionsRejectConflictsBeforeSettings(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	badSettings, journal := filepath.Join(root, "missing-settings"), filepath.Join(root, "unused-journal")
+	id := string(evidence.DigestString("approval"))
+	for _, flags := range [][]string{
+		{}, {"--plan=false"}, {"show", id}, {"--show="}, {"--show", "  "}, {"--show", "--plan"}, {"--show", "--apply"},
+		{"--show", id, "--verify", strings.Repeat("a", 32)}, {"--show", id, "--confirm", id},
+		{"--show", id, "--src", "any"}, {"--show", id, "--host", "192.0.2.4"},
+		{"--plan", "--plan-file", "review.json", "--dst", "any"}, {"--plan", "--port", "22"},
+		{"--show", id, "--cloud-target", "internet-in"}, {"--plan", "--rollback-of", "short"},
+		{"--plan", "--script", "edited.fw"}, {"--verify", strings.Repeat("a", 32), "--cloud-snapshot", "cloud.json"},
+		{"--apply", id, "--confirm", id, "--snapshot", id}, {"--apply", "review.json", "--confirm", id},
+		{"--apply", id, "--confirm", strings.ToUpper(id)}, {"--verify", id[1:]},
+		{"--verify", strings.Repeat("a", 32), "--plan-file", "review.json"},
+	} {
+		args := append([]string{"change", "--journal", journal, "--settings", badSettings}, flags...)
+		code, out, diag := run(t, "", args...)
+		if code != 2 || out != "" || strings.Contains(diag, badSettings) || diag == "" {
+			t.Errorf("%v: exit %d, stdout %q diagnostic %q", flags, code, out, diag)
+		}
+	}
+	if _, err := os.Stat(journal); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("invalid action created journal: %v", err)
 	}
 }

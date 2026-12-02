@@ -4,6 +4,11 @@ All notable changes are documented here, following [Keep a Changelog](https://ke
 
 ## [Unreleased]
 
+## v0.18.0（2026-12-03）
+
+- 防火墙设备与阿里云策略表统一使用 `change --plan`、`--show REF`、`--apply PLAN_ID --confirm PLAN_ID` 和 `--verify ATTEMPT`。脚本继续按原动作的 JSON schema 读取结果。
+- 云端每次执行及复核都有独立执行 ID。重复下发返回原始操作的回执，复核记录本次回读的配置和流量证据。v0.17 的历史云回执仍可按原摘要复核。
+
 ## v0.17.0（2026-12-02）
 
 - 接入阿里云云防火墙。按账号、地域和边界核查互联网、VPC 和 NAT 访问控制策略，显示首次命中的策略 UUID。NAT 网关支持只读查询 SNAT 和 DNAT 映射。

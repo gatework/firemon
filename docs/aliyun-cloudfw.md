@@ -35,13 +35,16 @@ end
 `search --plan-out` 将本次需变更的策略表导出为 `.cloudplan`、`.fw` 和 `.rollback.fw`。前者保存原始申请与基线，后两者供人审阅。编辑正向脚本后，使用原审批文件重新校验。地址、端口或其他范围超出原申请时，重放失败。审核通过的语义改动会获得新的审批摘要。
 
 ```sh
-firemon change show ./plans/原摘要.cloudplan
-firemon change plan --plan-file ./plans/原摘要.cloudplan --script reviewed.fw --offline
-firemon change apply 新摘要 --confirm 新摘要
-firemon change verify 新摘要
-firemon change plan --rollback-of 新摘要
-firemon change apply 回退摘要 --confirm 回退摘要
+firemon change --show ./plans/原摘要.cloudplan
+firemon change --plan --plan-file ./plans/原摘要.cloudplan --script reviewed.fw --offline
+firemon change --apply 新摘要 --confirm 新摘要
+firemon change --show 执行ID
+firemon change --verify 执行ID
+firemon change --plan --rollback-of 新摘要
+firemon change --apply 回退摘要 --confirm 回退摘要
 ```
+
+下发和复核各自返回独立的 32 位执行 ID。用下发返回的 ID 发起复核，用任一次执行 ID 查看该次回执。v0.17 存量云下发回执缺少执行 ID，仍可用当时的 64 位方案摘要复核。
 
 正式执行前检查 STS 账号、策略表、保护状态及配置基线。每次写入后重新采集云配置，供后续查询使用。控制面回读确认配置已存在。数据面确认还需要可绑定到本次请求、UUID、动作及执行后时间窗的实际流量日志。目前可由日志确认的申请须限定到单一源 IP、目的 IP、协议端口及一条决定策略。网段或多端口申请保留数据面待核实。可以用 `order verify FILE.cloudplan` 离线检查已保存的证据，待核实时返回 4。部分成功时按已确认的步骤编制回退，缺少新增 UUID 的响应需要人工核对云端执行记录。
 
