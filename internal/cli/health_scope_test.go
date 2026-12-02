@@ -61,8 +61,8 @@ func TestHealthOfflineSources(t *testing.T) {
 		want   string
 	}{
 		{[]string{"--device-config", hillstoneConf}, false, "--device-config '" + hillstoneConf + "'"},
-		{[]string{"--offline", "--environment", "lab", "--host", "192.0.2.1"}, false, "--host '192.0.2.1'"},
-		{[]string{"--snapshot", id, "--environment", "lab", "--host", "192.0.2.1"}, false, "--snapshot '" + id + "'"},
+		{[]string{"--offline", "--environment", "lab", "--host", "192.0.2.1", "--select", "id=LAB-FW01", "--exclude", "id=LAB-FW02"}, false, "--host '192.0.2.1'"},
+		{[]string{"--snapshot", id, "--environment", "lab", "--host", "192.0.2.1", "--select", "id=LAB-FW01", "--exclude", "id=LAB-FW02"}, false, "--snapshot '" + id + "'"},
 		{[]string{"--snapshot", id, "--environment", "lab", "--cluster", "LAB"}, true, "--cluster 'LAB'"},
 	} {
 		settings, members := badDefault, 1
@@ -84,6 +84,19 @@ func TestHealthOfflineSources(t *testing.T) {
 		for _, want := range []string{"firemon converge", tc.source[0], tc.want, "--no-settings", "--timezone 'UTC'", `operator'\''s services.json'`, "--predefined-service"} {
 			if !strings.Contains(next, want) {
 				t.Errorf("%s: follow-up missing %q: %s", tc.source[0], want, next)
+			}
+		}
+		if slices.Contains(tc.source, "--host") {
+			for _, want := range []string{"--select 'id=LAB-FW01'", "--exclude 'id=LAB-FW02'", "--offline"} {
+				if !strings.Contains(next, want) {
+					t.Errorf("physical follow-up lost %s: %s", want, next)
+				}
+			}
+			if code, _, msg := runEnv(t, settings, "", followupArgs(t, next)...); code != cli.ExitOK {
+				t.Errorf("physical follow-up cannot reopen its source: exit %d %s", code, msg)
+			}
+			if strings.Count(next, "--vendor") != 1 {
+				t.Errorf("vendor selection: %s", next)
 			}
 		}
 		if strings.Contains(next, "--cluster") != tc.fleet || strings.Contains(next, "--inventory") || tc.source[0] == "--snapshot" && !strings.Contains(next, id) {

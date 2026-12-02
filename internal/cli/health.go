@@ -243,26 +243,25 @@ func (o *options) reviewSourceArgs(args []string, memberOnly bool, cluster strin
 	}
 	add("--environment", environment)
 	add("--vendor", o.vendor)
-	if o.read.Offline || o.profile != nil && args[1] == "search" {
+	if o.read.Offline || o.profile != nil && (o.evidence != nil || args[1] == "search") {
 		args = append(args, "--offline")
 	} else if o.read.Live {
 		args = append(args, "--live")
 	}
 	add("--snapshot", o.snapshotID)
 	add("--device-config", o.file)
-	add("--vendor", o.vendor)
+	for _, v := range o.read.Select {
+		add("--select", v)
+	}
+	for _, v := range o.read.Exclude {
+		add("--exclude", v)
+	}
 	if !memberOnly {
 		add("--topology", o.inventoryFile)
 	}
 	if memberOnly || o.single() {
 		add("--host", member.Host)
 	} else {
-		for _, v := range o.read.Select {
-			add("--select", v)
-		}
-		for _, v := range o.read.Exclude {
-			add("--exclude", v)
-		}
 		// The cluster flag parses comma-separated fields after shell quoting.
 		if strings.ContainsAny(cluster, ",\"\r\n") {
 			cluster = `"` + strings.ReplaceAll(cluster, `"`, `""`) + `"`

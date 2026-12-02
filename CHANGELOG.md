@@ -4,6 +4,11 @@ All notable changes are documented here, following [Keep a Changelog](https://ke
 
 ## [Unreleased]
 
+## v0.18.1（2026-12-03）
+
+- 单台防火墙健康报告中的复核命令保留管理地址、设备筛选和排除条件。使用环境采集结果时，复核从该环境离线读取；使用固定快照时，复核沿用原快照 ID。
+- 用 `change --show 执行ID` 查看部分写入的设备回执时，可看到已确认的命令数和待核对的命令。PAN-OS 按候选批次显示提交状态。回执有原下发 ID 时给出带日志目录的 `change --verify` 命令，已确认的配置回读显示观测时间和指纹。
+
 ## v0.18.0（2026-12-03）
 
 - 防火墙设备与阿里云策略表统一使用 `change --plan`、`--show REF`、`--apply PLAN_ID --confirm PLAN_ID` 和 `--verify ATTEMPT`。脚本继续按原动作的 JSON schema 读取结果。

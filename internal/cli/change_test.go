@@ -1,6 +1,7 @@
 package cli_test
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"maps"
@@ -9,11 +10,15 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/gatework/firemon/deploy"
 	"github.com/gatework/firemon/internal/workflow"
 	"github.com/gatework/firemon/planfile"
+	"github.com/gatework/netops/apply"
 	"github.com/gatework/netops/change"
 	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/store/journal"
 )
 
 func TestChangeCLIRequiresReviewedPlanAndOriginalAttempt(t *testing.T) {
@@ -192,5 +197,66 @@ func TestChangeActionsRejectConflictsBeforeSettings(t *testing.T) {
 	}
 	if _, err := os.Stat(journal); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("invalid action created journal: %v", err)
+	}
+}
+
+func TestChangeShowPhysicalRecovery(t *testing.T) {
+	t.Parallel()
+	env, snapshot := importFirewallFiles(t, "edge", hillstoneConf)
+	root := t.TempDir()
+	code, out, diag := runEnv(t, env, "", "change", "--plan", "--snapshot", snapshot,
+		"--select", "id=edge", "--src", "10.0.5.1", "--dst", "172.16.0.40", "--service", "tcp/8443", "--journal", root, "--json")
+	var plan struct{ Digest string }
+	if code != 0 || json.Unmarshal(resultJSON(t, "change.plan", out), &plan) != nil || plan.Digest == "" {
+		t.Fatal(code, diag)
+	}
+	at := time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC)
+	persisted := apply.Record{Observed: evidence.Digest(strings.Repeat("d", 64)), Status: apply.StatusVerified}
+	pending := 1
+	rec := apply.Record{Commands: []string{"configure", "next\r\nline", "exit"}, Acked: 1, Pending: &pending}
+	for _, tc := range []struct {
+		name         string
+		receipt      deploy.Receipt
+		want, absent []string
+	}{
+		{"partial", deploy.Receipt{Record: rec, Writes: deploy.Partial}, []string{"已记录完成 1/3", "待核对第 2 条命令", "回退范围", "change --verify"}, []string{"next\r\nline"}},
+		{"batch", deploy.Receipt{Record: rec, CandidateBatch: true, Writes: deploy.Unconfirmed, Persistence: deploy.Unconfirmed}, []string{"作业的最终状态", "change --verify"}, []string{"1/3", "待核对第"}},
+		{"publication", deploy.Receipt{Record: persisted, ObservedAt: at, Writes: deploy.Confirmed, Readback: deploy.Confirmed, Persistence: deploy.Confirmed, Snapshot: deploy.Failed}, []string{"change --verify", at.Format(time.RFC3339), string(persisted.Observed)}, []string{"回退范围", "待核对第"}},
+		{"previous", deploy.Receipt{Previous: true, Origin: strings.Repeat("a", 32), Record: rec, Writes: deploy.Partial}, []string{"change --verify"}, nil},
+		{"historical", deploy.Receipt{Previous: true, Record: rec, Writes: deploy.Partial}, []string{"1/3"}, []string{"change --verify"}},
+		{"precheck", deploy.Receipt{}, []string{"未取得设备执行回执"}, []string{"回退范围", "change --verify"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			at, err := journal.StartAttempt(t.Context(), root, plan.Digest)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := workflow.AttemptResult{Receipt: tc.receipt, ID: at.ID, Plan: plan.Digest, Operation: "apply", Status: "incomplete"}
+			data, err := json.Marshal(r)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(root, "attempts", at.ID, "result.json"), data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			code, out, diag := runEnv(t, env, "", "change", "--show", at.ID, "--journal", root)
+			if code != 0 {
+				t.Fatal(code, diag)
+			}
+			for _, want := range tc.want {
+				if !strings.Contains(out, want) {
+					t.Errorf("missing %q in %s", want, out)
+				}
+			}
+			for _, bad := range tc.absent {
+				if strings.Contains(out, bad) {
+					t.Errorf("unexpected %q in %s", bad, out)
+				}
+			}
+			if strings.Contains(out, "change --verify") && !strings.Contains(out, "change --verify "+cmp.Or(tc.receipt.Origin, at.ID)+" --journal '"+root+"'") {
+				t.Errorf("verification lost its original execution or journal: %s", out)
+			}
+		})
 	}
 }

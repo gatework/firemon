@@ -284,7 +284,7 @@ func (o *options) showChange(cmd *cobra.Command, root, ref string, verbosity int
 		if err != nil {
 			return err
 		}
-		return o.printAttempt(cmd, r, p.Document)
+		return o.printAttempt(cmd, root, r, p.Document)
 	default:
 		doc, err := o.readReview(cmd, ref)
 		if err != nil {
@@ -537,7 +537,7 @@ func (o *options) runChange(cmd *cobra.Command, p *workflow.StoredPlan, root, so
 	if r.ReportUnconfirmed || errors.Is(err, deploy.ErrUnconfirmedExecution) || errors.Is(err, deploy.ErrNotApplied) || (err != nil && r.MayHaveWritten() && r.Persistence != deploy.Confirmed) {
 		err = failure.Wrap(failure.CodeUnconfirmed, "change", err)
 	}
-	return errors.Join(err, o.printAttempt(cmd, r, p.Document))
+	return errors.Join(err, o.printAttempt(cmd, root, r, p.Document))
 }
 
 func (o *options) printPlan(cmd *cobra.Command, d *planfile.Document, b planfile.Binding, verbosity int) error {
@@ -556,7 +556,7 @@ func (o *options) printPlan(cmd *cobra.Command, d *planfile.Document, b planfile
 	return previewReview(cmd, false, verbosity, d)
 }
 
-func (o *options) printAttempt(cmd *cobra.Command, r workflow.AttemptResult, doc *planfile.Document) error {
+func (o *options) printAttempt(cmd *cobra.Command, root string, r workflow.AttemptResult, doc *planfile.Document) error {
 	if o.json {
 		script := doc.Script()
 		if r.Previous && r.ReviewDigest != doc.Digest() {
@@ -579,7 +579,11 @@ func (o *options) printAttempt(cmd *cobra.Command, r workflow.AttemptResult, doc
 		out.f("目标设备 %s\n", term.SingleLine(t.Label()))
 	}
 
-	out.f("设备写入 %s，配置回读 %s，设备保存或提交 %s，缓存 %s\n", deploymentPhase(r.Writes), deploymentPhase(r.Readback), deploymentPhase(r.Persistence), deploymentPhase(r.Snapshot))
+	if r.Record.Status == "" && r.Writes == "" {
+		out.f("未取得设备执行回执\n")
+	} else {
+		out.f("设备写入 %s，配置回读 %s，设备保存或提交 %s，缓存 %s\n", deploymentPhase(r.Writes), deploymentPhase(r.Readback), deploymentPhase(r.Persistence), deploymentPhase(r.Snapshot))
+	}
 	if r.CandidateBatch && r.Persistence != deploy.Confirmed {
 		out.f("%s\n", candidateProgress(r.Receipt))
 	}
@@ -589,10 +593,43 @@ func (o *options) printAttempt(cmd *cobra.Command, r workflow.AttemptResult, doc
 	if r.Observation != "" {
 		out.f("核验 %s  配置指纹 %s\n", r.Observation, r.Record.Observed)
 	}
+	if r.Readback == deploy.Confirmed && !r.ObservedAt.IsZero() && r.Record.Observed.Valid() {
+		if r.Observation == "" {
+			out.f("配置指纹 %s\n", r.Record.Observed)
+		}
+		out.f("运行配置回读于 %s\n", r.ObservedAt.Format(time.RFC3339Nano))
+	}
 	if r.Failure != "" {
 		out.f("失败原因 %s\n", r.Failure)
 	}
+	printAttemptRecovery(out, root, r)
 	return out.err
+}
+
+// Recovery follows the physical write. A publication failure after confirmed
+// persistence needs a fresh observation, while a partial write needs review.
+func printAttemptRecovery(out *printer, root string, r workflow.AttemptResult) {
+	if r.Operation != "apply" || r.Status != "incomplete" || !r.MayHaveWritten() {
+		return
+	}
+	if r.Writes != deploy.Confirmed || r.Readback != deploy.Confirmed || r.Persistence != deploy.Confirmed {
+		rec := r.Record
+		if !r.CandidateBatch && !r.NativeCommit && len(rec.Commands) > 0 {
+			out.f("已记录完成 %d/%d 条命令\n", rec.Acked, len(rec.Commands))
+			if i := rec.Pending; i != nil && *i >= 0 && *i < len(rec.Commands) {
+				out.f("待核对第 %d 条命令：%s\n", *i+1, term.SingleLine(rec.Commands[*i]))
+			}
+		}
+		out.f("请核对设备当前配置，再决定回退范围。\n")
+	}
+	// Replaying an approval may return a receipt from an earlier invocation.
+	original := r.Origin
+	if original == "" && !r.Previous {
+		original = r.ID
+	}
+	if isAttemptID(original) && root == term.SingleLine(root) {
+		out.f("按原下发记录回读复核：firemon change --verify %s --journal %s\n", original, quoteArgument(root))
+	}
 }
 
 func candidateProgress(r deploy.Receipt) string {
