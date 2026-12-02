@@ -22,6 +22,21 @@ const (
 	paloaltoConf  = "../../vendors/paloalto/testdata/basic.conf"
 )
 
+func TestMain(m *testing.M) {
+	home, err := os.MkdirTemp("", "firemon-cli-test-*")
+	if err != nil {
+		panic(err)
+	}
+	if err := os.Setenv("HOME", home); err != nil {
+		panic(err)
+	}
+	code := m.Run()
+	if err := os.RemoveAll(home); err != nil {
+		panic(err)
+	}
+	os.Exit(code)
+}
+
 func run(t *testing.T, stdin string, args ...string) (code int, stdout, stderr string) {
 	t.Helper()
 	return runEnv(t, nil, stdin, args...)
@@ -47,9 +62,6 @@ func runEnv(t *testing.T, env map[string]string, stdin string, args ...string) (
 			}
 			if k == "FIREMON_CONFIG" {
 				return settings
-			}
-			if k == "HOME" {
-				return home
 			}
 			return ""
 		},
