@@ -9,12 +9,13 @@ build: FIREMON_BIN ?= $(CURDIR)/bin/firemon
 build:
 	$(GO) build -o "$(FIREMON_BIN)" ./cmd/firemon
 
-# Short fuzz passes over the algebra and both vendor parsers.
+# Short fuzz passes over the algebra, native device parsers and cloud policy scripts.
 fuzz:
 	$(GO) test -run '^$$' -fuzz '^FuzzRegion$$' -fuzztime=10s ./traffic
 	$(GO) test -run '^$$' -fuzz '^FuzzDomainSet$$' -fuzztime=10s ./traffic
 	$(GO) test -run '^$$' -fuzz '^FuzzParse$$' -fuzztime=10s ./vendors/hillstone
 	$(GO) test -run '^$$' -fuzz '^FuzzParse$$' -fuzztime=10s ./vendors/paloalto
+	$(GO) test -run '^$$' -fuzz '^FuzzScript$$' -fuzztime=10s ./vendors/aliyuncloudfw
 	$(GO) test -run '^$$' -fuzz '^FuzzParseHits$$' -fuzztime=10s ./vendors/hillstone
 	$(GO) test -run '^$$' -fuzz '^FuzzParseHits$$' -fuzztime=10s ./vendors/paloalto
 	$(GO) test -run '^$$' -fuzz '^FuzzDecode$$' -fuzztime=10s ./planfile

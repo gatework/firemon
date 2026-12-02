@@ -76,9 +76,18 @@ func TestOfflineParseLeavesDataRootUntouched(t *testing.T) {
 	env := map[string]string{"GATEWORK_DATA_HOME": data}
 	parse := func() {
 		t.Helper()
-		code, out, diag := runEnv(t, env, "", "parse", "--device-config", paloaltoConf, "--offline", "--no-settings", "--json")
-		if code != 0 || !strings.Contains(out, "lab-pa1") || diag != "" {
-			t.Fatalf("parse: exit %d, %s, %s", code, out, diag)
+		for _, tc := range []struct{ flag, path, hostname string }{
+			{"--device-config", paloaltoConf, "lab-pa1"},
+			{"--cloud-snapshot", "../../testdata/cloudfw/vpc.json", "lab-vpc"},
+		} {
+			args := []string{"parse", tc.flag, tc.path, "--no-settings", "--json"}
+			if tc.flag == "--device-config" {
+				args = append(args, "--offline")
+			}
+			code, out, diag := runEnv(t, env, "", args...)
+			if code != 0 || !strings.Contains(out, tc.hostname) || diag != "" {
+				t.Fatalf("parse %s: exit %d, %s, %s", tc.flag, code, out, diag)
+			}
 		}
 	}
 	parse()

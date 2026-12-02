@@ -34,6 +34,9 @@ func newBlockCmd(o *options) *cobra.Command {
 			return nil
 		},
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if o.cloudInput() {
+				return o.cloudAccess(cmd)
+			}
 			if src == "" && dst == "" {
 				return &usageError{errors.New("需要 --src 或 --dst 指定要封堵的地址")}
 			}

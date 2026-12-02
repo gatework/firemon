@@ -24,8 +24,8 @@ import (
 func newHitsCmd(o *options) *cobra.Command {
 	var name, file string
 	var verbose bool
-	parent := &cobra.Command{Use: "hits", Short: "采集、导入和查看物理成员的策略命中计数",
-		Long: "命中计数属于单个物理成员。收敛审查使用相应配置和观察窗口内的计数，评估集群时还需核对所有成员的证据。"}
+	parent := &cobra.Command{Use: "hits", Short: "采集、导入和查看策略命中计数",
+		Long: "设备命中计数属于单个物理成员。阿里云通过 hits collect 读取所选策略表中每个 UUID 的计数。收敛审查使用相应配置和观察窗口内的计数，评估集群时还需核对所有成员的证据。"}
 	live := &cobra.Command{
 		Use:     "collect [--environment 环境 | --host 地址 --vendor 厂商 --name 成员名]",
 		Short:   "读取指定物理成员的策略命中计数",
@@ -41,6 +41,9 @@ func newHitsCmd(o *options) *cobra.Command {
 			return snapshotArgs(&name, "host", "vendor")(cmd, args)
 		},
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if o.cloudInput() {
+				return o.cloudHits(cmd)
+			}
 			if o.profile != nil {
 				if name != "" {
 					return &usageError{errors.New("查询共享环境计数时请用 --select 选择清单成员；直连归档时用 --host、--vendor 和 --name")}

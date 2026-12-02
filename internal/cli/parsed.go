@@ -33,11 +33,15 @@ func (o *options) parseSource(ctx context.Context, source workflow.Source, raw, 
 }
 
 func (o *options) configParser(p bootstrap.Platform, zone string) netconnector.ContextParser {
-	var files filestore.Files = netconnector.PrivateFiles{}
-	if o.read.Offline || o.fixedSet != nil || o.file != "" {
-		files = readOnlyFiles{}
-	}
+	files := o.parsedFiles()
 	return func(ctx context.Context, raw string) (*firemon.Config, error) {
 		return filestore.Parsed(ctx, o.toolDir, files, p.Vendor, zone, p.Services, raw, p.ParseContext)
 	}
+}
+
+func (o *options) parsedFiles() filestore.Files {
+	if o.read.Offline || o.fixedSet != nil || o.file != "" || o.cloudSnapshot != "" || o.snapshotID != "" {
+		return readOnlyFiles{}
+	}
+	return netconnector.PrivateFiles{}
 }
