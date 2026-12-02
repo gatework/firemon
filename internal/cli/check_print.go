@@ -26,7 +26,7 @@ type reportView struct {
 	// lifts the list bounds. Neither prints the brief answer.
 	detail  bool
 	verbose bool
-	single  bool // one firewall from --config, --snapshot-name or --host: no inventory
+	single  bool // one explicitly addressed firewall
 	flows   bool // the flow table lists the deciding rules
 }
 

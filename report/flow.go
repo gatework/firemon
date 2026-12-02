@@ -100,6 +100,7 @@ type Via struct {
 
 // HopDecision is one rule deciding (part of) a flow on a firewall.
 type HopDecision struct {
+	Possible []string      `json:"possible,omitempty"`
 	Outcome  query.Outcome `json:"outcome"`
 	Rule     string        `json:"rule,omitempty"` // empty for the default action
 	Name     string        `json:"name,omitempty"`

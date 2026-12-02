@@ -38,7 +38,8 @@ type ticketResult struct {
 	Report *searchReport `json:"report,omitempty"`
 	Error  string        `json:"error,omitempty"`
 	// DependsOn names the prior changes used by this ticket's verdict or plan.
-	DependsOn []string `json:"depends_on,omitempty"`
+	DependsOn       []string `json:"depends_on,omitempty"`
+	dependencyLines []int
 }
 
 // readTickets reads a CSV batch file: ticket, source, destination,
@@ -129,7 +130,7 @@ func (o *options) batch(cmd *cobra.Command, f checkFlags, format string, inv *in
 			res.Error = err.Error()
 		} else {
 			res.Report = &a.rep
-			res.DependsOn = history.dependencies(a)
+			res.DependsOn, res.dependencyLines = history.dependencies(a)
 			if !a.rep.NeedsReview {
 				history.record(a.rep.Report, t)
 				inv, err = inv.Applied(a.plans)
@@ -193,7 +194,7 @@ func (o *options) exportBatch(cmd *cobra.Command, dir string, inv *inventory.Inv
 			r.Artifact = path
 		}
 	}
-	return nil
+	return o.exportOrder(cmd, dir, inv, platforms, results)
 }
 
 func firstOf(a, b string) string {

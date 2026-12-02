@@ -12,6 +12,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/gatework/firemon/adapter/filestore"
+	"github.com/gatework/firemon/adapter/netconnector"
 	"github.com/gatework/firemon/converge"
 	"github.com/gatework/firemon/design"
 	"github.com/gatework/firemon/hits"
@@ -74,7 +75,7 @@ func newConvergeCmd(o *options) *cobra.Command {
 		},
 	}
 	plan.Flags().StringSliceVar(&f.selection, "finding", nil, "选择本次清理的发现编号（逗号分隔，与 converge -v 对应）")
-	plan.Flags().StringVar(&f.planOut, "plan-out", "", "将可执行的已验证方案按评估成员导出为 JSON，供 deploy 预演和下发")
+	plan.Flags().StringVar(&f.planOut, "plan-out", "", "将可执行的已验证方案按评估成员导出为 JSON，供 firemon change show FILE 审阅")
 	plan.Flags().StringVar(&f.out, "out", "", "按评估成员写入清理与回退脚本的目录")
 	cmd.SetFlagErrorFunc(func(c *cobra.Command, err error) error {
 		if c == cmd {
@@ -201,15 +202,11 @@ func (o *options) reviewCounters(cmd *cobra.Command, f convergeFlags, targets []
 		}
 		return out, nil
 	}
-	store, err := bootstrap.OpenHitStore(o.store)
-	if err != nil {
-		return nil, err
-	}
 	for i, t := range targets {
 		var snapshots []hits.Snapshot
 		for j, d := range t.Devices {
 			key := cmp.Or(d.Evidence.Snapshot, d.Name)
-			s, err := store.LatestHits(cmd.Context(), key)
+			s, err := filestore.ReadLatestHits(cmd.Context(), o.store, key, netconnector.PrivateFiles{})
 			if errors.Is(err, filestore.ErrNotFound) {
 				continue
 			}

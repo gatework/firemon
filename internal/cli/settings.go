@@ -3,10 +3,13 @@ package cli
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
-	"strings"
+
+	ncli "github.com/gatework/netops/cli"
 
 	"github.com/spf13/cobra"
 
@@ -24,9 +27,7 @@ const (
 	envTimezone  = "FIREMON_TIMEZONE" // --timezone
 )
 
-// app is firemon's name in the shared gatework layout (netops bootstrap):
-// settings in ~/.gatework/firemon.yml, credentials in ~/.gatework/.env,
-// data under ~/.local/share/gatework/firemon.
+// app identifies Firemon settings and the tool directory within each environment.
 const app = "firemon"
 
 // resolveDefaults fills the shared flags the command line left unset, in
@@ -42,28 +43,35 @@ func (o *options) resolveDefaults(cmd *cobra.Command) error {
 		o.deps.Getenv = func(string) string { return "" }
 	}
 	getenv := o.deps.Getenv
-	layout := gatework(getenv)
+	layout := o.deps.layout()
 	document, err := layout.ReadSettings(cmd.Context(), o.settings, o.noSettings)
 	if err != nil {
 		return &usageError{err}
 	}
 	path := document.Path
 	o.settings = path
-	var settings yamlfile.Settings
-	if path != "" {
-		settings, err = yamlfile.ParseSettings(document.Body)
-		if err != nil {
-			return &usageError{err}
-		}
+	settings, err := yamlfile.ParseSettings(document.Body)
+	if err != nil {
+		return &usageError{err}
+	}
+	o.environmentName = cmp.Or(o.read.Environment, layout.Environ["GATEWORK_ENVIRONMENT"], settings.Environment)
+	o.toolDir = layout.ToolDir(o.environmentName)
+	if o.toolDir == "" {
+		return &usageError{errors.New("无法解析 Firemon 的环境数据目录，请检查环境名和数据根目录")}
 	}
 	if cmd.Parent() != nil && cmd.Parent().Name() == "change" && cmd.Name() != "plan" {
 		// Resolve credentials only after the execution and target have been checked.
 		return o.applyFileDefaults(cmd, path, settings, getenv)
 	}
 	if cmd.Parent() != nil && (cmd.Parent().Name() == "snapshot" || cmd.Parent().Name() == "cache") {
-		layout.Environ = o.deps.Environ
 		o.profile, err = layout.ReadEnvironment(cmd.Context(), o.read.Environment, settings.Environment)
 		return err
+	}
+	if cmd.Parent() != nil && cmd.Parent().Name() == "order" {
+		if err := o.resolveOrderInput(cmd, layout, settings); err != nil {
+			return err
+		}
+		return o.applyFileDefaults(cmd, path, settings, getenv)
 	}
 	if err := o.resolveSnapshot(cmd, layout, settings); err != nil {
 		return err
@@ -89,6 +97,20 @@ func (o *options) resolveDefaults(cmd *cobra.Command) error {
 	return o.applyFileDefaults(cmd, path, settings, getenv)
 }
 
+// The settings snapshot is the planning baseline. Order verification needs an
+// explicit post-change set or a local observation from the selected environment.
+func (o *options) resolveOrderInput(cmd *cobra.Command, layout nbootstrap.Env, settings yamlfile.Settings) error {
+	if cmd.Flags().Changed("snapshot") {
+		if err := ncli.ValidateSnapshotID(o.snapshotID); err != nil {
+			return err
+		}
+		return o.resolveSnapshot(cmd, layout, settings)
+	}
+	profile, err := layout.ReadEnvironment(cmd.Context(), o.read.Environment, settings.Environment)
+	o.profile = profile
+	return err
+}
+
 func (o *options) resolveSnapshot(cmd *cobra.Command, layout nbootstrap.Env, settings yamlfile.Settings) error {
 	if cmd.Flags().Lookup("snapshot") != nil && !o.read.Live && o.file == "" && o.snapshotID == "" && (cmd.Parent() == nil || cmd.Parent().Name() != "hits") {
 		o.snapshotID = settings.Snapshot
@@ -97,10 +119,10 @@ func (o *options) resolveSnapshot(cmd *cobra.Command, layout nbootstrap.Env, set
 		if o.read.Live || o.file != "" {
 			return &usageError{fmt.Errorf("--snapshot 与其他输入冲突")}
 		}
-		layout.Environ = o.deps.Environ
+
 		set, err := cachecmd.Pinned(cmd.Context(), layout, o.read.Environment, settings.Environment, o.snapshotID)
 		if err != nil {
-			return &usageError{err}
+			return err
 		}
 		if set.Manifest.Kind != "configuration" {
 			return &usageError{fmt.Errorf("firemon 需要配置备份快照")}
@@ -114,11 +136,12 @@ func (o *options) resolveSnapshot(cmd *cobra.Command, layout nbootstrap.Env, set
 
 // applyFileDefaults resolves local paths relative to the settings file.
 func (o *options) applyFileDefaults(cmd *cobra.Command, path string, settings yamlfile.Settings, getenv func(string) string) error {
-	settings.Topology = relativeTo(path, expandHome(settings.Topology))
+	home := o.deps.layout().Home
+	settings.Topology = nbootstrap.ResolvePath(settings.Topology, filepath.Dir(path), home)
 
 	o.logSetting = settings.LogSetting
 	flags := cmd.Flags()
-	inventoryDefault := expandHome(cmp.Or(getenv(envInventory), settings.Topology))
+	inventoryDefault := nbootstrap.ResolvePath(cmp.Or(getenv(envInventory), settings.Topology), "", home)
 	if !flags.Changed("topology") {
 		o.inventoryFile = inventoryDefault
 	}
@@ -132,7 +155,7 @@ func (o *options) applyFileDefaults(cmd *cobra.Command, path string, settings ya
 		o.timezoneDefault = o.timezone == ""
 		o.timezone = cmp.Or(o.timezone, "Local")
 	}
-	o.store = cmp.Or(o.hitsDirectory, defaultStore(getenv))
+	o.store = cmp.Or(o.hitsDirectory, filepath.Join(o.toolDir, "hits"))
 	return nil
 }
 
@@ -144,7 +167,6 @@ func (o *options) resolveEnvironment(cmd *cobra.Command, layout nbootstrap.Env, 
 		}
 		namedHits := cmd.Parent() != nil && cmd.Parent().Name() == "hits" && cmd.Flags().Changed("name")
 		if !namedHits && !pinned && !list && (!o.noSettings || o.read.Environment != "") {
-			layout.Environ = o.deps.Environ
 			var err error
 			o.profile, err = layout.ReadEnvironment(cmd.Context(), o.read.Environment, configured)
 			if err != nil {
@@ -180,8 +202,7 @@ func (o *options) overlayCredentials(ctx context.Context, settingsPath, envFile 
 	if settingsPath == "" && envFile == "" {
 		return nil
 	}
-	layout := gatework(getenv)
-	layout.Environ = o.deps.Environ
+	layout := o.deps.layout()
 	file, err := layout.LoadCredentials(ctx, settingsPath, envFile, o.noSettings)
 	if err != nil || len(file) == 0 {
 		return err
@@ -191,45 +212,22 @@ func (o *options) overlayCredentials(ctx context.Context, settingsPath, envFile 
 	return nil
 }
 
-// gatework returns firemon's place in the shared layout.
-func gatework(getenv func(string) string) nbootstrap.Env {
+// layout includes the injected roots and the process environment used by online reads.
+func (d *Deps) layout() nbootstrap.Env {
 	home, _ := os.UserHomeDir()
-	environ := map[string]string{}
-	if getenv != nil {
-		environ[envConfig] = getenv(envConfig)
-		home = cmp.Or(getenv("HOME"), home)
+	environ := maps.Clone(d.Environ)
+	if d.Getenv != nil {
+		home = cmp.Or(d.Getenv("HOME"), home)
+		if environ == nil {
+			environ = map[string]string{}
+		}
+		for _, key := range []string{envConfig, "GATEWORK_ENVIRONMENT", "GATEWORK_CONFIG_HOME", "GATEWORK_DATA_HOME", "GATEWORK_LEASES_DIR"} {
+			if value := d.Getenv(key); value != "" {
+				environ[key] = value
+			}
+		}
 	}
 	return nbootstrap.Env{App: app, Environ: environ, Home: home}
-}
-
-// dataDir is a directory under ~/.local/share/gatework/firemon, or
-// fallback (relative to the working directory) without a home directory.
-func dataDir(getenv func(string) string, name, fallback string) string {
-	if root := gatework(getenv).DataDir(); root != "" {
-		return filepath.Join(root, name)
-	}
-	return fallback
-}
-
-// relativeTo resolves a relative path against the directory of file.
-func relativeTo(file, path string) string {
-	if path == "" || file == "" || filepath.IsAbs(path) {
-		return path
-	}
-	return filepath.Join(filepath.Dir(file), path)
-}
-
-// expandHome expands a leading "~/".
-func expandHome(path string) string {
-	rest, ok := strings.CutPrefix(path, "~/")
-	if !ok {
-		return path
-	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return path
-	}
-	return filepath.Join(home, rest)
 }
 
 // localSnapshotInput identifies commands that only use local snapshot files.

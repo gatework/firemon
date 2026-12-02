@@ -3,6 +3,7 @@ package cli_test
 import (
 	"encoding/json"
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -48,6 +49,25 @@ func TestChangeCLIRequiresReviewedPlanAndOriginalAttempt(t *testing.T) {
 	ref := string(issued.Result.Digest)
 	if code, out, diag = runChange("show", ref); code != 0 || !strings.Contains(out, ref) {
 		t.Fatal(code, out, diag)
+	}
+	// A portable copy of a bound approval must not enter another environment's
+	// journal, even when the selection came from the process rather than a flag.
+	stored, err := workflow.LoadPlan(t.Context(), root, ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	review := filepath.Join(root, "review.json")
+	if err := os.WriteFile(review, stored.Document.Bytes(), 0600); err != nil {
+		t.Fatal(err)
+	}
+	other := maps.Clone(env)
+	other["GATEWORK_ENVIRONMENT"] = "other"
+	otherJournal := filepath.Join(t.TempDir(), "deploy")
+	if code, _, diag := runEnv(t, other, "", "change", "apply", review, "--confirm", ref, "--journal", otherJournal); code != 2 {
+		t.Fatalf("cross-environment approval: %d %s", code, diag)
+	}
+	if _, err := os.Stat(otherJournal); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("foreign approval created journal: %v", err)
 	}
 	for _, args := range [][]string{{"show"}, {"show", "--plan", ref}, {"apply", "--plan", ref, "--confirm", ref}, {"apply", ref, ref, "--confirm", ref}, {"apply", ref, "--confirm", "wrong"}, {"apply", ref, "--confirm", ref, "--host", "192.0.2.2"}, {"verify", "--execution", "example"}} {
 		if code, _, _ = runChange(args...); code != 2 {
@@ -111,6 +131,8 @@ func TestChangeImportsExactPortableApproval(t *testing.T) {
 	for _, args := range [][]string{
 		{"plan", "--snapshot", id, "--select", "edge", "--plan-file", paths[0], "--src", "any"},
 		{"apply", paths[0]},
+		{"apply", ref, "--confirm", ref[:12]},
+		{"apply", paths[0], "--confirm", strings.ToUpper(ref)},
 		{"apply", paths[0], "--confirm", string(evidence.DigestString("other"))},
 		{"apply", string(evidence.DigestString("other")), "--plan-file", paths[0], "--confirm", ref},
 		{"apply", ref, "--plan-file", paths[0], "--confirm", ref, "--host", "192.0.2.55"},

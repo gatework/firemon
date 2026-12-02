@@ -68,7 +68,7 @@ func Run(ctx context.Context, args []string, deps Deps) int {
 	root.SetIn(deps.Stdin)
 	root.SetOut(deps.Stdout)
 	root.SetErr(deps.Stderr)
-	cmd, err := root.ExecuteC()
+	cmd, err := ncli.Execute(ctx, root)
 	if o.readErr != nil && (err == nil || errors.Is(err, errNotAllowed) || errors.Is(err, errUndecided)) {
 		err = o.readErr
 	}
@@ -80,30 +80,24 @@ func Run(ctx context.Context, args []string, deps Deps) int {
 			err = errors.Join(err, ncli.WriteCommandResult(cmd, nil, []any{read.freshness}))
 		}
 	}
+	code := ncli.ExitCode(err)
 	switch {
 	case err == nil:
-		return ExitOK
-	case errors.Is(err, errNotAllowed):
+		return code
+	case code != term.ExitInterrupted && errors.Is(err, errNotAllowed):
 		return ExitNotAllowed
-	case errors.Is(err, errUndecided):
+	case code != term.ExitInterrupted && errors.Is(err, errUndecided):
 		return ExitUndecided
 	default:
-		raw := err.Error()
 		msg := localizeError(err)
 		if !strings.HasPrefix(msg, "firemon") {
 			msg = "firemon: " + msg
 		}
 		fmt.Fprintln(deps.Stderr, msg)
-		if errors.Is(err, bootstrap.ErrMultipleVirtualSystems) || errors.Is(err, bootstrap.ErrChangeVirtualSystem) {
+		if code == term.ExitError && (errors.Is(err, bootstrap.ErrMultipleVirtualSystems) || errors.Is(err, bootstrap.ErrChangeVirtualSystem)) {
 			return ExitUndecided
 		}
-		if errors.Is(err, context.Canceled) && ctx.Err() == context.Canceled {
-			return term.ExitInterrupted
-		}
-		if _, ok := errors.AsType[*usageError](err); ok || errors.Is(err, ncli.ErrUsage) || errors.Is(err, nbootstrap.ErrConfig) || strings.HasPrefix(raw, "unknown command ") {
-			return ExitUsage
-		}
-		return ExitError
+		return code
 	}
 }
 
@@ -120,11 +114,14 @@ func usageArgs(validate cobra.PositionalArgs) cobra.PositionalArgs {
 // usageError marks invalid flags or arguments.
 type usageError struct{ err error }
 
-func (e *usageError) Error() string { return e.err.Error() }
-func (e *usageError) Unwrap() error { return e.err }
+func (e *usageError) Error() string        { return e.err.Error() }
+func (e *usageError) Unwrap() error        { return e.err }
+func (e *usageError) Is(target error) bool { return target == ncli.ErrUsage }
 
 // options are the flags shared by every command.
 type options struct {
+	environmentName  string
+	toolDir          string
 	hitsDirectory    string
 	format           string
 	timezoneExplicit bool
@@ -160,7 +157,8 @@ func (o *options) root(ctx context.Context) *cobra.Command {
 	deps := o.deps
 	root := &cobra.Command{
 		Use:           "firemon",
-		Short:         "防火墙策略查询、设计、收敛、迁移与下发（山石 StoneOS、Palo Alto PAN-OS）",
+		Short:         "核查防火墙访问、审阅策略变更并复核执行证据",
+		Long:          "用 StoneOS 或 PAN-OS 配置核查访问路径、设计策略变更并检查命中情况。\n从 search 核对访问。用 change show 审阅设备方案，用 order verify 离线复核整张工单。",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}
@@ -189,10 +187,15 @@ func (o *options) root(ctx context.Context) *cobra.Command {
 		return o.resolveDefaults(cmd)
 	}
 	root.SetContext(ctx)
-	root.AddCommand(settings.Command(gatework(deps.Getenv), settings.WithSnapshotIDs(func(body []byte) error { _, err := yamlfile.ParseSettings(body); return err }, "snapshot")))
-	root.AddCommand(newCacheCmd(o, cachecmd.Command), newCacheCmd(o, cachecmd.Snapshots), newCheckCmd(o), newNATCmd(o), newBlockCmd(o), newChangeCmd(o), newCollectCmd(o), newHitsCmd(o), newConvergeCmd(o), newHealthCmd(o), newZonesCmd(o), newAuditCmd(o), newMigrateCmd(o), newParseCmd(o), newServicesCmd(o), newUsageCmd(o)) //nolint:contextcheck // cobra hands the context to RunE through cmd.Context()
+	root.AddCommand(settings.Command(deps.layout(), settings.WithSnapshotIDs(func(body []byte) error { _, err := yamlfile.ParseSettings(body); return err }, "snapshot")))
+	root.AddCommand(newCacheCmd(o, cachecmd.Command), newCacheCmd(o, cachecmd.Snapshots), newCheckCmd(o), newNATCmd(o), newBlockCmd(o), newChangeCmd(o), newOrderCmd(o), newCollectCmd(o), newHitsCmd(o), newConvergeCmd(o), newHealthCmd(o), newZonesCmd(o), newAuditCmd(o), newMigrateCmd(o), newParseCmd(o), newServicesCmd(o), newUsageCmd(o)) //nolint:contextcheck // cobra hands the context to RunE through cmd.Context()
 	o.bindOperationFlags(root)
-	(ncli.Groups{Inspect: []string{"audit", "converge", "health", "parse"}, Change: []string{"migrate", "block"}, Data: []string{"hits"}}).Apply(root)
+	ncli.ApplySections(root,
+		ncli.Section{ID: "baseline", Title: "配置与设备基线", Commands: []string{"cache", "collect", "parse", "settings", "snapshot"}},
+		ncli.Section{ID: "access", Title: "访问核查与路径定位", Commands: []string{"search", "nat", "usage", "zones", "predefined-service"}},
+		ncli.Section{ID: "change", Title: "变更设计与复核", Commands: []string{"block", "change", "migrate", "order"}},
+		ncli.Section{ID: "audit", Title: "审计、收敛与命中分析", Commands: []string{"audit", "converge", "health", "hits"}},
+	)
 	return root
 }
 
@@ -248,7 +251,7 @@ func platformFor(v firemon.Vendor, zone string, book firemon.ServiceBook) (boots
 	return bootstrap.Lookup(v, loc, book)
 }
 
-// load reads the configuration from --config, --snapshot-name or the device.
+// load reads the selected fixed set, environment observation, local file or device.
 func (o *options) load(ctx context.Context) (workflow.Loaded, bootstrap.Platform, error) {
 	if o.fixedSet != nil {
 		l, p, _, err := o.loadFixed(ctx)

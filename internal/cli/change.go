@@ -10,6 +10,7 @@ import (
 	"maps"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -17,6 +18,7 @@ import (
 	nboot "github.com/gatework/netops/bootstrap"
 	"github.com/gatework/netops/cache"
 	"github.com/gatework/netops/change"
+	ncli "github.com/gatework/netops/cli"
 	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/evidence"
 	"github.com/gatework/netops/failure"
@@ -32,11 +34,6 @@ import (
 	"github.com/gatework/firemon/internal/workflow"
 	"github.com/gatework/firemon/planfile"
 )
-
-// defaultJournalRoot locates private, per-user plans and execution evidence.
-func defaultJournalRoot(getenv func(string) string) string {
-	return dataDir(getenv, "deploy", "firemon-journal")
-}
 
 func (o *options) changeSource(cmd *cobra.Command) (workflow.Loaded, bootstrap.Platform, planfile.Binding, error) {
 	var loaded workflow.Loaded
@@ -79,8 +76,7 @@ func (o *options) changeSource(cmd *cobra.Command) (workflow.Loaded, bootstrap.P
 
 func (o *options) changeCredentials(cmd *cobra.Command, p *workflow.StoredPlan) error {
 	getenv := o.deps.Getenv
-	layout := gatework(getenv)
-	layout.Environ = o.deps.Environ
+	layout := o.deps.layout()
 	envFile, _ := cmd.Flags().GetString("env-file")
 	if p.Environment != "" {
 		profile, err := layout.ReadEnvironment(cmd.Context(), p.Environment, "")
@@ -113,7 +109,7 @@ func newChangeCmd(o *options) *cobra.Command {
 	var root, path string
 	var verbosity int
 	group.PersistentFlags().StringVar(&root, "journal", "", "计划与执行记录的私有目录")
-	state := func() string { return cmp.Or(root, defaultJournalRoot(o.deps.Getenv)) }
+	state := func() string { return cmp.Or(root, filepath.Join(o.toolDir, "deploy")) }
 	var in intentFlags
 	plan := &cobra.Command{Use: "plan", Short: "生成设备变更方案，或重放并保存已导出的审批文件", Args: usageArgs(cobra.NoArgs), RunE: func(cmd *cobra.Command, _ []string) error { return o.issuePlan(cmd, in, state(), path, verbosity) }}
 	in.register(plan)
@@ -209,9 +205,6 @@ func (o *options) changeRun(state func() string, verify bool) *cobra.Command {
 
 // approvedPlan compares both inputs with the operator's confirmation before creating state.
 func (o *options) approvedPlan(cmd *cobra.Command, root, ref, path, confirm string) (*workflow.StoredPlan, error) {
-	if !evidence.Digest(confirm).Valid() {
-		return nil, &usageError{errors.New("--confirm 需要已审阅的完整方案摘要")}
-	}
 	if path != "" && !evidence.Digest(ref).Valid() {
 		return nil, &usageError{errors.New("指定 --plan-file 时位置参数须为方案摘要")}
 	}
@@ -226,8 +219,8 @@ func (o *options) approvedPlan(cmd *cobra.Command, root, ref, path, confirm stri
 		}
 		ref, portable = string(doc.Digest()), doc
 	}
-	if confirm != ref {
-		return nil, &usageError{errors.New("--confirm 与方案摘要不一致")}
+	if err := ncli.ConfirmDigest(evidence.Digest(ref), confirm); err != nil {
+		return nil, err
 	}
 	p, err := workflow.LoadPlan(cmd.Context(), root, ref)
 	if portable == nil || !(errors.Is(err, store.ErrNotFound) || errors.Is(err, os.ErrNotExist)) {
@@ -251,17 +244,10 @@ func (o *options) portableBinding(cmd *cobra.Command, doc *planfile.Document) (p
 		return b, nil
 	}
 	b := planfile.Binding{Target: doc.Target(), Zone: cmp.Or(o.timezone, "UTC"), Port: cmp.Or(o.device.port, 22)}
-	if o.read.Environment == "" {
-		return b, nil
-	}
-	layout := gatework(o.deps.Getenv)
-	layout.Environ = o.deps.Environ
-	profile, err := layout.ReadEnvironment(cmd.Context(), o.read.Environment, "")
-	if err != nil {
+	layout := o.deps.layout()
+	profile, err := layout.ReadEnvironment(cmd.Context(), o.environmentName, "")
+	if err != nil || profile == nil {
 		return b, err
-	}
-	if profile == nil {
-		return b, &usageError{errors.New("缺少指定的设备环境")}
 	}
 	inv, err := inventory.ReadFile(cmd.Context(), profile.Inventory)
 	if err != nil {
@@ -282,7 +268,7 @@ func (o *options) matchEndpoint(cmd *cobra.Command, p *workflow.StoredPlan) erro
 			return &usageError{errors.New("管理地址与方案不一致")}
 		}
 	}
-	if cmd.Flags().Changed("port") && o.device.port != p.Port || o.vendor != "" && o.vendor != p.Document.Vendor().String() || cmd.Flags().Changed("environment") && o.read.Environment != p.Environment {
+	if cmd.Flags().Changed("port") && o.device.port != p.Port || o.vendor != "" && o.vendor != p.Document.Vendor().String() || o.environmentName != "" && o.environmentName != p.Environment {
 		return &usageError{errors.New("设备身份与方案不一致")}
 	}
 	return nil
@@ -370,8 +356,7 @@ func (o *options) reportDecision(cmd *cobra.Command, plan *design.Plan, fw *fire
 func (o *options) bindSource(cmd *cobra.Command, b *planfile.Binding, loaded workflow.Loaded, platform bootstrap.Platform) error {
 	b.Zone, b.Services, b.Port = loaded.Firewall.Location().String(), platform.ServiceOverrides, cmp.Or(o.device.port, 22)
 	if b.Environment != "" {
-		layout := gatework(o.deps.Getenv)
-		layout.Environ = o.deps.Environ
+		layout := o.deps.layout()
 		profile, err := layout.ReadEnvironment(cmd.Context(), b.Environment, "")
 		if err != nil {
 			return err
@@ -406,8 +391,7 @@ func (o *options) runChange(cmd *cobra.Command, p *workflow.StoredPlan, root, so
 				o.device.timeout = ssh.CommandTimeout
 			}
 			refresh = func(ctx context.Context, _ *firemon.Config, _ string) (bool, error) {
-				env := gatework(o.deps.Getenv)
-				env.Environ = o.deps.Environ
+				env := o.deps.layout()
 				configs, err := netconnector.OpenConfigurations(ctx, env, *o.profile)
 				if err != nil {
 					return false, err

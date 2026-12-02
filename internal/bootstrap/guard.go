@@ -20,7 +20,7 @@ import (
 // $USER. getenv reads the process environment.
 func Guard(ctx context.Context, getenv func(string) string, authzPath string, ttl time.Duration) (deploy.Guard, error) {
 	home := getenv("HOME")
-	env := nbootstrap.Env{App: "firemon", Home: home, Environ: map[string]string{"GATEWORK_LEASES_DIR": getenv("GATEWORK_LEASES_DIR")}}
+	env := nbootstrap.Env{App: "firemon", Home: home, Environ: map[string]string{"GATEWORK_LEASES_DIR": getenv("GATEWORK_LEASES_DIR"), "GATEWORK_DATA_HOME": getenv("GATEWORK_DATA_HOME")}}
 	dir := env.SharedDir(nbootstrap.LeaseArea)
 	if dir == "" {
 		return deploy.Guard{}, fmt.Errorf("bootstrap: no home directory for the shared lease area")

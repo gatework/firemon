@@ -100,7 +100,7 @@ func newCheckCmd(o *options) *cobra.Command {
 	fl.StringVar(&f.at, "at", "", "仅核查指定时刻的访问状态及时间计划，时刻用 RFC 3339 表示")
 	fl.StringVar(&f.schedule, "schedule", "", "新建策略使用的已有时间计划")
 	fl.StringVar(&f.file, "file", "", "批量工单：CSV 文件，每行 工单号,源,目的,服务[,源区域,目的区域,有效期,描述]，首行可为表头；按行评估，后续工单以此前已验证的变更为基础")
-	fl.StringVar(&f.planOut, "plan-out", "", "将已验证的变更按物理设备导出为可审阅和下发的方案文件")
+	fl.StringVar(&f.planOut, "plan-out", "", "按物理成员导出设备方案和整单 .order，供 firemon order verify 复核")
 	fl.StringVar(&f.until, "until", "", "限时开通：新建策略到该时刻失效，如 2026-12-31（当天 23:59 止）或 2026-12-31T18:00")
 	fl.BoolVar(&f.noLog, "no-log", false, "新建策略不开启日志（默认记录会话开始和结束）")
 	fl.StringVar(&f.name, "name", "", "新建策略名称，例如工单号（默认按日期和序号生成）")
@@ -136,6 +136,10 @@ func (o *options) check(cmd *cobra.Command, f checkFlags) error {
 			if err != nil {
 				return err
 			}
+		}
+		row := ticket{Line: 1, ID: f.name, Src: f.src, Dst: f.dst, Service: f.service, FromZone: f.fromZone, ToZone: f.toZone, Until: f.until, Description: f.description}
+		if err := o.exportOrder(cmd, f.planOut, inv, platforms, []ticketResult{{Ticket: row, Report: &a.rep}}); err != nil {
+			return err
 		}
 	}
 	view := reportView{detail: f.verbosity >= 1, verbose: f.verbosity >= 2, single: o.single()}
@@ -277,14 +281,12 @@ func attachScripts(rep *report.Report, platforms map[string]bootstrap.Platform) 
 	return nil
 }
 
-// single reports a command run on one firewall named by --config,
-// --snapshot-name or --host rather than on the inventory.
+// single reports an explicitly addressed device or local configuration.
 func (o *options) single() bool {
 	return o.file != "" || o.device.host != ""
 }
 
-// checkFleet loads the inventory: one firewall from --config or --snapshot-name,
-// or the whole snapshot store.
+// checkFleet builds the inventory for one addressed firewall or the selected fleet.
 func (o *options) checkFleet(cmd *cobra.Command) (*inventory.Inventory, map[string]bootstrap.Platform, map[string]*firemon.Firewall, error) {
 	fws := map[string]*firemon.Firewall{}
 	if o.single() {

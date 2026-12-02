@@ -30,13 +30,25 @@ func OpenExecutions(root string) (*Executions, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Executions{Journal: j, files: s}, nil
+	return &Executions{Journal: j, ReceiptHistory: &ReceiptHistory{files: s}}, nil
 }
 
 // Executions journals command progress and the outcomes of subsequent steps.
 type Executions struct {
 	*journal.Journal
-	files *store.Store
+	*ReceiptHistory
+}
+
+// ReceiptHistory reads physical execution evidence without creating a journal.
+type ReceiptHistory struct{ files *store.Store }
+
+// OpenReceiptHistory opens an existing private journal for offline verification.
+func OpenReceiptHistory(root string) (*ReceiptHistory, error) {
+	files, err := store.OpenExisting(root)
+	if err != nil {
+		return nil, err
+	}
+	return &ReceiptHistory{files: files}, nil
 }
 
 func receiptPath(planID, deviceID string) string {
@@ -45,7 +57,7 @@ func receiptPath(planID, deviceID string) string {
 
 // Receipt resolves all physical write evidence in one lookup. A sent command
 // journal without phase evidence is returned as an unresolved physical attempt.
-func (j *Executions) Receipt(ctx context.Context, id apply.Identity) (deploy.Receipt, bool, error) {
+func (j *ReceiptHistory) Receipt(ctx context.Context, id apply.Identity) (deploy.Receipt, bool, error) {
 	r, found, err := j.physicalReceipt(ctx, id.PlanID, id.Device.ID)
 	if err != nil {
 		return r, found, err
@@ -118,7 +130,7 @@ func resolutionPath(r deploy.Receipt) (string, error) {
 	return "reconciliations/" + string(evidence.DigestOf(b)) + ".json", nil
 }
 
-func (j *Executions) physicalReceipt(ctx context.Context, planID, deviceID string) (r deploy.Receipt, found bool, err error) {
+func (j *ReceiptHistory) physicalReceipt(ctx context.Context, planID, deviceID string) (r deploy.Receipt, found bool, err error) {
 	records, err := deviceRecords(ctx, j.files, path.Dir(receiptPath(planID, deviceID)), planID, deviceID,
 		func(r deploy.Receipt) apply.Identity { return r.Record.Identity })
 	if err != nil || len(records) == 0 {
@@ -170,7 +182,7 @@ func deviceRecords[T any](ctx context.Context, files *store.Store, dir, planID, 
 // priorCommands finds a possibly sent command record without a deployment
 // receipt. Older releases keyed their record by the first 16 hex digits of
 // the wire digest. The full digest, baseline and physical device must agree.
-func (j *Executions) priorCommands(ctx context.Context, id apply.Identity) (apply.Record, bool, error) {
+func (j *ReceiptHistory) priorCommands(ctx context.Context, id apply.Identity) (apply.Record, bool, error) {
 	if id.PlanID == "" || !id.PlanDigest.Valid() || !id.Baseline.Valid() {
 		return apply.Record{}, false, errors.New("filestore: incomplete execution identity")
 	}
@@ -203,7 +215,7 @@ func (j *Executions) priorCommands(ctx context.Context, id apply.Identity) (appl
 // NewBatch uses UTC+8 seconds with an optional two-digit collision suffix.
 var batchDirectory = regexp.MustCompile(`^[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}-[0-9]{2}(_[0-9]{2})?$`)
 
-func (j *Executions) commandRecord(ctx context.Context, id apply.Identity, batch, key string) (apply.Record, bool, error) {
+func (j *ReceiptHistory) commandRecord(ctx context.Context, id apply.Identity, batch, key string) (apply.Record, bool, error) {
 	dir := path.Join(batch, "executions", store.Name(key))
 	records, err := deviceRecords(ctx, j.files, dir, key, id.Device.ID, func(r apply.Record) apply.Identity { return r.Identity })
 	if err != nil {
@@ -240,7 +252,7 @@ func (j *Executions) commandRecord(ctx context.Context, id apply.Identity, batch
 
 // A candidate's journal can acknowledge locally buffered commands. Only the
 // phase receipt for the exact same record can rule out a physical write.
-func (j *Executions) onlyBuffered(ctx context.Context, rec apply.Record) (bool, error) {
+func (j *ReceiptHistory) onlyBuffered(ctx context.Context, rec apply.Record) (bool, error) {
 	var r deploy.Receipt
 	err := j.files.ReadJSON(ctx, receiptPath(rec.Identity.PlanID, rec.Identity.Device.ID), 0, &r)
 	if errors.Is(err, store.ErrNotFound) {

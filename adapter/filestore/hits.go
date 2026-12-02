@@ -13,12 +13,29 @@ import (
 	"time"
 
 	"github.com/gatework/firemon/hits"
+	"github.com/gatework/netops/store/disk"
 )
 
 const (
 	hitsDir   = "hits"
 	hitSecond = "20060102T150405Z"
 )
+
+// ReadLatestHits reads an existing counter archive without creating a store.
+// A missing root has the same meaning as a missing member within it.
+func ReadLatestHits(ctx context.Context, root, member string, files Files) (hits.Snapshot, error) {
+	if files == nil {
+		return hits.Snapshot{}, errors.New("filestore: file operations required")
+	}
+	if err := disk.CheckPrivate(root); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return hits.Snapshot{}, fmt.Errorf("%w: hits of %s", ErrNotFound, member)
+		}
+		return hits.Snapshot{}, err
+	}
+	s := Store{root: root, files: files}
+	return s.LatestHits(ctx, member)
+}
 
 // BindHits attributes an observation to this named snapshot. A declared
 // historical fingerprint or a verified live fingerprint always takes precedence.

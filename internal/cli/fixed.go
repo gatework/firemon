@@ -3,7 +3,7 @@ package cli
 import (
 	"context"
 	"errors"
-	"fmt"
+	"net/netip"
 	"time"
 
 	"github.com/gatework/firemon/adapter/netconnector"
@@ -11,9 +11,7 @@ import (
 	"github.com/gatework/firemon/internal/workflow"
 	"github.com/gatework/netops/cache"
 	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
 	"github.com/gatework/netops/store/archive"
-	"github.com/gatework/netops/store/backup"
 	"github.com/gatework/netops/store/snapshot"
 )
 
@@ -35,19 +33,13 @@ func (o *options) fixedMembers() ([]snapshot.Member, error) {
 	return rows, nil
 }
 
-func (o *options) readMember(ctx context.Context, index *backup.Directory, m snapshot.Member) (workflow.Loaded, bootstrap.Platform, error) {
+func (o *options) readMember(ctx context.Context, host netip.Addr) (workflow.Loaded, bootstrap.Platform, error) {
+	raw, m, err := o.fixedSet.ReadConfig(ctx, host)
+	if err != nil {
+		return workflow.Loaded{}, bootstrap.Platform{}, err
+	}
 	var loaded workflow.Loaded
 	var p bootstrap.Platform
-	if m.Status != "available" {
-		return loaded, p, fmt.Errorf("设备 %s 的配置不可用（%s）", m.Device.ID, m.Status)
-	}
-	raw, at, ok, err := index.Read(ctx, m.Device.Mgmt, archive.MaxConfig)
-	if err != nil {
-		return loaded, p, err
-	}
-	if !ok || evidence.DigestString(raw) != m.Digest || !at.Equal(m.ObservedAt) {
-		return loaded, p, snapshot.ErrCorrupt
-	}
 	v, _ := netconnector.FirewallVendor(m.Device.Platform)
 	book, err := o.serviceBook()
 	if err != nil {
@@ -85,11 +77,7 @@ func (o *options) loadFixed(ctx context.Context) (workflow.Loaded, bootstrap.Pla
 		return loaded, p, d, &usageError{errors.New("匹配多台防火墙，请用 --select 或 --host 选择一台")}
 	}
 	m := rows[0]
-	index, err := backup.Open(ctx, o.fixedSet.ConfigDir())
-	if err != nil {
-		return loaded, p, d, err
-	}
-	loaded, p, err = o.readMember(ctx, index, m)
+	loaded, p, err = o.readMember(ctx, m.Device.Mgmt)
 	if err == nil {
 		d = m.Device
 		row := fixedEvidence(o.fixedSet, m, loaded)
@@ -102,7 +90,7 @@ func (o *options) loadFixed(ctx context.Context) (workflow.Loaded, bootstrap.Pla
 }
 
 func fixedEvidence(set *snapshot.Set, m snapshot.Member, loaded workflow.Loaded) readEvidence {
-	row := readEvidence{Device: m.Device.ID, Environment: set.Manifest.Environment, Source: cache.SourceStored, ModelFingerprint: loaded.Firewall.Fingerprint()}
+	row := readEvidence{identity: m.Device, Device: m.Device.ID, Environment: set.Manifest.Environment, Source: cache.SourceStored, ModelFingerprint: loaded.Firewall.Fingerprint()}
 	row.Digest, row.RecordedAt, row.Cached = m.Digest, m.ObservedAt, true
 	return row
 }

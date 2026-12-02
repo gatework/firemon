@@ -33,7 +33,7 @@ type batchHistory struct {
 
 // dependencies identifies simulated changes a ticket reads or extends.
 // A hit on the original part of an extended rule remains independent.
-func (h batchHistory) dependencies(a answer) []string {
+func (h batchHistory) dependencies(a answer) ([]string, []int) {
 	needed := map[int]ticket{}
 	for _, crossing := range a.trace.Crossings {
 		h.permitOrigins(crossing, needed)
@@ -53,10 +53,11 @@ func (h batchHistory) dependencies(a answer) []string {
 		}
 	}
 	var labels []string
-	for _, line := range slices.Sorted(maps.Keys(needed)) {
+	lines := slices.Sorted(maps.Keys(needed))
+	for _, line := range lines {
 		labels = append(labels, cmp.Or(needed[line].ID, fmt.Sprintf(ticketLineLabel, line)))
 	}
-	return labels
+	return labels, lines
 }
 
 func (h batchHistory) permitOrigins(c inventory.Crossing, needed map[int]ticket) {

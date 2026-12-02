@@ -29,17 +29,10 @@ func TestLayout(t *testing.T) {
 	process := map[string]string{"FIREMON_PASSWORD": "process"}
 	getenv := func(k string) string { return process[k] }
 
-	if got := gatework(getenv).Discover(); got != filepath.Join(dir, "firemon.yml") {
+	if got := (&Deps{Getenv: getenv}).layout().Discover(); got != filepath.Join(dir, "firemon.yml") {
 		t.Errorf("settings discovered at %q", got)
 	}
-	data := filepath.Join(home, ".local", "share", "gatework", "firemon")
-	if got := defaultStore(getenv); got != filepath.Join(data, "hits") {
-		t.Errorf("store %q", got)
-	}
-	if got := defaultJournalRoot(getenv); got != filepath.Join(data, "deploy") {
-		t.Errorf("journal %q", got)
-	}
-
+	data := filepath.Join(home, ".local", "share", "gatework", "environments", "default", "tools", "firemon")
 	o := &options{deps: &Deps{Getenv: getenv}}
 	cmd := &cobra.Command{}
 	cmd.SetContext(t.Context())

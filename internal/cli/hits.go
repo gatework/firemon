@@ -71,14 +71,7 @@ func newHitsCmd(o *options) *cobra.Command {
 		Example: "  firemon hits show --name edge-a -v",
 		Args:    snapshotArgs(&name),
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			store, err := bootstrap.OpenHitStore(o.store)
-			if err != nil {
-				return err
-			}
-			snap, err := store.LatestHits(cmd.Context(), name)
-			if errors.Is(err, filestore.ErrNotFound) {
-				return &usageError{fmt.Errorf("%s 尚无命中计数，请先用 firemon hits collect 或 firemon hits import 归档该成员的计数", name)}
-			}
+			snap, err := filestore.ReadLatestHits(cmd.Context(), o.store, name, netconnector.PrivateFiles{})
 			if err != nil {
 				return err
 			}
@@ -160,8 +153,7 @@ func (o *options) environmentHits(cmd *cobra.Command, verbose bool) error {
 	if err != nil {
 		return err
 	}
-	env := gatework(o.deps.Getenv)
-	env.Environ = o.deps.Environ
+	env := o.deps.layout()
 	output, f, readErr := netconnector.ReadCounterOutput(ctx, env, *o.profile, inv, d, o.read.Mode(), command)
 	return o.reportCounterEvidence(cmd, p, output, f, readErr, verbose)
 }

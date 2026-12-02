@@ -4,6 +4,9 @@ All notable changes are documented here, following [Keep a Changelog](https://ke
 
 ## [Unreleased]
 
+- `search --plan-out` 导出整单文件。`order verify FILE` 离线核对参与成员、访问首匹配、NAT 和前序依赖；缺少 StoneOS 保存或 PAN-OS 提交回执时返回 4。
+- 帮助按运维任务分组，设备方案的审阅入口为 `change show FILE`。命中历史和变更记录随所选环境保存在 `tools/firemon/`，可用两个共享根目录变量运行迁移副本。
+
 ## v0.13.0（2026-12-02）
 
 - 用 `cache import DIR` 导入备份、`--snapshot ID` 复核固定证据。设备清单选择与防火墙 HA 拓扑分别由 `--environment`、`--topology` 指定。单文件解析使用 `parse --device-config FILE`。

@@ -29,5 +29,3 @@ func newCollectCmd(o *options) *cobra.Command {
 	o.read.Bind(cmd)
 	return cmd
 }
-
-func defaultStore(getenv func(string) string) string { return dataDir(getenv, "hits", "firemon-hits") }

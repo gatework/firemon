@@ -19,7 +19,6 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/gatework/firemon/adapter/netconnector"
-	"github.com/gatework/netops/store/backup"
 
 	"github.com/gatework/firemon/adapter/yamlfile"
 	"github.com/gatework/firemon/internal/bootstrap"
@@ -129,13 +128,9 @@ func (o *options) firewallMembers(cmd *cobra.Command) ([]backupMember, error) {
 		if err != nil {
 			return nil, err
 		}
-		index, err := backup.Open(cmd.Context(), o.fixedSet.ConfigDir())
-		if err != nil {
-			return nil, err
-		}
 		out := make([]backupMember, 0, len(rows))
 		for _, m := range rows {
-			loaded, p, err := o.readMember(cmd.Context(), index, m)
+			loaded, p, err := o.readMember(cmd.Context(), m.Device.Mgmt)
 			if err != nil {
 				return nil, err
 			}
@@ -147,8 +142,7 @@ func (o *options) firewallMembers(cmd *cobra.Command) ([]backupMember, error) {
 	if o.profile == nil {
 		return nil, &usageError{errors.New("请用 --environment 指定环境，或用 --snapshot 选择已导入的配置")}
 	}
-	env := gatework(o.deps.Getenv)
-	env.Environ = o.deps.Environ
+	env := o.deps.layout()
 	configs, err := netconnector.OpenConfigurations(cmd.Context(), env, *o.profile)
 	if err != nil {
 		return nil, err

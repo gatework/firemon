@@ -139,7 +139,7 @@ func TestConflictingReviewSources(t *testing.T) {
 	}{
 		{[]string{"health", "--snapshot", id, "--live"}, "--snapshot"},
 		{[]string{"parse", "--device-config", hillstoneConf, "--snapshot", id}, "--snapshot"},
-		{[]string{"health", "--offline", "--live"}, "--offline"},
+		{[]string{"health", "--offline", "--live"}, "offline"},
 		{[]string{"health", "--snapshot", id, "--host", "192.0.2.1", "--cluster", "missing"}, "--cluster"},
 		{[]string{"converge", "--snapshot", id, "--host", "192.0.2.1", "--cluster", "missing"}, "--cluster"},
 		{[]string{"health", "--backup-dir", dir}, "--backup-dir"},

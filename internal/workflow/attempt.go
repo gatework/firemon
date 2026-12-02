@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/netip"
 	"time"
 
 	"github.com/gatework/netops/apply"
@@ -31,6 +32,22 @@ type AttemptResult struct {
 	Status      string       `json:"status"`
 	Failure     failure.Code `json:"failure,omitempty"`
 	Observation string       `json:"observation,omitempty"`
+}
+
+func pendingPath(host netip.Addr) string { return "pending/" + store.Name(host.Unmap().String()) }
+
+// PendingAttempt reads the outstanding physical write without acquiring a lease or changing its receipt.
+func PendingAttempt(ctx context.Context, root string, host netip.Addr) (string, error) {
+	files, err := store.OpenExisting(root)
+	if err != nil {
+		return "", err
+	}
+	var id string
+	err = files.ReadJSON(ctx, pendingPath(host), 4096, &id)
+	if errors.Is(err, store.ErrNotFound) {
+		return "", nil
+	}
+	return id, err
 }
 
 func attemptPath(id string) string { return "attempts/" + id + "/result.json" }
@@ -126,7 +143,7 @@ func RunChange(ctx context.Context, root string, p *StoredPlan, source string, c
 	if err != nil {
 		return r, err
 	}
-	h := &attemptHistory{Executions: global, at: at, files: files, result: &r, marker: "pending/" + store.Name(p.Target.Mgmt.String())}
+	h := &attemptHistory{Executions: global, at: at, files: files, result: &r, marker: pendingPath(p.Target.Mgmt)}
 	resultErr = h.run(ctx, p, confirm, connect, now)
 	return r, resultErr
 }

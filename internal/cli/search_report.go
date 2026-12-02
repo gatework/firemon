@@ -13,6 +13,7 @@ import (
 // A verified design may settle an indeterminate policy verdict.
 type searchReport struct {
 	report.Report
+	WorkOrder    string    `json:"work_order,omitempty"`
 	EvaluatedAt  time.Time `json:"evaluated_at,omitzero"`
 	Disposition  string    `json:"disposition"`
 	NeedsReview  bool      `json:"needs_review"`

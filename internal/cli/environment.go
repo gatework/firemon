@@ -59,6 +59,7 @@ func (o *options) firewallSelection() (device.Selector, netconnector.FirewallFil
 
 type readEvidence struct {
 	archive.Observation
+	identity device.Device
 
 	Device           string       `json:"device"`
 	Environment      string       `json:"environment,omitempty"`
@@ -70,8 +71,7 @@ type readEvidence struct {
 func (o *options) loadEnvironment(ctx context.Context) (workflow.Loaded, bootstrap.Platform, error) {
 	var empty workflow.Loaded
 	var p bootstrap.Platform
-	env := gatework(o.deps.Getenv)
-	env.Environ = o.deps.Environ
+	env := o.deps.layout()
 	configs, err := netconnector.OpenConfigurations(ctx, env, *o.profile)
 	if err != nil {
 		return empty, p, err
@@ -105,7 +105,7 @@ func (o *options) loadDevice(ctx context.Context, configs configurationReader, f
 		mode = cache.ModeLive
 	}
 	obs, err := configs.Read(ctx, found, mode)
-	row := &readEvidence{Observation: obs, Environment: o.profile.Name, Device: found.ID, Failure: failure.Primary(errors.Join(err, obs.RefreshError))}
+	row := &readEvidence{identity: found, Observation: obs, Environment: o.profile.Name, Device: found.ID, Failure: failure.Primary(errors.Join(err, obs.RefreshError))}
 	row.Text = ""
 	row.Source = cache.SourceUnavailable
 	if obs.Receipt != nil {
@@ -135,7 +135,7 @@ func (o *options) parseObservation(ctx context.Context, p bootstrap.Platform, ob
 		return workflow.Loaded{}, p, &evidenceReadError{fmt.Errorf("设备清单厂商 %s 与读取的配置 %s 不一致", p.Vendor, observedVendor), row}
 	}
 	if o.timezoneDefault && zone != "" {
-		p, err = platformFor(p.Vendor, zone, p.Services)
+		p, err = platformFor(p.Vendor, zone, p.ServiceOverrides)
 		if err != nil {
 			row.Failure = failure.CodeInvalid
 			return workflow.Loaded{}, p, &evidenceReadError{err, row}

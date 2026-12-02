@@ -104,6 +104,23 @@ func (p *Plan) Steps() []Step {
 	return steps
 }
 
+// ReviewedIntents returns the per-hop access requests with any selected NAT
+// address fixed, so later observations can be checked against the approved mapping.
+func (p *Plan) ReviewedIntents() []Intent {
+	if p == nil {
+		return nil
+	}
+	out := make([]Intent, len(p.parts))
+	for i, part := range p.parts {
+		out[i] = cloneIntent(part.intent)
+		if part.nat != nil {
+			nat := *part.nat
+			out[i].NAT = &nat
+		}
+	}
+	return out
+}
+
 func cloneIntent(in Intent) Intent {
 	in.Users = slices.Clone(in.Users)
 	in.URLCategories = slices.Clone(in.URLCategories)
