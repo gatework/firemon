@@ -4,6 +4,11 @@ All notable changes are documented here, following [Keep a Changelog](https://ke
 
 ## [Unreleased]
 
+## v0.16.1（2026-12-02）
+
+- 离线解析、指定设备配置及固定快照查询可读取已有解析缓存。在新目录、缓存缺项或内容损坏时，直接在内存中解析原文，保留配置指纹。
+- 工单复核只读访问运行配置回执。
+
 ## v0.16.0（2026-12-02）
 
 - `nat` 可按转换前源、目的及虚拟路由器复核映射，`--verbose` 显示原生规则、配置来源及未决的区域或首匹配条件。单台导出配置可直接交给 `search`、`nat`、`usage` 等命令的 `--device-config`。
