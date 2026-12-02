@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -24,7 +25,7 @@ import (
 func newCacheCmd(o *options) *cobra.Command {
 	parent := cachecmd.Command(func(cmd *cobra.Command) (cachecmd.Scope, error) {
 		if o.profile == nil {
-			return cachecmd.Scope{}, &usageError{fmt.Errorf("请使用 --environment 指定设备环境")}
+			return cachecmd.Scope{}, &usageError{errors.New("请使用 --environment 指定设备环境")}
 		}
 		sel, filter, err := o.firewallSelection()
 		if err != nil {
@@ -32,14 +33,23 @@ func newCacheCmd(o *options) *cobra.Command {
 		}
 		return cachecmd.Open(cmd.Context(), *o.profile, sel, filter.Match)
 	})
-	parent.PersistentFlags().StringVar(&o.read.Environment, "environment", "", "设备清单与缓存所属环境")
-	parent.PersistentFlags().StringArrayVar(&o.read.Select, "select", nil, "设备选择器，可重复")
+	for _, cmd := range parent.Commands() {
+		cmd.Args = usageArgs(cmd.Args)
+		if cmd.Name() == "import" {
+			cmd.Use = "import 目录"
+			cmd.Long = "将配置备份或设备命令回显导入所选环境的本地缓存。按清单中的设备身份核对来源，使用 --dry-run 检查将更新的成员。"
+			cmd.Example = "  firemon cache import ./backups --environment lab --select site=dc1 --dry-run"
+		} else {
+			cmd.Long = "查看清单中所选物理成员的配置版本、运行回显覆盖及最近一次采集结果。"
+			cmd.Example = "  firemon cache status --environment lab --select id=edge-a"
+		}
+	}
 	return parent
 }
 
 func (o *options) firewallSelection() (device.Selector, netconnector.FirewallFilter, error) {
 	var f netconnector.FirewallFilter
-	sel, err := device.ParseSelector(o.read.Select...)
+	sel, err := device.ParseSelection(o.read.Select, nil)
 	if err != nil {
 		return sel, f, &usageError{err}
 	}
@@ -84,7 +94,7 @@ func (o *options) loadEnvironment(ctx context.Context) (workflow.Loaded, bootstr
 	}
 	o.vendor = selectedVendor.String()
 	o.device.host = found.Mgmt.String()
-	p, err = o.platform()
+	p, err = o.platform(ctx)
 	if err != nil {
 		return empty, p, err
 	}
@@ -112,17 +122,39 @@ func (o *options) loadEnvironment(ctx context.Context) (workflow.Loaded, bootstr
 		fmt.Fprintf(o.deps.Stderr, "设备 %s 已取得配置，本次采集部分失败（%s）\n", found.Label(), row.Failure)
 	}
 	o.evidence = row
-	loaded, err := workflow.LoadText(p, obs.Text)
+	return o.parseObservation(ctx, p, obs, row)
+}
+
+func (o *options) parseObservation(ctx context.Context, p bootstrap.Platform, obs archive.Observation, row *readEvidence) (workflow.Loaded, bootstrap.Platform, error) {
+	var err error
+	observedVendor, zone := bootstrap.IdentifyConfig(obs.Text)
+	if observedVendor.Valid() && observedVendor != p.Vendor {
+		row.Failure = failure.CodeInvalid
+		return workflow.Loaded{}, p, &evidenceReadError{fmt.Errorf("设备清单厂商 %s 与读取的配置 %s 不一致", p.Vendor, observedVendor), row}
+	}
+	if o.timezoneDefault && zone != "" {
+		p, err = platformFor(p.Vendor, zone, p.Services)
+		if err != nil {
+			row.Failure = failure.CodeInvalid
+			return workflow.Loaded{}, p, &evidenceReadError{err, row}
+		}
+	}
+	src := workflow.Source{Platform: p, Host: o.device.host, Now: func() time.Time { return obs.RecordedAt }}
+	loaded, err := src.Parse(ctx, obs.Text)
 	if err != nil {
 		row.Failure = failure.CodeInvalid
-		return empty, p, &evidenceReadError{err, row}
+		return workflow.Loaded{}, p, &evidenceReadError{err, row}
+	}
+	row.ModelFingerprint = loaded.Firewall.Fingerprint()
+	if obs.Cached {
+		loaded.Evidence.Source = "archive"
 	}
 	return loaded, p, nil
 }
 
 func (o *options) writeReadResult(cmd *cobra.Command, v any) error {
 	if o.evidence == nil {
-		return writeJSON(cmd, v)
+		return writeJSON(cmd.OutOrStdout(), v)
 	}
 	return ncli.WriteCommandResult(cmd, v, o.evidence)
 }

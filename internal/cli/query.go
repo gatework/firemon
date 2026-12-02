@@ -1,7 +1,7 @@
 package cli
 
 import (
-	"cmp"
+	"errors"
 	"strconv"
 	"strings"
 
@@ -18,37 +18,32 @@ func newUsageCmd(o *options) *cobra.Command {
 	var withAny bool
 	var verbosity int
 	cmd := &cobra.Command{
-		Use:   "usage --addr 地址",
-		Short: "查找引用某个地址的对象和策略：一台防火墙，或从备份目录、设备清单查全网",
-		Long: "列出地址对象和策略里引用该地址的地方。默认先列精确引用：对象或策略一侧就是该地址、落在所查范围内、\n" +
-			"或与它部分重叠，服务器下线或改地址时需要修改；只是包含该地址的更大网段折叠为计数，-v 列出。\n" +
-			"--backup-dir 备份目录或 --inventory 清单文件时逐台查找：\n" +
-			"  firemon usage --addr 10.50.116.25 --backup-dir ~/Documents/2026-10-14",
-		Args: usageArgs(cobra.NoArgs),
+		Use:     "usage --addr 地址",
+		Short:   "核对服务器下线或改址涉及的地址对象和策略",
+		Long:    "按配置中的地址范围核对变更影响。列出相等、落在查询范围内或部分重叠的对象和策略，标明出现在源端还是目的端。仅包含查询地址的较大网段默认汇总计数，-v 展开。",
+		Example: "  firemon usage --addr 172.16.0.10 --config edge.conf\n  firemon usage --addr 172.16.0.0/24 --inventory fleet.yml -v",
+		Args:    usageArgs(cobra.NoArgs),
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if addr == "" {
+				return &usageError{errors.New("请用 --addr 指定需要核查影响的 IP、网段或范围")}
+			}
 			a, err := traffic.ParseAddressSet(addr)
 			if err != nil {
 				return &usageError{err}
 			}
-			var targets []fleetCluster
-			if (o.inventoryFile != "" || o.backupDir != "") && !o.single() {
-				if targets, err = o.fleetClusters(cmd, nil); err != nil {
-					return err
-				}
-			} else {
-				loaded, _, err := o.load(cmd.Context())
-				if err != nil {
-					return err
-				}
-				name := cmp.Or(o.snapshot, loaded.Config.Hostname, "firewall")
-				targets = []fleetCluster{{Name: name, Firewall: loaded.Firewall, Devices: []inventory.Device{{Name: name, Host: o.device.host, Evaluated: true}}}}
+			targets, err := o.reviewTargets(cmd, nil)
+			if err != nil {
+				return err
 			}
 			uses := make([]addressUse, len(targets))
-			eachParallel(len(targets), func(i int) {
+			if err := eachParallel(cmd.Context(), len(targets), func(i int) error {
 				t := targets[i]
-				uses[i] = addressUse{Device: t.Label(), Cluster: t.Name,
+				uses[i] = addressUse{Device: t.Label(), Cluster: t.Name, Evaluated: t.Devices[0],
 					Usage: query.New(t.Firewall, query.Options{Now: o.deps.Now}).Usage(a, withAny)}
-			})
+				return nil
+			}); err != nil {
+				return err
+			}
 			if o.json {
 				return o.writeReadResult(cmd, usageJSON(uses))
 			}
@@ -58,9 +53,8 @@ func newUsageCmd(o *options) *cobra.Command {
 		},
 	}
 	cmd.Flags().StringVar(&addr, "addr", "", "要查找的地址、网段或范围")
-	cmd.Flags().BoolVar(&withAny, "include-any", false, "同时列出源或目的为任意地址的策略")
+	cmd.Flags().BoolVar(&withAny, "include-any", false, "纳入任意地址对象及源端或目的端为任意地址的策略")
 	cmd.Flags().CountVarP(&verbosity, "verbose", "v", "同时列出只是包含该地址的网段对象和策略")
-	o.read.Bind(cmd)
 	return cmd
 }
 
@@ -68,8 +62,9 @@ func newUsageCmd(o *options) *cobra.Command {
 type addressUse struct {
 	query.Usage
 
-	Device  string
-	Cluster string
+	Device    string
+	Cluster   string
+	Evaluated inventory.Device
 }
 
 // precise reports a relation that a change of the searched addresses
@@ -99,23 +94,16 @@ func printUsage(p *printer, a traffic.AddressSet, uses []addressUse, verbose boo
 		}
 	}
 	if found == 0 {
-		p.f("结论：%s 没有出现在%s的任何地址对象或策略中\n", a, scopeWord(len(uses)))
+		p.f("结论：已核查 %d 个防火墙或 HA 集群，在可解析的地址范围中未找到与 %s 相关的对象或策略\n", len(uses), a)
 		return
 	}
-	p.f("结论：%s 出现在 %d 台防火墙的 %d 个对象、%d 条策略中，其中精确引用 %d 处（下线或改地址时需要修改）\n", a, found, objects, rules, exact)
+	p.f("结论：%s 涉及 %d 个防火墙或 HA 集群，共 %d 个对象、%d 条策略。其中 %d 项与查询范围相等、在其之内或部分重叠\n", a, found, objects, rules, exact)
 	for _, u := range uses {
 		if len(u.Objects)+len(u.Rules) == 0 {
 			continue
 		}
 		printDeviceUsage(p, u, verbose)
 	}
-}
-
-func scopeWord(n int) string {
-	if n == 1 {
-		return "该防火墙"
-	}
-	return " " + strconv.Itoa(n) + " 台防火墙"
 }
 
 // printDeviceUsage writes one firewall: the precise references, then the
@@ -132,14 +120,35 @@ func printDeviceUsage(p *printer, u addressUse, verbose bool) {
 	}
 	for _, r := range u.Rules {
 		if precise(r.Source) || precise(r.Destination) || verbose {
-			p.f("  %s %s：%s\n", hitLabel(r.Rule.ID(), r.Rule.Spec().Name), actionName(r.Rule.Action()), sidesText(r))
+			p.f("  %s：%s\n", configuredRule(r.Rule), sidesText(r))
 		} else {
 			broadRules++
 		}
 	}
 	if broadObjects+broadRules > 0 {
-		p.f("  包含所查地址的更大网段：对象 %d 个、策略 %d 条（通常无需修改，-v 列出）\n", broadObjects, broadRules)
+		p.f("  包含所查地址的更大网段：对象 %d 个、策略 %d 条（-v 查看名称和引用位置）\n", broadObjects, broadRules)
 	}
+}
+
+// configuredRule identifies a configuration reference even when the device skips it.
+func configuredRule(r *firemon.Rule) string {
+	s := r.Spec()
+	state := actionName(s.Action)
+	if s.Disabled {
+		state += "，已禁用"
+	}
+	if s.Incomplete != "" {
+		state += "，设备忽略：" + zhReason(s.Incomplete)
+	}
+	zones := zonePair(zoneList(s.From), zoneList(s.To))
+	switch s.Scope {
+	case firemon.ZoneScopeIntra:
+		zones += "（同区域）"
+	case firemon.ZoneScopeInter:
+		zones += "（跨区域）"
+	case firemon.ZoneScopeAny:
+	}
+	return hitLabel(s.ID, s.Name) + "（第 " + itoa(r.Position()+1) + " 条，" + state + "，" + zones + "）"
 }
 
 func sidesText(r query.RuleUse) string {
@@ -164,36 +173,42 @@ func actionName(a firemon.Action) string {
 	return "动作未知"
 }
 
-// usageJSON keeps the single-firewall shape and adds the firewall.
+// usageJSON retains the assessed member for both single and fleet queries.
 func usageJSON(uses []addressUse) any {
 	type objectView struct {
 		Name     string `json:"name"`
 		Relation string `json:"relation"`
 	}
 	type ruleView struct {
-		Rule        string `json:"rule"`
-		Source      string `json:"source"`
-		Destination string `json:"destination"`
+		Rule        string         `json:"rule"`
+		Position    int            `json:"position"`
+		Action      firemon.Action `json:"action"`
+		Disabled    bool           `json:"disabled,omitempty"`
+		Incomplete  string         `json:"incomplete,omitempty"`
+		Source      string         `json:"source"`
+		Destination string         `json:"destination"`
 	}
 	type deviceView struct {
-		Device  string       `json:"device"`
-		Cluster string       `json:"cluster"`
-		Objects []objectView `json:"objects"`
-		Rules   []ruleView   `json:"rules"`
+		Device    string           `json:"device"`
+		Evaluated inventory.Device `json:"evaluated_member"`
+		Cluster   string           `json:"cluster"`
+		Objects   []objectView     `json:"objects"`
+		Rules     []ruleView       `json:"rules"`
 	}
 	out := make([]deviceView, 0, len(uses))
 	for _, u := range uses {
-		d := deviceView{Device: u.Device, Cluster: u.Cluster, Objects: []objectView{}, Rules: []ruleView{}}
+		d := deviceView{Device: u.Device, Cluster: u.Cluster, Evaluated: u.Evaluated, Objects: []objectView{}, Rules: []ruleView{}}
 		for _, ob := range u.Objects {
 			d.Objects = append(d.Objects, objectView{ob.Name, usageRelation(ob.Relation)})
 		}
 		for _, r := range u.Rules {
-			d.Rules = append(d.Rules, ruleView{ruleLabel(r.Rule), usageRelation(r.Source), usageRelation(r.Destination)})
+			spec := r.Rule.Spec()
+			d.Rules = append(d.Rules, ruleView{
+				Rule: ruleLabel(r.Rule), Position: r.Rule.Position() + 1, Action: spec.Action, Disabled: spec.Disabled, Incomplete: spec.Incomplete,
+				Source: usageRelation(r.Source), Destination: usageRelation(r.Destination),
+			})
 		}
 		out = append(out, d)
-	}
-	if len(out) == 1 {
-		return map[string]any{"objects": out[0].Objects, "rules": out[0].Rules}
 	}
 	return out
 }

@@ -1,6 +1,7 @@
 package design
 
 import (
+	"context"
 	"errors"
 	"slices"
 	"strconv"
@@ -56,19 +57,55 @@ type need struct {
 // translate it. The NAT part comes first: access is then designed on the
 // configuration with the NAT change, for the traffic as it arrives.
 func (p *Planner) Plan(intent Intent) (*Plan, error) {
-	plan, err := p.plan(intent)
+	return p.PlanContext(context.Background(), intent)
+}
+
+// PlanContext designs an access change, checking cancellation between candidate proofs.
+func (p *Planner) PlanContext(ctx context.Context, intent Intent) (*Plan, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	intent = cloneIntent(intent)
+	at := p.now()
+	frozen := *p
+	frozen.now = func() time.Time { return at }
+	plan, err := frozen.plan(ctx, intent)
 	if err != nil {
 		return nil, err
 	}
-	if err := plan.recordPart(p.fw, intent); err != nil {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	plan.Intent = cloneIntent(intent)
+	plan.VirtualSystem = p.fw.VirtualSystem()
+	if err := plan.recordPart(p, intent, at); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	return plan, nil
 }
 
-func (p *Planner) plan(intent Intent) (*Plan, error) {
+func (p *Planner) plan(ctx context.Context, intent Intent) (*Plan, error) {
+	if !intent.Until.IsZero() {
+		if !p.now().Before(intent.Until) {
+			return p.unsettled(intent, "the requested access has expired"), nil
+		}
+		precision := time.Minute
+		if p.caps.RuleWindows {
+			precision = time.Second
+		}
+		if !intent.Until.Equal(intent.Until.Truncate(precision)) {
+			return p.unsettled(intent, "the device cannot represent the exact expiry"), nil
+		}
+		intent.Until = intent.Until.In(p.fw.Location())
+	}
 	if intent.NAT == nil || intent.NAT.Mode == NATModeUnset {
-		return p.planAccess(intent)
+		return p.planAccess(ctx, intent)
+	}
+	if len(intent.Applications)+len(intent.DstDomains)+len(intent.Users)+len(intent.URLCategories) != 0 {
+		return p.unsettled(intent, "cannot prove NAT for this conditional request"), nil
 	}
 	at := p.now()
 	out, changes, access := p.planNAT(intent, at)
@@ -82,7 +119,7 @@ func (p *Planner) plan(intent Intent) (*Plan, error) {
 		plan.Status = StatusConflict
 		return plan, nil
 	case NATStatusSatisfied:
-		ap, err := p.planAccess(access)
+		ap, err := p.planAccess(ctx, access)
 		if err != nil {
 			return nil, err
 		}
@@ -91,15 +128,15 @@ func (p *Planner) plan(intent Intent) (*Plan, error) {
 	case NATStatusAdded, NATStatusUnset:
 	}
 	cfg := p.fw.Config()
-	if err := Apply(cfg, changes); err != nil {
+	if err := applyChanges(cfg, changes); err != nil {
 		return nil, err
 	}
 	withNAT, err := firemon.Compile(cfg)
 	if err != nil {
 		return nil, err
 	}
-	sub := &Planner{fw: withNAT, naming: p.naming, now: func() time.Time { return at }, threshold: p.threshold}
-	ap, err := sub.planAccess(access)
+	sub := &Planner{fw: withNAT, naming: p.naming, now: func() time.Time { return at }, threshold: p.threshold, caps: p.caps}
+	ap, err := sub.planAccess(ctx, access)
 	if err != nil {
 		return nil, err
 	}
@@ -112,26 +149,30 @@ func (p *Planner) plan(intent Intent) (*Plan, error) {
 }
 
 // planAccess designs the security rule changes that permit intent.
-func (p *Planner) planAccess(intent Intent) (*Plan, error) {
+func (p *Planner) planAccess(ctx context.Context, intent Intent) (*Plan, error) {
 	at := p.now()
-	var until []Change
-	if !intent.Until.IsZero() && !p.caps.RuleWindows && intent.Schedule == "" {
-		// The vendor's rules carry no validity window: a one-time schedule
-		// ends the access instead.
-		s := untilSchedule(at, intent.Until)
-		if _, exists := p.scheduleNamed(s.Name); !exists {
-			until = append(until, AddSchedule{Schedule: s})
-		}
-		intent.Schedule = s.Name
+	intent, until, why := p.temporary(intent, at)
+	if why != "" {
+		return p.unsettled(intent, why), nil
 	}
-	res, err := p.engine(p.fw, intent).Query(intent.request(at))
+	res, err := p.engine(p.fw, intent).Query(intent.Request(at))
 	if err != nil {
 		return nil, err
 	}
 	plan := &Plan{Kind: PlanKindAccess, Intent: intent, Baseline: p.fw.Fingerprint()}
+	if len(res.UnknownZones) > 0 {
+		return p.unsettled(intent, "unknown security zone: "+strings.Join(res.UnknownZones, ", ")), nil
+	}
+	if res.Incomplete {
+		return p.unsettled(intent, "the evaluation budget did not cover the entire request"), nil
+	}
 	if res.Verdict == query.VerdictAllowed {
 		plan.Status, plan.Verified = StatusNoChange, true
+		plan.access = []accessProof{{intent: cloneIntent(intent), full: true}}
 		return plan, nil
+	}
+	if why := p.selectorLimit(intent); why != "" {
+		return p.unsettled(intent, why), nil
 	}
 	needs := p.needs(res, intent, plan)
 	if len(needs) == 0 {
@@ -147,7 +188,10 @@ func (p *Planner) planAccess(intent Intent) (*Plan, error) {
 	var ruleChanges []Change
 	var opened []need
 	for _, n := range needs {
-		changes, err := p.open(n, intent, cat, at, plan)
+		changes, err := p.open(ctx, n, intent, cat, at, plan)
+		if cancelErr := ctx.Err(); cancelErr != nil {
+			return nil, cancelErr
+		}
 		if err != nil {
 			// One zone pair that cannot be opened safely does not hide the
 			// plan for the others.
@@ -156,33 +200,67 @@ func (p *Planner) planAccess(intent Intent) (*Plan, error) {
 		}
 		ruleChanges = append(ruleChanges, changes...)
 		opened = append(opened, n)
-		plan.bypassed(n, changes)
-		for _, c := range changes {
-			if x, ok := c.(ExtendRule); ok {
-				if r, ok := p.fw.Rule(x.RuleID); ok && !r.Spec().Log.Enabled() {
-					plan.Warnings = append(plan.Warnings, "rule "+x.RuleID+" does not log its sessions; consider enabling logging")
-				}
-			}
-		}
-	}
-	plan.Changes = append(slices.Clone(cat.created), ruleChanges...)
-	if len(ruleChanges) == 0 {
-		plan.Changes = nil // the schedule alone changes nothing
-	}
-	plan.Verified = true
-	if len(plan.Changes) > 0 {
-		if err := p.verify(plan.Changes, intent, opened, at); err != nil {
-			plan.Verified, plan.VerifyError = false, err.Error()
-		}
+		plan.recordRuleEffects(p.fw, n, changes)
 	}
 	plan.Status = StatusChange
-	if len(plan.Conflicts) > 0 {
-		plan.Status = StatusConflict
+	if len(plan.Conflicts) > 0 || len(plan.Unknown) > 0 {
+		plan.Status = p.blockedStatus(plan)
 	}
-	if len(plan.Unknown) > 0 {
-		plan.Status = StatusIndeterminate
+	if len(ruleChanges) > 0 {
+		plan.Changes = slices.Concat(cat.created, ruleChanges)
+		err := p.verify(plan.Changes, intent, opened, at)
+		plan.Verified, plan.VerifyError = err == nil, errorText(err)
+		if plan.Verified {
+			plan.access = []accessProof{{intent: cloneIntent(intent), opened: opened, full: plan.Status == StatusChange}}
+		}
 	}
 	return plan, nil
+}
+
+// temporary picks the device representation of an expiry while keeping the original intent intact.
+func (p *Planner) temporary(intent Intent, at time.Time) (Intent, []Change, string) {
+	if !intent.Until.IsZero() && intent.Schedule != "" {
+		return intent, nil, "a schedule with a separate expiry needs review"
+	}
+	var until []Change
+	if !intent.Until.IsZero() && !p.caps.RuleWindows && intent.Schedule == "" {
+		// The vendor's rules carry no validity window: a one-time schedule
+		// ends the access instead.
+		s := untilSchedule(at.In(p.fw.Location()), intent.Until)
+		if existing, exists := p.scheduleNamed(s.Name); exists {
+			if existing.Unsupported != "" || len(existing.Recurrences) != 0 || len(existing.Windows) != 1 ||
+				!existing.Windows[0].Contains(at) || !existing.Windows[0].End.Equal(intent.Until) {
+				return intent, nil, "the existing temporary schedule has a different validity window"
+			}
+		} else {
+			until = append(until, AddSchedule{Schedule: s})
+		}
+		intent.Schedule = s.Name
+	}
+	return intent, until, ""
+}
+
+func (p *Planner) unsettled(intent Intent, why string) *Plan {
+	return &Plan{Kind: PlanKindAccess, Intent: intent, Baseline: p.fw.Fingerprint(), Status: StatusIndeterminate, Unknown: []string{why}, VerifyError: why}
+}
+
+// selectorLimit identifies selectors for which this planner cannot prove
+// that every packet outside the requested scope keeps its decision.
+func (p *Planner) selectorLimit(intent Intent) string {
+	switch {
+	case len(intent.DstDomains) > 0:
+		return "a change matching a destination domain needs review"
+	case len(intent.Users) > 0 || len(intent.URLCategories) > 0:
+		return "a change matching a user or URL category needs review"
+	case len(intent.Applications) > 1:
+		return "a change matching multiple application targets needs review"
+	case len(intent.Applications) == 1:
+		app := intent.Applications[0]
+		if _, ok := p.fw.ApplicationPorts(app); !ok || strings.TrimSpace(app) == "" || strings.EqualFold(app, "any") {
+			return "the target has no verifiable application signature for " + app
+		}
+	}
+	return ""
 }
 
 // engine evaluates fw for intent over the period the access must hold:
@@ -286,21 +364,31 @@ func (p *Planner) needs(res *query.Result, intent Intent, plan *Plan) []need {
 	}
 	if p.fw.Semantics().PortServicesOnly {
 		for i := range out {
-			p.dropPortless(&out[i], plan)
+			p.dropPortless(&out[i], plan, intent)
 		}
 	}
 	return slices.DeleteFunc(out, func(n need) bool { return n.region.IsEmpty() })
 }
 
-// dropPortless removes protocols other than TCP, UDP and SCTP from a need on
-// vendors whose service objects carry only ports; such traffic is permitted
-// with application matching, which the plan reports instead of guessing.
-func (p *Planner) dropPortless(n *need, plan *Plan) {
-	ports := traffic.ProtocolService(traffic.ProtocolTCP).Union(traffic.ProtocolService(traffic.ProtocolUDP)).Union(traffic.ProtocolService(traffic.ProtocolSCTP))
-	portless := traffic.Space{Src: traffic.AnyAddress(), Dst: traffic.AnyAddress(), Service: traffic.AnyService().Subtract(ports)}
-	if rest := n.region.Intersect(portless); !rest.IsEmpty() {
+var portProtocols = traffic.ProtocolService(traffic.ProtocolTCP).Union(traffic.ProtocolService(traffic.ProtocolUDP)).Union(traffic.ProtocolService(traffic.ProtocolSCTP))
+
+// dropPortless retains a portless need when the requested application's
+// default service expresses the entire piece exactly.
+func (p *Planner) dropPortless(n *need, plan *Plan, intent Intent) {
+	var kept, unsupported []traffic.Space
+	for _, s := range n.region.Spaces() {
+		if p.applicationDefault(intent, s.Service) {
+			kept = append(kept, s)
+			continue
+		}
+		other := s
+		other.Service = s.Service.Subtract(portProtocols)
+		s.Service = s.Service.Intersect(portProtocols)
+		kept, unsupported = append(kept, s), append(unsupported, other)
+	}
+	if rest := traffic.DisjointRegion(unsupported...); !rest.IsEmpty() {
 		plan.Unknown = append(plan.Unknown, n.from+" -> "+n.to+": "+rest.String()+" needs an application match (no port service)")
-		n.region = n.region.SubtractRegion(rest)
+		n.region = traffic.DisjointRegion(kept...)
 	}
 }
 
@@ -400,7 +488,7 @@ func catchAll(r *firemon.Rule) bool {
 // r's match is exact and unconditional.
 func extendable(r *firemon.Rule, from, to string, intent Intent) bool {
 	s := r.Spec()
-	return r.Action() == firemon.ActionPermit && r.Decidable() && !r.Ignored() && sameTime(r, intent) &&
+	return len(intent.Applications) == 0 && r.Action() == firemon.ActionPermit && r.Decidable() && !r.Ignored() && sameTime(r, intent) &&
 		slices.Equal(s.From, []string{from}) && slices.Equal(s.To, []string{to}) &&
 		!s.NegateSource && !s.NegateDestination && len(s.ServiceEntries) == 0 && len(s.Applications()) == 0
 }
@@ -426,6 +514,7 @@ func (p *Planner) newRule(n need, s traffic.Space, intent Intent, cat *catalog) 
 	r := firemon.SecurityRule{
 		Name: cat.unique(name), Description: intent.Description,
 		From: []string{n.from}, To: []string{n.to}, Action: firemon.ActionPermit, Schedule: intent.Schedule,
+		Conditions: firemon.WithApplications(nil, intent.Applications),
 	}
 	if !intent.Until.IsZero() && p.caps.RuleWindows && intent.Schedule == "" {
 		r.Window = firemon.TimeWindow{End: intent.Until}
@@ -438,19 +527,36 @@ func (p *Planner) newRule(n need, s traffic.Space, intent Intent, cat *catalog) 
 	if !intent.NoLog {
 		r.Log = firemon.Logging{Start: true, End: true, Forward: intent.LogSetting}
 	}
-	for _, name := range cat.groupAddresses(cat.addressNames(s.Src), s.Src, p.naming.Group(r.Name, FieldSource)) {
-		r.Source = append(r.Source, firemon.NamedAddress(name))
-	}
-	for _, name := range cat.groupAddresses(cat.addressNames(s.Dst), s.Dst, p.naming.Group(r.Name, FieldDestination)) {
-		r.Destination = append(r.Destination, firemon.NamedAddress(name))
-	}
-	r.Services = cat.groupServices(cat.serviceNames(s.Service), s.Service, p.naming.Group(r.Name, FieldService))
+	p.setRuleOperands(&r, s, intent, cat)
 	r.ID = p.ruleID(r.Name, index)
 	add := AddRule{Rule: r}
 	if n.before != nil {
 		add.Before = n.before.ID()
 	}
 	return add
+}
+
+func (p *Planner) applicationDefault(in Intent, service traffic.ServiceSet) bool {
+	if !p.fw.Semantics().PortServicesOnly || len(in.Applications) != 1 || service.IsAny() || portProtocols.ContainsSet(service) {
+		return false
+	}
+	ports, ok := p.fw.ApplicationPorts(in.Applications[0])
+	_, group := p.fw.ApplicationGroupMembers(in.Applications[0])
+	return ok && !group && ports.Equal(service) && (in.Service.IsAny() || in.Service.IsEmpty() || in.Service.Equal(ports))
+}
+
+func (p *Planner) setRuleOperands(r *firemon.SecurityRule, s traffic.Space, in Intent, cat *catalog) {
+	for _, name := range cat.groupAddresses(cat.addressNames(s.Src), s.Src, p.naming.Group(r.Name, FieldSource)) {
+		r.Source = append(r.Source, firemon.NamedAddress(name))
+	}
+	for _, name := range cat.groupAddresses(cat.addressNames(s.Dst), s.Dst, p.naming.Group(r.Name, FieldDestination)) {
+		r.Destination = append(r.Destination, firemon.NamedAddress(name))
+	}
+	if p.applicationDefault(in, s.Service) {
+		r.DefaultPorts = true
+		return
+	}
+	r.Services = cat.groupServices(cat.serviceNames(s.Service), s.Service, p.naming.Group(r.Name, FieldService))
 }
 
 // ruleID assigns a numeric ID above every existing rule and rule group on

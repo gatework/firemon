@@ -26,6 +26,11 @@ type PolicyRoute struct {
 	NextHop           netip.Addr `json:"next_hop,omitzero"`
 	Interface         string     `json:"interface,omitempty"`
 	Disabled          bool       `json:"disabled,omitempty"`
+	// SymmetricReturn constrains the reply path of an established session.
+	// ReturnNextHops lists the configured return gateways, including a list
+	// retained while the feature is disabled.
+	SymmetricReturn bool         `json:"symmetric_return,omitempty"`
+	ReturnNextHops  []netip.Addr `json:"return_next_hops,omitempty"`
 	// Conditions are criteria beyond addresses and services, such as user
 	// groups; they cannot be evaluated offline.
 	Conditions []Condition `json:"conditions,omitempty"`
@@ -41,13 +46,14 @@ type PolicyBinding struct {
 
 // PBRRule is a compiled policy route.
 type PBRRule struct {
-	position   int
-	spec       PolicyRoute
-	match      traffic.Space
-	bound      traffic.Space
-	dstDomains traffic.DomainSet
-	egresses   []Egress
-	issues     []Issue
+	destinationDomains
+
+	position int
+	spec     PolicyRoute
+	match    traffic.Space
+	bound    traffic.Space
+	egresses []Egress
+	issues   []Issue
 }
 
 // Position returns the zero-based position in the policy routes of the
@@ -62,9 +68,6 @@ func (p *PBRRule) Match() traffic.Space { return p.match }
 
 // Bound returns a space containing every packet the entry can match.
 func (p *PBRRule) Bound() traffic.Space { return p.bound }
-
-// DstDomains returns the destination domain patterns of the entry.
-func (p *PBRRule) DstDomains() traffic.DomainSet { return p.dstDomains }
 
 // Egress returns the interface and zone when the policy route has one physical exit.
 func (p *PBRRule) Egress() (iface, zone string) {
@@ -147,7 +150,7 @@ func (p *PBRRule) compileMatch(res *resolver) {
 	if !svc.exact() {
 		p.bound.Service = traffic.AnyService()
 	}
-	p.dstDomains = dst.domains
+	p.destinationDomains = resolvedDomains(dst, spec.NegateDestination)
 	p.issues = slices.Concat(
 		issuesOf(IssueKindObject, src.problems), issuesOf(IssueKindDomain, src.domainProblems),
 		issuesOf(IssueKindObject, dst.problems), issuesOf(IssueKindDestinationDomain, dst.domainProblems),

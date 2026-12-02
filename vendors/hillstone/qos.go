@@ -22,6 +22,7 @@ func (s *state) qosEngine(b block) {
 		switch kw := w.next(); kw {
 		case "root-pipe", "pipe":
 			pipe = w.next()
+			s.cfg.ExternalConstructs = append(s.cfg.ExternalConstructs, firemon.Use{Site: firemon.UseSiteQoS, ID: "qos " + pipe})
 		case "schedule":
 			s.externalUse(pipe, firemon.ObjectKindSchedule, w.next())
 		case "src-addr", "dst-addr":

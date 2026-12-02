@@ -61,7 +61,7 @@ func (s Status) MarshalText() ([]byte, error) { return []byte(s.String()), nil }
 // Ends no firewall claims are not settled: the inventory may miss them.
 func (r Report) Settled() bool {
 	return r.Status == StatusUnset && len(r.Inside) > 0 && r.Excluded.Src == "" && r.Excluded.Dst == "" &&
-		len(r.ZonesNeeded) == 0 && len(r.Ambiguous) == 0
+		len(r.ZonesNeeded) == 0 && len(r.Ambiguous) == 0 && len(r.UnlocatedDomains) == 0
 }
 
 // Report is the answer to one request.
@@ -71,7 +71,9 @@ type Report struct {
 	Ambiguous []string      `json:"ambiguous,omitempty"`
 	// ZonesNeeded lists firewalls with layer-2 zones the request did not
 	// name zones for.
-	ZonesNeeded []string `json:"zones_needed,omitempty"`
+	ZonesNeeded      []string              `json:"zones_needed,omitempty"`
+	ZoneGaps         []inventory.ZoneGap   `json:"zone_gaps,omitempty"`
+	UnlocatedDomains []inventory.DomainGap `json:"unlocated_domains,omitempty"`
 	// Inside is traffic that stays on one side of a firewall.
 	Inside    []Inside   `json:"inside,omitempty"`
 	Firewalls []Firewall `json:"firewalls"`
@@ -125,6 +127,8 @@ type Firewall struct {
 	Defaulted string `json:"defaulted,omitempty"`
 	// Unrouted is the destination part the firewall has no route for.
 	Unrouted string `json:"unrouted,omitempty"`
+	// ForwardingIssue describes the inventory evidence that stopped the trace.
+	ForwardingIssue string `json:"forwarding_issue,omitempty"`
 	// Incomplete reports a cut-short evaluation.
 	Incomplete  bool        `json:"incomplete,omitempty"`
 	ZonesNeeded bool        `json:"zones_needed,omitempty"`
@@ -132,7 +136,9 @@ type Firewall struct {
 	// Rules are the definitions of the rules that decide the request,
 	// objects expanded, for comparing with the device.
 	Rules []RuleDetail `json:"rules,omitempty"`
-	Plan  *design.Plan `json:"plan,omitempty"`
+	// Artifact names the reviewed deployment file when the caller exports a plan.
+	Artifact string       `json:"artifact,omitempty"`
+	Plan     *design.Plan `json:"plan,omitempty"`
 	// Planned are the rules the plan adds or modifies, in full.
 	Planned []PlannedRule `json:"planned,omitempty"`
 	// Risks grade what the plan opens and the denies it bypasses.
@@ -156,12 +162,16 @@ type Basis struct {
 // ZoneConflict shows which original packets have conflicting inventory
 // and device routing evidence on one side of the firewall.
 type ZoneConflict struct {
-	Source        bool   `json:"source"`
-	Traffic       string `json:"traffic"`
-	VirtualRouter string `json:"virtual_router"`
-	BoundZone     string `json:"bound_zone"`
-	RouteZone     string `json:"route_zone"`
-	Interface     string `json:"interface"`
+	Domain             string `json:"domain,omitempty"`
+	Source             bool   `json:"source"`
+	Traffic            string `json:"traffic"`
+	VirtualRouter      string `json:"virtual_router"`
+	BoundZone          string `json:"bound_zone"`
+	RouteZone          string `json:"route_zone,omitempty"`
+	Interface          string `json:"interface,omitempty"`
+	OtherBoundZone     string `json:"other_bound_zone,omitempty"`
+	OtherVirtualRouter string `json:"other_virtual_router,omitempty"`
+	UnknownZone        bool   `json:"unknown_zone,omitempty"`
 }
 
 // Path summarizes one path through a firewall.
@@ -226,9 +236,13 @@ type Hit struct {
 // Build assembles the report. fws maps clusters to the evaluated firewall,
 // for candidate analysis; plans are optional.
 func Build(notes []intake.Note, t inventory.Trace, fws map[string]*firemon.Firewall, plans []inventory.ClusterPlan) Report {
-	r := Report{Notes: notes, Ambiguous: t.Ambiguous, ZonesNeeded: t.ZonesNeeded, Firewalls: []Firewall{}}
+	r := Report{Notes: notes, Ambiguous: t.Ambiguous, ZonesNeeded: t.ZonesNeeded, ZoneGaps: t.ZoneGaps, UnlocatedDomains: t.UnlocatedDomains, Firewalls: []Firewall{}}
 	for _, in := range t.Inside {
-		r.Inside = append(r.Inside, Inside{Cluster: in.Cluster, Zone: in.Zone, Traffic: in.Src.String() + " -> " + in.Dst.String()})
+		dst := in.Domain
+		if dst == "" {
+			dst = in.Dst.String()
+		}
+		r.Inside = append(r.Inside, Inside{Cluster: in.Cluster, Zone: in.Zone, Traffic: in.Src.String() + " -> " + dst})
 	}
 	if !t.Excluded.Src.IsEmpty() {
 		r.Excluded.Src = t.Excluded.Src.String()
@@ -249,7 +263,7 @@ func Build(notes []intake.Note, t inventory.Trace, fws map[string]*firemon.Firew
 		}
 		f.Plan = planFor(plans, c.Cluster)
 		if f.Plan != nil && f.Plan.Verified {
-			f.Planned = plannedRules(fws[c.Cluster], f.Plan)
+			f.Planned = PlannedRules(fws[c.Cluster], f.Plan)
 			f.Risks = f.Plan.Risks(fws[c.Cluster])
 		}
 		f.Status = max(f.Status, natStatus(f.Plan))
@@ -263,7 +277,7 @@ func Build(notes []intake.Note, t inventory.Trace, fws map[string]*firemon.Firew
 	for _, c := range t.BridgeAssumed {
 		r.Premises = append(r.Premises, Premise{Kinds: []string{PremiseBridge}, Cluster: c})
 	}
-	if len(r.ZonesNeeded) > 0 {
+	if len(r.ZonesNeeded) > 0 || len(r.UnlocatedDomains) > 0 {
 		// A firewall the request may cross could not be evaluated.
 		r.Status = max(r.Status, StatusIndeterminate)
 	}
@@ -303,7 +317,7 @@ func bounds(spaces []traffic.Space) traffic.Space {
 // permit or block it, or decide it when undecidable rules do not match.
 func decidingRules(f Firewall) []string {
 	var out []string
-	for _, hs := range [][]Hit{f.Permitted, f.Blocked, f.Otherwise} {
+	for _, hs := range [][]Hit{f.Permitted, f.Blocked, f.Undecided, f.Otherwise} {
 		for _, h := range hs {
 			if h.Rule != hitID(nil) && !slices.Contains(out, h.Rule) {
 				out = append(out, h.Rule)
@@ -326,14 +340,14 @@ func planFor(plans []inventory.ClusterPlan, cluster string) *design.Plan {
 func firewallReport(c inventory.Crossing) Firewall {
 	f := Firewall{
 		Cluster: c.Cluster, Firewall: c.Firewall, Members: c.Members, Devices: c.Devices, Ownership: c.Ownership,
-		Incomplete: c.Incomplete,
+		ForwardingIssue: c.ForwardingIssue, Incomplete: c.Incomplete, ZonesNeeded: len(c.ZoneGaps) > 0,
 	}
 	for _, b := range c.Basis {
 		f.Basis = append(f.Basis, Basis{Source: b.Source, Addresses: b.Addresses.String(), Zone: b.Zone, Networks: b.Networks, Ownership: b.Ownership, VirtualRouter: b.VirtualRouter})
 	}
 	for _, z := range c.ZoneConflicts {
-		f.ZoneConflicts = append(f.ZoneConflicts, ZoneConflict{Source: z.Source, Traffic: z.Space.String(),
-			VirtualRouter: z.VirtualRouter, BoundZone: z.BoundZone, RouteZone: z.RouteZone, Interface: z.Interface})
+		f.ZoneConflicts = append(f.ZoneConflicts, ZoneConflict{Domain: z.Domain, Source: z.Source, Traffic: z.Space.String(),
+			VirtualRouter: z.VirtualRouter, BoundZone: z.BoundZone, RouteZone: z.RouteZone, Interface: z.Interface, OtherBoundZone: z.OtherBoundZone, OtherVirtualRouter: z.OtherVirtualRouter, UnknownZone: z.UnknownZone})
 	}
 	if !c.Unrouted.IsEmpty() {
 		f.Unrouted = c.Unrouted.String()
@@ -386,6 +400,9 @@ func firewallReport(c inventory.Crossing) Firewall {
 		f.Remaining = boundedText(rest)
 	}
 	f.Status = classify(permitted, len(blocked) > 0, len(deflt) > 0 || f.Unrouted != "", unknown || c.Incomplete || len(f.ZoneConflicts) > 0)
+	if f.Incomplete || f.ZonesNeeded || len(f.ZoneConflicts) > 0 {
+		f.Status = StatusIndeterminate
+	}
 	return f
 }
 

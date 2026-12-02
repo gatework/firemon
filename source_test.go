@@ -2,6 +2,7 @@ package firemon_test
 
 import (
 	"slices"
+	"strconv"
 	"testing"
 
 	"github.com/gatework/firemon"
@@ -33,5 +34,21 @@ func TestConfig_RuleSource(t *testing.T) {
 	}
 	if _, ok := cfg.RuleSource("8"); ok {
 		t.Fatal("unknown rule has no source")
+	}
+}
+
+func TestRuleSourceIncludesDeepGroupMembersOnce(t *testing.T) {
+	t.Parallel()
+	cfg := &firemon.Config{Rules: []firemon.SecurityRule{{ID: "1", Services: []string{"g0"}}}}
+	for i := range 12 {
+		name, child := "g"+strconv.Itoa(i), "g"+strconv.Itoa(i+1)
+		cfg.ServiceGroups = append(cfg.ServiceGroups, firemon.ServiceGroup{Name: name, Members: []string{child, "g0"}})
+		cfg.AddSource(firemon.SourceServiceGroup, name, name)
+	}
+	cfg.AddSource(firemon.SourceService, "g12", "service leaf")
+	cfg.AddSource(firemon.SourceRule, "1", "rule 1")
+	lines, ok := cfg.RuleSource("1")
+	if !ok || len(lines) != 14 || lines[0] != "service leaf" || lines[13] != "rule 1" {
+		t.Fatalf("deep or cyclic dependency lost: %q", lines)
 	}
 }

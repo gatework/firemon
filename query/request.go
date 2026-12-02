@@ -26,6 +26,8 @@ type Request struct {
 	// (layer-2) deployments and for asking about one zone pair.
 	FromZone string
 	ToZone   string
+	// IngressInterface identifies the physical data-plane arrival when known.
+	IngressInterface string
 	// DstDomains are destination domain names. Rules match them by their
 	// domain patterns; rules written with addresses only match them through
 	// Resolved, or are possible matches when the name is not resolved.
@@ -33,6 +35,9 @@ type Request struct {
 	DstDomains []string
 	// Resolved maps a domain name to its addresses, when known.
 	Resolved map[string][]netip.Addr
+	// domainRoute is the packet destination at this hop for one named
+	// target. A NAT hand-off may change it without changing the requested name.
+	domainRoute traffic.AddressSet
 	// Applications are application names. Rules restricted to other
 	// applications do not match; with Service any, the application's
 	// default ports are evaluated.
@@ -54,9 +59,33 @@ type Request struct {
 	URLCategories []string
 }
 
+// ForScope evaluates the operator's complete match criteria.
+func ForScope(s firemon.Scope) Request {
+	return Request{Src: s.Src, Dst: s.Dst, Service: s.Service, FromZone: s.FromZone, ToZone: s.ToZone,
+		VirtualRouter: s.VirtualRouter, IngressInterface: s.IngressInterface, DstDomains: s.DstDomains, Applications: s.Applications, Users: s.Users, URLCategories: s.URLCategories}
+}
+
 // Space returns the request as one traffic space.
 func (r Request) Space() traffic.Space {
 	return traffic.Space{Src: r.Src, Dst: r.Dst, Service: r.Service}
+}
+
+// DomainAddresses returns the known DNS answers for domain.
+func (r Request) DomainAddresses(domain string) traffic.AddressSet {
+	var prefixes []netip.Prefix
+	for _, a := range r.Resolved[domain] {
+		if a = a.Unmap(); a.IsValid() {
+			prefixes = append(prefixes, netip.PrefixFrom(a, a.BitLen()))
+		}
+	}
+	return traffic.NewAddressSet(prefixes...)
+}
+
+// ForDestinationDomain selects one name and the addresses of its packets
+// at this hop. An empty set leaves routing to DNS or the default route.
+func (r Request) ForDestinationDomain(domain string, addresses traffic.AddressSet) Request {
+	r.Dst, r.DstDomains, r.domainRoute = traffic.AddressSet{}, []string{domain}, addresses
+	return r
 }
 
 // empty reports whether the request has nothing to evaluate.

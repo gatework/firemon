@@ -4,9 +4,6 @@ import (
 	"cmp"
 	"fmt"
 	"slices"
-
-	"github.com/gatework/firemon"
-	"github.com/gatework/firemon/design"
 )
 
 // Applied returns the inventory as it will be once the verified plans are
@@ -24,15 +21,12 @@ func (inv *Inventory) Applied(plans []ClusterPlan) (*Inventory, error) {
 			if cmp.Or(m.Cluster, m.Name) != cp.Cluster {
 				continue
 			}
-			cfg := m.Firewall.Config()
-			if err := design.Apply(cfg, cp.Plan.Changes); err != nil {
-				return nil, fmt.Errorf("inventory: %s: %w", m.Name, err)
-			}
-			fw, err := firemon.Compile(cfg)
+			fw, err := cp.Plan.ApplyTo(m.Firewall)
 			if err != nil {
 				return nil, fmt.Errorf("inventory: %s: %w", m.Name, err)
 			}
 			members[i].Firewall = fw
+			members[i].Evidence = Evidence{Source: "planned", Fingerprint: fw.Fingerprint()}
 		}
 	}
 	return New(members, inv.opts)

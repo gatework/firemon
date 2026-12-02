@@ -39,3 +39,32 @@ func TestConfig_RejectsUnknownEnum(t *testing.T) {
 		t.Fatal("want error for unknown action")
 	}
 }
+
+func TestCompiledConfigOwnsApplicationGroupsAndSource(t *testing.T) {
+	t.Parallel()
+	cfg := sampleConfig()
+	cfg.ApplicationGroups = map[string][]string{"remote": {"ssh"}}
+	cfg.AddSource(firemon.SourceRule, "1", "original")
+	fw, err := firemon.Compile(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, view := range []*firemon.Config{cfg, fw.Config()} {
+		view.ApplicationGroups["remote"][0] = "other"
+		view.Source[firemon.SourceKey(firemon.SourceRule, "1")][0] = "changed"
+	}
+	first, ok := fw.ApplicationGroupMembers("remote")
+	if !ok || len(first) != 1 {
+		t.Fatal("missing application group")
+	}
+	first[0] = "another"
+	members, _ := fw.ApplicationGroupMembers("remote")
+	snapshot := fw.Config()
+	if members[0] != "ssh" || snapshot.Source[firemon.SourceKey(firemon.SourceRule, "1")][0] != "original" {
+		t.Fatal("mutable view changed the compiled firewall")
+	}
+	rebuilt, err := firemon.Compile(snapshot)
+	if err != nil || rebuilt.Fingerprint() != fw.Fingerprint() {
+		t.Fatal("reading configuration changed the baseline")
+	}
+}

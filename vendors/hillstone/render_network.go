@@ -80,7 +80,14 @@ func renderRoute(r firemon.Route) (do, undo []string, err error) {
 	if r.Discard {
 		return nil, nil, fmt.Errorf("hillstone: route %s: discard routes are not written", r.Destination)
 	}
-	line := "ip route " + r.Destination.String()
+	family := "ip"
+	if r.Destination.Addr().Is6() {
+		family = "ipv6"
+	}
+	if !r.Destination.IsValid() || r.NextHop.IsValid() && r.NextHop.Is6() != r.Destination.Addr().Is6() {
+		return nil, nil, fmt.Errorf("hillstone: invalid route destination or next-hop family for %s", r.Destination)
+	}
+	line := family + " route " + r.Destination.String()
 	switch {
 	case r.NextVirtualRouter != "":
 		line += " vrouter " + q(r.NextVirtualRouter)
@@ -108,6 +115,8 @@ func renderPolicyRoute(r firemon.PolicyRoute) (do, undo []string, err error) {
 	switch {
 	case len(r.Conditions) > 0:
 		return nil, nil, fmt.Errorf("hillstone: policy route %s/%s: criteria beyond addresses and services", r.Policy, r.ID)
+	case r.SymmetricReturn || len(r.ReturnNextHops) != 0:
+		return nil, nil, fmt.Errorf("hillstone: policy route %s/%s: symmetric return settings cannot be expressed", r.Policy, r.ID)
 	case r.NegateSource || r.NegateDestination:
 		return nil, nil, fmt.Errorf("hillstone: policy route %s/%s: negated addresses", r.Policy, r.ID)
 	case !r.NextHop.IsValid():

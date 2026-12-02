@@ -177,7 +177,7 @@ func ruleUses(r *firemon.NATRule, i int, list []*firemon.NATRule, addr traffic.A
 	m := r.Match()
 	internal := m.Service // the destination service after translation
 	if port := r.Spec().TranslatedDestination.Port; port != 0 {
-		internal = withPort(m.Service, port)
+		internal = m.Service.WithDestinationPort(port)
 	}
 	if !m.Service.Overlaps(svc) && !internal.Overlaps(svc) {
 		return nil

@@ -22,7 +22,7 @@ const (
 	FlowAllowed
 	// FlowNoFirewall: the flow crosses no firewall of the inventory.
 	FlowNoFirewall
-	// FlowNeedChange: a firewall on the way denies part of the flow.
+	// FlowNeedChange: access rules or a missing NAT mapping require a change.
 	FlowNeedChange
 	// FlowIndeterminate: a firewall cannot be evaluated offline for it.
 	FlowIndeterminate
@@ -56,14 +56,19 @@ func (s FlowStatus) MarshalText() ([]byte, error) { return []byte(s.String()), n
 // Flow is one source item to one destination item of the request, the
 // unit an operator asks about, with each firewall it crosses in order.
 type Flow struct {
+	Domain  string `json:"domain,omitempty"`
 	Src     string `json:"src"`
 	Dst     string `json:"dst"`
 	Service string `json:"service"`
 	// Applications are those the firewalls identify the flow as (inferred
 	// from the ports unless the request named them).
-	Applications []string   `json:"applications,omitempty"`
-	Hops         []Hop      `json:"hops,omitempty"`
-	Status       FlowStatus `json:"status"`
+	Applications []string `json:"applications,omitempty"`
+	// ExplicitApplications distinguishes application targets named in the request from port-based inference.
+	ExplicitApplications bool       `json:"explicit_applications,omitempty"`
+	Hops                 []Hop      `json:"hops,omitempty"`
+	Status               FlowStatus `json:"status"`
+	// Publication describes a missing or unresolved mapping to the requested server.
+	Publication *Publication `json:"publication,omitempty"`
 	// Inside names the firewall and zone both ends sit behind when the flow
 	// crosses no firewall.
 	Inside *Inside       `json:"inside,omitempty"`
@@ -81,10 +86,10 @@ type Hop struct {
 	Decisions []HopDecision `json:"decisions"`
 	// Via names the earlier firewall whose NAT translated the flow, and
 	// the traffic this firewall sees.
-	Via *Via `json:"via,omitempty"`
+	Via []Via `json:"via,omitempty"`
 	// space is the flow as this firewall sees it (translated by NAT
 	// upstream).
-	space traffic.Space
+	space traffic.Region
 }
 
 // Via is the NAT hand-off a hop receives the flow through.
@@ -103,7 +108,7 @@ type HopDecision struct {
 	spaces   []traffic.Space
 }
 
-// maxFlows bounds the flows listed; larger requests are one flow.
+// maxFlows bounds the expansion of address lists. Named targets stay distinct.
 const maxFlows = 64
 
 // Flows splits the request into its source and destination items and
@@ -112,13 +117,25 @@ const maxFlows = 64
 //
 // fws (by cluster) spells the applications the way each configuration does.
 func Flows(t inventory.Trace, fws map[string]*firemon.Firewall, srcs, dsts []traffic.AddressSet, service traffic.ServiceSet) []Flow {
-	if len(srcs) == 0 || len(dsts) == 0 || len(srcs)*len(dsts) > maxFlows {
-		srcs, dsts = []traffic.AddressSet{traffic.UnionAll(srcs...)}, []traffic.AddressSet{traffic.UnionAll(dsts...)}
+	if len(srcs)*(len(dsts)+len(t.Domains)) > maxFlows {
+		srcs = []traffic.AddressSet{traffic.UnionAll(srcs...)}
+		if len(dsts) > 0 {
+			dsts = []traffic.AddressSet{traffic.UnionAll(dsts...)}
+		}
 	}
 	var out []Flow
 	for _, s := range srcs {
 		for _, d := range dsts {
-			if f, ok := flowOf(t, fws, s, d, service); ok {
+			if f, ok := flowOf(t, fws, s, d, service, ""); ok {
+				out = append(out, f)
+			}
+		}
+		for _, target := range t.Domains {
+			dst := target.Addresses
+			if dst.IsEmpty() {
+				dst = traffic.AnyAddress()
+			}
+			if f, ok := flowOf(t, fws, s, dst, service, target.Name); ok {
 				out = append(out, f)
 			}
 		}
@@ -126,9 +143,9 @@ func Flows(t inventory.Trace, fws map[string]*firemon.Firewall, srcs, dsts []tra
 	return out
 }
 
-func flowOf(t inventory.Trace, fws map[string]*firemon.Firewall, src, dst traffic.AddressSet, service traffic.ServiceSet) (Flow, bool) {
-	f := Flow{Src: src.String(), Dst: dst.String(), Service: service.String(), space: traffic.Space{Src: src, Dst: dst, Service: service}}
-	if src.IsEmpty() || dst.IsEmpty() || src.Equal(dst) {
+func flowOf(t inventory.Trace, fws map[string]*firemon.Firewall, src, dst traffic.AddressSet, service traffic.ServiceSet, domain string) (Flow, bool) {
+	f := Flow{Src: src.String(), Dst: cmp.Or(domain, dst.String()), Domain: domain, Service: service.String(), space: traffic.Space{Src: src, Dst: dst, Service: service}}
+	if src.IsEmpty() || dst.IsEmpty() || domain == "" && src.Equal(dst) {
 		return f, false
 	}
 	space := traffic.Space{Src: src, Dst: dst, Service: service}
@@ -137,9 +154,14 @@ func flowOf(t inventory.Trace, fws map[string]*firemon.Firewall, src, dst traffi
 		rank, seq int
 	}
 	var hops []ordered
-	unknown, denied := false, false
+	missing := slices.ContainsFunc(t.UnlocatedDomains, func(g inventory.DomainGap) bool {
+		return g.Domain == domain && g.Src.Overlaps(src) && g.Service.Overlaps(service)
+	})
+	unknown := slices.ContainsFunc(t.ZoneGaps, func(g inventory.ZoneGap) bool { return g.Domain == domain && g.Traffic.Overlaps(space) })
+	denied := false
+	arrivals := arrivalsFor(t, space, domain)
 	for _, c := range t.Crossings {
-		h, ok := hopOf(c, fws[c.Cluster], space, &f)
+		h, ok := hopOf(c, fws[c.Cluster], arrivals[c.Cluster], &f)
 		if !ok {
 			continue
 		}
@@ -164,7 +186,9 @@ func flowOf(t inventory.Trace, fws map[string]*firemon.Firewall, src, dst traffi
 	}
 	f.Applications = foldApps(f.Applications)
 	switch {
-	case unknown:
+	case missing && !unknown && len(f.Hops) == 0:
+		f.Status = FlowUnlocated
+	case missing || unknown:
 		f.Status = FlowIndeterminate
 	case denied:
 		f.Status = FlowNeedChange
@@ -172,7 +196,7 @@ func flowOf(t inventory.Trace, fws map[string]*firemon.Firewall, src, dst traffi
 		f.Status = FlowAllowed
 	default:
 		for _, in := range t.Inside {
-			if in.Src.ContainsSet(src) && in.Dst.ContainsSet(dst) {
+			if in.Domain == domain && in.Src.ContainsSet(src) && in.Dst.ContainsSet(dst) {
 				f.Inside = &Inside{Cluster: in.Cluster, Zone: in.Zone, Traffic: f.Src + " -> " + f.Dst}
 				f.Status = FlowNoFirewall
 				return f, true
@@ -181,6 +205,57 @@ func flowOf(t inventory.Trace, fws map[string]*firemon.Firewall, src, dst traffi
 		f.Status = FlowUnlocated
 	}
 	return f, true
+}
+
+// arrival keeps the chain that maps the requested packets to one member's
+// input, so a second NAT can replace just its part of the original flow.
+type arrival struct {
+	space traffic.Space
+	chain []query.Translation
+	via   string
+}
+
+func arrivalsFor(t inventory.Trace, original traffic.Space, domain string) map[string][]arrival {
+	byCluster := make(map[string]inventory.Crossing, len(t.Crossings))
+	for _, c := range t.Crossings {
+		byCluster[c.Cluster] = c
+	}
+	cache := make(map[string][]arrival, len(t.Crossings))
+	var at func(string) []arrival
+	at = func(cluster string) []arrival {
+		if arrived, ok := cache[cluster]; ok {
+			return arrived
+		}
+		cache[cluster] = []arrival{{space: original}} // bounds route cycles
+		remaining := traffic.NewRegion(original)
+		var arrived []arrival
+		for _, u := range byCluster[cluster].Upstream {
+			if u.Domain != domain {
+				continue
+			}
+			for _, parent := range at(u.Cluster) {
+				part := parent.space.Intersect(u.Original)
+				if part.IsEmpty() {
+					continue
+				}
+				before := part
+				for _, change := range slices.Backward(parent.chain) {
+					before = change.Before(before)
+				}
+				remaining = remaining.Subtract(before)
+				arrived = append(arrived, arrival{space: u.Forward(part), via: u.Cluster, chain: append(slices.Clip(parent.chain), u.Translation)})
+			}
+		}
+		for _, s := range remaining.Spaces() {
+			arrived = append(arrived, arrival{space: s})
+		}
+		cache[cluster] = arrived
+		return arrived
+	}
+	for _, c := range t.Crossings {
+		at(c.Cluster)
+	}
+	return cache
 }
 
 // hopRank places a firewall on a flow: 0 owns its source, 2 its
@@ -210,53 +285,103 @@ func hopRank(c inventory.Crossing, src, dst traffic.AddressSet) int {
 // translation. Decisions are in policy terms: on a path whose policy
 // addresses differ from the original ones, the sources and services still
 // narrow them to the flow, the destinations do not.
-func hopOf(c inventory.Crossing, fw *firemon.Firewall, space traffic.Space, f *Flow) (Hop, bool) {
+func hopOf(c inventory.Crossing, fw *firemon.Firewall, parts []arrival, f *Flow) (Hop, bool) {
 	h := Hop{Cluster: c.Cluster, Device: inventory.Device{Name: c.Firewall, Evaluated: true}}
 	if len(c.Devices) > 0 {
 		h.Device = c.Devices[0]
 	}
-	for _, up := range c.Upstream {
-		if up.Original.Overlaps(space) {
-			space = up.Translated
-			h.Via = &Via{Cluster: up.Cluster, Translated: up.Translated.String()}
+	var arriving traffic.Region
+	for _, part := range parts {
+		arriving = arriving.Add(part.space)
+		if part.via != "" {
+			h.Via = append(h.Via, Via{Cluster: part.via, Translated: part.space.String()})
 		}
 	}
-	h.space = space
-	found := false
+	h.space = arriving
+	found := h.addIncomplete(c, f, arriving)
+	for _, p := range c.Dropped {
+		if (f.Domain == "" && len(p.DstDomains) == 0) || slices.Contains(p.DstDomains, f.Domain) {
+			hit := arriving.Intersect(traffic.Space{Src: p.Src, Dst: p.Dst, Service: p.Service})
+			if !hit.IsEmpty() {
+				found = true
+				addDecision(&h, nil, query.OutcomeDefault, hit.Spaces())
+			}
+		}
+	}
+	for _, gap := range c.ZoneGaps {
+		if hit := arriving.Intersect(gap.Traffic); gap.Domain == f.Domain && !hit.IsEmpty() {
+			found = true
+			addDecision(&h, nil, query.OutcomeUnknown, hit.Spaces())
+		}
+	}
+	for _, conflict := range c.ZoneConflicts {
+		if hit := arriving.Intersect(conflict.Space); conflict.Domain == f.Domain && !hit.IsEmpty() {
+			found = true
+			addDecision(&h, nil, query.OutcomeUnknown, hit.Spaces())
+		}
+	}
 	for _, p := range c.Paths {
-		orig := p.Original.Intersect(space)
-		if orig.IsEmpty() {
+		if p.Domain != f.Domain {
+			continue
+		}
+		hits := arriving.Intersect(p.Original)
+		if hits.IsEmpty() {
 			continue
 		}
 		found = true
-		h.From, h.To = cmp.Or(h.From, p.From), cmp.Or(h.To, p.To)
-		for _, a := range flowApps(p) {
-			if fw != nil {
-				a = fw.ApplicationDisplay(a)
-			}
-			f.Applications = append(f.Applications, a)
-		}
-		translated := !p.Original.Src.Equal(p.Policy.Src) || !p.Original.Dst.Equal(p.Policy.Dst)
-		for _, d := range p.Decisions {
-			part := d.Space.Intersect(orig)
-			if translated {
-				narrow := traffic.Space{Src: space.Src, Dst: traffic.AnyAddress(), Service: space.Service}
-				if !p.Original.Src.Equal(p.Policy.Src) {
-					narrow.Src = traffic.AnyAddress()
-				}
-				part = d.Space.Intersect(narrow)
-			}
-			if part.IsEmpty() {
-				continue
-			}
-			addDecision(&h, d.Rule, d.Outcome, part.Spaces())
-		}
+		h.addPath(fw, p, hits, f)
 	}
 	for i := range h.Decisions {
 		h.Decisions[i].Traffic = boundedText(h.Decisions[i].spaces)
 		h.Decisions[i].spaces = nil
 	}
 	return h, found
+}
+
+// addIncomplete keeps missing paths visible even when every evaluated rule allows.
+func (h *Hop) addIncomplete(c inventory.Crossing, f *Flow, arriving traffic.Region) bool {
+	found := false
+	if c.Incomplete {
+		for _, part := range c.Parts {
+			if len(part.DstDomains) == 0 && f.Domain != "" || len(part.DstDomains) > 0 && !slices.Contains(part.DstDomains, f.Domain) {
+				continue
+			}
+			space := traffic.Space{Src: part.Src, Dst: part.Dst, Service: part.Service}
+			if space.Service.IsEmpty() {
+				space.Service = f.space.Service
+			}
+			if space.Dst.IsEmpty() && f.Domain != "" {
+				space.Dst = traffic.AnyAddress()
+			}
+			if hit := arriving.Intersect(space); !hit.IsEmpty() {
+				found = true
+				addDecision(h, nil, query.OutcomeUnknown, hit.Spaces())
+			}
+		}
+	}
+	return found
+}
+
+// addPath records the exact policy decisions for packets arriving on p.
+func (h *Hop) addPath(fw *firemon.Firewall, p query.Path, hits traffic.Region, f *Flow) {
+	h.From, h.To = cmp.Or(h.From, p.From), cmp.Or(h.To, p.To)
+	f.ExplicitApplications = f.ExplicitApplications || (p.Application != "" && !p.AppInferred)
+	for _, a := range flowApps(p) {
+		if fw != nil {
+			a = fw.ApplicationDisplay(a)
+		}
+		f.Applications = append(f.Applications, a)
+	}
+	for _, packet := range hits.Spaces() {
+		// Security policy can inspect the destination and port after
+		// DNAT; narrow each original packet to the same policy stage.
+		seen := p.PolicyPart(packet)
+		for _, d := range p.Decisions {
+			if part := d.Space.Intersect(seen); !part.IsEmpty() {
+				addDecision(h, d.Rule, d.Outcome, part.Spaces())
+			}
+		}
+	}
 }
 
 func flowApps(p query.Path) []string {
@@ -302,23 +427,38 @@ type FlowCounts struct {
 // WithFlows returns the report with its flows, counting on each firewall
 // the flows it permits, denies (so needs a change) or cannot decide.
 func (r Report) WithFlows(flows []Flow) Report {
+	publications := publicationPlans(r.Firewalls)
+	if len(publications) > 0 {
+		flows = slices.Clone(flows)
+		for i, f := range flows {
+			flows[i] = publishedFlow(f, publications)
+		}
+	}
 	r.Flows = flows
 	r.Firewalls = slices.Clone(r.Firewalls)
 	for i := range r.Firewalls {
 		fw := &r.Firewalls[i]
 		var c FlowCounts
 		for _, f := range flows {
-			for _, h := range f.Hops {
+			for _, h := range f.PolicyHops() {
 				if h.Cluster != fw.Cluster {
 					continue
 				}
+				status := FlowAllowed
 				switch hopOutcome(h) {
 				case query.OutcomePermit:
-					c.Allowed++
 				case query.OutcomeUnknown, query.OutcomeUnset:
-					c.Unknown++
+					status = FlowIndeterminate
 				case query.OutcomeDeny, query.OutcomeDefault:
+					status = FlowNeedChange
+				}
+				switch publicationStatus(publications[h.Cluster], status) {
+				case FlowAllowed:
+					c.Allowed++
+				case FlowNeedChange:
 					c.NeedChange++
+				case FlowIndeterminate, FlowUnlocated, FlowUnset, FlowNoFirewall:
+					c.Unknown++
 				}
 			}
 		}

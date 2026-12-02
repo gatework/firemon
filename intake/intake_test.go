@@ -66,6 +66,7 @@ func TestParse_Services(t *testing.T) {
 		{"port then protocol", "8080/tcp", "tcp/8080"},
 		{"inherited protocol", "udp/53,54", "udp/53-54"},
 		{"range", "tcp/8000-8010", "tcp/8000-8010"},
+		{"source and destination ranges", "tcp/443<-3010-3020, udp 53<-4010", "tcp/443<-3010-3020,udp/53<-4010"},
 		{"names ignore case", "https,ssh", "tcp/22,tcp/443"},
 		{"ping", "ping", "icmp/8"},
 		{"protocol number", "proto/89", "89"},
@@ -81,6 +82,24 @@ func TestParse_Services(t *testing.T) {
 				t.Fatalf("got %s, want %s (notes %v)", req.Service, tt.want, req.Notes)
 			}
 		})
+	}
+}
+
+func TestParse_AmbiguousServiceName(t *testing.T) {
+	t.Parallel()
+	b, err := firemon.ParseServiceBook([]byte(`{"SSH":["tcp/22"],"ssh":["tcp/2222"],"PING":["icmp/0"]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := intake.Options{Services: b, IsApplication: func(string) bool { return true }}
+	in, err := intake.Parse("any", "any", "tcp/443,SSH", opts)
+	if !errors.Is(err, intake.ErrAmbiguousService) || !errors.Is(err, intake.ErrInvalidItem) ||
+		!slices.Contains(codes(in.Notes), intake.CodeAmbiguousService) || len(in.Applications) != 0 {
+		t.Fatalf("ambiguous name in a mixed request: %+v, %v", in, err)
+	}
+	in, err = intake.Parse("any", "any", "ping", opts)
+	if err != nil || in.Service.String() != "icmp/0" {
+		t.Fatalf("device's PING = %s, %v", in.Service, err)
 	}
 }
 
@@ -163,11 +182,11 @@ func FuzzParse(f *testing.F) {
 
 func TestParse_FullWidthAndNetworkHost(t *testing.T) {
 	t.Parallel()
-	req, err := intake.Parse("１０．４０．３０．５", "10.1.1.0／24，10.2.2.0", "ｔｃｐ／２２", intake.Options{})
+	req, err := intake.Parse("１９２．０．２．５", "10.1.1.0／24，10.2.2.0", "ｔｃｐ／２２", intake.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if req.Src.String() != "10.40.30.5" || req.Dst.String() != "10.1.1.0/24,10.2.2.0" || req.Service.String() != "tcp/22" {
+	if req.Src.String() != "192.0.2.5" || req.Dst.String() != "10.1.1.0/24,10.2.2.0" || req.Service.String() != "tcp/22" {
 		t.Fatalf("src %s dst %s service %s", req.Src, req.Dst, req.Service)
 	}
 	codes := map[intake.Code]int{}

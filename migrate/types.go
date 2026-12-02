@@ -1,6 +1,8 @@
 package migrate
 
 import (
+	"context"
+
 	"github.com/gatework/firemon"
 	"github.com/gatework/firemon/design"
 )
@@ -60,6 +62,9 @@ const (
 	ItemKindDefault
 	ItemKindPolicyRoute
 	ItemKindPolicyBinding
+	// ItemKindExternal is a source construct referenced by the parser but
+	// outside the configuration the target can reproduce.
+	ItemKindExternal
 )
 
 // String returns the kind name.
@@ -93,6 +98,8 @@ func (k ItemKind) String() string {
 		return "policy-route"
 	case ItemKindPolicyBinding:
 		return "policy-binding"
+	case ItemKindExternal:
+		return "external"
 	case ItemKindDefault:
 		return "default"
 	default:
@@ -141,6 +148,8 @@ type Target struct {
 	// it renders; nil when the caller does not provide them.
 	Render func(plan *design.Plan) (design.Script, error)
 	Parse  func(text string) (*firemon.Config, error)
+	// ParseContext is preferred by TranslateContext when the target supports cancellation.
+	ParseContext func(context.Context, string) (*firemon.Config, error)
 }
 
 // Result is a translation.
@@ -151,10 +160,24 @@ type Result struct {
 	// deployed.
 	Plan  *design.Plan `json:"plan"`
 	Items []Item       `json:"items"`
+	// Script is the rendered artifact used for target readback.
+	Script design.Script `json:"script"`
+	// ReadbackFingerprint identifies the configuration parsed from Script.
+	ReadbackFingerprint string `json:"readback_fingerprint,omitempty"`
+	// ReadbackIssue explains why target command readback was unavailable
+	// or incomplete. Exact fidelity requires a successful readback.
+	ReadbackIssue string `json:"readback_issue,omitempty"`
 	// DisabledDenies are the source deny rules carried over disabled: the
 	// traffic they blocked is not blocked by them on the target, and the
 	// migration is not safe to apply until they are fixed.
 	DisabledDenies []string `json:"disabled_denies,omitempty"`
+	// DisabledNATs lists active source translations the target omits or keeps disabled.
+	DisabledNATs []string `json:"disabled_nats,omitempty"`
+}
+
+// NeedsReview reports whether the generated commands require operator intervention before cutover.
+func (r Result) NeedsReview() bool {
+	return len(r.DisabledDenies) != 0 || len(r.DisabledNATs) != 0 || r.ReadbackIssue != ""
 }
 
 // Count returns the number of items of a fidelity.

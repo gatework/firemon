@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/gatework/firemon"
 	"github.com/gatework/firemon/design"
@@ -19,7 +20,30 @@ var flowStatusText = map[report.FlowStatus]string{
 	report.FlowNoFirewall:    "— 无需策略（不经过防火墙）",
 	report.FlowNeedChange:    "✗ 需新增或修改策略",
 	report.FlowIndeterminate: "? 需确认",
-	report.FlowUnlocated:     "? 不经过库存中的任何防火墙",
+	report.FlowUnlocated:     "? 需确认（未定位到防火墙）",
+}
+
+// publicationLines names the client-facing request and its real server once.
+func publicationLines(flows []report.Flow) []string {
+	var lines []string
+	for _, f := range flows {
+		if f.Publication == nil {
+			continue
+		}
+		public := cmp.Or(f.Dst, "地址待分配") + " " + f.Service
+		line := "公网 " + public + " " + publicationAction(f) + "，后端 " + f.Publication.Backend + " " + f.Publication.Service
+		if !slices.Contains(lines, line) {
+			lines = append(lines, line)
+		}
+	}
+	return lines
+}
+
+func publicationAction(f report.Flow) string {
+	if f.Publication.PlanStatus == design.NATStatusAdded && f.Status == report.FlowNeedChange {
+		return "待新增 NAT 发布"
+	}
+	return "NAT 发布需确认"
 }
 
 // flowSummary counts the flows by answer, for the conclusion line.
@@ -78,7 +102,7 @@ func printPremises(p *printer, rep report.Report, labels map[string]string, verb
 		p.f("  · %s\n", cut(premiseText(pr, labels, verbose), verbose))
 	}
 	if rest := len(rep.Premises) - len(shown); rest > 0 {
-		p.f("  · 另有 %d 条前提（-v 或 --json 查看）\n", rest)
+		p.f("  · 另有 %d 条前提（-vv 或 --format json 查看）\n", rest)
 	}
 }
 
@@ -107,7 +131,7 @@ func premiseText(pr report.Premise, labels map[string]string, verbose bool) stri
 		return "应用识别：" + trafficText(pr.Service) + " 按标准端口识别为 " + strings.Join(pr.Applications, "、") + "，应用列表不含它的策略不命中" + how
 	}
 	if len(pr.Kinds) == 1 && pr.Kinds[0] == report.PremiseBridge {
-		return cmp.Or(labels[pr.Cluster], pr.Cluster) + " 还有透明（二层）网段，库存未绑定其区域网段：按三层路由判定，假设该流量不经过透明网段（如经过，用 firemon zones suggest 生成绑定，或加 --strict）"
+		return cmp.Or(labels[pr.Cluster], pr.Cluster) + " 还有透明（二层）网段，设备清单未绑定其区域网段：按三层路由判定，假设该流量不经过透明网段（如经过，用 firemon zones suggest 生成绑定，或加 --strict）"
 	}
 	var cond []string
 	for _, k := range pr.Kinds {
@@ -156,7 +180,7 @@ func printFlowTable(p *printer, rep report.Report, verbose bool) {
 		flows = slices.DeleteFunc(slices.Clone(flows), func(f report.Flow) bool {
 			return f.Status == report.FlowAllowed || f.Status == report.FlowNoFirewall
 		})
-		p.f("  共 %d 条流，以下只列需变更或需确认的 %d 条（-v 查看全部）\n", len(rep.Flows), len(flows))
+		p.f("  共 %d 条流，以下只列需变更或需确认的 %d 条（-vv 查看全部）\n", len(rep.Flows), len(flows))
 	}
 	marks := []string{"①", "②", "③", "④", "⑤", "⑥", "⑦", "⑧", "⑨"}
 	for i, f := range flows {
@@ -168,11 +192,14 @@ func printFlowTable(p *printer, rep report.Report, verbose bool) {
 			}
 			apps = "（" + capped(f.Applications, n, "个应用") + "）"
 		}
-		p.f("  流 %d  %s → %s  %s%s  %s\n", i+1, anyAddrText(f.Src), anyAddrText(f.Dst), trafficText(f.Service), apps, text(flowStatusText, f.Status, f.Status.String()))
+		p.f("  流 %d  %s → %s  %s%s  %s\n", i+1, anyAddrText(f.Src), anyAddrText(f.Dst), trafficText(f.Service), apps, currentFlow(f))
 		if f.Inside != nil {
 			p.f("      两端都在 %s 的 %s 一侧\n", f.Inside.Cluster, f.Inside.Zone)
 		}
-		for j, h := range f.Hops {
+		if f.Publication != nil && len(f.Publication.BackendHops) > 0 {
+			p.f("      后端策略依据：%s %s\n", f.Publication.Backend, f.Publication.Service)
+		}
+		for j, h := range f.PolicyHops() {
 			mark := itoa(j+1) + "."
 			if j < len(marks) {
 				mark = marks[j]
@@ -186,44 +213,19 @@ func printFlowTable(p *printer, rep report.Report, verbose bool) {
 // and the rules deciding it there with what they match.
 func printHop(p *printer, rep report.Report, mark string, h report.Hop, verbose bool) {
 	p.f("      %s %s  %s → %s\n", mark, h.Device.Label(), orDash(h.From), orDash(h.To))
-	if h.Via != nil {
-		p.f("         经 %s 的 NAT 转换后到达：%s\n", cmp.Or(deviceLabels(rep)[h.Via.Cluster], h.Via.Cluster), trafficText(h.Via.Translated))
+	for _, via := range h.Via {
+		p.f("         经 %s 的 NAT 转换后到达：%s\n", cmp.Or(deviceLabels(rep)[via.Cluster], via.Cluster), trafficText(via.Translated))
 	}
-	fw := firewallOf(rep, h.Cluster)
 	ds := h.Decisions
 	if len(ds) > maxHopRules && !verbose {
 		ds = ds[:maxHopRules]
 	}
 	for _, d := range ds {
 		p.f("         %s  %s\n", outcomeMark(d.Outcome), decisionLabel(d))
-		if d.Rule == "" || fw == nil {
-			continue
-		}
-		if rd, ok := ruleDetail(fw.Rules, d.Rule); ok {
-			p.f("            %s\n", ruleBrief(rd))
-			if line := timeBound(rd); line != "" {
-				p.f("            ⚠ 限时策略：%s，此结论只在该时段内成立\n", line)
-			}
-		}
 	}
 	if rest := len(h.Decisions) - len(ds); rest > 0 {
-		p.f("         另有 %d 条策略决定其中部分流量（-v 查看）\n", rest)
+		p.f("         另有 %d 条策略决定其中部分流量（-vv 查看）\n", rest)
 	}
-}
-
-// ruleBrief is one line of what a rule matches.
-func ruleBrief(d report.RuleDetail) string {
-	return "区域 " + zoneList(d.From) + " → " + zoneList(d.To) + "；源 " + objectsBrief(d.Source, d.NegateSource) +
-		"；目的 " + objectsBrief(d.Destination, d.NegateDest) + "；服务 " + objectsBrief(d.Services, false) + appsBrief(d.Applications) + "；" + logText(d.Log)
-}
-
-func firewallOf(rep report.Report, cluster string) *report.Firewall {
-	for i := range rep.Firewalls {
-		if rep.Firewalls[i].Cluster == cluster {
-			return &rep.Firewalls[i]
-		}
-	}
-	return nil
 }
 
 // anyAddrText writes the whole address space, as reports print it, as 任意.
@@ -278,7 +280,7 @@ func wide(rep report.Report) bool {
 // one through several firewalls. One flow through one firewall is said
 // in full by the firewall section.
 func flowTable(rep report.Report) bool {
-	return len(rep.Flows) > 1 || (len(rep.Flows) == 1 && len(rep.Flows[0].Hops) > 1)
+	return len(rep.Flows) > 1 || (len(rep.Flows) == 1 && len(rep.Flows[0].PolicyHops()) > 1)
 }
 
 func outcomeMark(o query.Outcome) string {
@@ -297,9 +299,17 @@ func outcomeMark(o query.Outcome) string {
 }
 
 func decisionLabel(d report.HopDecision) string {
-	if d.Rule == "" {
-		return "没有策略命中，默认动作拒绝"
+	if d.Rule == "" || d.Rule == "(default)" {
+		switch d.Outcome {
+		case query.OutcomePermit:
+			return "默认动作放通"
+		case query.OutcomeDeny, query.OutcomeDefault:
+			return "默认拒绝"
+		case query.OutcomeUnknown, query.OutcomeUnset:
+			return "匹配条件需确认"
+		}
 	}
+
 	return hitLabel(d.Rule, d.Name) + "（第 " + itoa(d.Position) + " 条）"
 }
 
@@ -320,6 +330,22 @@ func firewallLabel(f report.Firewall) string {
 	return inventory.Device{Name: cmp.Or(f.Firewall, f.Cluster)}.Label()
 }
 
+func configurationEvidence(d inventory.Device) string {
+	e := d.Evidence
+	if e.Fingerprint == "" {
+		return ""
+	}
+	source := map[string]string{"snapshot": "快照", "file": "配置文件", "device": "在线设备", "model": "配置模型", "planned": "叠加前序计划"}[e.Source]
+	parts := []string{strings.TrimSpace(source + " " + cmp.Or(e.Snapshot, e.File))}
+	if !e.CollectedAt.IsZero() {
+		parts = append(parts, "采集于 "+e.CollectedAt.Format(time.RFC3339))
+	} else if !e.ImportedAt.IsZero() {
+		parts = append(parts, "导入于 "+e.ImportedAt.Format(time.RFC3339))
+	}
+	parts = append(parts, "指纹 "+e.Fingerprint[:min(16, len(e.Fingerprint))])
+	return strings.Join(parts, "，")
+}
+
 // haLine names the cluster and the members that receive the change by
 // synchronization.
 func haLine(f report.Firewall) string {
@@ -330,72 +356,64 @@ func haLine(f report.Firewall) string {
 	for _, d := range f.Devices[1:] {
 		others = append(others, d.Label())
 	}
-	return "集群 " + f.Cluster + "：按主 " + f.Devices[0].Label() + " 评估，" + strings.Join(others, "、") + " 由 HA 同步配置"
+	return "HA 集群 " + f.Cluster + "：本次评估 " + f.Devices[0].Label() + "，其他登记成员 " + strings.Join(others, "、")
 }
 
 // printPlannedRule writes a rule the plan adds or modifies in full.
 func printPlannedRule(p *printer, n int, pr report.PlannedRule) {
+	writePlannedRule(p, n, pr, false)
+}
+
+func writePlannedRule(p *printer, n int, pr report.PlannedRule, compact bool) {
 	r := pr.Rule
-	switch pr.Kind {
-	case "add":
-		where := "放在末尾"
+	if pr.Kind == "add" {
+		anchor := "置于策略末尾"
 		if pr.Before != "" {
-			where = "放在策略 " + pr.Before + " 之前"
+			anchor = "置于策略 " + pr.Before + " 之前"
 		}
-		p.f("    %d. 新增策略 %s（ID %s，%s）\n", n, cmp.Or(r.Name, r.Rule), r.Rule, where)
-	default:
-		fields := make([]string, len(pr.Fields))
-		for i, f := range pr.Fields {
-			fields[i] = map[string]string{"source": "源地址", "destination": "目的地址", "service": "服务"}[f]
+		p.f("    %d. 新增策略 %s（%s）", n, cmp.Or(r.Name, r.Rule), anchor)
+		if compact {
+			p.f("  ID：%s  顺序：第 %d 条", r.Rule, r.Position)
 		}
-		p.f("    %d. 修改%s（第 %d 条）：扩展 %s\n", n, hitLabel(r.Rule, r.Name), r.Position, strings.Join(fields, "、"))
-	}
-	created := func(objs []report.Object) string {
-		parts := make([]string, 0, len(objs))
-		for _, o := range objs {
-			b := objectBrief(o)
-			if o.Name != "" && slices.Contains(pr.Created, o.Name) {
-				b += "【新建】"
+		p.f("\n")
+	} else {
+		p.f("    %d. 修改%s\n", n, hitLabel(r.Rule, r.Name))
+		if before := pr.Original; before != nil {
+			for _, field := range pr.Fields {
+				label := map[string]string{"source": "源地址", "destination": "目的地址", "service": "服务"}[field]
+				p.f("       修改前%s：%s\n", label, reviewObjects(before.Members(field), false))
+				if added := pr.AddedMembers[field]; len(added) > 0 {
+					p.f("       新增%s成员：%s\n", label, reviewObjects(added, false))
+				}
 			}
-			parts = append(parts, b)
 		}
-		if len(parts) == 0 {
-			return "任意"
-		}
-		return strings.Join(parts, "、")
+		p.f("       修改后策略定义\n")
 	}
-	action := "拒绝"
-	if r.Action == firemon.ActionPermit {
-		action = "放通"
+	if pr.Kind == "add" && compact {
+		p.f("       区域：%s → %s  源地址：%s  →  目的地址：%s\n", zoneList(r.From), zoneList(r.To), reviewObjects(r.Source, r.NegateSource), reviewObjects(r.Destination, r.NegateDest))
+		p.f("       服务：%s  应用：%s  时间：%s  日志：%s\n", reviewObjects(r.Services, false), cmp.Or(strings.Join(r.Applications, "、"), "任意"), cmp.Or(timeBound(r), "永久"), strings.TrimPrefix(logText(r.Log), "日志 "))
+		printRuleConditions(p, r)
+	} else {
+		printRuleDetail(p, r)
 	}
-	p.f("       动作：%s\n", action)
-	p.f("       区域：%s → %s\n", zoneList(r.From), zoneList(r.To))
-	p.f("       源地址：%s\n", created(r.Source))
-	p.f("       目的地址：%s\n", created(r.Destination))
-	p.f("       服务：%s\n", created(r.Services))
-	p.f("       应用：%s\n", cmp.Or(strings.Join(r.Applications, "、"), "任意"))
-	when := "永久"
-	if line := timeBound(r); line != "" {
-		when = line
-	}
-	p.f("       时间：%s\n", when)
-	p.f("       日志：%s\n", strings.TrimPrefix(logText(r.Log), "日志 "))
-	if r.Description != "" {
-		p.f("       描述：%s\n", r.Description)
-	}
-	if pr.Original != nil {
-		o := *pr.Original
-		p.f("       修改前：源 %s；目的 %s；服务 %s\n", objectsBrief(o.Source, o.NegateSource), objectsBrief(o.Destination, o.NegateDest), objectsBrief(o.Services, false))
+	if len(pr.Created) > 0 {
+		p.f("       需新建对象：%s\n", strings.Join(pr.Created, "、"))
 	}
 }
 
-// devicesOf names members known only by name.
-func devicesOf(names []string) []inventory.Device {
-	out := make([]inventory.Device, len(names))
-	for i, n := range names {
-		out[i] = inventory.Device{Name: n}
+// printPlanAnchors shows insertion targets that the current policy evidence hasn't already described.
+func printPlanAnchors(p *printer, planned []report.PlannedRule, existing []report.RuleDetail) {
+	var seen []string
+	for _, pr := range planned {
+		if a := pr.Anchor; a != nil && !slices.Contains(seen, a.Rule) {
+			if _, exists := ruleDetail(existing, a.Rule); exists {
+				continue
+			}
+			p.f("    插入位置参照策略（原配置）\n")
+			printRuleDetail(p, *a)
+			seen = append(seen, a.Rule)
+		}
 	}
-	return out
 }
 
 // warningNotes are the input notes shown without -v: readings that may
@@ -496,35 +514,10 @@ func riskText(r design.Risk) string {
 	case design.RiskSensitiveService:
 		return "策略 " + r.Rule + " 跨区放通高危服务 " + r.Detail
 	case design.RiskBypassIsolation:
-		return "绕过网段隔离策略 " + r.Rule + "（" + trafficText(r.Detail) + " 全部服务拒绝）"
+		return "新策略排在拒绝策略 " + r.Rule + " 之前，将对网段隔离范围内的本次流量优先放通（" + trafficText(r.Detail) + "）"
 	case design.RiskBypassDeny:
-		return "绕过拒绝策略 " + r.Rule + "（" + trafficText(r.Detail) + "）"
+		return "新策略排在拒绝策略 " + r.Rule + " 之前，将对本次流量优先放通（" + trafficText(r.Detail) + "）"
 	default:
 		return string(r.Code) + " " + r.Rule
-	}
-}
-
-// plannedWord names what the verified plans of a report do: add rules,
-// modify existing ones, or both; empty when nothing is planned.
-func plannedWord(rep report.Report) string {
-	add, mod := false, false
-	for _, f := range rep.Firewalls {
-		for _, pr := range f.Planned {
-			if pr.Kind == "add" {
-				add = true
-			} else {
-				mod = true
-			}
-		}
-	}
-	switch {
-	case add && mod:
-		return "需要新增和修改策略"
-	case mod:
-		return "需要修改已有策略"
-	case add:
-		return "需要新增策略"
-	default:
-		return ""
 	}
 }

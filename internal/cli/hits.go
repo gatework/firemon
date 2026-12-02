@@ -7,84 +7,128 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/gatework/firemon/adapter/netconnector"
+	"github.com/spf13/cobra"
+
 	"github.com/gatework/netops/cache"
+	"github.com/gatework/netops/capture"
+	ncli "github.com/gatework/netops/cli"
 	"github.com/gatework/netops/failure"
 	"github.com/gatework/netops/inventory"
 
-	"github.com/gatework/firemon/internal/bootstrap"
-
-	"github.com/spf13/cobra"
-
-	ncli "github.com/gatework/netops/cli"
-
+	"github.com/gatework/firemon/adapter/filestore"
+	"github.com/gatework/firemon/adapter/netconnector"
 	"github.com/gatework/firemon/hits"
+	"github.com/gatework/firemon/internal/bootstrap"
 )
 
 func newHitsCmd(o *options) *cobra.Command {
-	var name, command, file string
-	var show bool
-	cmd := &cobra.Command{
-		Use:   "hits",
-		Short: "采集（只读）、导入或查看策略命中计数",
-		Long: "用只读命令读取设备（--host、--user）的策略命中计数，按快照名 --name 保存到 --snapshot-store；\n" +
-			"--file 导入 JSON 或 CSV 格式的计数（列：rule,hits[,last_hit,first_hit,reset]）；--show 打印最近保存的计数。\n" +
-			"converge 用它作为策略未被使用的证据。",
-		Args: usageArgs(cobra.NoArgs),
+	var name, file string
+	var verbose bool
+	parent := &cobra.Command{Use: "hits", Short: "采集、导入和查看物理成员的策略命中计数",
+		Long: "命中计数属于单个物理成员。收敛审查使用相应配置和观察窗口内的计数，评估集群时还需核对所有成员的证据。"}
+	live := &cobra.Command{
+		Use:     "collect [--environment 环境 | --host 地址 --vendor 厂商 --name 快照名]",
+		Short:   "读取指定物理成员的策略命中计数",
+		Long:    "直连设备时，比对采集前后的配置指纹并按 --name 归档。使用共享环境时，按 --select 选择物理成员，读取厂商默认策略集的计数（PAN-OS 为 vsys1 安全规则）。--offline 只读缓存，--live 强制刷新；JSON 附采集时间和回执。",
+		Example: "  firemon hits collect --host 192.0.2.10 --vendor paloalto --name edge-a\n  firemon hits collect --environment lab --select site=dc1 --offline --json",
+		Args: func(cmd *cobra.Command, args []string) error {
+			if name == "" {
+				return usageArgs(cobra.NoArgs)(cmd, args)
+			}
+			if o.read.Environment != "" || len(o.read.Select) > 0 || o.read.Offline {
+				return &usageError{errors.New("--name 用于直连归档，查询共享环境计数请用 --environment 和 --select")}
+			}
+			return snapshotArgs(&name, "host", "vendor")(cmd, args)
+		},
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if o.profile != nil {
-				return o.environmentHits(cmd, command)
+				if name != "" {
+					return &usageError{errors.New("查询共享环境计数时请用 --select 选择清单成员；直连归档时用 --host、--vendor 和 --name")}
+				}
+				return o.environmentHits(cmd, verbose)
 			}
-			if name == "" {
-				return &usageError{errors.New("需要 --name 指定快照名称")}
+			if o.read.Offline {
+				return &usageError{errors.New("请用 --environment 选择缓存，或用 hits show --name 查看本地归档")}
 			}
-			if o.file != "" || o.snapshot != "" || o.fixedFleet {
-				return &usageError{errors.New("hits 使用 --file 或 --name --show 读取本地计数")}
+			if name == "" || o.device.host == "" || o.vendor == "" {
+				return &usageError{errors.New("请用 --environment 选择共享环境，或用 --name、--host 和 --vendor 指定直连成员")}
 			}
+			return o.saveHits(cmd, name, "", verbose)
+		},
+	}
+	imp := &cobra.Command{
+		Use:     "import --file 计数文件 --name 快照名",
+		Short:   "从 JSON 或 CSV 文件归档策略命中计数",
+		Long:    "CSV 需要表头 rule,hits，可选列为 last_hit、first_hit、reset 和 taken。时间使用 RFC 3339。taken 是设备采集时刻，导入时间单独记录。JSON 可保留设备身份、配置指纹和计数起点。",
+		Example: "  firemon hits import --name edge-a --file edge-a-counters.csv",
+		Args:    snapshotArgs(&name, "file"),
+		RunE:    func(cmd *cobra.Command, _ []string) error { return o.saveHits(cmd, name, file, verbose) },
+	}
+	imp.Flags().StringVar(&file, "file", "", "设备策略命中计数文件（JSON 或 CSV）")
+	show := &cobra.Command{
+		Use:     "show --name 快照名",
+		Short:   "查看该成员最近归档的计数及观察时间",
+		Example: "  firemon hits show --name edge-a -v",
+		Args:    snapshotArgs(&name),
+		RunE: func(cmd *cobra.Command, _ []string) error {
 			store, err := bootstrap.OpenSnapshots(o.store)
 			if err != nil {
 				return err
 			}
-			if show || (o.read.Offline && file == "") {
-				snap, err := store.LatestHits(cmd.Context(), name)
-				if err != nil {
-					return &evidenceReadError{err, hitEvidence{Source: "unavailable", Failure: failure.Primary(err)}}
-				}
-				return printHits(o, cmd, snap, "stored")
+			snap, err := store.LatestHits(cmd.Context(), name)
+			if errors.Is(err, filestore.ErrNotFound) {
+				return &usageError{fmt.Errorf("%s 尚无命中计数，请先用 firemon hits collect 或 firemon hits import 归档该成员的计数", name)}
 			}
-			snap, err := o.readHits(cmd, name, command, file)
 			if err != nil {
-				return &evidenceReadError{err, hitEvidence{Source: "unavailable", Failure: failure.Primary(err)}}
-			}
-			if err := store.SaveHits(cmd.Context(), name, snap); err != nil {
 				return err
 			}
-			source := "collected"
-			if file != "" {
-				source = "file"
-			}
-			return printHits(o, cmd, snap, source)
+			return printHits(o, cmd, snap, "stored", verbose)
 		},
 	}
-	f := cmd.Flags()
-	f.StringVar(&name, "name", "", "计数所属的快照名称")
-	f.StringVar(&command, "command", "", "列出命中计数的只读命令（默认使用厂商命令）")
-	f.StringVar(&file, "file", "", "从 JSON 或 CSV 文件导入计数，而不是读取设备")
-	f.BoolVar(&show, "show", false, "打印最近保存的计数")
-	o.read.Bind(cmd)
-	cmd.MarkFlagsMutuallyExclusive("environment", "name")
-	for _, flag := range []string{"file", "show"} {
-		cmd.MarkFlagsMutuallyExclusive("live", flag)
-		cmd.MarkFlagsMutuallyExclusive("environment", flag)
+	for _, c := range []*cobra.Command{live, imp, show} {
+		c.Flags().StringVar(&name, "name", "", "命中计数所属物理成员的快照名称")
+		c.Flags().BoolVarP(&verbose, "verbose", "v", false, "逐条列出策略计数、首次命中、最近命中和复位时间")
 	}
-	cmd.MarkFlagsMutuallyExclusive("show", "file")
-	cmd.MarkFlagsMutuallyExclusive("command", "offline")
-	cmd.MarkFlagsMutuallyExclusive("command", "show")
-	cmd.MarkFlagsMutuallyExclusive("command", "file")
-	return cmd
+	parent.AddCommand(live, imp, show)
+	return parent
 }
 
-func (o *options) environmentHits(cmd *cobra.Command, command string) error {
+func (o *options) saveHits(cmd *cobra.Command, name, file string, verbose bool) error {
+	store, err := bootstrap.OpenSnapshots(o.store)
+	if err != nil {
+		return err
+	}
+	baseline, err := o.loadStored(cmd.Context(), store, name)
+	if err != nil && !errors.Is(err, filestore.ErrNotFound) {
+		return err
+	}
+	baseline.Device = name
+	var snap hits.Snapshot
+	if file == "" {
+		snap, err = o.collectHits(cmd, baseline)
+	} else {
+		snap, err = o.readHitFile(name, file)
+	}
+	if err != nil {
+		return err
+	}
+	snap, err = baseline.BindHits(snap)
+	if err != nil {
+		return &usageError{fmt.Errorf("计数所属的设备与快照 %s 不符：%w", name, err)}
+	}
+	if err := store.SaveHits(cmd.Context(), name, snap); err != nil {
+		return err
+	}
+	source := "collected"
+	if file != "" {
+		source = "file"
+	}
+	return printHits(o, cmd, snap, source, verbose)
+}
+
+const hitsSchema = "firemon.hits.v1"
+
+func (o *options) environmentHits(cmd *cobra.Command, verbose bool) error {
 	ctx := cmd.Context()
 	inv, err := inventory.ReadFile(ctx, o.profile.Inventory)
 	if err != nil {
@@ -99,84 +143,164 @@ func (o *options) environmentHits(cmd *cobra.Command, command string) error {
 		return &usageError{err}
 	}
 	o.vendor = v.String()
-	p, err := o.platform()
+	p, err := o.platform(ctx)
 	if err != nil {
 		return err
 	}
-	if command == "" {
-		command = p.HitCountCommand
+	command, err := p.HitCommand("", "")
+	if err != nil {
+		return err
 	}
 	env := gatework(o.deps.Getenv)
 	env.Environ = o.deps.Environ
 	output, f, readErr := netconnector.ReadCounterOutput(ctx, env, *o.profile, inv, d, o.read.Mode(), command)
-	if readErr != nil && output.Command == "" {
-		return &evidenceReadError{readErr, f}
-	}
-	snap, err := p.ParseHits(output.Raw, d.ID, output.RecordedAt)
-	if err != nil {
-		f.Failure = failure.CodeInvalid
-		return &evidenceReadError{errors.Join(err, readErr), f}
-	}
-	if f.Receipt.Source == cache.SourceFallback {
-		fmt.Fprintf(cmd.ErrOrStderr(), "设备 %s 刷新失败（%s），使用 %s 的计数\n", d.Label(), f.Failure, output.RecordedAt)
-	}
-	if o.json {
-		return errors.Join(readErr, ncli.WriteCommandResult(cmd, snap, f))
-	}
-	return errors.Join(readErr, printHits(o, cmd, snap, string(f.Receipt.Source)))
+	return o.reportCounterEvidence(cmd, p, output, f, readErr, verbose)
 }
 
-// readHits reads counters from a file or the device.
-func (o *options) readHits(cmd *cobra.Command, name, command, file string) (hits.Snapshot, error) {
-	now := o.deps.Now()
-	if file != "" {
-		fh, err := os.Open(file)
+func (o *options) reportCounterEvidence(cmd *cobra.Command, p bootstrap.Platform, output capture.Output, f cache.Freshness, readErr error, verbose bool) error {
+	var result any
+	if output.Command != "" {
+		snap, err := p.ParseHitCounters("", output.Raw, f.Device.ID, output.RecordedAt)
 		if err != nil {
-			return hits.Snapshot{}, err
+			f.Failure = failure.CodeInvalid
+			if f.Receipt != nil {
+				f.Receipt.Failure = f.Failure
+			}
+			readErr = errors.Join(readErr, err)
+		} else {
+			snap.Host = f.Device.Mgmt.String()
+			result = snap
+			if readErr != nil {
+				// Preserve the observed rows for diagnosis without making the
+				// failed acquisition eligible for a subsequent counter import.
+				type observed hits.Snapshot
+				result = struct {
+					observed
+					Unconfirmed bool `json:"unconfirmed"`
+				}{observed(snap), true}
+			}
+			if f.Receipt != nil && f.Receipt.Source == cache.SourceFallback {
+				fmt.Fprintf(cmd.ErrOrStderr(), "设备 %s 刷新失败（%s），使用 %s 的缓存计数\n", f.Device.Label(), f.Failure, output.RecordedAt)
+			}
+			if !o.json {
+				return errors.Join(readErr, printHits(o, cmd, snap, "", verbose))
+			}
 		}
-		defer fh.Close()
-		snap, err := hits.Decode(fh, now, time.Time{})
-		snap.Firewall = name
-		return snap, err
 	}
-	p, err := o.platform()
-	if err != nil {
-		return hits.Snapshot{}, err
-	}
-	client, err := o.device.client(p, o.deps)
-	if err != nil {
-		return hits.Snapshot{}, err
-	}
-	if command == "" {
-		command = p.HitCountCommand
-	}
-	text, err := client.Show(cmd.Context(), command)
-	if err != nil {
-		return hits.Snapshot{}, err
-	}
-	return p.ParseHits(text, name, now)
-}
-
-type hitEvidence struct {
-	Failure    failure.Code `json:"failure,omitempty"`
-	Source     string       `json:"source"`
-	RecordedAt time.Time    `json:"recorded_at,omitzero"`
-}
-
-func printHits(o *options, cmd *cobra.Command, snap hits.Snapshot, source string) error {
 	if o.json {
-		return ncli.WriteCommandResult(cmd, snap, hitEvidence{Source: source, RecordedAt: snap.Taken})
+		return errors.Join(readErr, ncli.WriteResult(cmd.OutOrStdout(), hitsSchema, result, f))
 	}
-	rows := make([][]string, 0, len(snap.Counters))
-	for _, c := range snap.Counters {
-		last := "-"
-		if !c.LastHit.IsZero() {
-			last = c.LastHit.Format(time.RFC3339)
+	return readErr
+}
+
+func (o *options) readHitFile(name, file string) (hits.Snapshot, error) {
+	fh, err := os.Open(file)
+	if err != nil {
+		return hits.Snapshot{}, &usageError{err}
+	}
+	defer fh.Close()
+	snap, err := hits.Decode(fh, time.Time{}, time.Time{})
+	if err != nil {
+		return hits.Snapshot{}, &usageError{fmt.Errorf("无法解析命中计数文件 %s：%w", file, err)}
+	}
+	if name != "" && snap.Firewall != "" && snap.Firewall != name {
+		return hits.Snapshot{}, &usageError{fmt.Errorf("计数属于 %s，与指定名称 %s 不符", snap.Firewall, name)}
+	}
+	if snap.Firewall == "" {
+		snap.Firewall = name
+	}
+	if snap.ImportedAt.IsZero() {
+		snap.ImportedAt = o.deps.Now()
+	}
+	return snap, nil
+}
+
+func (o *options) collectHits(cmd *cobra.Command, baseline filestore.Snapshot) (hits.Snapshot, error) {
+	if _, err := snapshotHost(baseline.Host, o.device.host); err != nil {
+		return hits.Snapshot{}, err
+	}
+	p, err := o.hitPlatform(baseline)
+	if err != nil {
+		return hits.Snapshot{}, err
+	}
+	client, err := o.device.client(p, o.deps.Getenv, o.deps.Environ)
+	if err != nil {
+		return hits.Snapshot{}, err
+	}
+	return client.ReadHits(cmd.Context(), func(virtualSystem string) (string, error) {
+		return p.HitCommand(virtualSystem, "")
+	}, func(virtualSystem, output string) (hits.Snapshot, error) {
+		return p.ParseHitCounters(virtualSystem, output, baseline.Device, o.deps.Now())
+	})
+}
+
+// hitPlatform applies the same parser inputs to live counters and the archived configuration.
+func (o *options) hitPlatform(baseline filestore.Snapshot) (bootstrap.Platform, error) {
+	v, err := vendor("--vendor", o.vendor)
+	if err != nil {
+		return bootstrap.Platform{}, err
+	}
+	if baseline.Vendor.Valid() && v != baseline.Vendor {
+		return bootstrap.Platform{}, &usageError{fmt.Errorf("--vendor %s 与已归档成员 %s 的厂商 %s 不符", v, baseline.Device, baseline.Vendor)}
+	}
+	tz := o.timezone
+	if o.timezoneDefault && baseline.TimeZone != "" {
+		tz = baseline.TimeZone
+	}
+	book := baseline.ServiceBook
+	if o.book != "" {
+		book, err = o.serviceBook()
+		if err != nil {
+			return bootstrap.Platform{}, err
 		}
-		rows = append(rows, []string{c.Rule, strconv.FormatUint(c.Hits, 10), last})
+	}
+	return platformFor(v, tz, book)
+}
+
+func printHits(o *options, cmd *cobra.Command, snap hits.Snapshot, source string, verbose bool) error {
+	if o.json {
+		return ncli.WriteResult(cmd.OutOrStdout(), hitsSchema, snap, struct {
+			Source     string    `json:"source"`
+			RecordedAt time.Time `json:"recorded_at,omitzero"`
+		}{source, snap.Taken})
+	}
+	seen := make(map[string]bool, len(snap.Counters))
+	index := snap.Indexed()
+	var positive, zero, ambiguous int
+	for _, row := range snap.Counters {
+		if seen[row.Rule] {
+			continue
+		}
+		seen[row.Rule] = true
+		counter, ok := index.Counter(row.Rule)
+		switch {
+		case !ok:
+			ambiguous++
+		case counter.Hits == 0:
+			zero++
+		default:
+			positive++
+		}
 	}
 	p := &printer{w: cmd.OutOrStdout()}
-	p.f("%s：%d 条计数，采集于 %s\n", snap.Firewall, len(snap.Counters), snap.Taken.Format(time.RFC3339))
-	p.table("策略\t命中次数\t最近命中", rows)
+	p.f("物理成员 %s，%d 条策略，有命中 %d 条，计数为零 %d 条，计数不确定 %d 条\n", snap.Firewall, len(seen), positive, zero, ambiguous)
+	p.f("计数起点 %s，设备采集时间 %s\n", hitTime(snap.Since), hitTime(snap.Taken))
+	if !snap.ImportedAt.IsZero() {
+		p.f("本地导入时间 %s\n", hitTime(snap.ImportedAt))
+	}
+	if verbose {
+		rows := make([][]string, 0, len(snap.Counters))
+		for _, c := range snap.Counters {
+			rows = append(rows, []string{c.Rule, strconv.FormatUint(c.Hits, 10), hitTime(c.FirstHit), hitTime(c.LastHit), hitTime(c.Reset)})
+		}
+		p.table("策略\t命中次数\t首次命中\t最近命中\t计数复位", rows)
+	}
 	return p.err
+}
+
+func hitTime(t time.Time) string {
+	if t.IsZero() {
+		return "未记录"
+	}
+	return t.Format(time.RFC3339)
 }

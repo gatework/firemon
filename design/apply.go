@@ -12,8 +12,40 @@ import (
 // does not have.
 var ErrUnknownRule = errors.New("design: unknown rule")
 
-// Apply performs changes on cfg in order.
+// Apply performs changes on cfg in order. An error leaves cfg unchanged.
 func Apply(cfg *firemon.Config, changes []Change) error {
+	if len(changes) == 0 {
+		return nil
+	}
+	if cfg == nil {
+		return errors.New("design: configuration required")
+	}
+	if len(changes) == 1 {
+		return apply(cfg, changes[0])
+	}
+	next := cfg.Clone()
+	if err := applyChanges(next, changes); err != nil {
+		return err
+	}
+	*cfg = *next
+	return nil
+}
+
+// ApplyTo compiles the result of applying the plan to an independent copy of fw.
+// Call VerifyBefore to check that fw is the reviewed baseline.
+func (p *Plan) ApplyTo(fw *firemon.Firewall) (*firemon.Firewall, error) {
+	if fw == nil || p == nil || fw.VirtualSystem() != p.VirtualSystem {
+		return nil, ErrPlanChanged
+	}
+	cfg := fw.Config()
+	if err := applyChanges(cfg, p.Changes); err != nil {
+		return nil, err
+	}
+	return firemon.Compile(cfg)
+}
+
+// applyChanges works on a private configuration discarded on error.
+func applyChanges(cfg *firemon.Config, changes []Change) error {
 	for _, ch := range changes {
 		if err := apply(cfg, ch); err != nil {
 			return err
@@ -60,8 +92,12 @@ func apply(cfg *firemon.Config, ch Change) error {
 		case FieldService:
 			r.Services = append(r.Services, c.Names...)
 		case FieldUnset:
-			return fmt.Errorf("design: extend rule %q: field unset", c.RuleID)
+			fallthrough
+		default:
+			return fmt.Errorf("design: extend rule %q: invalid field %v", c.RuleID, c.Field)
 		}
+		// A simulated field change has no corresponding line in the device snapshot.
+		delete(cfg.Source, firemon.SourceKey(firemon.SourceRule, c.RuleID))
 	case AddNAT:
 		return applyNAT(cfg, c)
 	case AddStaticNAT:

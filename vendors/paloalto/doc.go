@@ -8,5 +8,6 @@
 // object names or inline addresses once every object is known. Rule order
 // is the order in which each rule name first appears. Objects under
 // "shared" and under the single "vsys" are merged into one namespace;
-// device-group and multi-vsys configurations are reported as diagnostics.
+// device-group statements receive a diagnostic. Multiple virtual systems
+// require separate exports so a rule from one cannot decide traffic on another.
 package paloalto

@@ -1,6 +1,7 @@
 package migrate_test
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -89,42 +90,45 @@ func platform(t *testing.T, v firemon.Vendor) bootstrap.Platform {
 
 func translate(t *testing.T, from, to firemon.Vendor, text string, m migrate.Mapping) (migrate.Result, *firemon.Firewall, *firemon.Firewall) {
 	t.Helper()
-	src, err := platform(t, from).Parse(text)
+	output, err := readTranslation(platform(t, from), platform(t, to), text, m)
 	if err != nil {
 		t.Fatal(err)
 	}
-	srcFW, err := firemon.Compile(src)
+	return output.result, output.source, output.target
+}
+
+type translatedArtifact struct {
+	result         migrate.Result
+	source, target *firemon.Firewall
+}
+
+// readTranslation validates the exported commands independently of the report.
+func readTranslation(from, to bootstrap.Platform, text string, m migrate.Mapping) (out translatedArtifact, err error) {
+	src, err := from.Parse(text)
 	if err != nil {
-		t.Fatal(err)
+		return out, err
 	}
-	dst := platform(t, to)
-	target, err := bootstrap.MigrationTarget(dst)
+	if out.source, err = firemon.Compile(src); err != nil {
+		return out, err
+	}
+	target, err := bootstrap.MigrationTarget(to)
 	if err != nil {
-		t.Fatal(err)
+		return out, err
 	}
-	res, err := migrate.Translate(src, m, target)
+	if out.result, err = migrate.Translate(src, m, target); err != nil {
+		return out, err
+	}
+	back, err := to.Parse(strings.Join(out.result.Script.Commands, "\n") + "\n")
 	if err != nil {
-		t.Fatal(err)
+		return out, err
 	}
-	script, err := dst.Render(res.Plan)
-	if err != nil {
-		t.Fatal(err)
+	if out.target, err = firemon.Compile(back); err != nil {
+		return out, err
 	}
-	var lines []string
-	for _, c := range script.Commands {
-		if !strings.HasPrefix(c, "move ") {
-			lines = append(lines, c)
-		}
+	if out.result.ReadbackFingerprint != out.target.Fingerprint() {
+		return out, errors.New("target readback must identify the exported commands")
 	}
-	back, err := dst.Parse(strings.Join(lines, "\n") + "\n")
-	if err != nil {
-		t.Fatal(err)
-	}
-	backFW, err := firemon.Compile(back)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return res, srcFW, backFW
+	return out, nil
 }
 
 func item(res migrate.Result, kind migrate.ItemKind, source string) migrate.Item {

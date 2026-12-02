@@ -5,23 +5,20 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"strings"
 	"time"
 
 	nbootstrap "github.com/gatework/netops/bootstrap"
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/evidence"
+	ncli "github.com/gatework/netops/cli"
 
 	"github.com/gatework/firemon/adapter/yamlfile"
-	ncli "github.com/gatework/netops/cli"
 	"github.com/gatework/netops/cli/settings"
 
 	"github.com/gatework/netops/term"
 
 	"github.com/spf13/cobra"
-	"github.com/spf13/pflag"
 
+	"github.com/gatework/firemon"
 	"github.com/gatework/firemon/internal/bootstrap"
 	"github.com/gatework/firemon/internal/workflow"
 )
@@ -63,7 +60,6 @@ var (
 func Run(ctx context.Context, args []string, deps Deps) int {
 	o := &options{deps: &deps}
 	root := o.root(ctx)
-	ncli.Configure(root)
 	root.SetArgs(args)
 	root.SetIn(deps.Stdin)
 	root.SetOut(deps.Stdout)
@@ -72,13 +68,9 @@ func Run(ctx context.Context, args []string, deps Deps) int {
 	if o.readErr != nil && (err == nil || errors.Is(err, errNotAllowed) || errors.Is(err, errUndecided)) {
 		err = o.readErr
 	}
-	if read, ok := errors.AsType[*evidenceReadError](err); ok {
-		jsonOutput, _ := cmd.Flags().GetBool("json")
-		format, _ := cmd.Flags().GetString("format")
-		dump, _ := cmd.Flags().GetBool("dump")
-		if jsonOutput || format == "json" || dump {
-			err = errors.Join(err, ncli.WriteCommandResult(cmd, nil, read.freshness))
-		}
+	dump, _ := cmd.Flags().GetBool("dump")
+	if read, ok := errors.AsType[*evidenceReadError](err); ok && (o.json || dump) {
+		err = errors.Join(err, ncli.WriteCommandResult(cmd, nil, read.freshness))
 	}
 	switch {
 	case err == nil:
@@ -94,6 +86,9 @@ func Run(ctx context.Context, args []string, deps Deps) int {
 			msg = "firemon: " + msg
 		}
 		fmt.Fprintln(deps.Stderr, msg)
+		if errors.Is(err, bootstrap.ErrMultipleVirtualSystems) || errors.Is(err, bootstrap.ErrChangeVirtualSystem) {
+			return ExitUndecided
+		}
 		if errors.Is(err, context.Canceled) && ctx.Err() == context.Canceled {
 			return term.ExitInterrupted
 		}
@@ -123,11 +118,11 @@ func (e *usageError) Unwrap() error { return e.err }
 // options are the flags shared by every command.
 type options struct {
 	read         ncli.ReadOptions
-	readErr      error
 	profile      *nbootstrap.Environment
 	evidence     *readEvidence
+	readErr      error
+	envFile      string
 	forceCollect bool
-	fixedFleet   bool
 	settings     string
 	noSettings   bool
 	deps         *Deps
@@ -143,128 +138,123 @@ type options struct {
 
 	// timezoneDefault reports no time zone chosen by flag, environment or
 	// settings: a configuration that names its own is read in it.
-	timezoneDefault bool
+	timezoneDefault  bool
+	timezoneExplicit bool
 	// logSetting is the log forwarding profile of new rules (settings file).
 	logSetting string
 	device     deviceFlags
+	format     string
 	json       bool
 }
 
 func (o *options) root(ctx context.Context) *cobra.Command {
-	deps := o.deps
 	root := &cobra.Command{
 		Use:           "firemon",
-		Short:         "防火墙策略查询、设计、收敛、迁移与下发（山石 StoneOS、Palo Alto PAN-OS）",
+		Short:         "核查防火墙访问、审阅策略变更并验证执行结果",
+		Long:          "用 StoneOS 或 PAN-OS 配置核查访问路径、设计变更及复核策略使用情况。\n核查访问先用 search。审阅已导出的变更用 deploy --plan-file 文件，执行时加 --apply。",
+		Example:       "  firemon search --config edge.conf --src 10.0.0.5 --dst 172.16.0.10 --service tcp/443\n  firemon health --inventory fleet.yml --backup-dir ./backups",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}
 	root.Version = ncli.Version()
 	root.Flags().Bool("version", false, "显示版本")
 	root.SetVersionTemplate("firemon {{.Version}}\n")
-	root.SetGlobalNormalizationFunc(func(_ *pflag.FlagSet, name string) pflag.NormalizedName {
-		switch name {
-		case "store":
-			name = "snapshot-store"
-		case "snapshot":
-			name = "snapshot-name"
+	o.registerSharedFlags(root)
+	root.SetFlagErrorFunc(func(cmd *cobra.Command, err error) error {
+		if cmd.Name() == "deploy" && err.Error() == "unknown flag: --snapshot-name" {
+			return &usageError{fmt.Errorf("%w，执行并验证变更后更新指定快照请用 --apply --refresh-snapshot 名称", err)}
 		}
-		return pflag.NormalizedName(name)
+		return &usageError{fmt.Errorf("%w（查看 %s --help）", err, cmd.CommandPath())}
 	})
-	f := root.PersistentFlags()
-	f.StringVar(&o.settings, "settings", "", "工具运行设置 YAML 文件")
-	f.BoolVar(&o.noSettings, "no-settings", false, "跳过自动发现的设置与凭据文件")
-	root.MarkFlagsMutuallyExclusive("settings", "no-settings")
-	f.StringVar(&o.vendor, "vendor", "", "设备厂商：hillstone 或 paloalto")
-	f.StringVar(&o.file, "config", "", "运行配置文件（代替登录设备读取）")
-	f.StringVar(&o.inventoryFile, "inventory", "", "设备清单 YAML：防火墙、HA 集群与受保护网段；配置备份目录请用 --backup-dir")
-	f.StringVar(&o.backupDir, "backup-dir", "", "配置备份目录（<名称>-<IP>.txt），可配合 --inventory 清单提供拓扑")
-	f.StringVar(&o.snapshot, "snapshot-name", "", "已保存的设备快照名称（collect --list）")
-	f.StringVar(&o.store, "snapshot-store", "", "存放具名配置快照的目录")
-	f.StringVar(&o.book, "predefined-service", "", "设备上实际的预定义服务表（JSON），覆盖厂商默认值（见 predefined-service 命令）")
-	f.StringVar(&o.timezone, "timezone", "", "设备时区，用于时间计划，IANA 名称（默认取 $FIREMON_TIMEZONE、配置文件或本机时区）")
-	f.BoolVar(&o.json, "json", false, "输出 JSON")
-	o.device.register(root)
-	root.SetFlagErrorFunc(func(_ *cobra.Command, err error) error { return &usageError{err} })
-	//nolint:contextcheck // cobra hands the command context to resolveDefaults through cmd.Context()
-	root.PersistentPreRunE = func(cmd *cobra.Command, _ []string) error {
-		if cmd.Parent() == root && (cmd.Name() == "help" || cmd.Name() == "completion") {
-			return nil
-		}
-		return o.resolveDefaults(cmd)
-	}
+	root.PersistentPreRunE = o.prepareCommand
 	root.SetContext(ctx)
-	root.AddCommand(settings.Command(gatework(deps.Getenv), settings.Schema[yamlfile.Settings]))
+	settingsCmd := settings.Command(gatework(o.deps.Getenv), func(body []byte) error { _, err := yamlfile.ParseSettings(body); return err })
+	configureSettings(settingsCmd, o)
+	root.AddCommand(settingsCmd)
 	root.AddCommand(newCacheCmd(o), newCheckCmd(o), newNATCmd(o), newBlockCmd(o), newDeployCmd(o), newCollectCmd(o), newSnapshotCmd(o), newHitsCmd(o), newConvergeCmd(o), newHealthCmd(o), newZonesCmd(o), newAuditCmd(o), newMigrateCmd(o), newParseCmd(o), newServicesCmd(o), newUsageCmd(o)) //nolint:contextcheck // cobra hands the context to RunE through cmd.Context()
-	groupCommands(root)
+	shareCommandFlags(root)
+	localizeHelp(root)
 	return root
 }
 
 // platform resolves the vendor and time zone flags.
-func (o *options) platform() (bootstrap.Platform, error) {
+func (o *options) platform(ctx context.Context) (bootstrap.Platform, error) {
+	p, _, err := o.sourcePlatform(ctx)
+	return p, err
+}
+
+func (o *options) sourcePlatform(ctx context.Context) (bootstrap.Platform, string, error) {
 	name := o.vendor
 	if name == "" && !o.single() {
-		return bootstrap.Platform{}, &usageError{errors.New("该命令一次处理一台防火墙：请用 --snapshot-name 快照名、--config 配置文件或 --host 设备地址指定（已保存的快照见 firemon collect --list）")}
+		return bootstrap.Platform{}, "", &usageError{errors.New("该命令一次处理一台防火墙：请用 --snapshot-name 快照名、--config 配置文件或 --host 设备地址指定（已保存的快照见 firemon snapshot list）")}
 	}
+	var cfg backupConfig
 	if o.file != "" {
-		if _, err := os.Stat(o.file); err != nil {
-			return bootstrap.Platform{}, &usageError{err} // say the file is missing, not that its vendor is unknown
+		var err error
+		if cfg, err = readBackup(ctx, o.file); err != nil {
+			return bootstrap.Platform{}, "", &usageError{err}
 		}
-	}
-	if name == "" && o.file != "" {
-		name = detectVendor(o.file) // a configuration says which vendor wrote it
+		if name == "" && cfg.vendor.Valid() {
+			name = cfg.vendor.String()
+		}
 	}
 	v, err := vendor("--vendor", name)
 	if err != nil {
-		return bootstrap.Platform{}, err
+		return bootstrap.Platform{}, "", err
 	}
-	if o.timezoneDefault && o.file != "" {
-		if tz := deviceTimezone(o.file); tz != "" {
-			o.timezone = tz
-		}
-	}
-	loc, err := time.LoadLocation(o.timezone)
-	if err != nil {
-		return bootstrap.Platform{}, &usageError{fmt.Errorf("--timezone %q 不是有效的时区：请用 IANA 名称，例如 Asia/Shanghai", o.timezone)}
+	if cfg.vendor.Valid() && v != cfg.vendor {
+		return bootstrap.Platform{}, "", &usageError{fmt.Errorf("--vendor %s 与配置中识别出的厂商 %s 不一致", v, cfg.vendor)}
 	}
 	book, err := o.serviceBook()
 	if err != nil {
-		return bootstrap.Platform{}, err
+		return bootstrap.Platform{}, "", err
+	}
+	o.timezone = o.effectiveZone(cfg.zone)
+	p, err := platformFor(v, o.timezone, book)
+	return p, cfg.text, err
+}
+
+func (o *options) effectiveZone(deviceZone string) string {
+	if o.timezoneDefault && deviceZone != "" {
+		return deviceZone
+	}
+	return o.timezone
+}
+
+func platformFor(v firemon.Vendor, zone string, book firemon.ServiceBook) (bootstrap.Platform, error) {
+	loc, err := time.LoadLocation(zone)
+	if err != nil {
+		return bootstrap.Platform{}, &usageError{fmt.Errorf("时区 %q 无效，请用 --timezone 指定 IANA 名称，例如 Asia/Shanghai", zone)}
 	}
 	return bootstrap.Lookup(v, loc, book)
 }
 
 // load reads the configuration from --config, --snapshot-name or the device.
 func (o *options) load(ctx context.Context) (workflow.Loaded, bootstrap.Platform, error) {
-	if o.profile != nil && o.snapshot == "" && o.file == "" {
+	if o.profile != nil {
 		return o.loadEnvironment(ctx)
 	}
 	if o.snapshot != "" {
 		return o.loadSnapshot(ctx)
 	}
-	p, err := o.platform()
+	p, raw, err := o.sourcePlatform(ctx)
 	if err != nil {
 		return workflow.Loaded{}, p, err
 	}
-	src := workflow.Source{Platform: p, File: o.file}
+	src := workflow.Source{Platform: p, File: o.file, Host: o.device.host, Now: o.deps.Now}
 	if o.file == "" {
-		if o.read.Offline || o.fixedFleet {
-			return workflow.Loaded{}, p, &usageError{errors.New("需要本地配置文件或具名快照，不能连接设备")}
+		if o.read.Offline {
+			return workflow.Loaded{}, p, &usageError{errors.New("--offline 需要配置备份、快照或环境缓存")}
 		}
-		client, err := o.device.client(p, o.deps)
+		client, err := o.device.client(p, o.deps.Getenv, o.deps.Environ)
 		if err != nil {
 			return workflow.Loaded{}, p, err
 		}
-		src.Device = client
-	}
-	loaded, err := workflow.Load(ctx, src)
-	if err == nil {
-		row := &readEvidence{Device: loaded.Config.Hostname, Source: cache.SourceStored}
-		row.Cached = o.file != ""
-		row.Digest = evidence.DigestString(loaded.Raw)
-		if o.file == "" {
-			row.Source, row.RecordedAt = cache.SourceCollected, o.deps.Now().UTC()
+		raw, err = client.RunningConfig(ctx)
+		if err != nil {
+			return workflow.Loaded{}, p, err
 		}
-		o.evidence = row
 	}
+	loaded, err := src.Parse(ctx, raw)
 	return loaded, p, err
 }

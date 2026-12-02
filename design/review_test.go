@@ -183,3 +183,29 @@ func TestPlan_PermanentIntentHonorsScheduledDeny(t *testing.T) {
 		t.Fatalf("Tuesday %s verified %v conflicts %v", p.Status, p.Verified, p.Conflicts)
 	}
 }
+
+func TestPlan_PhysicalIngressScope(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, vr, iface      string
+		management, verified bool
+	}{
+		{"same VR unrestricted interface", "vr", "", false, true},
+		{"another interface of the zone", "vr", "e1", false, false},
+		{"other VR with the same zone", "blue", "", false, false},
+		{"out-of-band interface", "blue", "e1", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := lab()
+			cfg.VirtualRouters = append(cfg.VirtualRouters, firemon.VirtualRouter{Name: "blue"})
+			cfg.Interfaces = append(cfg.Interfaces, firemon.Interface{Name: "other", Zone: "trust", VirtualRouter: tc.vr, Management: tc.management})
+			in := intent(t, "10.0.1.9", "172.16.0.10", "tcp/443")
+			in.VirtualRouter, in.IngressInterface = "vr", tc.iface
+			p := plan(t, cfg, in)
+			if p.Verified != tc.verified || (!p.Verified && !strings.Contains(strings.Join(p.Unknown, " "), design.ErrOutsideIntent.Error())) {
+				t.Fatalf("verified=%v reason=%q", p.Verified, p.VerifyError)
+			}
+		})
+	}
+}

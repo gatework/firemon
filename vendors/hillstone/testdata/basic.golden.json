@@ -7,6 +7,7 @@
     "intrazone_action": "deny",
     "interzone_action": "deny",
     "default_virtual_router": "trust-vr",
+    "static_route_distance": 1,
     "nat_order": "separate",
     "static_nat_first": true,
     "numeric_rule_ids": true

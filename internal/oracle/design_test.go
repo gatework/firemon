@@ -29,9 +29,17 @@ type device struct {
 
 func loadDevice(tb testing.TB, path string) (device, bool) {
 	tb.Helper()
-	raw, err := os.ReadFile(path)
+	d, ok, err := readDevice(path)
 	if err != nil {
 		tb.Fatal(err)
+	}
+	return d, ok
+}
+
+func readDevice(path string) (device, bool, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return device{}, false, err
 	}
 	text := string(raw)
 	if !strings.HasSuffix(text, "\n") {
@@ -40,14 +48,14 @@ func loadDevice(tb testing.TB, path string) (device, bool) {
 	d := device{text: text}
 	var cfg *firemon.Config
 	switch {
-	case strings.Contains(text[:min(len(text), 4096)], "\nVersion 5."):
+	case strings.Contains(text[:min(len(text), 4096)], "\nVersion 5.") || strings.HasPrefix(text, "Version 5."):
 		p := hillstone.New(hillstone.Options{})
 		cfg, err = p.Parse(text)
 		d.render = hillstone.Renderer{}.Render
 		d.readback = func(cmds []string) (*firemon.Config, error) {
 			return p.Parse(text + strings.Join(cmds, "\n") + "\n")
 		}
-	case strings.Contains(text, "\nset rulebase security rules "):
+	case strings.Contains(text, "\nset rulebase security rules ") || strings.HasPrefix(text, "set rulebase security rules "):
 		p := paloalto.New(paloalto.Options{})
 		cfg, err = p.Parse(text)
 		d.render = paloalto.Renderer{}.Render
@@ -55,15 +63,13 @@ func loadDevice(tb testing.TB, path string) (device, bool) {
 			return p.Parse(panApply(text, cmds))
 		}
 	default:
-		return device{}, false
+		return device{}, false, nil
 	}
 	if err != nil {
-		tb.Fatal(err)
+		return device{}, true, err
 	}
-	if d.fw, err = firemon.Compile(cfg); err != nil {
-		tb.Fatal(err)
-	}
-	return d, true
+	d.fw, err = firemon.Compile(cfg)
+	return d, true, err
 }
 
 // loopResult counts the outcomes of design loops on one firewall.
@@ -79,8 +85,7 @@ type loopResult struct {
 // boundaries, then proves each plan: once applied, the packet is allowed;
 // packets next to it decide as before; and the rendered commands read back
 // to the predicted configuration.
-func designLoop(t *testing.T, d device, limit int) loopResult {
-	t.Helper()
+func designLoop(d device, limit int) loopResult {
 	engine := query.New(d.fw, query.Options{Now: func() time.Time { return at }})
 	planner := design.New(d.fw, design.Options{Now: func() time.Time { return at }})
 	zones := zoneNames(d.fw)
@@ -244,7 +249,7 @@ func TestDesignLoop_Fixtures(t *testing.T) {
 		if !ok {
 			t.Fatal("fixture not recognised")
 		}
-		r := designLoop(t, d, 10)
+		r := designLoop(d, 10)
 		reportLoop(t, r)
 		if r.designed == 0 {
 			t.Error("nothing was designed")
@@ -253,25 +258,15 @@ func TestDesignLoop_Fixtures(t *testing.T) {
 }
 
 // TestDesignLoop_Corpus proves designs on every configuration of the
-// private corpus; it prints counts and synthetic rule names only (TST-3).
+// private corpus; it prints aggregate counts only (TST-3).
 func TestDesignLoop_Corpus(t *testing.T) {
 	t.Parallel()
-	dir := os.Getenv("FIREMON_CORPUS")
-	if dir == "" {
-		t.Skip("FIREMON_CORPUS not set")
-	}
-	paths, err := filepath.Glob(filepath.Join(dir, "*.txt"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, path := range paths {
-		t.Run(filepath.Base(path), func(t *testing.T) {
-			t.Parallel()
-			d, ok := loadDevice(t, path)
-			if !ok {
-				t.Skip("not a firewall configuration")
-			}
-			reportLoop(t, designLoop(t, d, 12))
-		})
-	}
+	checkCorpus(t, func(d device, c corpusCounts) bool {
+		r := designLoop(d, 12)
+		c["designed"] += r.designed
+		c["uncertain"] += r.uncertain
+		c["unchanged"] += r.unchanged
+		c["refused"] += r.refused
+		return len(r.failures) == 0
+	})
 }

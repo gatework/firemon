@@ -2,6 +2,7 @@ package paloalto_test
 
 import (
 	"encoding/json"
+	"errors"
 	"net/netip"
 	"slices"
 	"strings"
@@ -240,5 +241,53 @@ func TestRule_InspectionRoundTrip(t *testing.T) {
 	}
 	if !slices.Contains(script.Commands, "set rulebase security rules r1 profile-setting group Protect") {
 		t.Fatalf("commands %q", script.Commands)
+	}
+}
+
+func TestVirtualSystemScope(t *testing.T) {
+	t.Parallel()
+	const rule = "rulebase security rules web action allow"
+	const shared = "set shared address common ip-netmask 192.0.2.1\nset network virtual-router default\n"
+	cfg, second := compileSet(t, shared+"set vsys vsys2 "+rule)
+	_, first := compileSet(t, shared+"set vsys vsys1 "+rule)
+	_, flat := compileSet(t, shared+"set "+rule)
+	if cfg.VirtualSystem != "vsys2" || first.Fingerprint() != flat.Fingerprint() || second.Fingerprint() == first.Fingerprint() {
+		t.Fatalf("virtual-system identity: explicit %q, default aliases %t, distinct scopes %t",
+			cfg.VirtualSystem, first.Fingerprint() == flat.Fingerprint(), second.Fingerprint() != first.Fingerprint())
+	}
+	p := paloalto.New(paloalto.Options{})
+	for _, other := range []string{"set vsys vsys1 ", "set "} {
+		a, b := "set vsys vsys2 "+rule, other+"rulebase security rules web action deny"
+		for _, text := range []string{a + "\n" + b, b + "\n" + a} {
+			if cfg, err := p.ParseContext(t.Context(), text); cfg != nil || !errors.Is(err, paloalto.ErrMultipleVirtualSystems) {
+				t.Fatalf("cross-scope rules were not rejected: %v", err)
+			}
+		}
+	}
+	plan := &design.Plan{VirtualSystem: second.VirtualSystem(), Changes: []design.Change{design.AddRule{Rule: cfg.Rules[0]}}}
+	if script, err := (paloalto.Renderer{}).Render(plan); err == nil || len(script.Commands)+len(script.Rollback) != 0 {
+		t.Fatalf("unqualified forward or rollback commands for a non-default virtual system: %+v, %v", script, err)
+	}
+}
+
+func TestIPv6InterfaceActivationAndRouteFamilies(t *testing.T) {
+	t.Parallel()
+	const port = "set network interface ethernet ethernet1/1 layer3 ipv6 "
+	const route = "set network virtual-router default routing-table "
+	cfg, _ := compileSet(t, port+"address 2001:db8::1/64 enable-on-interface yes\n"+
+		port+"address 2001:db8::2/64 enable-on-interface no\n"+port+"enabled yes\n"+
+		route+"ip static-route same destination 192.0.2.0/24\n"+
+		route+"ipv6 static-route same destination 2001:db8:2::/64\n"+
+		route+"ipv6 static-route same nexthop ipv6-address 2001:db8::2\n"+
+		route+"ip static-route invalid destination 2001:db8:3::/64\n"+
+		route+"ipv6 static-route invalid destination 2001:db8:4::/64\n"+
+		route+"ipv6 static-route invalid nexthop ip-address 192.0.2.2")
+	if len(cfg.Interfaces) != 1 || !slices.Equal(cfg.Interfaces[0].Addresses, []netip.Prefix{netip.MustParsePrefix("2001:db8::1/64")}) ||
+		len(cfg.Routes) != 2 || cfg.Routes[1].NextHop.String() != "2001:db8::2" || len(cfg.Diagnostics) != 2 {
+		t.Fatalf("valid interface addresses, routes and invalid families: %+v, %+v, %+v", cfg.Interfaces, cfg.Routes, cfg.Diagnostics)
+	}
+	cfg, _ = compileSet(t, port+"address 2001:db8::1/64 enable-on-interface yes\n"+port+"enabled no")
+	if len(cfg.Interfaces) != 1 || len(cfg.Interfaces[0].Addresses) != 0 {
+		t.Fatal("a disabled interface contributed connected IPv6 routes")
 	}
 }

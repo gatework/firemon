@@ -1,65 +1,75 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"fmt"
-	"io"
+	"os"
 	"time"
-
-	"github.com/gatework/netops/term"
 
 	"github.com/spf13/cobra"
 
+	"github.com/gatework/netops/apply"
+	"github.com/gatework/netops/change"
+	"github.com/gatework/netops/term"
+
+	"github.com/gatework/firemon"
 	"github.com/gatework/firemon/adapter/filestore"
+	"github.com/gatework/firemon/adapter/netconnector"
 	"github.com/gatework/firemon/deploy"
+	"github.com/gatework/firemon/design"
 	"github.com/gatework/firemon/internal/bootstrap"
 	"github.com/gatework/firemon/internal/workflow"
+	"github.com/gatework/firemon/planfile"
 )
 
 func newDeployCmd(o *options) *cobra.Command {
 	var in intentFlags
 	var apply, yes bool
-	var journalRoot, authzPath string
+	var journalRoot, authzPath, planPath, refresh string
+	var verbosity int
 	var leaseTTL time.Duration
 	cmd := &cobra.Command{
 		Use:   "deploy",
-		Short: "在设备上设计变更；加 --apply 时下发、核对并保存",
-		Long: "读取设备运行配置，设计并渲染变更，然后打印出来。\n" +
-			"不加 --apply 并确认时不会向设备发送任何命令。加 --apply 时，设备配置必须仍与设计时一致；\n" +
-			"每次写入都记日志，不自动重试；保存或提交前会回读配置并核对。",
-		Args: cobra.NoArgs,
+		Short: "预览设备变更方案，核验目标和配置基线后执行下发",
+		Long: "用 --plan-file 离线审阅已导出的设备方案，或用 --host 和访问条件读取设备配置并设计变更。\n" +
+			"默认预览目标设备、完整下发命令和回退命令。指定 --apply 后核对设备配置基线，并在确认后执行。\n" +
+			"StoneOS 写入后回读并保存；PAN-OS 提交后回读。执行回执分别记录写入、回读、保存或提交及快照更新结果。",
+		Example: "  firemon deploy --plan-file plans/edge.json\n" +
+			"  firemon deploy --plan-file plans/edge.json --ssh-user netops --apply\n" +
+			"  firemon deploy --host 192.0.2.1 --vendor hillstone --ssh-user netops --src 10.0.0.5 --dst 172.16.0.10 --service tcp/443",
+		Args: usageArgs(cobra.NoArgs),
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			if o.file != "" {
-				return &usageError{errors.New("deploy 直接读取设备，不要指定 --config")}
+			if err := validateDeployment(cmd, apply, planPath, in); err != nil {
+				return err
 			}
-			if o.device.host == "" {
-				return &usageError{errors.New("deploy 需要用 --host 指定设备地址")}
+			if journalRoot == "" {
+				journalRoot = defaultJournalRoot(o.deps.Getenv)
 			}
-			// --snapshot-name names the stored snapshot to refresh after the
-			// change; the configuration itself is read from the device.
-			refresh := o.snapshot
-			o.snapshot = ""
+			reviewed, done, err := o.prepareReview(cmd, planPath, journalRoot, apply, verbosity)
+			if done || err != nil {
+				return err
+			}
 			loaded, platform, err := o.load(cmd.Context())
 			if err != nil {
-				return err
+				return o.failedReview(cmd, journalRoot, reviewed, err)
 			}
-			in.logSetting = o.logSetting
-			intent, err := in.intent(platform.Services)
+			prop, err := o.deployProposal(cmd, in, loaded, platform, reviewed)
 			if err != nil {
+				return o.failedReview(cmd, journalRoot, reviewed, err)
+			}
+			if err := previewDeployment(cmd, o.json, apply, verbosity, prop, loaded, platform); err != nil {
 				return err
 			}
-			prop, err := workflow.Propose(loaded.Firewall, platform, intent, o.deps.Now)
-			if err != nil {
-				return err
-			}
-			if err := printProposal(cmd, o.json, prop, loaded.Firewall); err != nil {
-				return err
-			}
-			if !apply || len(prop.Plan.Changes) == 0 {
+			if prop.Plan.Verified && prop.Plan.Status == design.StatusNoChange && len(prop.Plan.Changes) == 0 &&
+				len(prop.Plan.Conflicts) == 0 && len(prop.Plan.Unknown) == 0 {
 				return nil
 			}
-			if !prop.Plan.Verified {
-				return errors.New("方案未通过验证，拒绝下发")
+			if err := deploy.CheckPlan(prop.Plan); err != nil {
+				return errUndecided
+			}
+			if !apply {
+				return nil
 			}
 			prompt := term.Prompt{In: cmd.InOrStdin(), Out: cmd.ErrOrStderr(), Interactive: o.deps.Interactive}
 			if err := prompt.ConfirmContext(cmd.Context(), "确认把以上命令下发到设备？", "yes", yes); err != nil {
@@ -68,31 +78,101 @@ func newDeployCmd(o *options) *cobra.Command {
 				}
 				return err
 			}
-			if journalRoot == "" {
-				journalRoot = defaultJournalRoot(o.deps.Getenv)
-			}
 			guard, err := bootstrap.Guard(cmd.Context(), o.deps.Getenv, authzPath, leaseTTL)
 			if err != nil {
 				return err
 			}
-			if err := o.push(cmd, platform, prop, journalRoot, guard); err != nil {
-				return err
-			}
-			return o.refreshSnapshot(cmd, platform, refresh)
+			return o.push(cmd, platform, prop, journalRoot, guard, refresh)
 		},
 	}
 	in.register(cmd)
 	f := cmd.Flags()
-	f.BoolVar(&apply, "apply", false, "把变更下发到设备（默认只演练）")
+	f.StringVar(&planPath, "plan-file", "", "读取 search、block 或 converge plan 导出的单设备方案（JSON）")
+	f.StringVar(&refresh, "refresh-snapshot", "", "执行成功后将设备回读配置写入此快照；省略时更新与管理地址及厂商唯一匹配的已有快照")
+	f.CountVarP(&verbosity, "verbose", "v", "显示配置基线，使用 --plan-file 时另列方案摘要和预期配置指纹")
+	f.BoolVar(&apply, "apply", false, "核对配置基线并将变更下发到目标设备")
 	f.BoolVar(&yes, "yes", false, "加 --apply 时不再询问确认")
 	f.StringVar(&journalRoot, "journal", "", "下发日志目录（默认 ~/.local/share/gatework/firemon/deploy）")
-	f.StringVar(&authzPath, "authz", "", "权限策略文件（省略表示不做权限检查）")
-	f.DurationVar(&leaseTTL, "lease-ttl", time.Hour, "设备租约时长；进程异常退出后到期自动释放")
+	f.StringVar(&authzPath, "authz", "", "设备变更权限策略文件")
+	f.DurationVar(&leaseTTL, "lease-ttl", time.Hour, "设备租约时长，执行期间自动续约")
 	return cmd
 }
 
-func (o *options) push(cmd *cobra.Command, platform bootstrap.Platform, prop workflow.Proposal, journalRoot string, guard deploy.Guard) error {
-	client, err := o.device.client(platform, o.deps)
+func validateDeployment(cmd *cobra.Command, apply bool, planPath string, in intentFlags) error {
+	if !apply {
+		for _, flag := range []string{"yes", "refresh-snapshot", "lease-ttl", "authz", "journal"} {
+			if cmd.Flags().Changed(flag) {
+				return &usageError{fmt.Errorf("--%s 仅用于执行设备变更，请同时指定 --apply 或移除此参数以预览", flag)}
+			}
+		}
+	}
+	if planPath == "" && (in.src == "" || in.dst == "" || in.service == "") {
+		return &usageError{errors.New("请用 --plan-file 指定已审阅方案，或用 --host、--src、--dst、--service 指定目标设备与访问需求")}
+	}
+	return nil
+}
+
+// prepareReview resolves work that a sealed plan can complete offline.
+func (o *options) prepareReview(cmd *cobra.Command, path, journalRoot string, apply bool, verbosity int) (*planfile.Document, bool, error) {
+	if path == "" {
+		return nil, false, nil
+	}
+	doc, err := o.readReview(cmd, path)
+	if err != nil {
+		return nil, false, err
+	}
+	if !apply {
+		return doc, true, previewReview(cmd, o.json, verbosity, doc)
+	}
+	found, err := o.previousReview(cmd, journalRoot, doc)
+	return doc, found, err
+}
+
+func previewDeployment(cmd *cobra.Command, asJSON, apply bool, verbosity int, prop workflow.Proposal, loaded workflow.Loaded, platform bootstrap.Platform) error {
+	target, err := netconnector.Target(platform.Vendor, loaded.Host)
+	if err != nil {
+		return err
+	}
+	target.Name = loaded.Firewall.Hostname()
+	var script change.Script
+	if prop.Review != nil {
+		target, script = prop.Review.Target(), prop.Review.Script()
+	} else if len(prop.Script.Commands) > 0 {
+		script = platform.DeploymentScript(prop.Script)
+	}
+	confirm := apply && prop.Plan.Ready()
+	if asJSON && !confirm {
+		changes := make([]string, 0, len(prop.Plan.Changes))
+		for _, c := range prop.Plan.Changes {
+			changes = append(changes, c.String())
+		}
+		return writeJSON(cmd.OutOrStdout(), proposalView{Plan: prop.Plan, Target: target, ChangeList: changes, Script: script})
+	}
+	p := &printer{w: cmd.OutOrStdout()}
+	if confirm {
+		p.w = cmd.ErrOrStderr()
+	}
+	p.f("目标设备 %s（%s）\n", target.Label(), platform.Vendor)
+	printProposal(p, prop.Plan, loaded.Firewall, verbosity)
+	printCommands(p, "下发命令", script.Commands)
+	if !confirm || verbosity >= 2 {
+		printCommands(p, "回退命令", script.Rollback)
+	}
+	return p.err
+}
+
+func printCommands(p *printer, label string, commands []change.Command) {
+	if len(commands) == 0 {
+		return
+	}
+	p.f("\n%s（%d 条）\n", label, len(commands))
+	for _, c := range commands {
+		p.f("%s\n", c.Display())
+	}
+}
+
+func (o *options) push(cmd *cobra.Command, platform bootstrap.Platform, prop workflow.Proposal, journalRoot string, guard deploy.Guard, name string) error {
+	client, err := o.device.client(platform, o.deps.Getenv, o.deps.Environ)
 	if err != nil {
 		return err
 	}
@@ -100,21 +180,89 @@ func (o *options) push(cmd *cobra.Command, platform bootstrap.Platform, prop wor
 	if err != nil {
 		return err
 	}
-	receipt, err := workflow.Apply(cmd.Context(), client, platform, prop, journal, guard, o.deps.Now)
-	p := &printer{w: o.deployMessages(cmd)}
-	p.f("\n下发结果：%s，日志 %s\n", receipt.Record.Status, dir)
-	if err != nil {
-		p.f("回退命令见上方；不会自动重试\n")
-		return errors.Join(err, p.err)
+	refresh := o.snapshotRefresh(cmd.Context(), name, platform)
+	receipt, err := workflow.Apply(cmd.Context(), client, platform, prop, journal, guard, refresh, o.deps.Now)
+	if prop.Review != nil {
+		return printReceipt(cmd, o.json, receipt, err, dir, prop.Review.Script(), prop.Review)
 	}
-	return p.err
+	return printReceipt(cmd, o.json, receipt, err, dir, platform.DeploymentScript(prop.Script), nil)
 }
 
-func (o *options) deployMessages(cmd *cobra.Command) io.Writer {
-	if o.json {
-		return cmd.ErrOrStderr()
+// A concurrent invocation can finish after the first lookup but before replay.
+func (o *options) failedReview(cmd *cobra.Command, root string, doc *planfile.Document, cause error) error {
+	if doc == nil {
+		return cause
 	}
-	return cmd.OutOrStdout()
+	found, err := o.previousReview(cmd, root, doc)
+	if found {
+		return err
+	}
+	return errors.Join(cause, err)
+}
+
+func (o *options) previousReview(cmd *cobra.Command, root string, doc *planfile.Document) (bool, error) {
+	if _, err := os.Stat(root); errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	} else if err != nil {
+		return false, err
+	}
+	j, dir, err := bootstrap.Journal(root)
+	if err != nil {
+		return false, err
+	}
+	script := doc.Script()
+	r, found, err := deploy.PreviousReview(cmd.Context(), j, doc)
+	if !found {
+		return false, err
+	}
+	return true, printReceipt(cmd, o.json, r, err, dir, script, doc)
+}
+
+var deploymentPhaseText = map[deploy.Phase]string{
+	deploy.Skipped: "未执行", deploy.Pending: "待确认", deploy.Partial: "已部分写入",
+	deploy.Confirmed: "已确认", deploy.Unconfirmed: "结果未确认", deploy.Failed: "失败",
+}
+
+var executionStatusText = map[apply.Status]string{
+	apply.StatusPlanned: "已计划", apply.StatusExecuting: "执行中", apply.StatusVerified: "已验证",
+	apply.StatusSatisfied: "已满足", apply.StatusDryRun: "演练", apply.StatusFailed: "失败", apply.StatusUncertain: "结果未确认",
+}
+
+func printReceipt(cmd *cobra.Command, asJSON bool, receipt deploy.Receipt, err error, dir string, script change.Script, review deploy.Review) error {
+	if receipt.Previous && (review == nil || receipt.ReviewDigest != review.Digest()) {
+		// The original command journal contains the redacted forward script.
+		// A different approval cannot establish the historical rollback.
+		script = change.Script{Commands: change.Commands(receipt.Record.Commands...)}
+	}
+	if asJSON {
+		out := struct {
+			Receipt deploy.Receipt `json:"receipt"`
+			Journal string         `json:"journal"`
+			Script  change.Script  `json:"script"`
+		}{receipt, dir, script}
+		return errors.Join(err, writeJSON(cmd.OutOrStdout(), out))
+	}
+	p := &printer{w: cmd.OutOrStdout()}
+	if receipt.Previous {
+		p.f("显示先前的执行回执，本次未发送命令\n")
+	}
+	if target := receipt.Record.Identity.Device; target.Mgmt.IsValid() {
+		p.f("目标设备 %s\n", target.Label())
+	}
+	phase := func(value deploy.Phase) string { return text(deploymentPhaseText, value, string(value)) }
+	p.f("\n下发结果：%s，设备写入 %s，配置回读 %s，设备保存或提交 %s，快照 %s，日志 %s\n",
+		text(executionStatusText, receipt.Record.Status, string(receipt.Record.Status)), phase(receipt.Writes),
+		phase(receipt.Readback), phase(receipt.Persistence), phase(receipt.Snapshot), dir)
+	if receipt.Snapshot == deploy.Skipped && receipt.Persistence == deploy.Confirmed && err == nil {
+		p.f("如需更新设备快照，请运行 firemon collect 并指定快照名\n")
+	}
+	if err != nil && receipt.MayHaveWritten() {
+		if review != nil && len(script.Rollback) != 0 {
+			p.f("回退命令见本次审阅的方案\n")
+		}
+		p.f("请按回执核对设备当前配置与已确认的写入，再决定是否回退\n")
+	}
+	return errors.Join(err, p.err)
 }
 
 // defaultJournalRoot is the deploy journal root,
@@ -123,45 +271,56 @@ func defaultJournalRoot(getenv func(string) string) string {
 	return dataDir(getenv, "deploy", "firemon-journal")
 }
 
-// refreshSnapshot stores the device's configuration after a change, so
-// that the next search sees it and does not design the same change again.
-// The snapshot is the one --snapshot-name names, else the one stored from the
-// same device address.
-func (o *options) refreshSnapshot(cmd *cobra.Command, platform bootstrap.Platform, name string) error {
+// snapshotRefresh selects the publication before the first device write.
+// A collection during deployment therefore wins over an older readback.
+func (o *options) snapshotRefresh(ctx context.Context, name string, platform bootstrap.Platform) deploy.Refresh {
+	// Local selection failures belong to the snapshot phase of the receipt.
+	failed := func(err error) deploy.Refresh {
+		return func(context.Context, *firemon.Config, string) (bool, error) { return false, err }
+	}
 	store, err := bootstrap.OpenSnapshots(o.store)
 	if err != nil {
-		return err
+		return failed(err)
 	}
-	if name == "" {
-		snaps, err := store.List(cmd.Context())
-		if err != nil {
-			return err
-		}
-		for _, s := range snaps {
-			if s.Host != "" && s.Host == o.device.host {
-				name = s.Device
-				break
+	snaps, err := store.List(ctx)
+	if err != nil {
+		return failed(err)
+	}
+	host, err := snapshotHost("", o.device.host)
+	if err != nil {
+		return failed(err)
+	}
+	explicit := name != ""
+	var expected *filestore.Snapshot
+	for i := range snaps {
+		s := &snaps[i]
+		if explicit {
+			if s.Device == name {
+				if _, err := snapshotHost(s.Host, host); err != nil || s.Vendor != platform.Vendor {
+					return failed(fmt.Errorf("快照 %s 属于另一台设备", name))
+				}
+				expected = s
 			}
+			continue
+		}
+		if _, hostErr := snapshotHost(s.Host, host); s.Host != "" && hostErr == nil && s.Vendor == platform.Vendor {
+			if name != "" {
+				return failed(errors.New("该管理地址关联多个快照，请用 --refresh-snapshot 指定要更新的名称"))
+			}
+			name = s.Device
+			expected = s
 		}
 	}
-	p := &printer{w: o.deployMessages(cmd)}
 	if name == "" {
-		p.f("提示：快照库中没有该设备的快照；下次用 --snapshot-name 指定快照名，下发后会自动更新它，否则请运行 firemon collect\n")
-		return p.err
+		return nil
 	}
-	client, err := o.device.client(platform, o.deps)
-	if err != nil {
-		return err
+	return func(ctx context.Context, cfg *firemon.Config, raw string) (bool, error) {
+		if cfg == nil || cfg.Vendor != platform.Vendor || raw == "" {
+			return false, errors.New("设备未返回可保存的配置快照")
+		}
+		_, err := store.Refresh(ctx, filestore.Snapshot{
+			Device: name, Host: host, CollectedAt: o.deps.Now().UTC(), Config: cfg, Raw: raw, ServiceBook: platform.Services,
+		}, expected)
+		return err == nil, err
 	}
-	loaded, err := workflow.Load(cmd.Context(), workflow.Source{Platform: platform, Device: client})
-	if err != nil {
-		return fmt.Errorf("下发成功，但更新快照 %s 时读取设备失败，请运行 firemon collect：%w", name, err)
-	}
-	if _, err := store.Save(cmd.Context(), filestore.Snapshot{
-		Device: name, Host: o.device.host, CollectedAt: o.deps.Now().UTC(), Config: loaded.Config, Raw: loaded.Raw,
-	}); err != nil {
-		return err
-	}
-	p.f("快照 %s 已按下发后的设备配置更新；同集群的备机经 HA 同步后，用 firemon collect 更新其快照\n", name)
-	return p.err
 }

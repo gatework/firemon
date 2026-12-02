@@ -7,6 +7,7 @@ import (
 
 	"github.com/gatework/firemon"
 	"github.com/gatework/firemon/design"
+	"github.com/gatework/firemon/traffic"
 )
 
 // policyRoutes translates policy-based routing. Targets differ in how
@@ -15,14 +16,19 @@ import (
 // StoneOS one ordered policy is bound to each ingress. Each source entry
 // keeps its place in the order of every ingress it applies to.
 func (tr *translator) policyRoutes() {
-	if len(tr.src.PolicyRoutes) == 0 {
-		return
+	var bindings []firemon.PolicyBinding
+	for _, b := range tr.src.PolicyBindings {
+		if tr.managementPort(b.Interface) {
+			tr.item(ItemKindPolicyBinding, b.Policy+"@"+b.Interface, FidelityUntranslatable, "the policy is bound to the out-of-band management port")
+			continue
+		}
+		bindings = append(bindings, b)
 	}
 	if tr.caps.PerRulePolicyRouteID != "" {
-		tr.perRulePolicyRoutes()
+		tr.perRulePolicyRoutes(bindings)
 		return
 	}
-	tr.perIngressPolicyRoutes()
+	tr.perIngressPolicyRoutes(bindings)
 }
 
 // pbrSource names one source entry in items.
@@ -34,7 +40,14 @@ func (tr *translator) pbrEntry(r firemon.PolicyRoute) (firemon.PolicyRoute, rule
 	res := ruleResult{fidelity: FidelityExact}
 	out := firemon.PolicyRoute{VirtualRouter: tr.vr(r.VirtualRouter), NextHop: r.NextHop, Disabled: r.Disabled}
 	if len(r.Conditions) > 0 {
-		res.untranslatable("criteria beyond addresses and services (users, applications, tracking) are not translated")
+		res.untranslatable("criteria beyond addresses and services (users, applications, schedules, path monitoring) are not translated")
+	}
+	if tr.caps.SymmetricReturn {
+		out.SymmetricReturn, out.ReturnNextHops = r.SymmetricReturn, slices.Clone(r.ReturnNextHops)
+	} else if r.SymmetricReturn {
+		res.untranslatable("the target policy cannot preserve symmetric return for established sessions")
+	} else if len(r.ReturnNextHops) != 0 {
+		res.notes = append(res.notes, "the disabled symmetric return gateway list is not carried over")
 	}
 	if (r.NegateSource || r.NegateDestination) && !tr.caps.NegateAddresses {
 		res.untranslatable("the target cannot negate policy route addresses")
@@ -67,33 +80,54 @@ func (tr *translator) pbrEntry(r firemon.PolicyRoute) (firemon.PolicyRoute, rule
 // egress interface, found from the next hop when the source names none;
 // StoneOS forwards to a next hop and reaches it by its routes.
 func (tr *translator) pbrForwarding(res *ruleResult, out *firemon.PolicyRoute, r firemon.PolicyRoute) {
-	if tr.caps.PerRulePolicyRouteID == "" {
-		if !r.NextHop.IsValid() {
-			res.untranslatable("the target forwards policy routes to a next hop; the source names only an egress interface")
-		}
+	if tr.managementPort(r.Interface) {
+		res.untranslatable("the policy route forwards through the out-of-band management port")
 		return
 	}
-	if r.Interface != "" {
+	explicit := tr.caps.PerRulePolicyRouteID != ""
+	if explicit && r.Interface != "" {
 		out.Interface = tr.iface(r.Interface)
 		return
 	}
-	for _, i := range tr.out.Interfaces {
-		if slices.ContainsFunc(i.Addresses, func(p netip.Prefix) bool { return r.NextHop.IsValid() && p.Contains(r.NextHop) }) {
-			out.Interface = i.Name
-			return
-		}
+	if !r.NextHop.IsValid() {
+		res.untranslatable("the target requires a reachable next hop for this policy route")
+		return
 	}
-	res.untranslatable("no target interface is connected to the next hop " + r.NextHop.String())
+	if !explicit && r.Interface == "" {
+		return // both sides use their routing table to reach the next hop
+	}
+	vr := cmpVR(r.VirtualRouter, tr.src.Semantics.DefaultVirtualRouter)
+	exits, lost := tr.fw.Forward(vr, traffic.AddressRange(r.NextHop, r.NextHop))
+	if len(exits) != 1 || !lost.IsEmpty() || exits[0].Interface == "" {
+		res.untranslatable("the routing table does not establish one forwarding interface for the next hop")
+		return
+	}
+	exit := exits[0]
+	if !explicit {
+		if exit.Interface != r.Interface || (exit.NextHop.IsValid() && exit.NextHop != r.NextHop) {
+			res.untranslatable("the target's next-hop lookup would change the explicit forwarding interface or gateway")
+		}
+		return
+	}
+	out.Interface = tr.iface(exit.Interface)
+	if exit.NextHop.IsValid() && exit.NextHop != r.NextHop {
+		out.NextHop = exit.NextHop
+		res.approximate("the recursively resolved next hop is written as a fixed gateway")
+	}
 }
 
 // perRulePolicyRoutes writes one forwarding rule per source entry, bound
 // to the ingresses of its source policy.
-func (tr *translator) perRulePolicyRoutes() {
+func (tr *translator) perRulePolicyRoutes(bindings []firemon.PolicyBinding) {
 	created := map[string][]string{} // source policy -> target rules
 	for _, r := range tr.src.PolicyRoutes {
 		out, res := tr.pbrEntry(r)
 		if res.fidelity == FidelityUntranslatable {
 			tr.item(ItemKindPolicyRoute, pbrSource(r), res.fidelity, joinNotes(res.notes))
+			continue
+		}
+		if !slices.ContainsFunc(bindings, func(b firemon.PolicyBinding) bool { return b.Policy == r.Policy }) {
+			tr.item(ItemKindPolicyRoute, pbrSource(r), FidelityApproximate, "the policy has no data-plane ingress and is not written")
 			continue
 		}
 		name := r.Policy
@@ -103,7 +137,7 @@ func (tr *translator) perRulePolicyRoutes() {
 		out.Policy, out.ID = tr.names.fresh(nsPolicyRoute, name), tr.caps.PerRulePolicyRouteID
 		tr.out.PolicyRoutes = append(tr.out.PolicyRoutes, out)
 		tr.changes.pbr = append(tr.changes.pbr, design.AddPolicyRoute{Route: out})
-		for _, b := range tr.src.PolicyBindings {
+		for _, b := range bindings {
 			if b.Policy != r.Policy {
 				continue
 			}
@@ -114,8 +148,8 @@ func (tr *translator) perRulePolicyRoutes() {
 		created[r.Policy] = append(created[r.Policy], out.Policy)
 		tr.item(ItemKindPolicyRoute, pbrSource(r), res.fidelity, joinNotes(res.notes), out.Policy)
 	}
-	for _, b := range tr.src.PolicyBindings {
-		tr.bindingItem(b, created[b.Policy])
+	for _, b := range bindings {
+		tr.bindingItem(b, created[b.Policy]...)
 	}
 }
 
@@ -126,10 +160,10 @@ func (i ingress) String() string { return i.zone + i.iface }
 
 // perIngressPolicyRoutes writes one ordered policy per ingress, with every
 // source entry bound to it in source order.
-func (tr *translator) perIngressPolicyRoutes() {
+func (tr *translator) perIngressPolicyRoutes(bindings []firemon.PolicyBinding) {
 	var ingresses []ingress
 	policies := map[ingress][]string{}
-	for _, b := range tr.src.PolicyBindings {
+	for _, b := range bindings {
 		in := ingress{zone: b.Zone, iface: b.Interface}
 		if !slices.Contains(ingresses, in) {
 			ingresses = append(ingresses, in)
@@ -143,7 +177,7 @@ func (tr *translator) perIngressPolicyRoutes() {
 		targets []string
 	}
 	entries := make([]entry, len(tr.src.PolicyRoutes))
-	created := map[string][]string{}
+	created := map[firemon.PolicyBinding]string{}
 	for _, in := range ingresses {
 		name := "pbr-" + in.String()
 		if len(policies[in]) == 1 {
@@ -164,6 +198,7 @@ func (tr *translator) perIngressPolicyRoutes() {
 			tr.out.PolicyRoutes = append(tr.out.PolicyRoutes, out)
 			tr.changes.pbr = append(tr.changes.pbr, design.AddPolicyRoute{Route: out})
 			entries[i].targets = append(entries[i].targets, policy+"/"+out.ID)
+			created[firemon.PolicyBinding{Policy: r.Policy, Zone: in.zone, Interface: in.iface}] = policy
 		}
 		if n == 0 {
 			continue
@@ -171,9 +206,6 @@ func (tr *translator) perIngressPolicyRoutes() {
 		tb := tr.binding(firemon.PolicyBinding{Zone: in.zone, Interface: in.iface}, policy)
 		tr.out.PolicyBindings = append(tr.out.PolicyBindings, tb)
 		tr.changes.pbr = append(tr.changes.pbr, design.AddPolicyBinding{Binding: tb})
-		for _, p := range policies[in] {
-			created[p] = append(created[p], policy)
-		}
 	}
 	for i, r := range tr.src.PolicyRoutes {
 		e := entries[i]
@@ -186,8 +218,12 @@ func (tr *translator) perIngressPolicyRoutes() {
 			tr.item(ItemKindPolicyRoute, pbrSource(r), e.res.fidelity, joinNotes(e.res.notes), e.targets...)
 		}
 	}
-	for _, b := range tr.src.PolicyBindings {
-		tr.bindingItem(b, created[b.Policy])
+	for _, b := range bindings {
+		if policy, ok := created[b]; ok {
+			tr.bindingItem(b, policy)
+		} else {
+			tr.bindingItem(b)
+		}
 	}
 }
 
@@ -213,7 +249,7 @@ func (tr *translator) binding(b firemon.PolicyBinding, policy string) firemon.Po
 	return out
 }
 
-func (tr *translator) bindingItem(b firemon.PolicyBinding, policies []string) {
+func (tr *translator) bindingItem(b firemon.PolicyBinding, policies ...string) {
 	src := b.Policy + "@" + b.Zone + b.Interface
 	if len(policies) == 0 {
 		tr.item(ItemKindPolicyBinding, src, FidelityUntranslatable, "none of the policy's entries could be translated")
@@ -228,4 +264,62 @@ func (tr *translator) bindingItem(b firemon.PolicyBinding, policies []string) {
 		targets[i] = p + "@" + at
 	}
 	tr.item(ItemKindPolicyBinding, src, FidelityExact, "", targets...)
+}
+
+// verifyPolicyRoutes compares each source entry with every read-back entry
+// made from it. Equal next-hop commands alone do not establish equal exits.
+func (tr *translator) verifyPolicyRoutes(items []Item, back *firemon.Firewall) {
+	source := tr.fw.PolicyRoutes()
+	target := make(map[string]*firemon.PBRRule)
+	for _, r := range back.PolicyRoutes() {
+		id := pbrSource(r.Spec())
+		if tr.caps.PerRulePolicyRouteID != "" {
+			id = r.Spec().Policy
+		}
+		target[id] = r
+	}
+	next := 0 // source entries and report items share device order
+	for i := range items {
+		it := &items[i]
+		if it.Kind != ItemKindPolicyRoute {
+			continue
+		}
+		before := source[next]
+		next++
+		if it.Fidelity != FidelityExact {
+			continue
+		}
+		for _, id := range it.Target {
+			after := target[id]
+			if after == nil || !before.DecidableFor(false) || !after.DecidableFor(false) ||
+				before.Spec().Disabled != after.Spec().Disabled || !before.Match().ContainsSpace(after.Match()) || !after.Match().ContainsSpace(before.Match()) ||
+				!tr.samePolicyExits(before.Egresses(), after.Egresses()) {
+				it.review("the policy route's match or forwarding could not be verified against the source")
+				break
+			}
+		}
+	}
+}
+
+func (tr *translator) samePolicyExits(source, target []firemon.Egress) bool {
+	if len(source) == 0 || len(source) != len(target) {
+		return false
+	}
+	type exit struct {
+		vr, iface, zone string
+		gateway         netip.Addr
+	}
+	actual := make(map[exit]int, len(target))
+	for _, e := range target {
+		actual[exit{cmpVR(e.Route.VirtualRouter, tr.t.Semantics.DefaultVirtualRouter), e.Interface, e.Zone, e.NextHop}]++
+	}
+	for _, e := range source {
+		vr := tr.vr(cmpVR(e.Route.VirtualRouter, tr.src.Semantics.DefaultVirtualRouter))
+		want := exit{vr, tr.iface(e.Interface), tr.zone(e.Zone), e.NextHop}
+		if e.Interface == "" || actual[want] == 0 {
+			return false
+		}
+		actual[want]--
+	}
+	return true
 }

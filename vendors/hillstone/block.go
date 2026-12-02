@@ -1,6 +1,7 @@
 package hillstone
 
 import (
+	"context"
 	"strings"
 
 	"github.com/gatework/netops/parse"
@@ -28,10 +29,13 @@ func (b *block) keyword() string {
 // continuations of wrapped strings. Older output does not indent bodies, so
 // the heads of policy-relevant blocks always open a block, which then runs
 // to the first "exit" that does not close a nested rule.
-func segment(content *parse.Content) []block {
+func segment(ctx context.Context, content *parse.Content) ([]block, error) {
 	lines := content.Lines()
 	var out []block
 	for i := 0; i < len(lines); i++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		head := lines[i]
 		if isBlank(head.Text) || isIndented(head.Text) || head.Text == "exit" {
 			continue
@@ -58,7 +62,7 @@ func segment(content *parse.Content) []block {
 		}
 		out = append(out, b)
 	}
-	return out
+	return out, nil
 }
 
 // collect appends lines from start until end reports the closing line and

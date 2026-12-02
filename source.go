@@ -13,18 +13,18 @@ func (c *Config) RuleSource(id string) ([]string, bool) {
 		return nil, false
 	}
 	rule, ok := c.Source[SourceKey(SourceRule, id)]
-	if !ok {
+	if !ok || len(rule) == 0 {
 		return nil, false
 	}
 	r := c.Rules[i]
 	w := sourceWriter{c: c, seen: map[string]bool{}}
 	for _, a := range slices.Concat(r.Source, r.Destination) {
 		if a.Name != "" {
-			w.address(a.Name, 0)
+			w.address(a.Name)
 		}
 	}
 	for _, s := range r.Services {
-		w.service(s, 0)
+		w.service(s)
 	}
 	if r.Schedule != "" {
 		w.emit(SourceSchedule, r.Schedule)
@@ -39,11 +39,8 @@ type sourceWriter struct {
 	out  []string
 }
 
-// maxSourceDepth stops group expansion on cycles.
-const maxSourceDepth = 8
-
-func (w *sourceWriter) address(name string, depth int) {
-	if depth > maxSourceDepth || w.seen["a:"+name] {
+func (w *sourceWriter) address(name string) {
+	if w.seen["a:"+name] {
 		return
 	}
 	w.seen["a:"+name] = true
@@ -52,7 +49,7 @@ func (w *sourceWriter) address(name string, depth int) {
 	}
 	if i := slices.IndexFunc(w.c.AddressGroups, func(g AddressGroup) bool { return g.Name == name }); i >= 0 {
 		for _, m := range w.c.AddressGroups[i].Members {
-			w.address(m, depth+1)
+			w.address(m)
 		}
 		if w.emit(SourceAddressGroup, name) {
 			return
@@ -61,8 +58,8 @@ func (w *sourceWriter) address(name string, depth int) {
 	w.emit(SourceAddress, name) // StoneOS groups are address blocks too
 }
 
-func (w *sourceWriter) service(name string, depth int) {
-	if depth > maxSourceDepth || w.seen["s:"+name] {
+func (w *sourceWriter) service(name string) {
+	if w.seen["s:"+name] {
 		return
 	}
 	w.seen["s:"+name] = true
@@ -72,7 +69,7 @@ func (w *sourceWriter) service(name string, depth int) {
 	}
 	if i := slices.IndexFunc(w.c.ServiceGroups, func(g ServiceGroup) bool { return g.Name == name }); i >= 0 {
 		for _, m := range w.c.ServiceGroups[i].Members {
-			w.service(m, depth+1)
+			w.service(m)
 		}
 		if w.emit(SourceServiceGroup, name) {
 			return

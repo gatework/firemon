@@ -7,6 +7,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/gatework/firemon/inventory"
 	"github.com/gatework/firemon/query"
 	"github.com/gatework/firemon/traffic"
 )
@@ -14,14 +15,10 @@ import (
 func newNATCmd(o *options) *cobra.Command {
 	var ip, service string
 	cmd := &cobra.Command{
-		Use:   "nat --ip 地址 [--service 服务]",
-		Short: "NAT 双向查询：内部地址如何出访和被发布，公网地址转换到哪台内部服务器",
-		Long: "按地址查 NAT，正反两个方向都查：\n" +
-			"  作为内部地址：出访时转换成什么地址，是否通过目的 NAT 或静态一对一被发布到公网；\n" +
-			"  作为公网地址：转换到哪台内部服务器和端口，或被哪些内部网段用作源转换地址池。\n" +
-			"每条给出规则、在 NAT 列表中的位置（按顺序首条命中）和是否生效：被前面的规则完全覆盖、已禁用、无法离线判定的都会注明。\n" +
-			"  firemon nat --ip 10.0.5.20\n" +
-			"  firemon nat --ip 198.51.100.50 --service tcp/443",
+		Use:     "nat --ip 地址 [--service 服务]",
+		Short:   "追查内外地址的源 NAT、目的 NAT 和静态映射",
+		Long:    "输入内部地址查看出访转换或对外发布，输入公网地址反查内部服务器、映射端口或地址池。报告给出配置中的映射、规则顺序及遮蔽状态。要核对具体连接经过哪些区域、是否放通，请用 firemon search。",
+		Example: "  firemon nat --config edge.conf --ip 172.16.0.10\n  firemon nat --inventory fleet.yml --ip 198.51.100.80 --service tcp/80",
 		Args: func(_ *cobra.Command, args []string) error {
 			if len(args) > 0 {
 				return &usageError{errors.New("不接受位置参数：请用 --ip 地址")}
@@ -47,43 +44,54 @@ func newNATCmd(o *options) *cobra.Command {
 	}
 	cmd.Flags().StringVar(&ip, "ip", "", "要查的地址：内部地址或公网地址，IP、网段或范围")
 	cmd.Flags().StringVar(&service, "service", "", "只看该服务，例如 tcp/443（默认全部）")
-	o.read.Bind(cmd)
 	return cmd
 }
 
 // natFirewall is the JSON form of one firewall's NAT entries.
 type natFirewall struct {
-	Firewall string         `json:"firewall"`
-	Entries  []query.NATUse `json:"entries"`
+	Firewall  string           `json:"firewall"`
+	Evaluated inventory.Device `json:"evaluated_member"`
+	Entries   []query.NATUse   `json:"entries"`
 }
 
 func (o *options) natLookup(cmd *cobra.Command, addr traffic.AddressSet, svc traffic.ServiceSet) error {
-	_, _, fws, err := o.checkFleet(cmd)
+	inv, _, fws, err := o.checkFleet(cmd)
 	if err != nil {
 		return err
 	}
-	var out []natFirewall
+	out := make([]natFirewall, 0, len(fws))
+	var entries, targets int
 	for _, name := range slices.Sorted(maps.Keys(fws)) {
 		uses := query.New(fws[name], query.Options{Now: o.deps.Now}).NATLookup(addr, svc)
-		out = append(out, natFirewall{Firewall: name, Entries: uses})
+		if len(uses) > 0 {
+			entries += len(uses)
+			targets++
+		} else {
+			uses = []query.NATUse{}
+		}
+		out = append(out, natFirewall{Firewall: name, Evaluated: inv.Devices(name)[0], Entries: uses})
 	}
 	if o.json {
 		return o.writeReadResult(cmd, out)
 	}
 	p := &printer{w: cmd.OutOrStdout()}
-	found := 0
+	if entries == 0 {
+		p.f("没有 NAT 规则或静态映射涉及 %s\n", addr)
+		return p.err
+	}
+	p.f("结论：%s 涉及 %d 个防火墙或 HA 集群的 %d 项 NAT 映射记录\n", addr, targets, entries)
 	for _, f := range out {
 		if len(f.Entries) == 0 {
 			continue
 		}
-		found++
-		p.f("\n■ %s\n", f.Firewall)
+		p.f("\n■ %s", f.Firewall)
+		if member := f.Evaluated.Label(); member != f.Firewall {
+			p.f("（评估成员 %s）", member)
+		}
+		p.f("\n")
 		for _, u := range f.Entries {
 			p.f("  %s\n", natUseText(u))
 		}
-	}
-	if found == 0 {
-		p.f("没有 NAT 规则或静态映射涉及 %s\n", addr)
 	}
 	return p.err
 }
@@ -129,19 +137,26 @@ func natUseText(u query.NATUse) string {
 		what = "不转换（NAT 豁免）：源 " + anyText(u.Match.Src) + " → 目的 " + anyText(u.Match.Dst) + svc(u.Match.Service)
 	case query.NATRoleUnset:
 	}
+	if u.Rule != nil {
+		spec := u.Rule.Spec()
+		label += "，区域 " + zonePair(zoneList(spec.From), zoneList(spec.To))
+	} else if u.Static != nil {
+		spec := u.Static.Spec()
+		label += "，内部源区域 " + zoneList(spec.From) + "，映射可见区域 " + zoneList(spec.Zones)
+	}
 	return what + "  [" + label + "，" + natStateText(u) + "]"
 }
 
 func natStateText(u query.NATUse) string {
 	switch u.State {
 	case query.NATStateActive:
-		return "生效"
+		return "已启用，未发现完整遮蔽"
 	case query.NATStateShadowed:
-		return "被前面的规则 " + u.ShadowedBy + " 完全覆盖，不会生效"
+		return "被前面的规则 " + u.ShadowedBy + " 完全覆盖"
 	case query.NATStateDisabled:
 		return "已禁用"
 	case query.NATStatePossible:
-		return "可能生效，无法离线判定"
+		return "可能匹配，配置不足以确认"
 	case query.NATStateUnset:
 	}
 	return u.State.String()

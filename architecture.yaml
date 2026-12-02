@@ -18,6 +18,7 @@ declared:
   - ./vendors/hillstone
   - ./vendors/paloalto
   - ./platform
+  - ./planfile
   - ./adapter/netconnector
   - ./adapter/filestore
   - ./adapter/yamlfile
@@ -30,7 +31,7 @@ declared:
 
 rules:
   - name: domain packages stay free of I/O
-    packages: [., ./traffic, ./query, ./design, ./deploy, ./audit, ./hits, ./converge, ./health, ./migrate, ./inventory, ./intake, ./report, ./vendors/..., ./platform]
+    packages: [., ./traffic, ./query, ./design, ./deploy, ./audit, ./hits, ./converge, ./health, ./migrate, ./inventory, ./intake, ./report, ./vendors/..., ./platform, ./planfile]
     deny: [os, os/exec, io/fs, net, net/http, database/sql, path/filepath, syscall,
            github.com/gatework/net-connector/..., github.com/gatework/go-expect/...]
 
@@ -102,9 +103,13 @@ rules:
     packages: [./platform]
     only_local: [., ./design, ./hits, ./migrate, ./vendors/...]
 
-  - name: adapters depend only on the domain
+  - name: reviewed plans replay domain changes on their target platform
+    packages: [./planfile]
+    only_local: [., ./design, ./converge, ./platform]
+
+  - name: device and file adapters implement domain and deployment contracts
     packages: [./adapter/netconnector, ./adapter/filestore]
-    only_local: [., ./hits]
+    only_local: [., ./hits, ./deploy]
 
   - name: the resolver stands alone
     packages: [./adapter/dns]

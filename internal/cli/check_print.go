@@ -3,16 +3,14 @@ package cli
 import (
 	"cmp"
 	"fmt"
+	"io"
 	"regexp"
 	"slices"
 	"strings"
 
-	"github.com/spf13/cobra"
-
 	"github.com/gatework/firemon"
 	"github.com/gatework/firemon/design"
 	"github.com/gatework/firemon/intake"
-	"github.com/gatework/firemon/internal/bootstrap"
 	"github.com/gatework/firemon/inventory"
 	"github.com/gatework/firemon/query"
 	"github.com/gatework/firemon/report"
@@ -20,9 +18,9 @@ import (
 
 // reportView is what printing the check report needs besides the report.
 type reportView struct {
-	plans     []inventory.ClusterPlan
-	platforms map[string]bootstrap.Platform
-	fws       map[string]*firemon.Firewall
+	dependsOn   []string
+	markdown    bool
+	needsReview bool
 	// detail (-v) prints the reasoning: rule details, premises in full,
 	// risks and candidates; verbose (-vv) adds paths, NAT and objects and
 	// lifts the list bounds. Neither prints the brief answer.
@@ -35,20 +33,24 @@ type reportView struct {
 // printReport writes what an operator acts on: per firewall the verdict,
 // the existing rules that decide the request, and what to do. -v adds the
 // paths, NAT, input notes, inferences and candidates.
-func printReport(cmd *cobra.Command, rep report.Report, v reportView) error {
-	p := &printer{w: cmd.OutOrStdout()}
+func printReport(w io.Writer, result searchReport, v reportView) error {
+	rep := result.Report
+	p := &printer{w: w}
 	v.flows = flowTable(rep)
-	p.f("结论：%s%s\n", conclusion(rep), flowSummary(rep.Flows))
+	p.f("结论：%s%s\n", result.conclusion(v.dependsOn...), flowSummary(rep.Flows))
+	for _, line := range publicationLines(rep.Flows) {
+		p.f("%s\n", line)
+	}
 	printPremises(p, rep, deviceLabels(rep), v.verbose)
-	if v.detail && len(rep.Notes) > 0 {
+	if v.verbose && len(rep.Notes) > 0 {
 		p.f("\n输入说明：\n")
 		printNotes(p, rep.Notes)
 	} else if warn := warningNotes(rep.Notes); len(warn) > 0 {
 		p.f("\n输入提示：\n")
 		printNotes(p, warn)
 	}
-	if rep.Excluded.Src != "" || rep.Excluded.Dst != "" {
-		p.f("%s\n", cut(fmt.Sprintf("\n不在任何防火墙的受保护网段内（库存未覆盖，或确实不经过防火墙）：源 %s  目的 %s", orDash(rep.Excluded.Src), orDash(rep.Excluded.Dst)), v.verbose))
+	if msg := excludedText(rep.Excluded); msg != "" {
+		p.f("%s\n", cut(msg, v.verbose))
 	}
 	if !flowTable(rep) { // the flow table lists them otherwise
 		for _, in := range rep.Inside {
@@ -58,11 +60,11 @@ func printReport(cmd *cobra.Command, rep report.Report, v reportView) error {
 	for _, name := range rep.ZonesNeeded {
 		p.f("提示：%s\n", zonesHint(name, rep, v.single))
 	}
+	for _, gap := range rep.UnlocatedDomains {
+		p.f("%s\n", domainGapText(gap))
+	}
 	for _, a := range rep.Ambiguous {
 		p.f("%s\n", cut("归属不唯一（多个防火墙同等声明，均已检查）："+a, v.verbose))
-	}
-	if len(rep.Firewalls) == 0 && rep.Excluded.Src == "" && rep.Excluded.Dst == "" && len(rep.Inside) == 0 && len(rep.ZonesNeeded) == 0 {
-		p.f("\n该流量不经过防火墙的策略检查：源和目的在防火墙同一侧（从同一接口进出），或没有到达目的的路由\n")
 	}
 	printZonePairs(p, rep)
 	printFlowTable(p, rep, v.verbose)
@@ -72,45 +74,33 @@ func printReport(cmd *cobra.Command, rep report.Report, v reportView) error {
 	return p.err
 }
 
+func excludedText(excluded report.Excluded) string {
+	if excluded.Src == "" && excluded.Dst == "" {
+		return ""
+	}
+	return fmt.Sprintf("受保护网段未覆盖：源 %s  目的 %s。请核对设备清单中的区域和网段", orDash(excluded.Src), orDash(excluded.Dst))
+}
+
+func domainGapText(gap inventory.DomainGap) string {
+	name := gap.Domain
+	if !gap.Addresses.IsEmpty() {
+		name += "（" + gap.Addresses.String() + "）"
+	}
+	service := cmp.Or(gap.Application, gap.Service.String())
+	return fmt.Sprintf("未定位到防火墙的域名流量：%s → %s，服务 %s", gap.Src, name, service)
+}
+
 // zonesHint says why the zone of the far end on a transparent (layer 2)
 // firewall is unknown and how to give it.
 func zonesHint(name string, rep report.Report, single bool) string {
 	domains := slices.ContainsFunc(rep.Notes, func(n intake.Note) bool { return n.Code == intake.CodeDomain })
 	switch {
 	case domains:
-		return name + " 是透明模式（二层），目的是域名，无法据此判断它在哪个安全区域：加 --resolve 解析为地址，或用 --from-zone/--to-zone 指定"
+		return name + " 的路径涉及透明转发。目的域名所属安全区域待核实，可用 --resolve 解析地址或指定 --from-zone 和 --to-zone"
 	case single:
-		return name + " 是透明模式（二层），无法从路由判断另一端在哪个安全区域：请用 --from-zone/--to-zone 指定，或改用库存并为区域绑定网段"
+		return name + " 的路径涉及透明转发。请指定 --from-zone 和 --to-zone，或在设备清单中为两侧区域绑定网段"
 	default:
-		return name + " 是透明模式（二层），另一端不在该防火墙任何绑定的网段里，无法判断它在哪个安全区域：请在库存的 zones 中为该区域绑定网段（IPv4 用 0.0.0.0/0，IPv6 用 ::/0），或用 --from-zone/--to-zone 指定"
-	}
-}
-
-// conclusion is the verdict over every firewall; a request that crosses
-// none is settled only when both ends sit in one zone.
-func conclusion(rep report.Report) string {
-	switch {
-	case rep.Status != report.StatusUnset:
-		undecidedParts := rep.Status == report.StatusIndeterminate || slices.ContainsFunc(rep.Firewalls, undecided)
-		if undecidedParts && planned(rep) {
-			// Same reading as the exit code: the verified plan permits the
-			// request whatever the undecidable rules do.
-			return "需要新增策略（无法离线判定的部分，由已验证的方案确保放通）"
-		}
-		verdict := text(statusText, rep.Status, rep.Status.String())
-		if word := plannedWord(rep); word != "" && rep.Status != report.StatusIndeterminate {
-			verdict = word // what the verified plans do
-		}
-		if rep.Status != report.StatusIndeterminate && undecidedParts {
-			verdict += "（部分流量需确认）"
-		}
-		return verdict
-	case rep.Settled():
-		return "无需策略：不经过防火墙"
-	case rep.Excluded.Src != "" || rep.Excluded.Dst != "":
-		return "需确认：请求不经过库存中的任何防火墙，请检查库存的 zones 是否覆盖源和目的"
-	default:
-		return "需确认：请求不经过防火墙的策略检查"
+		return name + " 的透明转发路径缺少区域依据。请在设备清单的 protected 中绑定区域与网段，或指定 --from-zone 和 --to-zone"
 	}
 }
 
@@ -120,6 +110,13 @@ func printFirewall(p *printer, f report.Firewall, v reportView) {
 		verdict = flowVerdict(f)
 	}
 	p.f("\n■ %s：%s\n", firewallLabel(f), verdict)
+	printDeviceWorkflow(p, f, v)
+}
+
+func printFirewallDetails(p *printer, f report.Firewall, v reportView) {
+	if line := configurationEvidence(report.Device(f)); line != "" {
+		p.f("  配置依据：%s\n", line)
+	}
 	if line := haLine(f); line != "" {
 		p.f("  %s\n", line)
 	}
@@ -127,12 +124,7 @@ func printFirewall(p *printer, f report.Firewall, v reportView) {
 		p.f("  命中依据：%s\n", cut(line, v.verbose))
 	}
 	for _, conflict := range f.ZoneConflicts {
-		end := "目的"
-		if conflict.Source {
-			end = "源"
-		}
-		p.f("  需确认 %s：%s区域绑定为 %s，虚拟路由 %s 经 %s 指向 %s\n",
-			trafficText(conflict.Traffic), end, conflict.BoundZone, conflict.VirtualRouter, conflict.Interface, conflict.RouteZone)
+		p.f("  %s\n", zoneConflictText(conflict))
 	}
 	if v.verbose {
 		p.f("  成员：%s（%s）\n", strings.Join(f.Members, "、"), text(ownershipText, f.Ownership, f.Ownership.String()))
@@ -143,27 +135,39 @@ func printFirewall(p *printer, f report.Firewall, v reportView) {
 	if !v.verbose {
 		printNATSummary(p, f.Paths)
 	}
-	if v.verbose || !v.flows {
-		printFlows(p, f, v.verbose) // the flow table lists them otherwise
+	if !v.flows {
+		printFlows(p, f)
 	}
 	if f.Unrouted != "" {
 		p.f("  无路由（会被丢弃）的目的：%s\n", f.Unrouted)
 	}
 	printUndecided(p, f)
-	if f.Incomplete {
+	if f.ForwardingIssue != "" {
+		p.f("  转发路径待核实：%s\n", f.ForwardingIssue)
+	} else if f.Incomplete {
 		p.f("  评估超出预算被截断，结论只覆盖已评估的部分\n")
 	}
 	if v.verbose {
 		printCandidates(p, f.Candidates)
 	}
-	printAction(p, f, v)
 }
 
 // firewallVerdict is the verdict with its reason: what blocks the request
 // when nothing permits it.
 func firewallVerdict(f report.Firewall) string {
+	if p := f.Plan; p != nil && p.NAT != nil {
+		if why := natReview(p.NAT); why != "" {
+			return "需确认 NAT：" + why
+		}
+		if p.NAT.Status == design.NATStatusAdded && p.Ready() {
+			if len(f.Planned) > 0 {
+				return "需要新增 NAT 规则并调整访问策略"
+			}
+			return "需要新增 NAT 规则"
+		}
+	}
 	if (f.Status == report.StatusIndeterminate || undecided(f)) && settledByPlan(f) && len(f.Plan.Changes) > 0 {
-		return "需要新增策略（无法离线判定的部分，由已验证的方案确保放通）"
+		return "存在无法离线判定的部分，由已验证的方案确保放通"
 	}
 	verdict := text(statusText, f.Status, f.Status.String())
 	switch f.Status {
@@ -172,9 +176,9 @@ func firewallVerdict(f report.Firewall) string {
 		for i, h := range f.Blocked {
 			ids[i] = h.Rule
 		}
-		return verdict + "（被策略 " + strings.Join(ids, "、") + " 拒绝）"
+		return "当前被策略 " + strings.Join(ids, "、") + " 拒绝"
 	case report.StatusNeedNew:
-		return verdict + "（没有放通的策略，默认拒绝）"
+		return "没有匹配的放通策略，默认拒绝"
 	case report.StatusUnset, report.StatusFullMatch, report.StatusPartialMatch, report.StatusIndeterminate:
 	}
 	return verdict
@@ -182,7 +186,7 @@ func firewallVerdict(f report.Firewall) string {
 
 // printFlows lists the request flow by flow: what is permitted and by
 // which rule, what a rule denies, and what nothing permits.
-func printFlows(p *printer, f report.Firewall, verbose bool) {
+func printFlows(p *printer, f report.Firewall) {
 	rule := func(mark, what string, h report.Hit) {
 		d, ok := ruleDetail(f.Rules, h.Rule)
 		position := ""
@@ -191,19 +195,6 @@ func printFlows(p *printer, f report.Firewall, verbose bool) {
 		}
 		p.f("  %s  %s\n", mark, trafficText(h.Traffic))
 		p.f("      %s：%s%s\n", what, hitLabel(h.Rule, h.Name), position)
-		switch {
-		case !ok:
-		case verbose:
-			printRuleDetail(p, d)
-		default:
-			p.f("      区域 %s → %s；源 %s；目的 %s；服务 %s%s；%s\n", zoneList(d.From), zoneList(d.To),
-				objectsBrief(d.Source, d.NegateSource), objectsBrief(d.Destination, d.NegateDest), objectsBrief(d.Services, false), appsBrief(d.Applications), logText(d.Log))
-		}
-		if ok {
-			if line := timeBound(d); line != "" {
-				p.f("      ⚠ 限时策略：%s，此结论只在该时段内成立\n", line)
-			}
-		}
 	}
 	// First match: the rules in the order the firewall tries them.
 	byPosition := func(hits []report.Hit) []report.Hit {
@@ -260,7 +251,7 @@ func protocolNumbers(part string) string {
 func timeBound(d report.RuleDetail) string {
 	var parts []string
 	if d.Schedule != nil {
-		parts = append(parts, "时间计划 "+d.Schedule.Name+"（"+strings.Join(d.Schedule.Values, "；")+"）")
+		parts = append(parts, "时间计划 "+reviewObject(*d.Schedule))
 	}
 	if d.Window != "" {
 		w := strings.NewReplacer("until ", "至 ", "from ", "自 ", " ~ ", " 至 ").Replace(d.Window)
@@ -329,59 +320,38 @@ func printCandidates(p *printer, cs []report.Candidate) {
 // printAction says what to do on the firewall: nothing, the verified
 // commands, or what to confirm first.
 func printAction(p *printer, f report.Firewall, v reportView) {
-	switch f.Status {
-	case report.StatusFullMatch:
-		p.f("  处置：无需变更\n")
+	plan := f.Plan
+	if f.Status == report.StatusFullMatch && !plan.Ready() {
+		if why := firewallReview(f, plan != nil); why != "" {
+			p.f("  处置：需确认。%s\n", why)
+		} else {
+			p.f("  处置：无需变更\n")
+		}
 		return
-	case report.StatusUnset:
-		return
-	case report.StatusPartialMatch, report.StatusNeedNew, report.StatusBlocked, report.StatusIndeterminate:
 	}
-	designed := false
-	for _, cp := range v.plans {
-		if cp.Cluster != f.Cluster || cp.Plan == nil {
-			continue
+	if plan == nil {
+		if f.Status == report.StatusIndeterminate {
+			p.f("  处置：先确认上述策略是否命中\n")
+		} else {
+			p.f("  处置：%s（去掉 --no-design 可生成变更方案）\n", text(statusText, f.Status, f.Status.String()))
 		}
-		designed = true
-		printPlanNotes(p, cp.Plan, v.verbose)
-		if len(cp.Plan.Changes) == 0 {
-			continue
+		return
+	}
+	printPlanNotes(p, plan, v.verbose)
+	if !plan.Ready() {
+		if plan.VerifyError != "" {
+			p.f("  处置：需确认，方案验证未通过（%s）\n", zhReason(plan.VerifyError))
 		}
-		if !cp.Plan.Verified {
-			p.f("  处置：需确认，方案验证未通过（%s），不输出命令\n", cmp.Or(cp.Plan.VerifyError, "未验证"))
-			continue
-		}
-		script, err := v.platforms[cp.Firewall].Render(cp.Plan)
-		if err != nil {
-			p.f("  处置：需确认，方案无法生成命令：%v\n", err)
-			continue
-		}
-		p.f("  处置：%s，在 %s 上执行%s（已验证：只放通本次请求）\n", actionSummary(cp.Plan), firewallLabel(f), haNote(f.Devices, cp.Firewall))
-		if ids := passedDenies(cp.Plan, v.fws[f.Cluster]); len(ids) > 0 {
-			them := "它"
-			if len(ids) > 1 {
-				them = "它们"
-			}
-			p.f("    ⚠ 放在拒绝策略 %s 之前，会绕过%s：请确认符合安全要求\n", strings.Join(ids, "、"), them)
-		}
-		printChanges(p, f.Planned, cp.Plan.Changes, v.verbose)
-		printRisks(p, f.Risks)
+		return
+	}
+	p.f("  处置：%s，目标设备 %s%s（已验证只放通本次请求）\n", actionSummary(plan), firewallLabel(f), haNote(f.Devices, f.Firewall))
+	printChanges(p, f.Planned, plan.Changes, v.verbose)
+	printRisks(p, f.Risks)
+	if v.verbose {
 		printRejected(p, f, f.Planned)
-		p.f("    命令：\n")
-		for _, c := range script.Commands {
-			p.f("      %s\n", c)
-		}
-		p.f("    回退：\n")
-		for _, c := range script.Rollback {
-			p.f("      %s\n", c)
-		}
-		p.f("    下发后快照才会反映变更：用 firemon deploy 下发会自动更新快照；手工执行后请运行 firemon collect，否则再次查询会重复设计\n")
 	}
-	switch {
-	case !designed && f.Status == report.StatusIndeterminate:
-		p.f("  处置：先确认上述策略是否命中\n")
-	case !designed:
-		p.f("  处置：%s（去掉 --no-design 可生成变更方案）\n", text(statusText, f.Status, f.Status.String()))
+	if f.Artifact != "" {
+		p.f("    方案文件 %s\n", f.Artifact)
 	}
 }
 
@@ -484,24 +454,107 @@ func logText(l firemon.Logging) string {
 	return out
 }
 
-// printRuleDetail writes a rule as configured with its objects expanded.
+// printExistingRules shows each configured rule once per device, even when
+// several flows match. A possible or fallback match is labelled as such.
+func printExistingRules(p *printer, f report.Firewall, v reportView) {
+	seen := make(map[string]bool)
+	show := func(role string, r *report.RuleDetail) {
+		if r == nil || seen[r.Rule] {
+			return
+		}
+		seen[r.Rule] = true
+		printCurrentRule(p, firewallLabel(f), role, *r, v)
+	}
+	for _, r := range f.Rules {
+		var roles []string
+		for _, set := range []struct {
+			label string
+			hits  []report.Hit
+		}{
+			{"命中放通策略", f.Permitted}, {"命中拒绝策略", f.Blocked},
+			{"可能命中，需确认", f.Undecided}, {"未决条件不匹配时的后续策略", f.Otherwise},
+		} {
+			if slices.ContainsFunc(set.hits, func(h report.Hit) bool { return h.Rule == r.Rule }) {
+				roles = append(roles, set.label)
+			}
+		}
+		show(cmp.Or(strings.Join(roles, "、"), "现有策略"), &r)
+	}
+	for _, pr := range f.Planned {
+		show("拟修改策略（修改前）", pr.Original)
+		show("插入位置参照策略（原配置）", pr.Anchor)
+	}
+}
+
+func printCurrentRule(p *printer, device, role string, r report.RuleDetail, v reportView) {
+	deviceProse(p, v.markdown, func(out *printer) {
+		out.f("    %s\n", role)
+		if len(r.ConfigLines) > 0 && !v.detail {
+			printSnapshotSummary(out, r)
+		} else {
+			printRuleDetail(out, r)
+		}
+		if len(r.ConfigLines) == 0 {
+			if len(v.dependsOn) > 0 {
+				out.f("       按前置工单模拟，现场快照中无此版本的策略原文。\n")
+			} else {
+				out.f("       快照仅含解析模型，未记录该策略的设备原文。\n")
+			}
+		}
+	})
+	if len(r.ConfigLines) > 0 {
+		nativeBlock(p, v.markdown, "现有策略配置 "+hitLabel(r.Rule, r.Name)+" @ "+device, r.ConfigLines)
+	}
+}
+
+func printRuleHeader(p *printer, r report.RuleDetail) {
+	action := map[firemon.Action]string{firemon.ActionPermit: "放通", firemon.ActionDeny: "拒绝"}[r.Action]
+	state := "已启用"
+	switch {
+	case r.Disabled:
+		state = "已禁用"
+	case r.Incomplete != "":
+		state = "配置不完整，设备忽略"
+	}
+	p.f("       ID：%s  名称：%s  顺序：第 %d 条  动作：%s（%s）\n", r.Rule, cmp.Or(r.Name, "未命名"), r.Position, cmp.Or(action, "未知"), state)
+}
+
+// printRuleDetail shows the complete parsed definition when reviewing a model.
 func printRuleDetail(p *printer, r report.RuleDetail) {
-	if r.Disabled {
-		p.f("      已禁用\n")
+	printRuleHeader(p, r)
+	zones := zoneList(r.From) + " → " + zoneList(r.To)
+	switch r.Scope {
+	case firemon.ZoneScopeAny:
+	case firemon.ZoneScopeInter:
+		zones += "（仅跨区域）"
+	case firemon.ZoneScopeIntra:
+		zones += "（仅同区域）"
 	}
-	p.f("      %s\n", logText(r.Log))
-	p.f("      区域：%s → %s\n", zoneList(r.From), zoneList(r.To))
-	printObjects(p, "源地址", r.Source, r.NegateSource)
-	printObjects(p, "目的地址", r.Destination, r.NegateDest)
-	printObjects(p, "服务", r.Services, false)
-	if len(r.Applications) > 0 {
-		p.f("      应用：%s\n", strings.Join(r.Applications, "、"))
+	p.f("       区域：%s\n", zones)
+	p.f("       源地址：%s  →  目的地址：%s\n", reviewObjects(r.Source, r.NegateSource), reviewObjects(r.Destination, r.NegateDest))
+	p.f("       服务：%s  应用：%s\n", reviewObjects(r.Services, false), cmp.Or(strings.Join(r.Applications, "、"), "任意"))
+	printRuleConditions(p, r)
+	when := timeBound(r)
+	if when != "" {
+		when += "（限时策略）"
 	}
-	if r.Schedule != nil {
-		printObjects(p, "时间计划", []report.Object{*r.Schedule}, false)
+	p.f("       时间：%s  日志：%s\n", cmp.Or(when, "永久"), strings.TrimPrefix(logText(r.Log), "日志 "))
+	if len(r.Inspection) > 0 {
+		p.f("       安全检查：%s\n", strings.Join(r.Inspection, "、"))
 	}
 	if r.Description != "" {
-		p.f("      描述：%s\n", r.Description)
+		p.f("       描述：%s\n", r.Description)
+	}
+}
+
+func printRuleConditions(p *printer, r report.RuleDetail) {
+	for _, cond := range r.Conditions {
+		label := map[firemon.ConditionKind]string{firemon.ConditionUser: "用户", firemon.ConditionURLCategory: "URL 分类", firemon.ConditionDomain: "域名"}[cond.Kind]
+		value := cmp.Or(cond.Raw, strings.Join(cond.Values, "、"), "未知")
+		if raw, ok := strings.CutPrefix(value, "unrecognized "); ok {
+			label, value = "未识别的匹配条件", raw
+		}
+		p.f("       %s：%s\n", cmp.Or(label, "附加匹配条件"), value)
 	}
 }
 
@@ -512,66 +565,41 @@ func zoneList(zs []string) string {
 	return strings.Join(zs, "、")
 }
 
-// objectsBrief writes one dimension on one line. A long list shows only
-// the objects that hold the request, with how many there are in all.
-func objectsBrief(objs []report.Object, negate bool) string {
-	if len(objs) == 0 {
-		return "任意"
+// reviewObjects retains the configured names, nested group membership and
+// every value, so a ticket can be checked without a second lookup.
+func reviewObjects(objs []report.Object, negate bool) string {
+	parts := make([]string, len(objs))
+	for i, obj := range objs {
+		parts[i] = reviewObject(obj)
 	}
-	shown := objs
-	if len(objs) > briefObjects {
-		shown = slices.DeleteFunc(slices.Clone(objs), func(o report.Object) bool { return !o.Matched })
-	}
-	parts := make([]string, 0, len(shown))
-	for _, o := range shown {
-		if b := objectBrief(o); !slices.Contains(parts, b) {
-			parts = append(parts, b)
-		}
-	}
-	out := strings.Join(parts, "、")
-	if len(shown) < len(objs) {
-		out = cmp.Or(out, "无") + "（共 " + itoa(len(objs)) + " 项，列出命中的 " + itoa(len(shown)) + " 项；-v 查看全部）"
-	}
+	out := cmp.Or(strings.Join(parts, "、"), "任意")
 	if negate {
-		out = "除 " + out + " 以外"
+		return "除 " + out + " 以外"
 	}
 	return out
 }
 
-// briefObjects is how many objects of one dimension are listed in full.
-const briefObjects = 3
-
-func objectBrief(o report.Object) string {
-	vals := leafValues(o)
-	switch {
-	case o.Missing:
-		return o.Name + "（未定义）"
-	case o.Name == "":
-		return strings.Join(vals, "、")
-	case o.Name == "Any" || o.Name == "any":
-		return "任意"
-	case len(vals) == 1 && vals[0] == o.Name:
-		return o.Name
-	case len(vals) == 0:
-		return o.Name + "（空）"
-	case len(vals) > 3:
-		return o.Name + "（" + strings.Join(vals[:3], "、") + " 等 " + itoa(len(vals)) + " 项）"
-	default:
-		return o.Name + "（" + strings.Join(vals, "、") + "）"
+func reviewObject(o report.Object) string {
+	switch o.Reference {
+	case "cycle":
+		return o.Name + "（循环引用，无法完整解析）"
+	case "previous":
+		return o.Name + "（见本项已展开的同名组）"
 	}
-}
-
-// leafValues are an object's values and those of its members, in order.
-func leafValues(o report.Object) []string {
-	out := slices.Clone(o.Values)
+	if o.Missing {
+		return o.Name + "（配置中未定义）"
+	}
+	values := slices.Clone(o.Values)
 	for _, m := range o.Members {
-		for _, v := range leafValues(m) {
-			if !slices.Contains(out, v) {
-				out = append(out, v)
-			}
-		}
+		values = append(values, reviewObject(m))
 	}
-	return out
+	if o.Name == "" {
+		return strings.Join(values, "、")
+	}
+	if len(values) == 1 && values[0] == o.Name {
+		return o.Name
+	}
+	return o.Name + "（" + cmp.Or(strings.Join(values, "、"), "空") + "）"
 }
 
 func appsBrief(apps []string) string {
@@ -579,46 +607,6 @@ func appsBrief(apps []string) string {
 		return ""
 	}
 	return "；应用 " + strings.Join(apps, "、")
-}
-
-// printObjects writes one dimension of a rule: "任意" when it names
-// nothing, else each object with its values and members indented below.
-func printObjects(p *printer, title string, objs []report.Object, negate bool) {
-	if len(objs) == 0 {
-		p.f("      %s：任意\n", title)
-		return
-	}
-	prefix := ""
-	if negate {
-		prefix = "除以下以外的全部："
-	}
-	p.f("      %s：%s\n", title, prefix)
-	for _, o := range objs {
-		printObject(p, o, 8)
-	}
-}
-
-func printObject(p *printer, o report.Object, indent int) {
-	pad := strings.Repeat(" ", indent)
-	switch {
-	case o.Missing:
-		p.f("%s%s（配置中未定义）\n", pad, o.Name)
-	case o.Name == "":
-		p.f("%s%s\n", pad, strings.Join(o.Values, "、"))
-	case len(o.Members) == 0 && len(o.Values) == 1 && o.Values[0] == o.Name:
-		p.f("%s%s\n", pad, o.Name) // named after its only value
-	case len(o.Members) == 0:
-		p.f("%s%s = %s\n", pad, o.Name, cmp.Or(strings.Join(o.Values, "、"), "（空）"))
-	default:
-		line := pad + o.Name + "（组）"
-		if len(o.Values) > 0 {
-			line += " = " + strings.Join(o.Values, "、")
-		}
-		p.f("%s\n", line)
-		for _, m := range o.Members {
-			printObject(p, m, indent+2)
-		}
-	}
 }
 
 // basisLine says why the request reaches the firewall: which end falls
@@ -729,11 +717,33 @@ func ruleChangeText(c design.Change) string {
 			}
 			return cmp.Or(strings.Join(out, "、"), "任意")
 		}
+		services := r.Services
+		if r.DefaultPorts {
+			services = append(slices.Clone(services), "application-default")
+		}
 		return changeText(c) + "：" + zoneList(r.From) + " → " + zoneList(r.To) + "，源 " + names(r.Source) + "，目的 " + names(r.Destination) +
-			"，服务 " + cmp.Or(strings.Join(r.Services, "、"), "任意")
+			"，服务 " + cmp.Or(strings.Join(services, "、"), "任意") + appsBrief(r.Applications())
 	case design.ExtendRule, design.AddNAT, design.AddStaticNAT:
 		return changeText(c)
 	default:
 		return ""
+	}
+}
+
+func zoneConflictText(c report.ZoneConflict) string {
+	end := "目的"
+	if c.Source {
+		end = "源"
+	}
+	prefix := "需确认 " + trafficText(c.Traffic) + "：" + end
+	switch {
+	case c.UnknownZone:
+		return prefix + "区域 " + c.BoundZone + " 在设备配置中不存在"
+	case c.OtherVirtualRouter != "":
+		return prefix + "网段同时归属虚拟路由 " + c.VirtualRouter + " 和 " + c.OtherVirtualRouter
+	case c.OtherBoundZone != "":
+		return prefix + "网段在虚拟路由 " + c.VirtualRouter + " 等权绑定到 " + c.BoundZone + " 和 " + c.OtherBoundZone
+	default:
+		return prefix + "区域绑定为 " + c.BoundZone + "，虚拟路由 " + c.VirtualRouter + " 经 " + c.Interface + " 指向 " + c.RouteZone
 	}
 }

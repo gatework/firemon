@@ -1,6 +1,7 @@
 package design
 
 import (
+	"context"
 	"fmt"
 	"slices"
 	"time"
@@ -13,12 +14,15 @@ import (
 const maxTrials = 8
 
 // open returns the cheapest verified changes that permit n.
-func (p *Planner) open(n need, intent Intent, cat *catalog, at time.Time, plan *Plan) ([]Change, error) {
+func (p *Planner) open(ctx context.Context, n need, intent Intent, cat *catalog, at time.Time, plan *Plan) ([]Change, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if n.from == "" || n.to == "" {
 		return nil, fmt.Errorf("design: zones of %s are unknown; set the from and to zones", n.region)
 	}
 	target := n.region.Bounds()
-	if changes, err := p.tryExtensions(n, intent, cat, at, plan); err != nil || len(changes) > 0 {
+	if changes, err := p.tryExtensions(ctx, n, intent, cat, at, plan); err != nil || len(changes) > 0 {
 		return changes, err
 	}
 	mark := cat.mark()
@@ -31,6 +35,9 @@ func (p *Planner) open(n need, intent Intent, cat *catalog, at time.Time, plan *
 	// The bounding box would reopen conflicting packets: one rule per space.
 	changes = nil
 	for _, s := range n.region.Spaces() {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		changes = append(changes, p.newRule(n, s, intent, cat))
 	}
 	if err := p.verify(append(slices.Clone(cat.created), changes...), intent, []need{n}, at); err != nil {
@@ -42,7 +49,7 @@ func (p *Planner) open(n need, intent Intent, cat *catalog, at time.Time, plan *
 
 // tryExtensions stops at the first proof in cost order. If the trial budget
 // cuts off the search, another existing rule may still be the best choice.
-func (p *Planner) tryExtensions(n need, intent Intent, cat *catalog, at time.Time, plan *Plan) ([]Change, error) {
+func (p *Planner) tryExtensions(ctx context.Context, n need, intent Intent, cat *catalog, at time.Time, plan *Plan) ([]Change, error) {
 	target := n.region.Bounds()
 	candidates := p.extensions(n, target, intent, cat)
 	if len(candidates) == 0 {
@@ -56,6 +63,9 @@ func (p *Planner) tryExtensions(n need, intent Intent, cat *catalog, at time.Tim
 			Src: m.Src.Relation(target.Src), Dst: m.Dst.Relation(target.Dst), Service: m.Service.Relation(target.Service)})
 	}
 	for i, c := range ranked {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		mark := cat.mark()
 		change := c.change(cat)
 		err := p.verify(append(slices.Clone(cat.created), change), intent, []need{n}, at)
