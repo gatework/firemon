@@ -29,13 +29,14 @@ import (
 
 type memberCheck struct {
 	orderMember
-	Snapshot    string          `json:"snapshot,omitempty"`
-	Observed    string          `json:"observed,omitempty"`
-	ObservedAt  time.Time       `json:"observed_at,omitzero"`
-	Receipt     *deploy.Receipt `json:"receipt,omitempty"`
-	Verified    bool            `json:"verified"`
-	Issues      []string        `json:"issues,omitempty"`
-	observation filestore.Snapshot
+	ArchiveRecovered bool            `json:"archive_recovered,omitempty"`
+	Snapshot         string          `json:"snapshot,omitempty"`
+	Observed         string          `json:"observed,omitempty"`
+	ObservedAt       time.Time       `json:"observed_at,omitzero"`
+	Receipt          *deploy.Receipt `json:"receipt,omitempty"`
+	Verified         bool            `json:"verified"`
+	Issues           []string        `json:"issues,omitempty"`
+	observation      filestore.Snapshot
 }
 
 type scopeCheck struct {
@@ -114,11 +115,11 @@ func (m *memberCheck) checkReceipt(ctx context.Context, path string, journal dep
 		m.Source = src
 	}
 	if b, ok := doc.Source(); ok {
-		if m.Timezone != "" && (m.Timezone != b.Zone || !maps.EqualFunc(m.Services, b.Services, slices.Equal[[]firemon.ServiceEntry])) {
+		if m.Zone != "" && (m.Zone != b.Zone || !maps.EqualFunc(m.Services, b.Services, slices.Equal[[]firemon.ServiceEntry])) {
 			m.Issues = append(m.Issues, "整单的解析时区或预定义服务与已审阅的设备方案不符")
 			return
 		}
-		m.Timezone, m.Services = b.Zone, b.Services
+		m.Zone, m.Services = b.Zone, b.Services
 	}
 	if journal != nil {
 		rc, found, err := deploy.PreviousReview(ctx, journal, doc)
@@ -149,7 +150,7 @@ func receiptIssue(rc deploy.Receipt, err error) string {
 			return candidateProgress(rc)
 		}
 		return "设备执行未完整确认，请核对执行记录、运行配置及保存或提交结果"
-	case errors.Is(err, deploy.ErrSnapshot) && !errors.Is(err, deploy.ErrArchive) && !rc.ObservedAt.IsZero():
+	case (errors.Is(err, deploy.ErrSnapshot) || errors.Is(err, deploy.ErrArchive)) && !rc.ObservedAt.IsZero():
 		return ""
 	default:
 		return "执行证据待核验：" + err.Error()
@@ -182,6 +183,10 @@ func (m *memberCheck) checkSnapshot(ctx context.Context, store *filestore.Store,
 }
 
 func (m *memberCheck) checkObservation(s filestore.Snapshot, snapshots []filestore.Snapshot, created, now time.Time) {
+	if !m.sameScope(s) {
+		m.Issues = append(m.Issues, "观测环境、物理成员标识或配置视图与工单不符")
+		return
+	}
 	if s.Vendor != m.Vendor || !sameMemberHost(s.Host, m.Device.Host) {
 		m.Issues = append(m.Issues, "快照厂商或管理地址与工单成员不符")
 		return
@@ -206,25 +211,62 @@ func (m *memberCheck) checkObservation(s filestore.Snapshot, snapshots []filesto
 		m.Issues = append(m.Issues, "需要工单导出及执行回读后的设备观测，请采集成员运行配置")
 		return
 	}
-	for _, other := range snapshots {
-		if other.Device == s.Device || !sameMemberHost(other.Host, s.Host) {
-			continue
-		}
-		// A pending write or a conflicting, newer observation at the same
-		// physical address invalidates an otherwise successful named readback.
-		if !other.PendingSince.IsZero() && !other.PendingSince.Before(s.CollectedAt) ||
-			other.File == "" && !other.CollectedAt.Before(s.CollectedAt) && (other.Vendor != s.Vendor || other.Fingerprint != s.Fingerprint) {
-			m.Issues = append(m.Issues, "同一管理地址的快照 "+other.Device+" 有更新或冲突的设备证据，请重新采集并核实")
-			return
-		}
+	if issue := m.checkAliases(&s, snapshots); issue != "" {
+		m.Issues = append(m.Issues, issue)
+		return
 	}
 	m.observation = s
-	if s.Persistence != "" && s.Persistence != string(deploy.Confirmed) && s.Persistence != string(deploy.Skipped) {
-		m.Issues = append(m.Issues, "该成员最新观测的保存或提交状态仍待核实")
-	}
-	if evidence.Digest(s.Fingerprint) != m.Expected && !m.matchesVersionedReadback(s) {
+	matched := evidence.Digest(s.Fingerprint) == m.Expected || m.matchesVersionedReadback(s)
+	if !matched {
 		m.Issues = append(m.Issues, "运行配置指纹与工单预期不符")
 	}
+
+	rc := m.Receipt
+	if rc != nil && rc.Environment != "" && rc.Archive != deploy.Confirmed {
+		m.ArchiveRecovered = matched && m.sameWrite(s)
+		if !m.ArchiveRecovered {
+			m.Issues = append(m.Issues, "缺少同一物理成员和审阅写入的环境归档补证")
+		}
+	}
+	if !m.ArchiveRecovered && pendingPersistence(s) {
+		m.Issues = append(m.Issues, "该成员最新观测的保存或提交状态仍待核实")
+	}
+}
+
+func (m *memberCheck) sameScope(s filestore.Snapshot) bool {
+	return s.Environment == m.Source.Environment && s.Member == m.Source.Member && s.View == m.Source.View
+}
+
+func pendingPersistence(s filestore.Snapshot) bool {
+	return s.Persistence != "" && s.Persistence != string(deploy.Confirmed) && s.Persistence != string(deploy.Skipped)
+}
+
+func (m *memberCheck) sameWrite(s filestore.Snapshot) bool {
+	rc := m.Receipt
+	return rc != nil && rc.Environment != "" && rc.Environment == s.Environment && m.sameScope(s) &&
+		rc.Writes == deploy.Confirmed && rc.Readback == deploy.Confirmed && rc.Persistence == deploy.Confirmed &&
+		!rc.ObservedAt.IsZero() && rc.ReviewDigest.Valid() && string(rc.ReviewDigest) == s.WriteReview
+}
+
+// A newer pending write or conflicting observation invalidates an older read.
+// A pinned set may corroborate a publication at the very same observation.
+func (m *memberCheck) checkAliases(s *filestore.Snapshot, snapshots []filestore.Snapshot) string {
+	for _, other := range snapshots {
+		if other.Device == s.Device || !sameMemberHost(other.Host, s.Host) || other.Environment != "" && !m.sameScope(other) {
+			continue
+		}
+		pending := !other.PendingSince.IsZero() && !other.PendingSince.Before(s.CollectedAt)
+		if !pending && (other.File != "" || other.CollectedAt.Before(s.CollectedAt)) {
+			continue
+		}
+		if pending || other.Vendor != s.Vendor || other.Fingerprint != s.Fingerprint || pendingPersistence(other) && !m.sameWrite(other) {
+			return "同一管理地址的快照 " + other.Device + " 有更新或冲突的设备证据，请重新采集并核实"
+		}
+		if s.WriteReview == "" && other.CollectedAt.Equal(s.CollectedAt) && m.sameWrite(other) {
+			s.WriteReview = other.WriteReview
+		}
+	}
+	return ""
 }
 
 // A PAN-OS set-format plan may omit the version. Accept that normalization
@@ -251,7 +293,7 @@ func (m *memberCheck) snapshotName(snapshots []filestore.Snapshot) (string, erro
 	}
 	var name string
 	for _, s := range snapshots {
-		if m.Vendor != s.Vendor || !sameMemberHost(s.Host, m.Device.Host) {
+		if m.Vendor != s.Vendor || !sameMemberHost(s.Host, m.Device.Host) || !m.sameScope(s) {
 			continue
 		}
 		if name != "" {
@@ -335,6 +377,9 @@ func (r orderCheck) print(cmd *cobra.Command) error {
 		if m.Observed != "" {
 			p.f("  观测 %.16s　%s　%s\n", m.Observed, m.ObservedAt.Format(time.RFC3339), m.Snapshot)
 		}
+		if m.ArchiveRecovered {
+			p.f("  环境归档已由该成员后续采集补证，原执行回执保留当时的发布结果\n")
+		}
 		if m.Receipt != nil {
 			p.f("  写入 %s　回读 %s　保存或提交 %s\n", deploymentPhase(m.Receipt.Writes), deploymentPhase(m.Receipt.Readback), deploymentPhase(m.Receipt.Persistence))
 		}
@@ -413,6 +458,10 @@ func printObservedPath(p *printer, path report.ObservedPath) {
 		table := ""
 		if n.VirtualRouter != "" && n.VirtualRouter != path.VirtualRouter {
 			table = "　虚拟路由器 " + n.VirtualRouter
+		}
+		if n.Exempt {
+			p.f("      NAT 豁免 %s（第 %d 条）　%s%s\n", n.Rule, n.Position, trafficText(n.Traffic), table)
+			continue
 		}
 		p.f("      %s %s（第 %d 条）　%s%s\n", text(natSideText, n.Side, n.Side.String()), n.Rule, n.Position, n.Translated, table)
 	}

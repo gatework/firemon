@@ -71,10 +71,15 @@ func TestPersistedAttemptsReconcileOnlyOriginalWrite(t *testing.T) {
 	d := &device{text: raw, saveErr: errors.New("save acknowledgement lost")}
 	guard := testGuard(t)
 	var opens, refreshes int
+	var seen deploy.Phase
 	connect := func(bootstrap.Platform) (deploy.Opener, deploy.Guard, *deploy.Publication, error) {
 		opens++
-		return d.open, guard, &deploy.Publication{Name: "lab", Snapshot: func(context.Context, *firemon.Firewall, string, time.Time, deploy.Phase) error {
+		return d.open, guard, &deploy.Publication{Name: "lab", Snapshot: func(_ context.Context, fw *firemon.Firewall, raw string, at time.Time, phase deploy.Phase) error {
+			if fw != d.fw || raw != d.text || !at.Equal(now) {
+				t.Fatal("verification published a different physical read")
+			}
 			refreshes++
+			seen = phase
 			return nil
 		}}, nil
 	}
@@ -100,7 +105,7 @@ func TestPersistedAttemptsReconcileOnlyOriginalWrite(t *testing.T) {
 	// An unrelated running model must keep the original write barrier.
 	d.text = raw + "\nhostname unexpected\n"
 	drift, err := run(failed.ID)
-	if !errors.Is(err, deploy.ErrUnexpectedReadback) || drift.Observation != "diverged" {
+	if !errors.Is(err, deploy.ErrUnexpectedReadback) || drift.Observation != "diverged" || refreshes != 3 || seen != deploy.Unconfirmed {
 		t.Fatal(drift, err)
 	}
 	d.text = raw
@@ -110,16 +115,16 @@ func TestPersistedAttemptsReconcileOnlyOriginalWrite(t *testing.T) {
 	}
 	d.saveErr = nil
 	retry, err := run("")
-	if err != nil || retry.Previous || retry.ID == failed.ID || retry.Persistence != deploy.Confirmed || refreshes != 2 {
+	if err != nil || retry.Previous || retry.ID == failed.ID || retry.Persistence != deploy.Confirmed || refreshes != 5 {
 		t.Fatal(retry, err)
 	}
 	before := opens
 	repeat, err := run("")
-	if err != nil || !repeat.Previous || repeat.Origin != retry.ID || repeat.ID == retry.ID || opens != before || refreshes != 2 {
+	if err != nil || !repeat.Previous || repeat.Origin != retry.ID || repeat.ID == retry.ID || opens != before || refreshes != 5 {
 		t.Fatal(repeat, err)
 	}
 	confirmed, err := run(retry.ID)
-	if err != nil || confirmed.Observation != "expected" || confirmed.Record.Sent() || confirmed.Persistence != deploy.Confirmed || refreshes != 2 {
+	if err != nil || confirmed.Observation != "expected" || confirmed.Record.Sent() || confirmed.Persistence != deploy.Confirmed || refreshes != 6 || seen != deploy.Confirmed {
 		t.Fatal(confirmed, err)
 	}
 	original, err := workflow.ShowAttempt(t.Context(), root, failed.ID)

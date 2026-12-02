@@ -2,6 +2,7 @@ package main_test
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"maps"
@@ -23,6 +24,20 @@ func TestBinary_Corpus(t *testing.T) {
 		t.Skip("FIREMON_CORPUS not set")
 	}
 	bin := testBinary(t)
+	digest := func() [sha256.Size]byte {
+		t.Helper()
+		data, err := os.ReadFile(bin)
+		if err != nil {
+			t.Fatal("reading the CLI artifact failed")
+		}
+		return sha256.Sum256(data)
+	}
+	before := digest()
+	t.Cleanup(func() {
+		if digest() != before {
+			t.Error("CLI artifact changed during corpus replay")
+		}
+	})
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		t.Fatal("reading the corpus directory failed")

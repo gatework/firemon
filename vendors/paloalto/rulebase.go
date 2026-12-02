@@ -112,7 +112,7 @@ func (s *state) securityAttribute(r *firemon.SecurityRule, attr []string) {
 		r.Inspection = append(r.Inspection, inspection(values)...)
 	case "group-tag":
 		r.Group = strings.Join(values, " ")
-	case "source-user", "category", "source-hip", "destination-hip", "source-imei", "source-imsi", "source-nw-slice":
+	case "source-user", "category", "hip-profiles", "source-hip", "destination-hip", "source-imei", "source-imsi", "source-nw-slice":
 		if vs := anyless(values); len(vs) > 0 {
 			r.Conditions = append(r.Conditions, firemon.Criterion(criterionKind(key), key+" "+strings.Join(vs, ","), vs...))
 		}

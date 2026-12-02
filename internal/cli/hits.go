@@ -64,7 +64,7 @@ func newHitsCmd(o *options) *cobra.Command {
 		Args:    snapshotArgs(&name, "file"),
 		RunE:    func(cmd *cobra.Command, _ []string) error { return o.saveHits(cmd, name, file, verbose) },
 	}
-	imp.Flags().StringVar(&file, "file", "", "设备策略命中计数文件（JSON 或 CSV）")
+	imp.Flags().StringVar(&file, "file", "", "策略命中计数文件，支持 CSV、快照 JSON 及 hits collect/import/show 的 JSON 输出")
 	show := &cobra.Command{
 		Use:     "show --name 成员名",
 		Short:   "查看该成员最近归档的计数及观察时间",

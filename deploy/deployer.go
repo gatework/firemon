@@ -205,7 +205,7 @@ func (d *Deployer) execute(ctx context.Context, req Request, p *checkedPlan) (Re
 		}
 		// The verified running state is observed independently of a startup
 		// save or the local journal checkpoint. Publish it even if either failed.
-		return errors.Join(err, step.publish(ctx))
+		return errors.Join(err, step.publish(ctx, r.Persistence))
 	})
 	if r.Record.Status == "" {
 		if opErr == nil {

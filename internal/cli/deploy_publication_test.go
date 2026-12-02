@@ -25,7 +25,7 @@ func TestPublicationRefusesConcurrentMemberCollection(t *testing.T) {
 	if _, err := s.Save(ctx, snap); err != nil {
 		t.Fatal(err)
 	}
-	publication, release, err := o.preparePublication(ctx, o.store, bootstrap.Platform{Vendor: snap.Config.Vendor}, nil)
+	publication, release, err := o.preparePublication(ctx, o.store, bootstrap.Platform{Vendor: snap.Config.Vendor}, nil, false)
 	if err != nil {
 		t.Fatal(err)
 	}

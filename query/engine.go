@@ -116,10 +116,19 @@ func (e *Engine) Query(req Request) (*Result, error) {
 		res.Verdict = VerdictIndeterminate
 		return res, nil
 	}
-	vr := cmp.Or(req.VirtualRouter, e.fw.Semantics().DefaultVirtualRouter)
+	defaultVR := e.fw.Semantics().DefaultVirtualRouter
+	vr := cmp.Or(req.VirtualRouter, defaultVR)
 	table, ok := e.fw.RoutingTable(vr)
-	if !ok && (req.VirtualRouter != "" || req.FromZone == "" || req.ToZone == "") {
-		return nil, fmt.Errorf("query: unknown virtual router %q", vr)
+	if !ok {
+		from, _ := e.fw.Zone(req.FromZone)
+		to, _ := e.fw.Zone(req.ToZone)
+		// Inventory assigns the device default VR to a virtual-wire pair
+		// even on a firewall with no routing table. Both zones establish
+		// the layer-2 path without a route.
+		bridged := vr == defaultVR && from.Mode == firemon.ZoneModeLayer2 && to.Mode == firemon.ZoneModeLayer2
+		if req.FromZone == "" || req.ToZone == "" || (req.VirtualRouter != "" && !bridged) {
+			return nil, fmt.Errorf("query: unknown virtual router %q", vr)
+		}
 	}
 	res.Paths, res.Unrouted, res.Incomplete = (&search{Engine: e}).discoverTargets(req, table)
 	// On a bridging firewall routing cannot tell whether an address sits on

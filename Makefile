@@ -4,7 +4,7 @@ include standard.mk
 .PHONY: build fuzz corpus pilot
 
 CHECK_EXTRA += fuzz pilot
-build corpus: FIREMON_BIN ?= $(CURDIR)/bin/firemon
+build: FIREMON_BIN ?= $(CURDIR)/bin/firemon
 
 build:
 	$(GO) build -o "$(FIREMON_BIN)" ./cmd/firemon
@@ -32,6 +32,5 @@ pilot:
 # first-match oracle, and design, convergence and migration closed loops.
 corpus:
 	@test -n "$(FIREMON_CORPUS)" || { echo "set FIREMON_CORPUS to a directory of device configurations"; exit 1; }
-	$(MAKE) --no-print-directory build
-	@bin="$(FIREMON_BIN)"; case "$$bin" in /*) ;; *) bin="$(CURDIR)/$$bin";; esac; \
+	@bin="$(FIREMON_BIN)"; case "$$bin" in /*|'') ;; *) bin="$(CURDIR)/$$bin";; esac; \
 	FIREMON_BIN="$$bin" $(GO) test -v -count=1 -timeout 40m -run Corpus ./cmd/firemon ./vendors/... ./migrate ./internal/oracle

@@ -134,7 +134,7 @@ func (o *options) loadDevice(ctx context.Context, configs configurationReader, f
 		row.Failure = failure.CodeUnconfirmed
 		return empty, p, &evidenceReadError{checkErr, row}
 	}
-	if persistence != "" && persistence != deploy.Confirmed {
+	if persistence != "" && persistence != deploy.Confirmed && persistence != deploy.Skipped {
 		row.Persistence = string(persistence)
 		loaded.Evidence.Persistence = row.Persistence
 		if !o.json {

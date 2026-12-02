@@ -8,7 +8,10 @@
     "default_virtual_router": "default",
     "static_route_distance": 10,
     "nat_order": "single",
-    "port_services_only": true
+    "port_services_only": true,
+    "ipv4_in_ipv6_selectors": true,
+    "known_user": "known-user",
+    "unknown_user": "unknown"
   },
   "time_zone": "UTC",
   "virtual_routers": [

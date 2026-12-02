@@ -21,6 +21,7 @@ import (
 	"github.com/gatework/firemon/design"
 	"github.com/gatework/firemon/internal/bootstrap"
 	"github.com/gatework/firemon/inventory"
+	"github.com/gatework/firemon/planfile"
 	"github.com/gatework/firemon/query"
 	"github.com/gatework/firemon/traffic"
 )
@@ -113,13 +114,31 @@ func TestOrderAcceptsFreshCollectionAfterLocalPublicationFailure(t *testing.T) {
 	}{
 		{nil, false}, {deploy.ErrSnapshot, false},
 		{errors.Join(deploy.ErrSnapshot, deploy.ErrUnconfirmedExecution), true},
-		{errors.Join(deploy.ErrSnapshot, deploy.ErrArchive), true},
+		{errors.Join(deploy.ErrSnapshot, deploy.ErrArchive), false},
+		{errors.Join(deploy.ErrArchive, deploy.ErrUnconfirmedExecution), true},
 		{deploy.ErrReviewMismatch, true},
 	} {
 		if got := receiptIssue(r, tc.err); (got != "") != tc.pending {
 			t.Errorf("receipt %v: %q", tc.err, got)
 		}
 	}
+	// A later collection of the original expected bytes can repair a storage
+	// failure only when the saved receipt belongs to that same physical write.
+	digest := evidence.DigestOf([]byte("review"))
+	fingerprint := evidence.DigestOf([]byte("configuration"))
+	m := memberCheck{orderMember: orderMember{Source: planfile.Source{Environment: "lab", Member: "edge"}, Device: inventory.Device{Host: "192.0.2.1"}, File: "plan.json", Vendor: firemon.VendorHillstone, Expected: fingerprint},
+		Receipt: &deploy.Receipt{Environment: "lab", ObservedAt: r.ObservedAt, Readback: deploy.Confirmed, Archive: deploy.Failed, Writes: deploy.Confirmed, Persistence: deploy.Confirmed, ReviewDigest: digest}}
+	snap := filestore.Snapshot{Environment: "lab", Member: "edge", Host: m.Device.Host, Vendor: m.Vendor, CollectedAt: r.ObservedAt, Fingerprint: string(fingerprint), WriteReview: string(digest), Persistence: string(deploy.Unconfirmed)}
+	m.checkObservation(snap, nil, r.ObservedAt, r.ObservedAt)
+	if !m.ArchiveRecovered || len(m.Issues) != 0 {
+		t.Fatalf("matching physical write: %v", m.Issues)
+	}
+	snap.WriteReview = string(evidence.DigestOf([]byte("different write")))
+	m.checkObservation(snap, nil, r.ObservedAt, r.ObservedAt)
+	if m.ArchiveRecovered || len(m.Issues) == 0 {
+		t.Fatal("a later unresolved write inherited the earlier persistence")
+	}
+
 	candidate := deploy.Receipt{CandidateBatch: true}
 	if got := receiptIssue(candidate, deploy.ErrUnconfirmedExecution); !strings.Contains(got, "作业的最终状态") {
 		t.Fatalf("unconfirmed batch: %s", got)

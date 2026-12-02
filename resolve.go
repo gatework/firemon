@@ -50,6 +50,7 @@ func (r resolved[T]) allProblems() []string {
 // resolver turns object names into sets, memoizing results and detecting
 // membership cycles. It is used only while compiling.
 type resolver struct {
+	semantics     Semantics
 	addresses     map[string]*Address
 	addressGroups map[string]*AddressGroup
 	services      map[string]*Service
@@ -62,6 +63,7 @@ type resolver struct {
 
 func newResolver(cfg *Config) *resolver {
 	r := &resolver{
+		semantics:     cfg.Semantics,
 		addresses:     make(map[string]*Address, len(cfg.Addresses)),
 		addressGroups: make(map[string]*AddressGroup, len(cfg.AddressGroups)),
 		services:      make(map[string]*Service, len(cfg.Services)),
@@ -138,7 +140,15 @@ func (r *resolver) group(g *AddressGroup) resolved[traffic.AddressSet] {
 	return res
 }
 
-// operands resolves a rule's address list; an empty list is any address.
+// selector resolves the addresses used for matching a packet. Translation
+// pools, static mapped ranges and object definitions retain their literal values.
+func (r *resolver) selector(refs []AddressRef) resolved[traffic.AddressSet] {
+	result := r.operands(refs)
+	result.set = r.semantics.PolicyAddresses(result.set)
+	return result
+}
+
+// operands resolves an address list; an empty list is any address.
 func (r *resolver) operands(refs []AddressRef) resolved[traffic.AddressSet] {
 	if len(refs) == 0 {
 		return resolved[traffic.AddressSet]{set: traffic.AnyAddress()}

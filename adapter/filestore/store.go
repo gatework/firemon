@@ -50,6 +50,11 @@ const (
 // Snapshot is one device's collected configuration.
 type Snapshot struct {
 	Device string `json:"device"`
+	// Environment, Member and View bind journal readbacks to their acquisition scope.
+	Environment string `json:"environment,omitempty"`
+	WriteReview string `json:"write_review,omitempty"`
+	Member      string `json:"member,omitempty"`
+	View        string `json:"view,omitempty"`
 	// PendingSince identifies a possible physical write after the last confirmed observation.
 	PendingSince time.Time `json:"pending_since,omitzero"`
 	// Persistence records the device's save/commit outcome for a verified running configuration.

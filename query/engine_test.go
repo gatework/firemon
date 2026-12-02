@@ -275,6 +275,49 @@ func TestEngine_ZoneOverride(t *testing.T) {
 	}
 }
 
+func TestEngine_BridgeWithoutRoutingTable(t *testing.T) {
+	t.Parallel()
+	cfg := lab(firemon.AddressStageOriginal, permit("1", "trust", "dmz", "", "", "https"))
+	cfg.VirtualRouters, cfg.Routes, cfg.Interfaces = nil, nil, nil
+	cfg.Zones[0].Mode, cfg.Zones[1].Mode, cfg.Zones[2].Mode = firemon.ZoneModeLayer2, firemon.ZoneModeLayer2, firemon.ZoneModeLayer3
+	e := engine(t, cfg)
+	req := query.Request{Src: addrs(t, "10.0.0.9"), Dst: addrs(t, "10.0.0.10"), Service: svc(t, "tcp/443"), FromZone: "trust", ToZone: "dmz", VirtualRouter: "vr"}
+	if res, err := e.Query(req); err != nil || res.Verdict != query.VerdictAllowed {
+		t.Fatalf("virtual wire with the device default routing context: %v, %v", res, err)
+	}
+	for _, tc := range []struct{ vr, to string }{{"unknown", "dmz"}, {"vr", "untrust"}, {"vr", ""}} {
+		req.VirtualRouter, req.ToZone = tc.vr, tc.to
+		if _, err := e.Query(req); err == nil {
+			t.Fatalf("accepted absent router %q for destination zone %q", tc.vr, tc.to)
+		}
+	}
+}
+
+func TestEngine_NATLookupWithoutRoutingTable(t *testing.T) {
+	t.Parallel()
+	cfg := lab(firemon.AddressStageOriginal)
+	cfg.VirtualRouters, cfg.Routes, cfg.Interfaces = nil, nil, nil
+	cfg.Semantics.NATOrder = firemon.NATOrderSingle
+	cfg.Zones[0].Mode, cfg.Zones[1].Mode, cfg.Zones[2].Mode = firemon.ZoneModeLayer2, firemon.ZoneModeLayer2, firemon.ZoneModeLayer3
+	cfg.DynamicNATs = []firemon.DynamicNAT{{ID: "pat", Source: []firemon.AddressRef{inline("10.0.0.9/32")},
+		TranslatedSource: firemon.Translation{Mode: firemon.TranslationModeAddress, Addresses: []firemon.AddressRef{inline("192.0.2.9/32")}}}}
+	e := engine(t, cfg)
+	for _, tc := range []struct {
+		to    string
+		state query.NATState
+	}{{"dmz", query.NATStateActive}, {"untrust", query.NATStatePossible}} {
+		uses := e.NATLookupIn(addrs(t, "10.0.0.9"), svc(t, "tcp/443"), query.NATLookupOptions{
+			Destination: addrs(t, "203.0.113.9"), Bind: func(r query.Request) ([]query.Request, bool) {
+				r.FromZone, r.ToZone = "trust", tc.to
+				return []query.Request{r}, false
+			},
+		})
+		if len(uses) != 1 || uses[0].State != tc.state {
+			t.Fatalf("NAT from trust to %s without a routing table: %+v, want %s", tc.to, uses, tc.state)
+		}
+	}
+}
+
 func TestEngine_ExplicitIngressZoneKeepsInterfacePolicy(t *testing.T) {
 	t.Parallel()
 	cfg := lab(firemon.AddressStageOriginal, permit("servers", "trust", "dmz", "", ""))

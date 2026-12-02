@@ -104,7 +104,7 @@ func newCheckCmd(o *options) *cobra.Command {
 	fl.StringVar(&f.schedule, "schedule", "", "新建策略使用的已有时间计划")
 	fl.StringVar(&f.file, "file", "", "批量工单：CSV 文件，每行 工单号,源,目的,服务[,源区域,目的区域,有效期,描述]，首行可为表头；按行评估，后续工单以此前已验证的变更为基础")
 	fl.IntVar(&f.flowPage, "flow-page", 0, "逐对核对源目组合的页码，从 1 开始，每页最多 64 对；工单结论和变更方案涵盖整个请求")
-	fl.StringVar(&f.planOut, "plan-out", "", "将已验证的变更按物理设备导出为可审阅的方案，同时生成供 order verify 复核整单的 .order 文件")
+	fl.StringVar(&f.planOut, "plan-out", "", "为已判定的申请导出供 order verify 复核的 .order 工单，需要变更的成员另附设备方案")
 	fl.StringVar(&f.until, "until", "", "限时开通：新建策略到该时刻失效，如 2026-12-31（当天 23:59 止）或 2026-12-31T18:00")
 	fl.BoolVar(&f.noLog, "no-log", false, "新建策略不开启日志（默认记录会话开始和结束）")
 	fl.StringVar(&f.name, "name", "", "新建策略名称，例如工单号（默认按日期和序号生成）")
@@ -112,7 +112,7 @@ func newCheckCmd(o *options) *cobra.Command {
 	fl.BoolVar(&f.noDesign, "no-design", false, "仅核查当前配置是否放通申请流量")
 	fl.BoolVar(&f.resolve, "resolve", false, "在线查询时解析域名，与采用 IP 的策略比对；仅支持在线设备或环境查询")
 	fl.BoolVar(&f.strict, "strict", false, "按严格模式核查；对无法判定的匹配条件保留可能命中，不采用默认推断")
-	fl.StringSliceVar(&f.users, "user", nil, "访问流量的源用户、用户组或角色，多个值用逗号分隔（设备登录用户用 --ssh-user）")
+	fl.StringSliceVar(&f.users, "user", nil, "源用户、所属组或角色，多个值用逗号分隔；PAN-OS 可用 known-user、unknown 或 pre-logon 表明身份状态（设备登录用 --ssh-user）")
 	fl.StringSliceVar(&f.urlCategories, "url-category", nil, "请求的 URL 分类，用于判定按 URL 分类匹配的策略")
 	fl.CountVarP(&f.verbosity, "verbose", "v", "-v 展开引用对象、组成员和解析后的策略字段，补充配置来源、HA 成员及判定依据。-vv 再显示逐跳路径、NAT 和候选策略")
 	f.nat.register(fl)
@@ -424,6 +424,10 @@ func printPath(p *printer, path report.Path) {
 		order := ""
 		if n.Position > 0 {
 			order = fmt.Sprintf("（第 %d 条，按顺序首条命中）", n.Position)
+		}
+		if n.Exempt {
+			p.f("    NAT 豁免 %s%s：%s\n", n.Rule, order, orDash(n.Traffic))
+			continue
 		}
 		kind := text(natSideText, n.Side, n.Side.String())
 		if n.Static {

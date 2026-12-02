@@ -187,6 +187,15 @@ func TestConvergenceUsesEveryNamedHAMember(t *testing.T) {
 		t.Fatal("standby counters")
 	}
 	check(nil, false, true, both...)
+	for _, args := range [][]string{{"hits", "show"}, {"hits", "import", "--file", right, "--snapshot", id, "--select", "standby"}} {
+		code, out, diag := call(append(args, "--name", "standby", "--json")...)
+		if code != cli.ExitOK {
+			t.Fatal(diag)
+		}
+		export := filepath.Join(store, "counter-export.json")
+		write(export, out)
+		check(nil, false, true, append(two, "--hits", export)...)
+	}
 	check(nil, true, false, one...)
 	check(nil, false, true, two...)
 	check(nil, true, false, append(one, "--hits", left)...)
@@ -317,6 +326,13 @@ func TestHitsShowCounterEvidence(t *testing.T) {
 			json.Unmarshal([]byte(out), &doc) != nil || counts.Firewall != "edge" || counts.Taken != "2026-10-01T00:00:00Z" ||
 			len(doc.Freshness) != 1 || doc.Freshness[0].Source != wantSource || doc.Freshness[0].RecordedAt != counts.Taken {
 			t.Fatalf("%v lost the observation identity or time: %d %s%s", args, code, out, diag)
+		}
+		export := filepath.Join(t.TempDir(), "hits.json")
+		if err := os.WriteFile(export, []byte(out), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if code, _, diag := run(t, "", "hits", "import", "--name", "edge", "--hits-dir", store, "--file", export); code != cli.ExitOK {
+			t.Fatalf("re-import %v: %d %s", args, code, diag)
 		}
 		wantRules := []string{"used", "used", "zero", "ambiguous", "ambiguous"}
 		wantHits := []uint64{2, 3, 0, 0, 0}

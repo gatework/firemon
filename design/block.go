@@ -3,6 +3,7 @@ package design
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"time"
 
@@ -232,6 +233,9 @@ func (p *Planner) verifyBlock(ctx context.Context, changes []Change, s traffic.S
 	fw, err := firemon.Compile(cfg)
 	if err != nil {
 		return err
+	}
+	if p.selectorWidensIPv4(s) {
+		return fmt.Errorf("%w: the block would also match IPv4 traffic outside the request", ErrOutsideIntent)
 	}
 	open, _, err := blocked(ctx, fw, s, at, intent)
 	if err != nil {

@@ -10,6 +10,8 @@ import (
 
 	"github.com/gatework/firemon"
 	"github.com/gatework/firemon/design"
+	"github.com/gatework/firemon/query"
+	"github.com/gatework/firemon/traffic"
 	"github.com/gatework/firemon/vendors/paloalto"
 )
 
@@ -289,5 +291,179 @@ func TestIPv6InterfaceActivationAndRouteFamilies(t *testing.T) {
 	cfg, _ = compileSet(t, port+"address 2001:db8::1/64 enable-on-interface yes\n"+port+"enabled no")
 	if len(cfg.Interfaces) != 1 || len(cfg.Interfaces[0].Addresses) != 0 {
 		t.Fatal("a disabled interface contributed connected IPv6 routes")
+	}
+}
+
+func TestIPv4InIPv6PolicySelectors(t *testing.T) {
+	t.Parallel()
+	_, fw := compileSet(t, `set address subset ip-range ::c000:201-::c000:203
+set address-group inner static [ subset ]
+set address-group selected static [ inner ]
+set rulebase security rules deny-group source selected
+set rulebase security rules deny-group destination ::/0
+set rulebase security rules deny-group action deny
+set rulebase security rules other source selected
+set rulebase security rules other negate-source yes
+set rulebase security rules other action allow
+set rulebase nat rules mapping source selected
+set rulebase nat rules mapping destination ::/96
+set rulebase nat rules mapping source-translation dynamic-ip-and-port translated-address subset
+set rulebase pbf rules steer from zone trust
+set rulebase pbf rules steer source selected
+set rulebase pbf rules steer action forward egress-interface ethernet1/1
+`)
+	first, _ := fw.Rule("deny-group")
+	rest, _ := fw.Rule("other")
+	nat := fw.NATRules()[0]
+	pbf := fw.PolicyRoutesFor("trust", "")[0]
+	literal, _ := fw.Address("selected")
+	for _, tt := range []struct {
+		ip    string
+		match bool
+	}{
+		{"192.0.2.0", false}, {"192.0.2.1", true}, {"192.0.2.3", true}, {"192.0.2.4", false},
+		{"::c000:202", true}, {"2001:db8::1", false},
+	} {
+		ip := netip.MustParseAddr(tt.ip)
+		if first.Match().Src.Contains(ip) != tt.match || rest.Match().Src.Contains(ip) == tt.match ||
+			nat.Match().Src.Contains(ip) != tt.match || pbf.Match().Src.Contains(ip) != tt.match {
+			t.Errorf("ACL, negation, NAT or PBF selector differs for %s", ip)
+		}
+	}
+	client := netip.MustParseAddr("192.0.2.2")
+	if !nat.Match().Dst.Contains(client) || !first.Match().Dst.Contains(client) || literal.Contains(client) || nat.Translated(firemon.NATKindSource).Contains(client) {
+		t.Fatal("selector projection and literal translation addresses differ")
+	}
+}
+
+func TestBidirectionalStaticNATIPv6SelectorAndLiteral(t *testing.T) {
+	t.Parallel()
+	_, fw := compileSet(t, `set zone trust network layer3 ethernet1/1
+set zone untrust network layer3 ethernet1/2
+set network virtual-router default interface [ ethernet1/1 ethernet1/2 ]
+set network interface ethernet ethernet1/1 layer3 ipv6 enabled yes
+set network interface ethernet ethernet1/1 layer3 ipv6 address 2001:db8:2::1/64 enable-on-interface yes
+set network interface ethernet ethernet1/2 layer3 ip 198.51.100.1/24
+set network interface ethernet ethernet1/2 layer3 ipv6 enabled yes
+set network interface ethernet ethernet1/2 layer3 ipv6 address ::c633:6401/120 enable-on-interface yes
+set rulebase nat rules pair from trust
+set rulebase nat rules pair to untrust
+set rulebase nat rules pair source 2001:db8:2::a
+set rulebase nat rules pair source-translation static-ip translated-address ::c633:640a
+set rulebase nat rules pair source-translation static-ip bi-directional yes
+set rulebase security rules any action allow`)
+	host := func(s string) traffic.AddressSet {
+		ip := netip.MustParseAddr(s)
+		return traffic.AddressRange(ip, ip)
+	}
+	svc := traffic.PortService(traffic.ProtocolTCP, traffic.Port(22))
+	engine := query.New(fw, query.Options{})
+	mapping := fw.StaticNATs()[0]
+	for _, test := range []struct {
+		src, dst string
+		want     query.NATState
+	}{
+		{"198.51.100.2", "198.51.100.10", query.NATStatePossible},
+		{"::c633:6402", "::c633:640a", query.NATStateActive},
+	} {
+		src, dst := host(test.src), host(test.dst)
+		res, err := engine.Query(query.Request{Src: src, Dst: dst, Service: svc})
+		if err != nil || len(res.Paths) != 1 {
+			t.Fatalf("%s query: %+v, %v", test.dst, res, err)
+		}
+		p := res.Paths[0]
+		uses := engine.NATLookupIn(dst, svc, query.NATLookupOptions{Source: src})
+		i := slices.IndexFunc(uses, func(u query.NATUse) bool { return u.Static == mapping && u.Role == query.NATRoleInbound })
+		if i < 0 || uses[i].State != test.want {
+			t.Fatalf("%s reverse lookup: %+v", test.dst, uses)
+		}
+		if test.want == query.NATStatePossible {
+			if res.Verdict != query.VerdictIndeterminate || !mapping.ToReal(dst).IsEmpty() || !uses[i].Translated.IsEmpty() ||
+				p.DestinationNAT != nil || len(p.NATUncertain) != 1 || p.NATUncertain[0].Static != mapping {
+				t.Fatalf("%s alias: verdict %v, path %+v, use %+v", test.dst, res.Verdict, p, uses[i])
+			}
+		} else if p.DestinationNAT == nil || p.DestinationNAT.Static != mapping || !uses[i].Translated.Equal(host("2001:db8:2::a")) {
+			t.Fatalf("%s literal mapping: %+v, %+v", test.dst, p, uses[i])
+		}
+	}
+}
+
+func TestUserIdentityAndHIPFirstMatch(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		criterion string
+		users     []string
+		strict    bool
+		want      query.Verdict
+	}{
+		{"source-user known-user", []string{"alice"}, false, query.VerdictDenied},
+		{"source-user known-user", []string{"pre-logon"}, false, query.VerdictDenied},
+		{"source-user known-user", []string{"unknown"}, false, query.VerdictAllowed},
+		{"source-user unknown", []string{"unknown"}, false, query.VerdictDenied},
+		{"source-user unknown", nil, false, query.VerdictIndeterminate},
+		{"source-user alice", []string{"known-user"}, false, query.VerdictIndeterminate},
+		{"source-user known-user", []string{"alice", "unknown"}, false, query.VerdictIndeterminate},
+		{"source-user known-user", nil, true, query.VerdictIndeterminate},
+		{"source-hip managed", nil, true, query.VerdictIndeterminate},
+		{"hip-profiles managed", nil, true, query.VerdictIndeterminate},
+		{"hip-profiles managed", nil, false, query.VerdictIndeterminate},
+		{"hip-profiles any", nil, true, query.VerdictDenied},
+	} {
+		_, fw := compileSet(t, "set zone trust network layer3 ethernet1/1\nset zone untrust network layer3 ethernet1/2\n"+
+			"set rulebase security rules first "+tt.criterion+"\nset rulebase security rules first action deny\nset rulebase security rules rest action allow\n")
+		src := netip.MustParseAddr("192.0.2.1")
+		dst := netip.MustParseAddr("198.51.100.1")
+		req := query.Request{Src: traffic.AddressRange(src, src), Dst: traffic.AddressRange(dst, dst), Service: traffic.PortService(traffic.ProtocolTCP, traffic.Port(22)), FromZone: "trust", ToZone: "untrust", Users: tt.users, Strict: tt.strict}
+		got, err := query.New(fw, query.Options{}).Query(req)
+		if err != nil || got.Verdict != tt.want {
+			t.Errorf("%s users=%v strict=%t: got %v, want %s, err %v", tt.criterion, tt.users, tt.strict, got, tt.want, err)
+		}
+	}
+}
+
+func TestDesignIPv4ScopeOfIPv6Selectors(t *testing.T) {
+	t.Parallel()
+	_, fw := compileSet(t, `set zone trust network layer3 ethernet1/1
+set zone untrust network layer3 ethernet1/2
+set network virtual-router default interface [ ethernet1/1 ethernet1/2 ]
+set network interface ethernet ethernet1/1 layer3 ipv6 enabled yes
+set network interface ethernet ethernet1/1 layer3 ipv6 address ::c000:201/120 enable-on-interface yes
+set network interface ethernet ethernet1/1 layer3 ipv6 address 2001:db8:1::1/64 enable-on-interface yes
+set network interface ethernet ethernet1/2 layer3 ipv6 enabled yes
+set network interface ethernet ethernet1/2 layer3 ipv6 address ::c633:6401/120 enable-on-interface yes
+set network interface ethernet ethernet1/2 layer3 ipv6 address 2001:db8:2::1/64 enable-on-interface yes
+`)
+	planner := design.New(fw, design.Options{})
+	src := netip.MustParseAddr("::c000:20a")
+	dst := netip.MustParseAddr("::c633:640a")
+	intent := design.Intent{Src: traffic.AddressRange(src, src), Dst: traffic.AddressRange(dst, dst), Service: traffic.PortService(traffic.ProtocolTCP, traffic.Port(22))}
+	access, err := planner.Plan(intent)
+	if err != nil || access.Ready() || !strings.Contains(strings.Join(access.Unknown, " "), "outside the intent") {
+		t.Fatalf("out-of-scope permit: %+v, %v", access, err)
+	}
+	block, err := planner.PlanBlock(intent)
+	if err != nil || block.Ready() || !strings.Contains(block.VerifyError, "outside the intent") {
+		t.Fatalf("out-of-scope block: %+v, %v", block, err)
+	}
+	snat := intent
+	snat.NAT = &design.NATIntent{Mode: design.NATModeSource, Address: netip.MustParseAddr("2001:db8:2::f")}
+	mapping, err := planner.Plan(snat)
+	if err != nil || mapping.Ready() || mapping.NAT == nil || !strings.Contains(mapping.NAT.Reason, "IPv4") {
+		t.Fatalf("out-of-scope SNAT: %+v, %v", mapping, err)
+	}
+	dst = netip.MustParseAddr("2001:db8:2::a")
+	intent.Dst = traffic.AddressRange(dst, dst)
+	static := intent
+	static.Src = intent.Dst
+	server := netip.MustParseAddr("2001:db8:1::a")
+	static.Dst = traffic.AddressRange(server, server)
+	static.NAT = &design.NATIntent{Mode: design.NATModeStatic, Address: netip.MustParseAddr("::c633:640a")}
+	mapping, err = planner.Plan(static)
+	if err != nil || mapping.Ready() || mapping.NAT == nil || !strings.Contains(mapping.NAT.Reason, "IPv4") {
+		t.Fatalf("IPv6-only client cannot constrain the reverse mapping: %+v, %v", mapping, err)
+	}
+	ordinary, err := planner.Plan(intent)
+	if err != nil || !ordinary.Ready() {
+		t.Fatalf("IPv6-only destination: %+v, %v", ordinary, err)
 	}
 }

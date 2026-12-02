@@ -228,6 +228,15 @@ func (p *Planner) observeNAT(intent Intent, at time.Time) (natPlan, *query.Resul
 }
 
 func (p *Planner) addNAT(n natPlan, addr netip.Addr, reused bool) (NATOutcome, []Change) {
+	selectors := n.req.Space()
+	if n.intent.NAT.Mode == NATModeStatic {
+		// Either endpoint of a bidirectional mapping can receive packets
+		// from any peer, independent of the access request's source.
+		selectors = traffic.Space{Src: n.intent.Dst.Union(n.public), Dst: traffic.AnyAddress()}
+	}
+	if p.selectorWidensIPv4(selectors) {
+		return NATOutcome{Status: NATStatusIndeterminate, Reason: "the new NAT selector would also match IPv4 traffic outside the request"}, nil
+	}
 	path := n.paths[0]
 	for _, other := range n.paths[1:] {
 		if other.From != path.From || other.To != path.To || other.Egress != path.Egress {

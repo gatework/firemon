@@ -31,13 +31,17 @@ import (
 // connector. Its private state distinguishes a successful historical archive
 // read from a verified observation of the device after a policy write.
 type environmentPublication struct {
-	profile *bootstrap.Environment
-	member  device.Device
-	key     string
-	lock    io.Closer
+	profile   *bootstrap.Environment
+	member    device.Device
+	key       string
+	lock      io.Closer
+	review    evidence.Digest
+	verifying bool
+	prior     environmentRevision
 }
 
 type environmentRevision struct {
+	Review      evidence.Digest `json:"write_review,omitempty"`
 	At          time.Time       `json:"observed_at"`
 	Digest      evidence.Digest `json:"readback_digest,omitempty"` // empty while the result of a device write is unknown
 	Persistence deploy.Phase    `json:"persistence,omitempty"`
@@ -52,6 +56,14 @@ func (o *options) publicationEnvironment(ctx context.Context, target device.Devi
 	if doc, ok := review.(*planfile.Document); ok && doc != nil {
 		source = doc.ObservationSource()
 	}
+	p, err := o.environmentForSource(ctx, target, v, source)
+	if p != nil && review != nil {
+		p.review = review.Digest()
+	}
+	return p, err
+}
+
+func (o *options) environmentForSource(ctx context.Context, target device.Device, v firemon.Vendor, source planfile.Source) (*environmentPublication, error) {
 	name := o.read.Environment
 	if source.Environment != "" {
 		if name != "" && name != source.Environment {
@@ -102,7 +114,7 @@ func (p *environmentPublication) read(ctx context.Context) (environmentRevision,
 }
 
 func (m environmentRevision) valid() bool {
-	if m.At.IsZero() {
+	if m.At.IsZero() || m.Review != "" && !m.Review.Valid() {
 		return false
 	}
 	if m.Digest == "" {
@@ -134,6 +146,25 @@ func (p *environmentPublication) begin(ctx context.Context, at time.Time) error 
 	if at.IsZero() {
 		return errors.New("设备写入时间未知")
 	}
+	if err := p.acquire(ctx); err != nil {
+		return err
+	}
+	prev, err := p.read(ctx)
+	if err != nil {
+		return err
+	}
+	if prev.At.After(at) {
+		return errors.New("已有更新的设备变更记录，请核对设备配置与时间")
+	}
+	p.prior = prev
+	review := p.review
+	if p.verifying {
+		review = prev.Review // Verification does not create a new physical write.
+	}
+	return p.write(ctx, environmentRevision{At: at.UTC(), Review: review})
+}
+
+func (p *environmentPublication) acquire(ctx context.Context) error {
 	if err := disk.PrepareDir(filepath.Dir(p.path())); err != nil {
 		return err
 	}
@@ -142,14 +173,7 @@ func (p *environmentPublication) begin(ctx context.Context, at time.Time) error 
 		return err
 	}
 	p.lock = guard
-	prev, err := p.read(ctx)
-	if err != nil {
-		return err
-	}
-	if prev.At.After(at) {
-		return errors.New("已有更新的设备变更记录，请核对设备配置与时间")
-	}
-	return p.write(ctx, environmentRevision{At: at.UTC()})
+	return nil
 }
 
 func (p *environmentPublication) close() error {
@@ -171,11 +195,15 @@ func (p *environmentPublication) publish(ctx context.Context, raw string, observ
 	}
 	root := filepath.Join(p.profile.CacheDir, "configurations")
 	digest := evidence.DigestString(raw)
+	if p.verifying && persistence == deploy.Confirmed && (p.prior.Review != p.review || (p.prior.Digest != "" && p.prior.Digest != digest)) {
+		// A read of an older plan's expected bytes cannot settle another write's save.
+		persistence = deploy.Unconfirmed
+	}
 	entry := config.Backup{Device: p.key, Text: raw, At: observedAt, Source: "post-change"}
 	if _, err := archive.Import(ctx, root, entry, false); err != nil {
 		return err
 	}
-	return p.confirm(ctx, environmentRevision{At: observedAt.UTC(), Digest: digest, Persistence: persistence})
+	return p.confirm(ctx, environmentRevision{At: observedAt.UTC(), Digest: digest, Persistence: persistence, Review: prior.Review})
 }
 
 func (p *environmentPublication) confirm(ctx context.Context, marker environmentRevision) error {
@@ -220,18 +248,41 @@ func (p *environmentPublication) beforeRead(ctx context.Context, mode cache.Mode
 }
 
 func (p *environmentPublication) checkRead(ctx context.Context, obs archive.Observation, readErr error) (deploy.Phase, error) {
+	// A live collect supplies independent running-state evidence, even on a
+	// member with no prior change. Cached reads and imports cannot mint it.
+	if readErr == nil && obs.RefreshError == nil && obs.Receipt != nil &&
+		obs.Receipt.Source == cache.SourceCollected && obs.Receipt.Stored {
+		lockedBeforeRead := p.lock != nil
+		if !lockedBeforeRead {
+			if err := p.acquire(ctx); err != nil {
+				return "", err
+			}
+		}
+		m, err := p.read(ctx)
+		if err != nil {
+			return "", err
+		}
+		pending := !m.At.IsZero() && m.Digest == ""
+		if pending && (!lockedBeforeRead || !obs.RecordedAt.After(m.At)) || obs.RecordedAt.Before(m.At) ||
+			obs.RecordedAt.Equal(m.At) && obs.Digest != m.Digest {
+			return "", p.pending()
+		}
+		phase := deploy.Skipped
+		if pending {
+			phase = deploy.Unconfirmed
+		} else if m.Digest == obs.Digest {
+			phase = m.Persistence
+		} else {
+			m.Review = ""
+		}
+		return phase, p.confirm(ctx, environmentRevision{At: obs.RecordedAt.UTC(), Digest: obs.Digest, Persistence: phase, Review: m.Review})
+	}
 	m, err := p.read(ctx)
 	if err != nil || m.At.IsZero() {
 		return "", err
 	}
 	if m.Digest == "" {
-		if p.lock == nil || readErr != nil || obs.RefreshError != nil || obs.Receipt == nil ||
-			obs.Receipt.Source != cache.SourceCollected || !obs.Receipt.Stored || !obs.RecordedAt.After(m.At) {
-			return "", p.pending()
-		}
-		// This read settles the running policy. An independent collection
-		// has no device receipt for the interrupted save.
-		return deploy.Unconfirmed, p.confirm(ctx, environmentRevision{At: obs.RecordedAt.UTC(), Digest: obs.Digest, Persistence: deploy.Unconfirmed})
+		return "", p.pending()
 	}
 	if obs.RecordedAt.Before(m.At) || (obs.RecordedAt.Equal(m.At) && obs.Digest != m.Digest) {
 		return "", p.pending()

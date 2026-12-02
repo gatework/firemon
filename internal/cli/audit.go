@@ -87,7 +87,11 @@ func printAuditDetails(p *printer, r audit.Report, fw *firemon.Firewall) {
 			for _, id := range f.By {
 				covering = append(covering, auditRule(fw, id, true))
 			}
-			d = "被 " + strings.Join(covering, "、") + " 覆盖"
+			by := "被 " + strings.Join(covering, "、") + " 覆盖"
+			if d != "" {
+				by += "。" + d
+			}
+			d = by
 		}
 		detail = append(detail, []string{text(auditKindText, f.Kind, f.Kind.String()), auditSubject(f, fw, true), d})
 	}
