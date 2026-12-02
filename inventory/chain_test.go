@@ -348,3 +348,49 @@ func TestLocate_PolicyNextHopWithoutNAT(t *testing.T) {
 		})
 	}
 }
+
+// A destination owner can be located independently before the next-hop walk.
+// It cannot evaluate the original source when the upstream SNAT is unsettled.
+func TestUnknownSourceNATStopsAtGateway(t *testing.T) {
+	t.Parallel()
+	cfg := edgeConfig()
+	cfg.Semantics.NATOrder = firemon.NATOrderSeparate
+	host := func(s string) firemon.AddressRef {
+		return firemon.InlineAddress(firemon.HostEntry(netip.MustParseAddr(s)))
+	}
+	cfg.DynamicNATs = []firemon.DynamicNAT{{ID: "unresolved", Source: []firemon.AddressRef{host("203.0.113.5")},
+		TranslatedSource: firemon.Translation{Mode: firemon.TranslationModeAddress, Addresses: []firemon.AddressRef{host("2001:db8::7")}}}}
+	rule := firemon.SecurityRule{ID: "permit", Action: firemon.ActionPermit}
+	cfg.Rules = []firemon.SecurityRule{rule}
+	edge, err := firemon.Compile(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	core := firewall(t, []link{{"c0", "transit", "10.0.0.2/30"}, {"c1", "servers", "10.2.0.1/16"}},
+		[]route{{"0.0.0.0/0", "10.0.0.1"}}, rule)
+	inv, err := inventory.New([]inventory.Member{{Name: "core", Firewall: core}, {Name: "edge", Firewall: edge}}, inventory.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := request("203.0.113.5-203.0.113.6", "10.2.0.9", "tcp/443")
+	r.Strict = true
+	tr, err := inv.Locate(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	known, unknown := request("203.0.113.6", "10.2.0.9", "tcp/443"), request("203.0.113.5", "10.2.0.9", "tcp/443")
+	flows := report.Flows(tr, nil, []traffic.AddressSet{unknown.Src, known.Src}, []traffic.AddressSet{r.Dst}, r.Service)
+	if len(flows) != 2 || flows[0].Status != report.FlowIndeterminate || len(flows[0].Hops) != 1 || flows[0].Hops[0].Cluster != "edge" ||
+		flows[1].Status != report.FlowAllowed || len(flows[1].Hops) != 2 {
+		t.Fatalf("reported hops for unknown and known sources: %+v", flows)
+	}
+	for _, c := range tr.Crossings {
+		if c.Cluster == "core" {
+			for _, p := range c.Paths {
+				if p.Original.Overlaps(unknown.Space()) {
+					t.Fatalf("core received guessed packet: %s", p.Original)
+				}
+			}
+		}
+	}
+}

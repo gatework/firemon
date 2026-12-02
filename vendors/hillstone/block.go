@@ -10,15 +10,50 @@ import (
 // block is one top-level StoneOS block: its head line and body lines. A
 // single-line statement is a block without body.
 type block struct {
-	head parse.Line
-	body []parse.Line
-	last int // line number of the closing exit, or of the head for statements
+	head   parse.Line
+	body   []parse.Line
+	exit   string // closing line as recorded, empty for a statement or an unfinished block
+	policy *block // enclosing policy for a nested security rule
+}
+
+func (b *block) lastLine() int {
+	last := b.head.Number + len(b.body)
+	if b.exit != "" {
+		last++
+	}
+	return last
+}
+
+// sourceLines includes the enclosing policy's zone context for a nested rule.
+func (b *block) sourceLines() []string {
+	lines := make([]string, 0, len(b.body)+4)
+	if b.policy != nil {
+		lines = append(lines, b.policy.head.Text)
+	}
+	lines = append(lines, b.head.Text)
+	for _, l := range b.body {
+		lines = append(lines, l.Text)
+	}
+	if b.exit != "" {
+		lines = append(lines, b.exit)
+	}
+	if b.policy != nil && b.policy.exit != "" {
+		lines = append(lines, b.policy.exit)
+	}
+	return lines
 }
 
 // keyword returns the first word of the head.
 func (b *block) keyword() string {
-	k, _, _ := strings.Cut(b.head.Text, " ")
+	k, _ := blockHead(b.head.Text)
 	return k
+}
+
+func blockHead(head string) (string, string) {
+	if i := strings.IndexAny(head, " \t"); i >= 0 {
+		return head[:i], strings.TrimLeft(head[i+1:], " \t")
+	}
+	return head, ""
 }
 
 // segment splits content into top-level blocks.
@@ -37,20 +72,21 @@ func segment(ctx context.Context, content *parse.Content) ([]block, error) {
 			return nil, err
 		}
 		head := lines[i]
-		if isBlank(head.Text) || isIndented(head.Text) || head.Text == "exit" {
+		if isBlank(head.Text) || isIndented(head.Text) || topExit(head) {
 			continue
 		}
-		b := block{head: head, last: head.Number}
+		b := block{head: head}
 		next := i + 1
 		switch {
-		case next < len(lines) && (isIndented(lines[next].Text) || lines[next].Text == "exit"):
-			i = b.collect(lines, next, func(l parse.Line) bool { return l.Text == "exit" })
-		case next < len(lines) && opensBlock(head.Text):
+		case next < len(lines) && (isIndented(lines[next].Text) || topExit(lines[next])):
+			i = b.collect(lines, next, topExit)
+		case next < len(lines) && opensBlock(head.Text, lines[next].Text):
 			depth := 0
+			policy := b.keyword() == "policy" || b.keyword() == "policy-global"
 			i = b.collect(lines, next, func(l parse.Line) bool {
 				t := strings.TrimSpace(l.Text)
 				switch {
-				case strings.HasPrefix(t, "rule ") && b.keyword() == "policy":
+				case policy && (strings.HasPrefix(t, "rule ") || strings.HasPrefix(t, "rule\t")):
 					depth++
 				case t == "exit" && depth > 0:
 					depth--
@@ -69,23 +105,28 @@ func segment(ctx context.Context, content *parse.Content) ([]block, error) {
 // returns the index of that line (or of the last line).
 func (b *block) collect(lines []parse.Line, start int, end func(parse.Line) bool) int {
 	j := start
-	for ; j < len(lines) && !end(lines[j]); j++ {
-		b.body = append(b.body, lines[j])
+	for ; j < len(lines); j++ {
+		if end(lines[j]) {
+			b.exit = lines[j].Text
+			break
+		}
 	}
-	if j >= len(lines) {
-		j = len(lines) - 1
-	}
-	b.last = lines[j].Number
-	return j
+	b.body = lines[start:j]
+	return min(j, len(lines)-1)
 }
 
-// opensBlock reports whether a head always opens a block, even when its
-// body is not indented.
-func opensBlock(head string) bool {
-	k, rest, _ := strings.Cut(head, " ")
+func topExit(l parse.Line) bool { return strings.TrimRight(l.Text, " \t") == "exit" }
+
+// opensBlock recognizes legacy blocks whose bodies are not indented.
+func opensBlock(head, next string) bool {
+	k, rest := blockHead(head)
 	switch k {
 	case "address", "service", "servgroup", "schedule", "zone", "interface", "rule", "policy":
 		return true
+	case "policy-global":
+		// A bare policy-global can also appear as a standalone command.
+		w := newWords(next)
+		return strings.TrimSpace(rest) == "" && w.next() == "rule" && w.next() == "id"
 	case "ip":
 		return strings.HasPrefix(rest, "vrouter ")
 	default:

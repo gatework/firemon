@@ -101,7 +101,7 @@ func apply(cfg *firemon.Config, ch Change) error {
 	case AddNAT:
 		return applyNAT(cfg, c)
 	case AddStaticNAT:
-		cfg.StaticNATs = append(cfg.StaticNATs, c.Mapping)
+		return applyStaticNAT(cfg, c.Mapping)
 	case AddRule:
 		at := len(cfg.Rules)
 		if c.Before != "" {
@@ -137,14 +137,29 @@ func extendsAny(r *firemon.SecurityRule, f Field) bool {
 // configuration does not have.
 var ErrUnknownNAT = errors.New("design: unknown NAT rule")
 
+func applyStaticNAT(cfg *firemon.Config, m firemon.StaticNAT) error {
+	if slices.ContainsFunc(cfg.StaticNATs, func(o firemon.StaticNAT) bool {
+		return o.ID == m.ID && cfg.Semantics.NATTableRouter(o.VirtualRouter) == cfg.Semantics.NATTableRouter(m.VirtualRouter)
+	}) {
+		return fmt.Errorf("design: duplicate static NAT rule %q", m.ID)
+	}
+	cfg.StaticNATs = append(cfg.StaticNATs, m)
+	return nil
+}
+
 // applyNAT inserts c.Rule into its NAT list and, on single-order vendors,
 // renumbers the precedences to the new order.
 func applyNAT(cfg *firemon.Config, c AddNAT) error {
 	single := cfg.Semantics.NATOrder == firemon.NATOrderSingle
+	if slices.ContainsFunc(cfg.DynamicNATs, func(n firemon.DynamicNAT) bool {
+		return n.ID == c.Rule.ID && cfg.Semantics.SameNATTable(n, c.Rule)
+	}) {
+		return fmt.Errorf("design: duplicate NAT rule %q", c.Rule.ID)
+	}
 	at := len(cfg.DynamicNATs)
 	if c.Before != "" {
 		at = slices.IndexFunc(cfg.DynamicNATs, func(n firemon.DynamicNAT) bool {
-			return n.ID == c.Before && (single || NATSide(n) == NATSide(c.Rule))
+			return n.ID == c.Before && cfg.Semantics.SameNATTable(n, c.Rule)
 		})
 		if at < 0 {
 			return fmt.Errorf("%w %q", ErrUnknownNAT, c.Before)
@@ -177,14 +192,4 @@ func renumber(cfg *firemon.Config) {
 			cfg.StaticNATs[i].Precedence = p
 		}
 	}
-}
-
-// NATSide returns the list a dynamic NAT rule belongs to on
-// separate-order vendors: destination when it translates destinations,
-// source otherwise.
-func NATSide(n firemon.DynamicNAT) firemon.NATKind {
-	if m := n.TranslatedDestination.Mode; m != firemon.TranslationModeUnset && m != firemon.TranslationModeNone {
-		return firemon.NATKindDestination
-	}
-	return firemon.NATKindSource
 }

@@ -44,14 +44,17 @@ type device struct {
 	saves        int
 	role         firemon.HARole
 	readbackRole firemon.HARole
-	cfg          *firemon.Config
+	fw           *firemon.Firewall
 	extra        string // appended by the device after the last write
 }
 
-func (d *device) Read(context.Context) (*firemon.Config, error) {
-	cfg, err := hillstone.New(hillstone.Options{}).Parse(d.text) //nolint:contextcheck // synthetic configuration is already in memory
-	d.cfg = cfg
-	return cfg, err
+func (d *device) Read(ctx context.Context) (*firemon.Firewall, error) {
+	cfg, err := hillstone.New(hillstone.Options{}).ParseContext(ctx, d.text)
+	if err != nil {
+		return nil, err
+	}
+	d.fw, err = firemon.Compile(cfg)
+	return d.fw, err
 }
 
 func (d *device) Write(_ context.Context, cmd change.Command) error {
@@ -83,8 +86,8 @@ func (d *device) Save(ctx context.Context) error {
 	d.saves++
 	return d.saveErr
 }
-func (d *device) CommitState() (bool, bool, bool)     { return false, false, false }
-func (d *device) Readback() (*firemon.Config, string) { return d.cfg, d.text }
+func (d *device) CommitState() (bool, bool, bool)                  { return false, false, false }
+func (d *device) Readback() (*firemon.Firewall, string, time.Time) { return d.fw, d.text, now }
 func (d *device) Role(context.Context) (firemon.HARole, error) {
 	if len(d.writes) != 0 && d.readbackRole != "" {
 		return d.readbackRole, nil
@@ -109,11 +112,12 @@ func (d *device) open(ctx context.Context, run func(context.Context, deploy.Sess
 
 // journal keeps every execution record in memory.
 type journal struct {
-	failFirstIntent bool
-	failAfterSave   bool
-	records         []apply.Record
-	receipt         deploy.Receipt
-	hasReceipt      bool
+	failFirstIntent        bool
+	failAfterSave          bool
+	failReadbackCheckpoint bool
+	records                []apply.Record
+	receipt                deploy.Receipt
+	hasReceipt             bool
 }
 
 func (j *journal) Receipt(context.Context, apply.Identity) (deploy.Receipt, bool, error) {
@@ -121,6 +125,10 @@ func (j *journal) Receipt(context.Context, apply.Identity) (deploy.Receipt, bool
 }
 
 func (j *journal) SaveReceipt(_ context.Context, r deploy.Receipt) error {
+	if j.failReadbackCheckpoint && r.Readback == deploy.Confirmed {
+		j.failReadbackCheckpoint = false
+		return errors.New("cannot record verified readback")
+	}
 	if j.failAfterSave && r.Persistence == deploy.Confirmed && !r.Settled {
 		j.failAfterSave = false
 		return errors.New("cannot record device save acknowledgement")
@@ -323,10 +331,10 @@ func TestDeployer_RefreshAfterDeviceAcknowledgement(t *testing.T) {
 	d := deploy.New(dev.open, deploy.Options{Guard: testGuard(t), Writer: fixed(commands), Journal: &journal{failAfterSave: true}, Now: func() time.Time { return now }})
 	refreshed := 0
 	req := approved(t, p, labDevice, fixed(commands))
-	req.Refresh = func(context.Context, *firemon.Config, string) (bool, error) {
+	req.Publication = &deploy.Publication{Name: "edge", Snapshot: func(context.Context, *firemon.Firewall, string, time.Time, deploy.Phase) error {
 		refreshed++
-		return true, nil
-	}
+		return nil
+	}}
 	first, err := d.Deploy(t.Context(), req)
 	if err == nil || first.Persistence != deploy.Confirmed || first.Snapshot != deploy.Confirmed {
 		t.Fatalf("unreported checkpoint error or lost snapshot: %+v, %v", first, err)
@@ -334,6 +342,73 @@ func TestDeployer_RefreshAfterDeviceAcknowledgement(t *testing.T) {
 	next, err := d.Deploy(t.Context(), req)
 	if err != nil || !next.Previous || next.Snapshot != deploy.Confirmed || refreshed != 1 || dev.saves != 1 {
 		t.Fatalf("repeated data or missing snapshot: %+v, %v, %d refreshes, %d saves", next, err, refreshed, dev.saves)
+	}
+}
+
+func TestDeployer_PublishesVerifiedRunningState(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name                    string
+		save, snapshot, archive deploy.Phase
+	}{
+		{"snapshot unavailable", deploy.Confirmed, deploy.Failed, deploy.Confirmed},
+		{"environment unavailable", deploy.Confirmed, deploy.Confirmed, deploy.Failed},
+		{"cancel during save", deploy.Unconfirmed, deploy.Confirmed, deploy.Confirmed},
+		{"lost verification checkpoint", deploy.Skipped, deploy.Confirmed, deploy.Confirmed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			start := fixture(t)
+			p, cmds := planFor(t, start)
+			dev := &device{text: start}
+			if tc.name == "cancel during save" {
+				dev.beforeSave = func(context.Context) { cancel() }
+				dev.saveErr = context.Canceled
+			}
+			j := &journal{failReadbackCheckpoint: tc.name == "lost verification checkpoint"}
+			_, review := sealedAccess(t, start, p, labDevice, false)
+			d := deploy.New(dev.open, deploy.Options{Guard: testGuard(t), Writer: fixed(cmds), Journal: j, Now: func() time.Time { return now }})
+			seen := 0
+			sink := func(phase deploy.Phase) func(context.Context, *firemon.Firewall, string, time.Time, deploy.Phase) error {
+				return func(ctx context.Context, fw *firemon.Firewall, raw string, at time.Time, save deploy.Phase) error {
+					seen++
+					if _, bounded := ctx.Deadline(); !bounded || ctx.Err() != nil || fw != dev.fw || raw != dev.text || raw == start || !at.Equal(now) || save != tc.save {
+						t.Fatalf("inconsistent verified readback: at=%v save=%s bounded=%t ctx=%v", at, save, bounded, ctx.Err())
+					}
+					if phase == deploy.Failed {
+						return errors.New("unavailable query source")
+					}
+					return nil
+				}
+			}
+			marks := 0
+			pub := &deploy.Publication{
+				Name: "edge", Environment: "lab",
+				Begin: func(_ context.Context, _ *firemon.Firewall, _ string, _ time.Time, at time.Time) error {
+					marks++
+					if len(dev.writes) != 0 || at.IsZero() {
+						t.Fatal("previous generation still current after sending started")
+					}
+					return nil
+				},
+				Snapshot: sink(tc.snapshot), Archive: sink(tc.archive),
+			}
+			req := deploy.Request{Plan: p, Device: labDevice, Review: review, Confirm: review.Digest(), Publication: pub}
+			r, err := d.Deploy(ctx, req)
+			if err == nil || seen != 2 || marks != 1 || r.Snapshot != tc.snapshot || r.Archive != tc.archive ||
+				r.Persistence != tc.save || r.Readback != deploy.Confirmed || !r.ObservedAt.Equal(now) ||
+				r.SnapshotName != "edge" || r.Environment != "lab" {
+				t.Fatalf("incomplete publication: %+v, %v, destinations=%d marks=%d", r, err, seen, marks)
+			}
+			previous, repeatErr := d.Deploy(t.Context(), req)
+			if repeatErr == nil || !previous.Previous || len(dev.writes) != len(cmds) || seen != 2 || marks != 1 ||
+				errors.Is(repeatErr, deploy.ErrArchive) != (tc.archive == deploy.Failed) ||
+				errors.Is(repeatErr, deploy.ErrSnapshot) != (tc.snapshot == deploy.Failed) {
+				t.Fatalf("unexpected repeat: %+v, %v, writes=%d", previous, repeatErr, len(dev.writes))
+			}
+		})
 	}
 }
 
@@ -348,9 +423,9 @@ func TestDeployer_ReceiptsAcrossInvocations(t *testing.T) {
 		repeatErr                     error
 	}{
 		{"verified", deploy.Confirmed, deploy.Confirmed, nil},
-		{"save failed", deploy.Unconfirmed, deploy.Skipped, deploy.ErrUnconfirmedExecution},
+		{"save failed", deploy.Unconfirmed, deploy.Confirmed, deploy.ErrUnconfirmedExecution},
 		{"snapshot failed", deploy.Confirmed, deploy.Failed, deploy.ErrSnapshot},
-		{"partially sent", deploy.Skipped, deploy.Skipped, deploy.ErrUnconfirmedExecution},
+		{"partially sent", deploy.Skipped, deploy.Unconfirmed, deploy.ErrUnconfirmedExecution},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
@@ -373,15 +448,15 @@ func TestDeployer_ReceiptsAcrossInvocations(t *testing.T) {
 				}
 				d := deploy.New(dev.open, deploy.Options{Guard: guard, Writer: fixed(commands), Journal: j, Now: func() time.Time { return now }})
 				return d.Deploy(t.Context(), deploy.Request{Plan: plan, Device: labDevice, Review: review, Confirm: review.Digest(),
-					Refresh: func(_ context.Context, cfg *firemon.Config, raw string) (bool, error) {
-						if cfg == nil || raw != dev.text || raw == text || dev.saves != 1 {
-							t.Fatal("snapshot did not receive the persisted readback")
+					Publication: &deploy.Publication{Name: "edge", Snapshot: func(_ context.Context, fw *firemon.Firewall, raw string, at time.Time, persistence deploy.Phase) error {
+						if fw == nil || raw != dev.text || raw == text || dev.saves != 1 || !at.Equal(now) || persistence != tt.wantPersistence {
+							t.Fatal("snapshot did not receive the verified running configuration and persistence outcome")
 						}
 						if tt.name == "snapshot failed" {
-							return false, errors.New("snapshot store unavailable")
+							return errors.New("snapshot store unavailable")
 						}
-						return true, nil
-					},
+						return nil
+					}},
 				})
 			}
 			r, err := run()
@@ -578,13 +653,15 @@ type changedCandidate struct {
 	drift bool
 }
 
-func (s *changedCandidate) Read(ctx context.Context) (*firemon.Config, error) {
+func (s *changedCandidate) Read(ctx context.Context) (*firemon.Firewall, error) {
 	s.reads++
-	cfg, err := s.candidateBatch.Read(ctx)
+	fw, err := s.candidateBatch.Read(ctx)
 	if err == nil && s.drift && s.reads == 2 {
+		cfg := fw.Config()
 		cfg.Hostname = "independent-change"
+		return firemon.Compile(cfg)
 	}
-	return cfg, err
+	return fw, err
 }
 func (s *changedCandidate) Role(context.Context) (firemon.HARole, error) {
 	if !s.drift && s.reads == 2 {
@@ -599,13 +676,13 @@ func TestDeployer_RechecksBeforeCandidateSubmission(t *testing.T) {
 		p, dev := nativeFixture(t, root)
 		s := &changedCandidate{candidateBatch: dev, drift: drift}
 		guard := testGuard(t)
-		connect := func(bootstrap.Platform) (deploy.Opener, deploy.Guard, deploy.Refresh, error) {
+		connect := func(bootstrap.Platform) (deploy.Opener, deploy.Guard, *deploy.Publication, error) {
 			return func(ctx context.Context, run func(context.Context, deploy.Session) error) (error, error) {
 				return run(ctx, s), nil
 			}, guard, nil, nil
 		}
 		r, err := workflow.RunChange(t.Context(), root, p, "", p.Document.Digest(), connect, func() time.Time { return now })
-		if err == nil || errors.Is(err, deploy.ErrDrift) != drift || s.reads != 2 || s.calls != 0 || r.MayHaveWritten() || r.Record.Acked != 0 {
+		if !r.CandidateBatch || err == nil || errors.Is(err, deploy.ErrDrift) != drift || s.reads != 2 || s.calls != 0 || r.MayHaveWritten() || r.Record.Acked != 0 {
 			t.Fatalf("drift %t, reads %d, commits %d, receipt %+v, error %v", drift, s.reads, s.calls, r, err)
 		}
 		history, err := filestore.OpenExecutions(root)
@@ -639,7 +716,7 @@ func TestDeployerChecksPolicyNamespace(t *testing.T) {
 	}
 	target := labDevice
 	target.Platform = fw.Vendor().PlatformKey()
-	s := &runningConfigSession{device: &device{identity: target}, running: cfg}
+	s := &runningConfigSession{device: &device{identity: target}, running: fw}
 	open := func(ctx context.Context, f func(context.Context, deploy.Session) error) (error, error) {
 		return f(ctx, s), nil
 	}
@@ -653,11 +730,11 @@ func TestDeployerChecksPolicyNamespace(t *testing.T) {
 
 type runningConfigSession struct {
 	*device
-	running *firemon.Config
+	running *firemon.Firewall
 }
 
-func (s *runningConfigSession) Read(context.Context) (*firemon.Config, error) {
-	return s.running.Clone(), nil
+func (s *runningConfigSession) Read(context.Context) (*firemon.Firewall, error) {
+	return s.running, nil
 }
 
 func (s *runningConfigSession) Commit(context.Context, []string) error {

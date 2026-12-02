@@ -13,5 +13,6 @@
 // Inventory aliases share command history at the same management address.
 // A different approval cannot claim a receipt for the same commands.
 // A previous physical write with an unconfirmed result requires reconciliation.
-// Snapshot refresh uses the verified readback and has a distinct outcome.
+// Snapshot and environment publication use the same verified running
+// configuration. Their outcomes are independent of device persistence.
 package deploy

@@ -18,26 +18,41 @@ import (
 func (fw *Firewall) Fingerprint() string { return fw.fingerprint }
 
 func fingerprint(cfg *Config) string {
-	c := *cfg.Clone()
+	// Sorting changes only the order of top-level entries. Keep rules and
+	// nested values read-only and copy only the slices we rearrange.
+	c := *cfg
 	c.Diagnostics = nil
 	c.Source = nil // how the text is written does not change the firewall
 	byName := func(a, b string) int { return strings.Compare(a, b) }
-	slices.SortFunc(c.VirtualRouters, func(a, b VirtualRouter) int { return byName(a.Name, b.Name) })
-	slices.SortFunc(c.Zones, func(a, b Zone) int { return byName(a.Name, b.Name) })
-	slices.SortFunc(c.Interfaces, func(a, b Interface) int { return byName(a.Name, b.Name) })
-	slices.SortFunc(c.Addresses, func(a, b Address) int { return byName(a.Name, b.Name) })
-	slices.SortFunc(c.AddressGroups, func(a, b AddressGroup) int { return byName(a.Name, b.Name) })
-	slices.SortFunc(c.Services, func(a, b Service) int { return byName(a.Name, b.Name) })
-	slices.SortFunc(c.ServiceGroups, func(a, b ServiceGroup) int { return byName(a.Name, b.Name) })
-	slices.SortFunc(c.Schedules, func(a, b Schedule) int { return byName(a.Name, b.Name) })
-	slices.SortFunc(c.RuleGroups, func(a, b RuleGroup) int { return byName(a.ID, b.ID) })
-	slices.SortFunc(c.Routes, func(a, b Route) int {
+	c.VirtualRouters = sortedForFingerprint(c.VirtualRouters, func(a, b VirtualRouter) int { return byName(a.Name, b.Name) })
+	c.Zones = sortedForFingerprint(c.Zones, func(a, b Zone) int { return byName(a.Name, b.Name) })
+	c.Interfaces = sortedForFingerprint(c.Interfaces, func(a, b Interface) int { return byName(a.Name, b.Name) })
+	c.Addresses = sortedForFingerprint(c.Addresses, func(a, b Address) int { return byName(a.Name, b.Name) })
+	c.AddressGroups = sortedForFingerprint(c.AddressGroups, func(a, b AddressGroup) int { return byName(a.Name, b.Name) })
+	c.Services = sortedForFingerprint(c.Services, func(a, b Service) int { return byName(a.Name, b.Name) })
+	c.ServiceGroups = sortedForFingerprint(c.ServiceGroups, func(a, b ServiceGroup) int { return byName(a.Name, b.Name) })
+	c.Schedules = sortedForFingerprint(c.Schedules, func(a, b Schedule) int { return byName(a.Name, b.Name) })
+	c.RuleGroups = sortedForFingerprint(c.RuleGroups, func(a, b RuleGroup) int { return byName(a.ID, b.ID) })
+	if c.Semantics.NATOrder == NATOrderSeparate {
+		// Device readback groups declarations by router and native table.
+		// Only the order inside each group participates in first match.
+		c.DynamicNATs = slices.Clone(c.DynamicNATs)
+		slices.SortStableFunc(c.DynamicNATs, func(a, b DynamicNAT) int {
+			return cmp.Or(byName(c.Semantics.NATTableRouter(a.VirtualRouter), c.Semantics.NATTableRouter(b.VirtualRouter)),
+				cmp.Compare(a.TableSide(), b.TableSide()))
+		})
+		c.StaticNATs = slices.Clone(c.StaticNATs)
+		slices.SortStableFunc(c.StaticNATs, func(a, b StaticNAT) int {
+			return byName(c.Semantics.NATTableRouter(a.VirtualRouter), c.Semantics.NATTableRouter(b.VirtualRouter))
+		})
+	}
+	c.Routes = sortedForFingerprint(c.Routes, func(a, b Route) int {
 		return cmp.Or(byName(a.VirtualRouter, b.VirtualRouter), byName(a.Destination.String(), b.Destination.String()),
 			byName(a.NextHop.String(), b.NextHop.String()), byName(a.Interface, b.Interface),
 			byName(a.NextVirtualRouter, b.NextVirtualRouter), cmp.Compare(a.Distance, b.Distance),
 			cmp.Compare(a.Metric, b.Metric), compareBool(a.Discard, b.Discard), slices.Compare(a.Objects, b.Objects))
 	})
-	slices.SortFunc(c.PolicyBindings, func(a, b PolicyBinding) int {
+	c.PolicyBindings = sortedForFingerprint(c.PolicyBindings, func(a, b PolicyBinding) int {
 		return cmp.Or(byName(a.Policy, b.Policy), byName(a.Zone, b.Zone), byName(a.Interface, b.Interface))
 	})
 	raw, err := json.Marshal(&c)
@@ -47,6 +62,15 @@ func fingerprint(cfg *Config) string {
 	}
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:])
+}
+
+func sortedForFingerprint[T any](values []T, compare func(T, T) int) []T {
+	if len(values) < 2 {
+		return values
+	}
+	values = slices.Clone(values)
+	slices.SortFunc(values, compare)
+	return values
 }
 
 func compareBool(a, b bool) int {

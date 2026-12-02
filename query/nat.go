@@ -10,14 +10,15 @@ import (
 
 // natPiece is part of a request with the translations decided for it.
 type natPiece struct {
-	original   traffic.Space
-	translated traffic.Space
-	dstHit     *NATHit
-	srcHit     *NATHit
-	mapped     *firemon.StaticMapping // inbound static mapping, for narrowing
-	uncertain  []NATRef               // NAT rules that may have matched
-	skipped    []NATRef               // disabled NAT rules that would have matched
-	decided    bool
+	original             traffic.Space
+	translated           traffic.Space
+	dstHit               *NATHit
+	srcHit               *NATHit
+	mapped               *firemon.StaticMapping // inbound static mapping, for narrowing
+	uncertain            []NATRef               // NAT rules that may have matched
+	skipped              []NATRef               // disabled NAT rules that would have matched
+	decided              bool
+	uncertainDestination bool // a possible DNAT can change the egress
 }
 
 // originalDst returns the pre-NAT destinations of the translated part dst.
@@ -112,8 +113,7 @@ func (e *Engine) matchEntry(en natEntry, pc natPiece, in hop, table *firemon.Rou
 	for _, s := range maybe {
 		p := pc
 		p.original, p.translated = s, s
-		p.uncertain = append(slices.Clip(pc.uncertain), en.ref())
-		out = append(out, p)
+		out = append(out, p.withUncertain(en))
 	}
 	for _, s := range miss {
 		p := pc
@@ -121,6 +121,14 @@ func (e *Engine) matchEntry(en natEntry, pc natPiece, in hop, table *firemon.Rou
 		out = append(out, p)
 	}
 	return out
+}
+
+// withUncertain retains which side of a bidirectional mapping this entry
+// could rewrite, even when its address selector could not be resolved.
+func (pc natPiece) withUncertain(en natEntry) natPiece {
+	pc.uncertain = append(slices.Clip(pc.uncertain), en.ref())
+	pc.uncertainDestination = pc.uncertainDestination || en.inbound || en.rule != nil && en.rule.Translates(firemon.NATKindDestination)
+	return pc
 }
 
 // An unresolved name is one unknown destination. Matching only some
@@ -151,12 +159,21 @@ func unresolvedNAT(base traffic.Space, hit, maybe, miss []traffic.Space) ([]traf
 // An address-specific post-routing source translation is also uncertain
 // when the destination name has no answer and DNAT has not settled it.
 func (p *Path) checkDomainSourceNAT() {
+	// A possible address-specific match can affect the name regardless of
+	// its eventual address. Keep its exact source and transport bounds.
+	for i, hit := range p.pendingSource {
+		var possible traffic.Region
+		for _, s := range hit.Space.Spaces() {
+			s.Dst = p.Translated.Dst
+			possible = possible.Add(s)
+		}
+		p.pendingSource[i].Space = possible
+	}
 	for _, hit := range p.SourceNAT {
 		for _, s := range hit.Space.Spaces() {
 			s.Dst = p.Translated.Dst
 			if !hit.Space.ContainsSpace(s) {
-				p.NATUncertain = append(p.NATUncertain, NATRef{Rule: hit.Rule, Static: hit.Static})
-				break
+				p.pendingSource = append(p.pendingSource, NATHit{Rule: hit.Rule, Static: hit.Static, Space: traffic.NewRegion(s)})
 			}
 		}
 	}
@@ -167,38 +184,42 @@ func (p *Path) checkDomainSourceNAT() {
 func (e *Engine) classify(en natEntry, s traffic.Space, in hop, table *firemon.RoutingTable, req Request) (hit, maybe, miss []traffic.Space) {
 	var match, bound traffic.Space
 	var from []string
-	switch {
-	case en.rule != nil:
-		n := en.rule
+	var undecidable bool
+	if n := en.rule; n != nil {
 		if !n.InVirtualRouter(in.vr) || n.Spec().Disabled {
 			return nil, nil, []traffic.Space{s}
 		}
 		match, bound, from = n.Match(), n.Bound(), n.Spec().From
-	case en.inbound:
+		undecidable = !n.Decidable()
+	} else {
 		m := en.static
-		if !m.Enabled() || !m.InVirtualRouter(in.vr) {
+		if m.Spec().Disabled || !m.InVirtualRouter(in.vr) {
 			return nil, nil, []traffic.Space{s}
 		}
-		match = traffic.Space{Src: traffic.AnyAddress(), Dst: m.Mapped(), Service: traffic.AnyService()}
-		bound, from = match, m.Spec().Zones
-	default:
-		m := en.static
-		if !m.Enabled() || !m.InVirtualRouter(in.vr) {
-			return nil, nil, []traffic.Space{s}
+		inside, mapped := m.MatchBounds()
+		match = traffic.Space{Src: inside, Dst: traffic.AnyAddress(), Service: traffic.AnyService()}
+		from = m.Spec().From
+		if en.inbound {
+			match.Src, match.Dst, from = traffic.AnyAddress(), mapped, m.Spec().Zones
 		}
-		match = traffic.Space{Src: m.Real(), Dst: traffic.AnyAddress(), Service: traffic.AnyService()}
-		bound, from = match, m.Spec().From
+		bound, undecidable = match, !m.Decidable()
 	}
 	fromYes, fromMaybe := zoneFits(from, in.zone)
 	if !fromYes && !fromMaybe {
 		return nil, nil, []traffic.Space{s}
 	}
 	miss = s.Subtract(bound)
-	if en.rule != nil && !en.rule.Decidable() || fromMaybe {
-		if c := s.Intersect(bound); !c.IsEmpty() {
-			maybe = append(maybe, c)
+	if undecidable || fromMaybe {
+		c := s.Intersect(bound)
+		if c.IsEmpty() {
+			return nil, nil, miss
 		}
-		return nil, maybe, miss
+		if en.static != nil {
+			// A known disjoint egress still excludes the outbound mapping.
+			h, m, x := e.toZoneCheck(en, c, table, req)
+			return nil, append(h, m...), append(miss, x...)
+		}
+		return nil, []traffic.Space{c}, miss
 	}
 	miss = append(miss, s.Intersect(bound).Subtract(match)...)
 	cand := s.Intersect(match)
@@ -288,6 +309,10 @@ func (e *Engine) applyEntry(en natEntry, s traffic.Space, pc natPiece) natPiece 
 		if t := n.Translation(firemon.NATKindDestination); t.Mode != firemon.TranslationModeUnset && t.Mode != firemon.TranslationModeNone {
 			d := n.Translated(firemon.NATKindDestination)
 			if !d.IsEmpty() {
+				d = familyOf(d, s.Dst)
+				if d.IsEmpty() {
+					return out.withUncertain(en)
+				}
 				out.translated.Dst = d
 			}
 			if t.Port != 0 {
@@ -301,9 +326,9 @@ func (e *Engine) applyEntry(en natEntry, s traffic.Space, pc natPiece) natPiece 
 	case en.inbound:
 		out.translated.Dst = en.static.ToReal(s.Dst)
 		out.mapped = en.static
-		out.dstHit = &NATHit{Static: en.static, Side: firemon.NATKindDestination, Translated: out.translated.Dst, Position: -1, Space: traffic.NewRegion(s)}
+		out.dstHit = &NATHit{Static: en.static, Side: firemon.NATKindDestination, Translated: out.translated.Dst, Position: en.static.Position(), Space: traffic.NewRegion(s)}
 	default:
-		out.srcHit = &NATHit{Static: en.static, Side: firemon.NATKindSource, Translated: en.static.ToMapped(s.Src), Position: -1, Space: traffic.NewRegion(s)}
+		out.srcHit = &NATHit{Static: en.static, Side: firemon.NATKindSource, Translated: en.static.ToMapped(s.Src), Position: en.static.Position(), Space: traffic.NewRegion(s)}
 	}
 	return out
 }
@@ -311,9 +336,6 @@ func (e *Engine) applyEntry(en natEntry, s traffic.Space, pc natPiece) natPiece 
 // sourceNAT applies the post-policy source NAT of separate-order vendors
 // to one path: the first matching rule per packet, after routing.
 func (e *Engine) sourceNAT(p *Path, s traffic.Space, in, out hop) {
-	if len(p.SourceNAT) > 0 {
-		return // a pre-routing rule already decided the source
-	}
 	remaining := traffic.NewRegion(s)
 	statics := func() {
 		for _, m := range e.fw.StaticNATs() {
@@ -340,15 +362,22 @@ func (e *Engine) sourceNAT(p *Path, s traffic.Space, in, out hop) {
 // sourceStatic applies the outbound direction of one static mapping, first
 // match like the rules: the sources it maps leave the rest.
 func (e *Engine) sourceStatic(p *Path, m *firemon.StaticMapping, remaining traffic.Region, s traffic.Space, in, out hop) traffic.Region {
-	if m.Spec().InboundOnly || !m.InVirtualRouter(in.vr) || !m.AppliesOutbound(in.zone, out.zone) {
+	spec := m.Spec()
+	applies := zoneApplies(spec.From, spec.Zones, in.zone, out.zone)
+	if spec.Disabled || spec.InboundOnly || !m.InVirtualRouter(in.vr) || applies == appliesNo {
 		return remaining
 	}
-	inside := traffic.Space{Src: m.Real(), Dst: traffic.AnyAddress(), Service: traffic.AnyService()}
+	sources, _ := m.MatchBounds()
+	inside := traffic.Space{Src: sources, Dst: traffic.AnyAddress(), Service: traffic.AnyService()}
 	part := remaining.Intersect(inside)
 	if part.IsEmpty() {
 		return remaining
 	}
-	p.SourceNAT = append(p.SourceNAT, NATHit{Static: m, Side: firemon.NATKindSource, Translated: m.ToMapped(s.Src.Intersect(m.Real())), Position: -1, Space: part})
+	if !m.Decidable() || applies == appliesMaybe {
+		p.pendingSource = append(p.pendingSource, NATHit{Static: m, Space: part})
+		return remaining.Subtract(inside)
+	}
+	p.SourceNAT = append(p.SourceNAT, NATHit{Static: m, Side: firemon.NATKindSource, Translated: m.ToMapped(s.Src.Intersect(m.Real())), Position: m.Position(), Space: part})
 	return remaining.Subtract(inside)
 }
 
@@ -370,27 +399,40 @@ func (e *Engine) sourceNATRule(p *Path, n *firemon.NATRule, remaining traffic.Re
 		}
 		return remaining
 	case applies == appliesMaybe || iface == appliesMaybe || !n.Decidable():
-		if !remaining.Intersect(n.Bound()).IsEmpty() {
-			p.NATUncertain = append(p.NATUncertain, NATRef{Rule: n})
+		part := remaining.Intersect(n.Bound())
+		if !part.IsEmpty() {
+			p.pendingSource = append(p.pendingSource, NATHit{Rule: n, Space: part})
 		}
-		return remaining
+		return remaining.Subtract(n.Bound())
 	}
 	hit := remaining.Intersect(n.Match())
 	if hit.IsEmpty() {
 		return remaining
 	}
 	if !n.Exempts() {
-		t := n.Translated(firemon.NATKindSource)
-		if t.IsEmpty() {
-			t = e.interfaceAddresses(out.iface)
-			if t.IsEmpty() {
-				p.NATUncertain = append(p.NATUncertain, NATRef{Rule: n})
-			}
-		}
-		t = familyOf(t, hit.Bounds().Src)
-		p.SourceNAT = append(p.SourceNAT, NATHit{Rule: n, Side: firemon.NATKindSource, Translated: t, Position: n.Position(), Space: hit})
+		e.recordSourceNAT(p, NATHit{Rule: n, Side: firemon.NATKindSource, Position: n.Position(), Space: hit,
+			Translated: n.Translated(firemon.NATKindSource)}, hit.Bounds().Src, out.iface)
 	}
 	return remaining.Subtract(n.Match())
+}
+
+// recordSourceNAT resolves the egress address for this packet family before
+// publishing a translation that another firewall may use as its source.
+func (e *Engine) recordSourceNAT(p *Path, hit NATHit, src traffic.AddressSet, iface string) {
+	if hit.Translated.IsEmpty() && hit.Rule != nil && hit.Rule.Translation(firemon.NATKindSource).Mode == firemon.TranslationModeInterface {
+		hit.Translated = e.interfaceAddresses(iface)
+	}
+	hit.Translated = familyOf(hit.Translated, src)
+	if hit.Translated.IsEmpty() {
+		// A single-list hit may carry pre-DNAT addresses. Its bounds are
+		// the entire routed piece when both sides of the same rule translate.
+		if p.DestinationNAT != nil && hit.Rule != nil && p.DestinationNAT.Rule == hit.Rule {
+			hit.Space = traffic.NewRegion(p.Translated)
+		}
+		p.pendingSource = append(p.pendingSource, hit)
+		return
+	}
+	p.SourceNAT = append(p.SourceNAT, hit)
 }
 
 // familyOf keeps the translated addresses of the families the sources
@@ -402,10 +444,7 @@ func familyOf(translated, src traffic.AddressSet) traffic.AddressSet {
 			keep = keep.Union(fam)
 		}
 	}
-	if out := translated.Intersect(keep); !out.IsEmpty() {
-		return out
-	}
-	return translated // a pool of the other family is the configuration's to explain
+	return translated.Intersect(keep)
 }
 
 func (e *Engine) interfaceAddresses(name string) traffic.AddressSet {

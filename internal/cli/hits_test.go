@@ -96,6 +96,12 @@ func TestCounterExportRetainsUnconfirmedRows(t *testing.T) {
 	if _, err := hits.Decode(&out, time.Time{}, time.Time{}); !errors.Is(err, hits.ErrFormat) {
 		t.Fatalf("failed counter export was importable: %v", err)
 	}
+	o.json = false
+	out.Reset()
+	if err := o.reportCounterEvidence(cmd, p, output, f, closeErr, true); !errors.Is(err, closeErr) ||
+		!strings.HasPrefix(out.String(), "本次采集未获确认，以下计数仅供诊断。") || !strings.Contains(out.String(), "有命中 1 条") {
+		t.Fatalf("unconfirmed text evidence: %s %v", out.String(), err)
+	}
 }
 
 func TestCounterImportChecksVirtualSystem(t *testing.T) {

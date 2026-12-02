@@ -37,33 +37,33 @@ type Usage struct {
 // are reported only when anyIsMatch is true.
 func (e *Engine) Usage(a traffic.AddressSet, anyIsMatch bool) Usage {
 	var u Usage
+	if a.IsEmpty() {
+		return u
+	}
 	for name, set := range e.fw.Addresses() {
-		// An empty object (only unresolved names) touches no address
-		// offline; an any object touches every one, shown on request.
-		if set.IsEmpty() || (!anyIsMatch && isAny(set)) {
-			continue
-		}
-		if rel := set.Relation(a); rel != traffic.RelationDisjoint {
+		if rel := addressUseRelation(set, a, anyIsMatch); rel != traffic.RelationDisjoint {
 			u.Objects = append(u.Objects, ObjectUse{Name: name, Relation: rel})
 		}
 	}
 	slices.SortFunc(u.Objects, func(x, y ObjectUse) int { return strings.Compare(x.Name, y.Name) })
 	for _, r := range e.rules {
 		m := r.Match()
-		src, dst := m.Src.Relation(a), m.Dst.Relation(a)
-		if !anyIsMatch {
-			if isAny(m.Src) {
-				src = traffic.RelationDisjoint
-			}
-			if isAny(m.Dst) {
-				dst = traffic.RelationDisjoint
-			}
-		}
+		src := addressUseRelation(m.Src, a, anyIsMatch)
+		dst := addressUseRelation(m.Dst, a, anyIsMatch)
 		if src != traffic.RelationDisjoint || dst != traffic.RelationDisjoint {
 			u.Rules = append(u.Rules, RuleUse{Rule: r, Source: src, Destination: dst})
 		}
 	}
 	return u
+}
+
+// A side with no resolved addresses (for example a domain alone) provides
+// no address reference, even though the empty set is a mathematical subset.
+func addressUseRelation(set, searched traffic.AddressSet, anyIsMatch bool) traffic.Relation {
+	if set.IsEmpty() || (!anyIsMatch && isAny(set)) {
+		return traffic.RelationDisjoint
+	}
+	return set.Relation(searched)
 }
 
 // isAny reports every address of a family, or of both: StoneOS Any is

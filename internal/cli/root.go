@@ -14,6 +14,7 @@ import (
 
 	nbootstrap "github.com/gatework/netops/bootstrap"
 
+	"github.com/gatework/firemon/adapter/filestore"
 	"github.com/gatework/firemon/adapter/yamlfile"
 	ncli "github.com/gatework/netops/cli"
 	"github.com/gatework/netops/cli/settings"
@@ -94,7 +95,7 @@ func Run(ctx context.Context, args []string, deps Deps) int {
 			msg = "firemon: " + msg
 		}
 		fmt.Fprintln(deps.Stderr, msg)
-		if errors.Is(err, bootstrap.ErrMultipleVirtualSystems) || errors.Is(err, bootstrap.ErrChangeVirtualSystem) {
+		if errors.Is(err, bootstrap.ErrMultipleVirtualSystems) || errors.Is(err, bootstrap.ErrChangeVirtualSystem) || errors.Is(err, filestore.ErrPending) {
 			return ExitUndecided
 		}
 		if errors.Is(err, context.Canceled) && ctx.Err() == context.Canceled {
@@ -111,6 +112,12 @@ func Run(ctx context.Context, args []string, deps Deps) int {
 func usageArgs(validate cobra.PositionalArgs) cobra.PositionalArgs {
 	return func(cmd *cobra.Command, args []string) error {
 		if err := validate(cmd, args); err != nil {
+			if len(args) > 0 && !cmd.HasSubCommands() && strings.HasPrefix(err.Error(), "unknown command ") {
+				return &usageError{fmt.Errorf("%s 不接受位置参数 %q，请用 %s --help 查看可用参数", cmd.CommandPath(), args[0], cmd.CommandPath())}
+			}
+			if strings.HasPrefix(err.Error(), "accepts ") {
+				return &usageError{fmt.Errorf("%w（查看 %s --help）", err, cmd.CommandPath())}
+			}
 			return &usageError{err}
 		}
 		return nil
@@ -174,7 +181,12 @@ func (o *options) root(ctx context.Context) *cobra.Command {
 	f.StringVar(&o.read.Environment, "environment", "", "设备环境")
 	f.BoolVar(&o.json, "json", false, "输出 JSON")
 
-	root.SetFlagErrorFunc(func(_ *cobra.Command, err error) error { return &usageError{err} })
+	root.SetFlagErrorFunc(func(cmd *cobra.Command, err error) error {
+		if cmd.Parent() == root && cmd.Name() == "collect" && err.Error() == "unknown flag: --offline" {
+			return &usageError{errors.New("collect 需要在线读取设备。已有备份请用 firemon cache import，查看已存快照请用 firemon snapshot list")}
+		}
+		return &usageError{err}
+	})
 	//nolint:contextcheck // cobra hands the command context to resolveDefaults through cmd.Context()
 	root.PersistentPreRunE = func(cmd *cobra.Command, _ []string) error {
 		if cmd == root || cmd.Name() == "help" || cmd.Name() == "completion" || cmd.Parent() != nil && (cmd.Parent().Name() == "settings" || cmd.Parent().Name() == "completion") {
@@ -189,10 +201,18 @@ func (o *options) root(ctx context.Context) *cobra.Command {
 		return o.resolveDefaults(cmd)
 	}
 	root.SetContext(ctx)
-	root.AddCommand(settings.Command(gatework(deps.Getenv), settings.WithSnapshotIDs(func(body []byte) error { _, err := yamlfile.ParseSettings(body); return err }, "snapshot")))
-	root.AddCommand(newCacheCmd(o, cachecmd.Command), newCacheCmd(o, cachecmd.Snapshots), newCheckCmd(o), newNATCmd(o), newBlockCmd(o), newChangeCmd(o), newCollectCmd(o), newHitsCmd(o), newConvergeCmd(o), newHealthCmd(o), newZonesCmd(o), newAuditCmd(o), newMigrateCmd(o), newParseCmd(o), newServicesCmd(o), newUsageCmd(o)) //nolint:contextcheck // cobra hands the context to RunE through cmd.Context()
+	settingsCmd := settings.Command(gatework(deps.Getenv), settings.WithSnapshotIDs(func(body []byte) error { _, err := yamlfile.ParseSettings(body); return err }, "snapshot"))
+	validate, _, _ := settingsCmd.Find([]string{"validate"})
+	validate.PreRunE = func(_ *cobra.Command, args []string) error {
+		if len(args) == 0 && o.noSettings {
+			return &usageError{errors.New("没有可校验的设置文件，请用 settings validate FILE 指定 YAML 文件")}
+		}
+		return nil
+	}
+	root.AddCommand(settingsCmd)
+	root.AddCommand(newCacheCmd(o, cachecmd.Command), newCacheCmd(o, cachecmd.Snapshots), newCheckCmd(o), newNATCmd(o), newBlockCmd(o), newChangeCmd(o), newVerifyCmd(o), newCollectCmd(o), newHitsCmd(o), newConvergeCmd(o), newHealthCmd(o), newZonesCmd(o), newAuditCmd(o), newMigrateCmd(o), newParseCmd(o), newServicesCmd(o), newUsageCmd(o)) //nolint:contextcheck // cobra hands the context to RunE through cmd.Context()
 	o.bindOperationFlags(root)
-	(ncli.Groups{Inspect: []string{"audit", "converge", "health", "parse"}, Change: []string{"migrate", "block"}, Data: []string{"hits"}}).Apply(root)
+	(ncli.Groups{Inspect: []string{"audit", "converge", "health", "parse"}, Change: []string{"migrate", "block", "verify"}, Data: []string{"hits"}}).Apply(root)
 	return root
 }
 
@@ -248,7 +268,7 @@ func platformFor(v firemon.Vendor, zone string, book firemon.ServiceBook) (boots
 	return bootstrap.Lookup(v, loc, book)
 }
 
-// load reads the configuration from --config, --snapshot-name or the device.
+// load reads a local configuration, a fixed snapshot or the selected device.
 func (o *options) load(ctx context.Context) (workflow.Loaded, bootstrap.Platform, error) {
 	if o.fixedSet != nil {
 		l, p, _, err := o.loadFixed(ctx)
@@ -266,7 +286,7 @@ func (o *options) load(ctx context.Context) (workflow.Loaded, bootstrap.Platform
 		if o.read.Offline {
 			return workflow.Loaded{}, p, &usageError{errors.New("--offline 需要配置备份、快照或环境缓存")}
 		}
-		client, err := o.device.client(p, o.deps.Getenv, o.deps.Environ)
+		client, err := o.deviceClient(p, o.timezone)
 		if err != nil {
 			return workflow.Loaded{}, p, err
 		}
@@ -275,6 +295,6 @@ func (o *options) load(ctx context.Context) (workflow.Loaded, bootstrap.Platform
 			return workflow.Loaded{}, p, err
 		}
 	}
-	loaded, err := src.Parse(ctx, raw)
+	loaded, err := o.parseSource(ctx, src, raw, o.timezone)
 	return loaded, p, err
 }

@@ -50,6 +50,8 @@ type Object struct {
 	Name    string   `json:"name,omitempty"`
 	Values  []string `json:"values,omitempty"`
 	Members []Object `json:"members,omitempty"`
+	// Group also identifies empty groups and groups containing only inline entries.
+	Group bool `json:"-"`
 	// Missing reports a name the configuration does not define.
 	Missing bool `json:"missing,omitempty"`
 	// Reference is "cycle" for a membership cycle or "previous" for a group already expanded within this root object.
@@ -176,6 +178,7 @@ func (x expander) addressName(name string, seen map[string]bool) (Object, traffi
 		o.Values = append(o.Values, a.Invalid...)
 		set = entriesSet(a.Entries)
 	case isGroup:
+		o.Group = true
 		if reference := groupReference(name, seen); reference != "" {
 			o.Reference = reference
 			set, _ = x.fw.Address(name)
@@ -240,6 +243,7 @@ func (x expander) service(name string, seen map[string]bool) (Object, traffic.Se
 		}
 		o.Values = append(o.Values, s.Invalid...)
 	case isGroup:
+		o.Group = true
 		if reference := groupReference(name, seen); reference != "" {
 			o.Reference = reference
 			set, _ = x.fw.Service(name)

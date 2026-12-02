@@ -128,7 +128,7 @@ func (tr *translator) dynamicNAT(n firemon.DynamicNAT, both bool) {
 		out.Disabled = true
 		out.Description = "[migrate] " + out.Description
 	}
-	out.ID = tr.natID(n, design.NATSide(out))
+	out.ID = tr.natID(n, out.TableSide())
 	if !tr.t.Semantics.NumericRuleIDs {
 		out.Name = out.ID
 	}
@@ -314,7 +314,7 @@ func (tr *translator) natID(n firemon.DynamicNAT, side firemon.NATKind) string {
 	}
 	count := 0
 	for _, o := range tr.out.DynamicNATs {
-		if design.NATSide(o) == side {
+		if o.TableSide() == side {
 			count++
 		}
 	}

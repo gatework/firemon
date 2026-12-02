@@ -2,22 +2,26 @@ package cli_test
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/gatework/firemon/internal/cli"
+	"github.com/gatework/firemon/inventory"
 )
 
 func TestMigrationOutputLevels(t *testing.T) {
 	t.Parallel()
-	args := []string{"migrate", fixtureDeviceConfig, paloaltoConf, "--to", "hillstone"}
+	env, id := importFirewallFiles(t, "edge", paloaltoConf)
+	args := []string{"migrate", "--snapshot", id, "--to", "hillstone"}
 	output := func(extra ...string) string {
 		t.Helper()
-		code, out, diag := run(t, "", append(args, extra...)...)
+		code, out, diag := runEnv(t, env, "", append(args, extra...)...)
 		if code != cli.ExitUndecided || diag != "" {
 			t.Fatalf("%v: exit %d, stderr %q", extra, code, diag)
 		}
@@ -26,17 +30,20 @@ func TestMigrationOutputLevels(t *testing.T) {
 	dir := t.TempDir()
 	var full struct {
 		Commands []string
-		Readback string `json:"readback_fingerprint"`
+		Source   inventory.Device `json:"source_device"`
+		Readback string           `json:"readback_fingerprint"`
 	}
-	if err := json.Unmarshal(resultJSON(t, "migrate", output("--out", dir, "--json")), &full); err != nil || len(full.Commands) == 0 || full.Readback == "" {
+	if err := json.Unmarshal(resultJSON(t, "migrate", output("--out", dir, "--json")), &full); err != nil || len(full.Commands) == 0 || full.Readback == "" ||
+		full.Source.Name != "lab-pa1" || full.Source.Evidence.SnapshotID != id || full.Source.Evidence.Fingerprint == "" {
 		t.Fatalf("incomplete JSON migration: %v", err)
 	}
 	short, detailed, script := output(), output("-v"), output("-vv")
-	if !strings.Contains(short, "需人工复核") || !strings.Contains(short, "本地解析") ||
-		!strings.Contains(short, full.Readback) || !strings.Contains(short, "static-web、dnat-web、snat-out") || !strings.Contains(short, "web-in → 2") || strings.Contains(short, "\n命令：") {
+	if !strings.Contains(short, "需人工复核") || !strings.Contains(short, full.Source.Label()+"（paloalto） → 目标厂商 hillstone") ||
+		strings.Contains(short, full.Readback) || !strings.Contains(short, "static-web、dnat-web、snat-out") || !strings.Contains(short, "web-in → 2") || strings.Contains(short, "\n命令：") {
 		t.Errorf("unexpected summary: %s", short)
 	}
-	if !strings.Contains(detailed, "■ 无法翻译") || !strings.Contains(detailed, "■ 近似") || strings.Contains(detailed, "\n命令：") {
+	if !strings.Contains(detailed, "■ 无法翻译") || !strings.Contains(detailed, "■ 近似") || strings.Contains(detailed, "\n命令：") ||
+		!strings.Contains(detailed, id) || !strings.Contains(detailed, "迁移草案本地解析指纹 "+full.Readback) {
 		t.Errorf("unexpected detailed report: %s", detailed)
 	}
 	commands := strings.Join(full.Commands, "\n") + "\n"
@@ -94,7 +101,7 @@ func TestAccept_Matrix(t *testing.T) {
 		{"range source, default deny", []string{"search", "--src", "10.0.0.5-10.0.0.9", "--dst", "203.0.113.208", "--service", "tcp/80"}, cli.ExitNotAllowed, "默认拒绝", ""},
 		{"undecided without design", []string{"search", "--src", "10.0.0.5", "--dst", "203.0.113.208", "--service", "tcp/443", "--no-design"}, cli.ExitUndecided, "需确认", ""},
 		{"undecided settled by a plan", []string{"search", "-v", "--src", "10.0.0.5", "--dst", "203.0.113.208", "--service", "tcp/443"}, cli.ExitNotAllowed, "由已验证的方案确保放通", "结论：需确认"},
-		{"time-bound hit", []string{"search", "--src", "10.0.0.5", "--dst", "203.0.113.208", "--service", "tcp/22", "--at", "2026-11-20T10:00:00+08:00", "--timezone", "Asia/Shanghai"}, cli.ExitOK, "限时策略", "拟议变更"},
+		{"time-bound hit", []string{"search", "--src", "10.0.0.5", "--dst", "203.0.113.208", "--service", "tcp/22", "--at", "2026-11-20T10:00:00+08:00", "--timezone", "Asia/Shanghai"}, cli.ExitOK, "expire-time 12/31/2026 23:59:59", "拟议变更"},
 		{"NAT translates to the packet family", []string{"search", "-v", "--src", "10.0.0.5", "--dst", "203.0.113.208", "--service", "tcp/443"}, cli.ExitNotAllowed, "源 NAT 1", "2001:db8:1::2"},
 		{"protocol number reads as ip/N", []string{"search", "--src", "10.0.0.5", "--dst", "172.16.0.10", "--service", "proto/47", "--no-design"}, cli.ExitNotAllowed, "172.16.0.10 ip/47", ""},
 		// ADR 0017: flows, full planned rules, premises and input hints.
@@ -429,5 +436,156 @@ func TestAccept_DeviceTimezone(t *testing.T) {
 	}
 	if got := zone("--timezone", "UTC"); got != "UTC" {
 		t.Errorf("chosen zone %q, want UTC", got)
+	}
+}
+
+func TestAccept_FlowAcrossZonePairs(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ config, src, dst, permit, denied string }{
+		{hillstoneConf, "10.0.0.0/7", "172.16.0.10", "untrust → dmz", "trust → dmz"},
+		{paloaltoConf, "10.0.0.15", "172.16.0.0/23", "trust → untrust", "trust → dmz"},
+	} {
+		args := []string{"search", fixtureDeviceConfig, tc.config, "--src", tc.src, "--dst", tc.dst, "--service", "80", "--no-design"}
+		for _, flags := range [][]string{nil, {"-v"}, {"--format", "markdown"}} {
+			code, out, diag := run(t, "", append(args, flags...)...)
+			if code != cli.ExitNotAllowed || diag != "" {
+				t.Fatalf("%s %v: exit %d, %s", tc.config, flags, code, diag)
+			}
+			for _, want := range []struct{ pair, action string }{{tc.permit, "放通"}, {tc.denied, "默认拒绝"}} {
+				if !regexp.MustCompile(regexp.QuoteMeta(want.pair) + "[^\\n]*" + want.action).MatchString(out) {
+					t.Errorf("%s %v: missing %s with %s in %s", tc.config, flags, want.pair, want.action, out)
+				}
+			}
+		}
+	}
+}
+
+// Two endpoints from the same prefix can cross a firewall in either direction.
+func TestAccept_EqualNetworksKeepFlow(t *testing.T) {
+	t.Parallel()
+	code, out, diag := run(t, "", "search", fixtureDeviceConfig, hillstoneConf, "--src", "10.0.0.0/7", "--dst", "10.0.0.0/7", "--service", "80", "--no-design", "--json")
+	var r struct {
+		Flows []struct {
+			Hops []struct {
+				From, To  string
+				Decisions []struct{ From, To, Outcome string }
+			}
+		}
+	}
+	if err := json.Unmarshal(resultJSON(t, "search", out), &r); err != nil || code != cli.ExitNotAllowed || len(r.Flows) != 1 || len(r.Flows[0].Hops) != 1 {
+		t.Fatalf("wanted one flow through one member, exit %d, %v, %s", code, err, diag)
+	}
+	h := r.Flows[0].Hops[0]
+	outcomes := map[[3]string]bool{}
+	for _, d := range h.Decisions {
+		outcomes[[3]string{d.From, d.To, d.Outcome}] = true
+	}
+	if h.From != "" || h.To != "" || !outcomes[[3]string{"untrust", "trust", "deny"}] ||
+		!outcomes[[3]string{"untrust", "trust", "default-deny"}] || !outcomes[[3]string{"trust", "untrust", "default-deny"}] {
+		t.Errorf("decisions must retain their zone-specific outcomes: %+v", h)
+	}
+}
+
+func TestNATLookupReportsOtherRoutingContexts(t *testing.T) {
+	t.Parallel()
+	base, err := os.ReadFile(paloaltoConf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := strings.Replace(string(base), "default interface [ ethernet1/1 ethernet1/2 ethernet1/3.100 ]",
+		"default interface [ ethernet1/1 ethernet1/3.100 ]", 1)
+	config = strings.Replace(config, "test interface [ ]", "test interface ethernet1/2", 1)
+	path := filepath.Join(t.TempDir(), "tenant.conf")
+	if err := os.WriteFile(path, []byte(config), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"nat", fixtureDeviceConfig, path, "--ip", "10.0.0.20", "--service", "tcp/443"}
+	code, out, diag := run(t, "", args...)
+	if code != cli.ExitOK || !strings.Contains(out, "已核查虚拟路由器 default、test") {
+		t.Fatalf("routing context guidance missing: exit %d, %s %s", code, out, diag)
+	}
+	code, out, diag = run(t, "", append(args, "--json")...)
+	var rows []struct {
+		Checked []string `json:"virtual_routers_checked"`
+		Entries []struct {
+			VR string `json:"virtual_router"`
+		} `json:"entries"`
+	}
+	if code != cli.ExitOK || json.Unmarshal(resultJSON(t, "nat", out), &rows) != nil || len(rows) != 1 ||
+		!slices.Equal(rows[0].Checked, []string{"default", "test"}) || len(rows[0].Entries) != 1 || rows[0].Entries[0].VR != "test" {
+		t.Fatalf("routing context evidence missing: exit %d, %s %s", code, out, diag)
+	}
+	for _, vr := range []string{"default", "test", "absent"} {
+		code, out, diag = run(t, "", append(args, "--virtual-router", vr)...)
+		if vr == "absent" {
+			if code != cli.ExitUsage || !strings.Contains(diag, vr) {
+				t.Fatalf("%s: %d %s%s", vr, code, out, diag)
+			}
+			continue
+		}
+		if code != cli.ExitOK || strings.Contains(out, "NAT 规则 snat-out") != (vr == "test") {
+			t.Fatalf("wrong lookup scope %s: %d %s%s", vr, code, out, diag)
+		}
+	}
+}
+
+func TestSearchFlowMatrixRetainsWholeTicket(t *testing.T) {
+	t.Parallel()
+	var srcs, dsts []string
+	for i := range 9 {
+		s := fmt.Sprintf("10.0.0.%d", 10+i)
+		if i < 4 {
+			s = fmt.Sprintf("203.0.113.%d", 10+i)
+		}
+		srcs = append(srcs, s)
+	}
+	for i := range 8 {
+		dsts = append(dsts, fmt.Sprintf("172.16.0.%d", 20+i))
+	}
+	env, id := importFirewallFiles(t, "edge", hillstoneConf)
+	args := []string{"search", "--snapshot", id, "--host", "192.0.2.1", "--src", strings.Join(srcs, ","), "--dst", strings.Join(dsts, ","), "--service", "tcp/80", "--no-design"}
+	type flow struct{ Src, Dst, Status string }
+	var whole json.RawMessage
+	for page := range 4 {
+		extra := []string{"--json"}
+		if page > 0 {
+			extra = append(extra, "--flow-page", strconv.Itoa(page))
+		}
+		code, out, diag := runEnv(t, env, "", append(args, extra...)...)
+		var result struct {
+			Disposition string
+			Flows       json.RawMessage
+			Matrix      struct {
+				Pairs       int `json:"combinations"`
+				Summary     int `json:"summary_items"`
+				Pages, Page int
+				Aggregated  bool
+				First       int `json:"first_item"`
+				Items       []flow
+			} `json:"flow_matrix"`
+		}
+		if err := json.Unmarshal(resultJSON(t, "search", out), &result); err != nil {
+			t.Fatal(err)
+		}
+		m := result.Matrix
+		if code != cli.ExitNotAllowed || diag != "" || result.Disposition != "change_required" || m.Pairs != 72 || m.Pages != 2 || m.Page != page || !m.Aggregated || m.Summary != 1 {
+			t.Fatalf("page %d: exit %d, disposition %s, matrix %+v, stderr %s", page, code, result.Disposition, m, diag)
+		}
+		if page == 0 {
+			whole = result.Flows
+		}
+		if string(result.Flows) != string(whole) || len(m.Items) != []int{0, 64, 8, 0}[page] {
+			t.Fatalf("page %d: changed whole-ticket summary or unexpected length %d", page, len(m.Items))
+		}
+		for i, f := range m.Items {
+			j := (page-1)*64 + i
+			want := "need-change"
+			if j < 32 {
+				want = "allowed"
+			}
+			if m.First != (page-1)*64+1 || f.Src != srcs[j/8] || f.Dst != dsts[j%8] || f.Status != want {
+				t.Fatalf("page %d, row %d: %+v", page, i, f)
+			}
+		}
 	}
 }

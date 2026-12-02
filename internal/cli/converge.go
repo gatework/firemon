@@ -407,8 +407,10 @@ func printReview(p *printer, r review, f convergeFlags) {
 	if !r.HitsTaken.IsZero() {
 		p.f("  成员共同观察起点 %s，采集截止 %s；单条策略从最近复位后计数，零命中复核要求至少 %s\n",
 			hitTime(r.HitsSince), hitTime(r.HitsTaken), cmp.Or(f.minWindow, converge.DefaultMinWindow))
+	} else if f.verbosity > 0 || len(r.HitMembers) > 0 || f.hitsFile != "" {
+		p.f("  缺少有效的采集时刻，无法确认零命中的观察时长\n")
 	} else {
-		p.f("  缺少采集时刻，无法确认零命中的观察时长\n")
+		p.f("  命中分析：无可用计数，仅评估配置\n")
 	}
 	if f.verbosity > 0 {
 		printConverge(p, r.Report)
@@ -417,7 +419,7 @@ func printReview(p *printer, r review, f convergeFlags) {
 	case r.Plan != nil:
 		printCleanupPlan(p, r)
 	case r.NextCommand != "":
-		p.f("  沿用本次配置和命中证据生成清理方案\n    %s\n", r.NextCommand)
+		p.f("  预览清理和回退命令\n    %s\n", r.NextCommand)
 	}
 }
 
@@ -435,21 +437,34 @@ func (o *options) cleanupCommand(cmd *cobra.Command, r review) string {
 
 // printReviewSummary counts a review by what an operator does with it.
 func printReviewSummary(p *printer, rep converge.Report) {
-	n := rep.Count
-	ineffective := n(converge.CategoryRedundant) + n(converge.CategoryShadowed) + n(converge.CategoryDisabled) +
-		n(converge.CategoryExpired) + n(converge.CategoryIncomplete) + n(converge.CategoryNeverMatches)
-	if ineffective > 0 {
-		p.f("  不会生效的策略 %d 条：%s\n", ineffective, countList(rep, converge.CategoryRedundant, converge.CategoryShadowed,
-			converge.CategoryDisabled, converge.CategoryExpired, converge.CategoryIncomplete, converge.CategoryNeverMatches))
+	if len(rep.Findings) == 0 {
+		p.f("  本次配置审查未发现收敛项\n")
 	}
-	if objects := countList(rep, converge.CategoryUnusedObject, converge.CategoryEmptyObject, converge.CategoryDuplicateObject); objects != "" {
-		p.f("  对象：%s\n", objects)
-	}
-	if m := n(converge.CategoryMergeable); m > 0 {
-		p.f("  可合并策略：%d 组\n", m)
-	}
-	if review := countList(rep, converge.CategoryBroad, converge.CategoryNoLog, converge.CategoryZeroHit); review != "" {
-		p.f("  需人工评估：%s\n", review)
+	for _, tier := range []converge.Tier{converge.TierSafe, converge.TierReview} {
+		var order []converge.Category
+		counts := make(map[converge.Category]int)
+		total := 0
+		for _, finding := range rep.Findings {
+			if finding.Tier != tier {
+				continue
+			}
+			if counts[finding.Category] == 0 {
+				order = append(order, finding.Category)
+			}
+			counts[finding.Category]++
+			total++
+		}
+		if total > 0 {
+			parts := make([]string, 0, len(order))
+			for _, c := range order {
+				parts = append(parts, shortCategory(c)+" "+itoa(counts[c]))
+			}
+			label := "需人工复核"
+			if tier == converge.TierSafe {
+				label = "可纳入清理方案验证"
+			}
+			p.f("  %s %d 项（%s）\n", label, total, strings.Join(parts, "、"))
+		}
 	}
 	if len(rep.MissingHitMembers) > 0 {
 		p.f("  缺少成员命中证据：%s\n", strings.Join(rep.MissingHitMembers, ", "))
@@ -463,30 +478,13 @@ func printReviewSummary(p *printer, rep converge.Report) {
 	if len(rep.Incomplete) > 0 {
 		p.f("  覆盖分析未完成的策略：%s\n", strings.Join(rep.Incomplete, ","))
 	}
-	if ineffective == 0 && len(rep.Findings) == 0 {
-		p.f("  本次配置审查未发现收敛项\n")
-	}
-	if s := safeCount(rep); s > 0 {
-		p.f("  可纳入清理方案验证 %d 项\n", s)
-	}
-}
-
-// countList writes the categories with findings as "name N".
-func countList(rep converge.Report, cats ...converge.Category) string {
-	var parts []string
-	for _, c := range cats {
-		if k := rep.Count(c); k > 0 {
-			parts = append(parts, shortCategory(c)+" "+itoa(k))
-		}
-	}
-	return strings.Join(parts, "、")
 }
 
 func shortCategory(c converge.Category) string {
 	return map[converge.Category]string{
 		converge.CategoryRedundant: "冗余", converge.CategoryShadowed: "被覆盖", converge.CategoryDisabled: "禁用",
 		converge.CategoryExpired: "过期", converge.CategoryIncomplete: "不完整", converge.CategoryNeverMatches: "永不匹配",
-		converge.CategoryUnusedObject: "未使用", converge.CategoryEmptyObject: "空", converge.CategoryDuplicateObject: "重复",
+		converge.CategoryUnusedObject: "未用对象", converge.CategoryEmptyObject: "空对象", converge.CategoryDuplicateObject: "重复对象", converge.CategoryMergeable: "可合并策略组",
 		converge.CategoryBroad: "过宽放通", converge.CategoryNoLog: "放通未开日志", converge.CategoryZeroHit: "零命中",
 	}[c]
 }
@@ -560,7 +558,7 @@ func printCleanupPlan(p *printer, r review) {
 		return
 	}
 	if r.Script == nil || len(r.Script.Commands) == 0 {
-		p.f("  没有需要清理的项\n")
+		p.f("  本次没有可执行的清理变更\n")
 		return
 	}
 	p.f("  清理方案：%d 项变更，已验证全部判定不变；命令 %d 行\n", len(plan.Changes), len(r.Script.Commands))

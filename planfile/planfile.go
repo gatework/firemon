@@ -23,7 +23,19 @@ import (
 // ErrReview reports a change that cannot reproduce the reviewed result.
 var ErrReview = errors.New("planfile: change differs from review")
 
+// ErrModelVersion reports a plan reviewed with different evaluation semantics.
+var ErrModelVersion = fmt.Errorf("%w: incompatible model version", ErrReview)
+
 const kind change.Kind = "firemon.policy"
+
+// Source identifies the managed configuration that supplied the baseline.
+// An empty source denotes a directly read device or an operator's local file.
+type Source struct {
+	Snapshot    string `json:"snapshot,omitempty"`
+	Environment string `json:"environment,omitempty"`
+	Member      string `json:"member,omitempty"`
+	View        string `json:"view,omitempty"`
+}
 
 type model struct {
 	fw       *firemon.Firewall
@@ -38,6 +50,7 @@ func fingerprint(m model) evidence.Digest { return evidence.Digest(m.fw.Fingerpr
 // commands and caller-supplied verification flags cannot stand in for a proof.
 type recipe struct {
 	Binding  *Binding        `json:"binding,omitempty"`
+	Source   Source          `json:"source,omitzero"`
 	Model    int             `json:"model"`
 	Vendor   firemon.Vendor  `json:"vendor"`
 	Expected evidence.Digest `json:"expected"`
@@ -50,11 +63,18 @@ type recipe struct {
 func (*recipe) Kind() change.Kind { return kind }
 
 func (r *recipe) Validate() error {
-	if r == nil || r.Model != firemon.ModelVersion || !r.Vendor.Valid() || !r.Expected.Valid() {
-		return fmt.Errorf("%w: invalid model version, vendor or expected fingerprint", ErrReview)
+	if r == nil || !r.Vendor.Valid() || !r.Expected.Valid() {
+		return fmt.Errorf("%w: invalid vendor or expected fingerprint", ErrReview)
+	}
+	if r.Model != firemon.ModelVersion {
+		return fmt.Errorf("%w: reviewed with %d, current %d", ErrModelVersion, r.Model, firemon.ModelVersion)
 	}
 	if (len(r.Steps) == 0) == (len(r.Findings) == 0) || (len(r.Findings) == 0) != r.Analyzed.IsZero() {
 		return fmt.Errorf("%w: expected access steps or a dated cleanup selection", ErrReview)
+	}
+	s := r.Source
+	if (s.Environment == "") != (s.Member == "") || (s.View != "" && s.Environment == "") || (s.Environment != "" && s.Snapshot != "") {
+		return fmt.Errorf("%w: inconsistent configuration source", ErrReview)
 	}
 	for _, step := range r.Steps {
 		if step.At.IsZero() {
@@ -171,7 +191,7 @@ func Seal(fw *firemon.Firewall, platform platform.Platform, p *design.Plan, targ
 
 // SealContext reproduces the reviewed change using the caller's operation context.
 func SealContext(ctx context.Context, fw *firemon.Firewall, platform platform.Platform, p *design.Plan, target device.Device, meta change.Meta, active bool) (change.Envelope, error) {
-	return seal(ctx, fw, platform, p, target, meta, active, nil)
+	return seal(ctx, fw, platform, p, target, meta, active, nil, Source{})
 }
 
 // SealBoundContext includes the source inventory, SSH endpoint and parser inputs
@@ -182,10 +202,15 @@ func SealBoundContext(ctx context.Context, fw *firemon.Firewall, platform platfo
 	if err := b.Validate(target); err != nil {
 		return change.Envelope{}, err
 	}
-	return seal(ctx, fw, platform, p, target, meta, active, &b)
+	return seal(ctx, fw, platform, p, target, meta, active, &b, Source{})
 }
 
-func seal(ctx context.Context, fw *firemon.Firewall, platform platform.Platform, p *design.Plan, target device.Device, meta change.Meta, active bool, binding *Binding) (change.Envelope, error) {
+// SealWithSource binds the observation source to a portable approval.
+func SealWithSource(ctx context.Context, fw *firemon.Firewall, platform platform.Platform, p *design.Plan, target device.Device, meta change.Meta, active bool, source Source) (change.Envelope, error) {
+	return seal(ctx, fw, platform, p, target, meta, active, nil, source)
+}
+
+func seal(ctx context.Context, fw *firemon.Firewall, platform platform.Platform, p *design.Plan, target device.Device, meta change.Meta, active bool, binding *Binding, source Source) (change.Envelope, error) {
 	if ip, err := netip.ParseAddr(target.ID); target.ID == "" || (err == nil && ip.Unmap() == target.Mgmt.Unmap()) {
 		target.ID = firemon.ManagementID(target.Mgmt)
 	}
@@ -195,7 +220,7 @@ func seal(ctx context.Context, fw *firemon.Firewall, platform platform.Platform,
 	if err := p.VerifyBeforeContext(ctx, fw, meta.Created); err != nil {
 		return change.Envelope{}, err
 	}
-	r := &recipe{Binding: binding, Model: firemon.ModelVersion, Vendor: fw.Vendor(), Expected: evidence.Digest(p.ExpectedFingerprint()), Active: active || fw.HAEnabled(), Steps: p.Steps()}
+	r := &recipe{Binding: binding, Source: source, Model: firemon.ModelVersion, Vendor: fw.Vendor(), Expected: evidence.Digest(p.ExpectedFingerprint()), Active: active || fw.HAEnabled(), Steps: p.Steps()}
 	r.Findings, r.Analyzed = p.CleanupSelection()
 	if meta.ID == "" {
 		meta.ID = "firemon-" + string(r.Expected)
@@ -271,6 +296,17 @@ func Decode(data []byte) (*Document, error) {
 // Target returns the reviewed physical device.
 func (d *Document) Target() device.Device { return d.plan.Target() }
 
+// ObservationSource returns the reviewed source for post-deployment publication.
+func (d *Document) ObservationSource() Source {
+	if s := d.recipe.Source; s != (Source{}) {
+		return s
+	}
+	if b := d.recipe.Binding; b != nil && b.Environment != "" {
+		return Source{Environment: b.Environment, Member: b.Target.ID, View: b.Target.Labels["view"]}
+	}
+	return Source{}
+}
+
 // Digest identifies the exact approved envelope.
 func (d *Document) Digest() evidence.Digest { return d.digest }
 
@@ -317,6 +353,9 @@ func (d *Document) Bytes() []byte { return bytes.Clone(d.raw) }
 func (d *Document) CheckBinding(b Binding) error {
 	if err := b.Validate(d.Target()); err != nil {
 		return err
+	}
+	if s := d.recipe.Source; s.Environment != "" && (s.Environment != b.Environment || s.Member != b.Target.ID || s.View != b.Target.Labels["view"]) {
+		return ErrReview
 	}
 	if d.recipe.Binding != nil && !d.recipe.Binding.Equal(b) {
 		return ErrReview

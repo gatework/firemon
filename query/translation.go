@@ -1,6 +1,9 @@
 package query
 
 import (
+	"iter"
+	"slices"
+
 	"github.com/gatework/firemon"
 	"github.com/gatework/firemon/traffic"
 )
@@ -81,8 +84,12 @@ func rewriteDestinationPorts(part, target traffic.ServiceSet) traffic.ServiceSet
 }
 
 // Translations returns the disjoint original packet spaces rewritten by
-// this path. Packets outside those spaces leave unchanged.
+// this path. On a settled path, packets outside those spaces leave unchanged.
+// An uncertain path has no proven outgoing tuple and returns no translations.
 func (p *Path) Translations() []Translation {
+	if len(p.NATUncertain) != 0 {
+		return nil
+	}
 	after := p.Translated
 	if after.IsEmpty() {
 		after = p.Original
@@ -137,4 +144,69 @@ func (p *Path) Translations() []Translation {
 		add(piece, nil)
 	}
 	return changes
+}
+
+// sourceParts isolates packets whose source rewrite cannot be established.
+// The normal case produces a single path with no additional allocation.
+func (p *Path) sourceParts(stage firemon.AddressStage) iter.Seq[Path] {
+	return func(yield func(Path) bool) {
+		path := *p
+		pending := path.pendingSource
+		path.pendingSource = nil
+		if len(pending) == 0 {
+			yield(path)
+			return
+		}
+		rest := traffic.NewRegion(path.Translated)
+		for _, h := range pending {
+			for _, box := range h.Space.Spaces() {
+				for _, hit := range rest.Intersect(box).Spaces() {
+					n := path.sourcePart(hit, stage)
+					n.NATUncertain = append(slices.Clip(path.NATUncertain), NATRef{Rule: h.Rule, Static: h.Static})
+					n.SourceNAT = nil
+					if !yield(n) {
+						return
+					}
+				}
+				rest = rest.Subtract(box)
+			}
+		}
+		for _, known := range rest.Spaces() {
+			if !yield(path.sourcePart(known, stage)) {
+				return
+			}
+		}
+	}
+}
+
+// sourcePart projects a post-DNAT packet slice back to the exact original
+// endpoints and the policy view, keeping only evidence for this slice.
+func (p *Path) sourcePart(part traffic.Space, stage firemon.AddressStage) Path {
+	path := *p
+	dnat := Translation{Original: path.Original, Translated: path.Translated}
+	if path.DestinationNAT != nil {
+		dnat.target = path.DestinationNAT.Static
+	}
+	path.Original = dnat.Before(part)
+	path.Translated, path.Policy = part, part
+	if stage == firemon.AddressStageOriginal {
+		path.Policy.Dst, path.Policy.Service = path.Original.Dst, path.Original.Service
+	}
+	if path.DestinationNAT != nil {
+		hit := *path.DestinationNAT
+		hit.Space, hit.Translated = traffic.NewRegion(path.Original), part.Dst
+		path.DestinationNAT = &hit
+	}
+	hits := path.SourceNAT
+	path.SourceNAT = nil
+	for _, h := range hits {
+		h.Space = h.Space.Intersect(part)
+		if !h.Space.IsEmpty() {
+			if h.Static != nil {
+				h.Translated = h.Static.ToMapped(h.Space.Bounds().Src)
+			}
+			path.SourceNAT = append(path.SourceNAT, h)
+		}
+	}
+	return path
 }

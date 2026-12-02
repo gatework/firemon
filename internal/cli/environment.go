@@ -10,6 +10,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/gatework/firemon/adapter/netconnector"
+	"github.com/gatework/firemon/deploy"
 	"github.com/gatework/netops/cache"
 	ncli "github.com/gatework/netops/cli"
 	"github.com/gatework/netops/cli/cachecmd"
@@ -62,6 +63,8 @@ type readEvidence struct {
 
 	Device           string       `json:"device"`
 	Environment      string       `json:"environment,omitempty"`
+	View             string       `json:"view,omitempty"`
+	Persistence      string       `json:"persistence,omitempty"`
 	Source           cache.Source `json:"source"`
 	ModelFingerprint string       `json:"model_fingerprint,omitempty"`
 	Failure          failure.Code `json:"failure,omitempty"`
@@ -104,16 +107,14 @@ func (o *options) loadDevice(ctx context.Context, configs configurationReader, f
 	if o.forceCollect {
 		mode = cache.ModeLive
 	}
+	publication := newEnvironmentPublication(o.profile, found)
+	if err := publication.beforeRead(ctx, mode); err != nil {
+		return empty, p, &evidenceReadError{err, &readEvidence{Device: found.ID, Environment: o.profile.Name,
+			View: found.Labels["view"], Source: cache.SourceUnavailable, Failure: failure.CodeUnconfirmed}}
+	}
+	defer func() { _ = publication.close() }()
 	obs, err := configs.Read(ctx, found, mode)
-	row := &readEvidence{Observation: obs, Environment: o.profile.Name, Device: found.ID, Failure: failure.Primary(errors.Join(err, obs.RefreshError))}
-	row.Text = ""
-	row.Source = cache.SourceUnavailable
-	if obs.Receipt != nil {
-		row.Source = obs.Receipt.Source
-	}
-	if err != nil && row.Receipt == nil {
-		row.Receipt = &cache.Receipt{Device: found, Source: cache.SourceUnavailable, Failure: row.Failure, Dimensions: []cache.DimensionReceipt{{Dimension: "configuration", Status: evidence.StatusFailed, Source: cache.SourceUnavailable}}}
-	}
+	row := publication.readEvidence(obs, err)
 	if err != nil && obs.Text == "" {
 		return empty, p, &evidenceReadError{err, row}
 	}
@@ -124,7 +125,35 @@ func (o *options) loadDevice(ctx context.Context, configs configurationReader, f
 		fmt.Fprintf(o.deps.Stderr, "设备 %s 已取得配置，本次采集部分失败（%s）\n", found.Label(), row.Failure)
 	}
 	o.evidence = row
-	return o.parseObservation(ctx, p, obs, row)
+	loaded, p, parseErr := o.parseObservation(ctx, p, obs, row)
+	if parseErr != nil {
+		return empty, p, parseErr
+	}
+	persistence, checkErr := publication.checkRead(ctx, obs, err)
+	if checkErr != nil {
+		row.Failure = failure.CodeUnconfirmed
+		return empty, p, &evidenceReadError{checkErr, row}
+	}
+	if persistence != "" && persistence != deploy.Confirmed {
+		row.Persistence = string(persistence)
+		loaded.Evidence.Persistence = row.Persistence
+		if !o.json {
+			fmt.Fprintln(o.deps.Stderr, "设备运行配置已回读；上次变更的持久化尚未确认。")
+		}
+	}
+	return loaded, p, nil
+}
+
+func (p *environmentPublication) readEvidence(obs archive.Observation, err error) *readEvidence {
+	row := &readEvidence{Observation: obs, Environment: p.name(), Device: p.member.ID,
+		View: p.member.Labels["view"], Source: cache.SourceUnavailable, Failure: failure.Primary(errors.Join(err, obs.RefreshError))}
+	row.Text = ""
+	if obs.Receipt != nil {
+		row.Source = obs.Receipt.Source
+	} else if err != nil {
+		row.Receipt = &cache.Receipt{Device: p.member, Source: cache.SourceUnavailable, Failure: row.Failure, Dimensions: []cache.DimensionReceipt{{Dimension: "configuration", Status: evidence.StatusFailed, Source: cache.SourceUnavailable}}}
+	}
+	return row
 }
 
 func (o *options) parseObservation(ctx context.Context, p bootstrap.Platform, obs archive.Observation, row *readEvidence) (workflow.Loaded, bootstrap.Platform, error) {
@@ -142,7 +171,7 @@ func (o *options) parseObservation(ctx context.Context, p bootstrap.Platform, ob
 		}
 	}
 	src := workflow.Source{Platform: p, Host: o.device.host, Now: func() time.Time { return obs.RecordedAt }}
-	loaded, err := src.Parse(ctx, obs.Text)
+	loaded, err := o.parseSource(ctx, src, obs.Text, o.effectiveZone(zone))
 	if err != nil {
 		row.Failure = failure.CodeInvalid
 		return workflow.Loaded{}, p, &evidenceReadError{err, row}

@@ -166,6 +166,8 @@ func recordSource(cfg *firemon.Config, content *parse.Content, stmts []statement
 			kind, name = kinds[w[0].text], w[1].text
 		case len(w) >= 4 && w[0].text == "rulebase" && w[1].text == "security" && w[2].text == "rules":
 			kind, name = firemon.SourceRule, w[3].text
+		case len(w) >= 4 && w[0].text == "rulebase" && w[1].text == "nat" && w[2].text == "rules":
+			kind, name = firemon.SourceNAT, w[3].text
 		}
 		if kind == "" || name == "" {
 			continue

@@ -2,7 +2,6 @@ package cli
 
 import (
 	"cmp"
-	"context"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -10,12 +9,13 @@ import (
 	"maps"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/spf13/cobra"
 
 	nboot "github.com/gatework/netops/bootstrap"
-	"github.com/gatework/netops/cache"
+
 	"github.com/gatework/netops/change"
 	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/evidence"
@@ -25,7 +25,6 @@ import (
 	"github.com/gatework/netops/term"
 
 	"github.com/gatework/firemon"
-	"github.com/gatework/firemon/adapter/netconnector"
 	"github.com/gatework/firemon/deploy"
 	"github.com/gatework/firemon/design"
 	"github.com/gatework/firemon/internal/bootstrap"
@@ -303,7 +302,7 @@ func (o *options) issuePlan(cmd *cobra.Command, in intentFlags, root, path strin
 	if err != nil {
 		return err
 	}
-	if err := o.bindSource(cmd, &b, loaded, platform); err != nil {
+	if err := o.bindSource(cmd, &b, loaded.Firewall, platform); err != nil {
 		return err
 	}
 	if doc != nil {
@@ -367,8 +366,8 @@ func (o *options) reportDecision(cmd *cobra.Command, plan *design.Plan, fw *fire
 	return err
 }
 
-func (o *options) bindSource(cmd *cobra.Command, b *planfile.Binding, loaded workflow.Loaded, platform bootstrap.Platform) error {
-	b.Zone, b.Services, b.Port = loaded.Firewall.Location().String(), platform.ServiceOverrides, cmp.Or(o.device.port, 22)
+func (o *options) bindSource(cmd *cobra.Command, b *planfile.Binding, fw *firemon.Firewall, platform bootstrap.Platform) error {
+	b.Zone, b.Services, b.Port = fw.Location().String(), platform.ServiceOverrides, cmp.Or(o.device.port, 22)
 	if b.Environment != "" {
 		layout := gatework(o.deps.Getenv)
 		layout.Environ = o.deps.Environ
@@ -389,7 +388,8 @@ func (o *options) bindSource(cmd *cobra.Command, b *planfile.Binding, loaded wor
 
 func (o *options) runChange(cmd *cobra.Command, p *workflow.StoredPlan, root, source string, confirm evidence.Digest, authz string, ttl time.Duration) error {
 	o.device.host, o.device.port = p.Target.Mgmt.String(), p.Port
-	connect := func(platform bootstrap.Platform) (deploy.Opener, deploy.Guard, deploy.Refresh, error) {
+	var closePublication func() error
+	connect := func(platform bootstrap.Platform) (deploy.Opener, deploy.Guard, *deploy.Publication, error) {
 		var guard deploy.Guard
 		if err := o.changeCredentials(cmd, p); err != nil {
 			return nil, guard, nil, err
@@ -399,30 +399,34 @@ func (o *options) runChange(cmd *cobra.Command, p *workflow.StoredPlan, root, so
 			return nil, guard, nil, err
 		}
 		var ssh nboot.SSHSettings
-		var refresh deploy.Refresh
 		if o.profile != nil {
 			ssh = o.profile.SSH
 			if !cmd.Flags().Changed("command-timeout") && ssh.CommandTimeout > 0 {
 				o.device.timeout = ssh.CommandTimeout
 			}
-			refresh = func(ctx context.Context, _ *firemon.Config, _ string) (bool, error) {
-				env := gatework(o.deps.Getenv)
-				env.Environ = o.deps.Environ
-				configs, err := netconnector.OpenConfigurations(ctx, env, *o.profile)
-				if err != nil {
-					return false, err
-				}
-				_, err = configs.Read(ctx, p.Target, cache.ModeLive)
-				return err == nil, err
-			}
 		}
-		client, err := o.device.profileClient(platform, o.deps.Getenv, o.deps.Environ, ssh)
+		client, err := o.profileDeviceClient(platform, p.Zone, ssh)
 		if err != nil {
 			return nil, guard, nil, err
 		}
-		return client.OpenTarget(p.Target), guard, refresh, nil
+		if source != "" {
+			return client.OpenTarget(p.Target), guard, nil, nil
+		}
+		publisher := *o
+		if p.Environment != "" {
+			publisher.read.Environment = p.Environment
+		}
+		publication, closeFn, err := publisher.preparePublication(cmd.Context(), filepath.Join(root, "observations"), platform, p.Document)
+		if err != nil {
+			return nil, guard, nil, err
+		}
+		closePublication = closeFn
+		return client.OpenTarget(p.Target), guard, publication, nil
 	}
 	r, err := workflow.RunChange(cmd.Context(), root, p, source, confirm, connect, o.deps.Now)
+	if closePublication != nil {
+		err = errors.Join(err, closePublication())
+	}
 	if r.ReportUnconfirmed || errors.Is(err, deploy.ErrUnconfirmedExecution) || errors.Is(err, deploy.ErrNotApplied) || (err != nil && r.MayHaveWritten() && r.Persistence != deploy.Confirmed) {
 		err = failure.Wrap(failure.CodeUnconfirmed, "change", err)
 	}
@@ -467,8 +471,14 @@ func (o *options) printAttempt(cmd *cobra.Command, r workflow.AttemptResult, doc
 	if t := r.Record.Identity.Device; t.Mgmt.IsValid() {
 		out.f("目标设备 %s\n", term.SingleLine(t.Label()))
 	}
-	phase := func(p deploy.Phase) string { return text(deploymentPhaseText, p, string(p)) }
-	out.f("设备写入 %s，配置回读 %s，设备保存或提交 %s，缓存 %s\n", phase(r.Writes), phase(r.Readback), phase(r.Persistence), phase(r.Snapshot))
+
+	out.f("设备写入 %s，配置回读 %s，设备保存或提交 %s，缓存 %s\n", deploymentPhase(r.Writes), deploymentPhase(r.Readback), deploymentPhase(r.Persistence), deploymentPhase(r.Snapshot))
+	if r.CandidateBatch && r.Persistence != deploy.Confirmed {
+		out.f("%s\n", candidateProgress(r.Receipt))
+	}
+	if r.Environment != "" {
+		out.f("环境 %s  归档 %s\n", term.SingleLine(r.Environment), deploymentPhase(r.Archive))
+	}
 	if r.Observation != "" {
 		out.f("核验 %s  配置指纹 %s\n", r.Observation, r.Record.Observed)
 	}
@@ -477,3 +487,16 @@ func (o *options) printAttempt(cmd *cobra.Command, r workflow.AttemptResult, doc
 	}
 	return out.err
 }
+
+func candidateProgress(r deploy.Receipt) string {
+	switch {
+	case r.Persistence == deploy.Confirmed:
+		return "设备已确认候选配置提交，请核对运行配置的回读结果。"
+	case r.Record.Failure == failure.CodeRejected:
+		return "设备拒绝了候选配置批次，请核对拒绝原因、候选配置和当前运行配置。"
+	default:
+		return "候选配置提交结果待核实，请核对候选配置与运行配置。若已生成提交作业，请核对作业的最终状态。"
+	}
+}
+
+func deploymentPhase(p deploy.Phase) string { return text(deploymentPhaseText, p, string(p)) }

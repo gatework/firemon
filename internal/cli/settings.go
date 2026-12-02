@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -67,6 +68,10 @@ func (o *options) resolveDefaults(cmd *cobra.Command) error {
 	}
 	if err := o.resolveSnapshot(cmd, layout, settings); err != nil {
 		return err
+	}
+	if cmd.CommandPath() == "firemon verify" {
+		// Order verification reads the journal and local observations, including an optional pinned snapshot.
+		return o.applyFileDefaults(cmd, path, settings, getenv)
 	}
 	envFile, _ := cmd.Flags().GetString("env-file")
 
@@ -131,6 +136,11 @@ func (o *options) applyFileDefaults(cmd *cobra.Command, path string, settings ya
 		// Nothing chosen: the configuration's own time zone, else local.
 		o.timezoneDefault = o.timezone == ""
 		o.timezone = cmp.Or(o.timezone, "Local")
+	}
+	if flags.Lookup("timezone") != nil {
+		if _, err := time.LoadLocation(o.timezone); err != nil || o.timezone == "" {
+			return &usageError{fmt.Errorf("时区 %q 无效，请用 --timezone 指定 IANA 名称", o.timezone)}
+		}
 	}
 	o.store = cmp.Or(o.hitsDirectory, defaultStore(getenv))
 	return nil

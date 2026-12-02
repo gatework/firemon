@@ -13,7 +13,8 @@ import (
 
 // Upstream records that a crossing evaluates traffic as an earlier
 // firewall's NAT leaves it: the operator's flow (Original) arrives as
-// Translated.
+// Translated. An empty translation withdraws an independent destination-owner
+// estimate when the upstream NAT cannot establish the arriving packet.
 type Upstream struct {
 	query.Translation
 	Cluster string
@@ -63,9 +64,18 @@ func (inv *Inventory) followPaths(t *Trace, work works, req query.Request) error
 	w := pathWalk{inv: inv, trace: t, work: work, req: req, parents: map[string][]string{},
 		handed: map[transferKey]bool{}, active: map[arrivalKey]bool{}}
 	// Each next-hop arrival can replace a destination owner's initial estimate.
-	for i := range len(t.Crossings) {
+	// Resolve the source owners before walking independent destination estimates.
+	var sources, destinations []int
+	for i, c := range t.Crossings {
+		if slices.ContainsFunc(c.Basis, func(b Basis) bool { return b.Source }) {
+			sources = append(sources, i)
+		} else {
+			destinations = append(destinations, i)
+		}
+	}
+	for _, i := range append(sources, destinations...) {
 		c := t.Crossings[i]
-		if err := w.walk(c, gateway{}, "", traffic.Space{}, 0); err != nil {
+		if err := w.walk(c, gateway{}, "", traffic.Space{}, nil); err != nil {
 			return err
 		}
 		if w.issue != "" {
@@ -78,15 +88,21 @@ func (inv *Inventory) followPaths(t *Trace, work works, req query.Request) error
 			break
 		}
 	}
+	t.Crossings = slices.DeleteFunc(t.Crossings, func(c Crossing) bool {
+		return len(c.Paths) == 0 && len(c.Crossed) == 0 && len(c.ZoneConflicts) == 0 && !c.Incomplete && !c.ZonesNeeded && c.Unrouted.IsEmpty()
+	})
 	sequence(t, w.parents)
 	return nil
 }
 
-func (w *pathWalk) walk(c Crossing, at gateway, domain string, packets traffic.Space, depth int) error {
+func (w *pathWalk) walk(c Crossing, at gateway, domain string, packets traffic.Space, chain []query.Translation) error {
+	if err := w.withdrawEstimates(c, at, domain, packets, chain); err != nil {
+		return err
+	}
 	for transfer := range w.inv.transfers(c, at, domain, packets) {
 		next, up := transfer.next, transfer.up
 		w.visits++
-		if depth >= maxChainHops || w.visits > maxChainTransfers {
+		if len(chain) >= maxChainHops || w.visits > maxChainTransfers {
 			w.issue = "forwarding path budget exhausted"
 			break
 		}
@@ -116,7 +132,7 @@ func (w *pathWalk) walk(c Crossing, at gateway, domain string, packets traffic.S
 			continue
 		}
 		w.active[key] = true
-		if err := w.walk(w.trace.Crossings[i], next, up.Domain, up.Translated, depth+1); err != nil {
+		if err := w.walk(w.trace.Crossings[i], next, up.Domain, up.Translated, append(chain, up.Translation)); err != nil {
 			return err
 		}
 		delete(w.active, key)
@@ -125,6 +141,97 @@ func (w *pathWalk) walk(c Crossing, at gateway, domain string, packets traffic.S
 		}
 	}
 	return nil
+}
+
+// withdrawEstimates removes an original-tuple destination-owner guess when
+// the source owner's path (or a traced arrival) cannot establish its NAT.
+// Known arrivals on physical interfaces remain independently reviewable.
+func (w *pathWalk) withdrawEstimates(c Crossing, at gateway, domain string, packets traffic.Space, chain []query.Translation) error {
+	for _, p := range c.Paths {
+		if len(p.NATUncertain) == 0 {
+			continue
+		}
+		local := p.Original
+		if at.iface == "" {
+			local.Src = local.Src.Intersect(sourceAddresses(c.Basis))
+		} else {
+			if p.Ingress != at.iface || p.VirtualRouter != at.vr || p.Domain != domain {
+				continue
+			}
+			local = local.Intersect(packets)
+		}
+		if local.IsEmpty() {
+			continue
+		}
+		original := local
+		for _, tr := range slices.Backward(chain) {
+			original = tr.Before(original)
+		}
+		if original.IsEmpty() {
+			continue
+		}
+		for i := range w.trace.Crossings {
+			peer := &w.trace.Crossings[i]
+			if peer.Cluster == c.Cluster {
+				continue
+			}
+			// This peer may own sources for a different part of the same ticket.
+			guess := original
+			guess.Src = guess.Src.Subtract(sourceAddresses(peer.Basis))
+			if guess.IsEmpty() {
+				continue
+			}
+			a := w.work[peer.Cluster]
+			parts, changed := withoutEstimate(a.parts, p.Domain, guess, w.req.Service, "")
+			if !changed {
+				continue
+			}
+			a.parts = parts
+			updated, err := w.inv.evaluate(peer.Cluster, a, w.req)
+			if err != nil {
+				return err
+			}
+			updated.Upstream = peer.Upstream
+			updated.Upstream = append(updated.Upstream, Upstream{Cluster: c.Cluster, Domain: p.Domain, Translation: query.Translation{Original: local}})
+			*peer = updated
+		}
+	}
+	return nil
+}
+
+func sourceAddresses(basis []Basis) traffic.AddressSet {
+	var owned traffic.AddressSet
+	for _, b := range basis {
+		if b.Source {
+			owned = owned.Union(b.Addresses)
+		}
+	}
+	return owned
+}
+
+// withoutEstimate removes only the independent owner assignment. A proven
+// next-hop arrival can have the same packet space on a different interface.
+func withoutEstimate(parts []Part, domain string, guess traffic.Space, service traffic.ServiceSet, arrivalVR string) ([]Part, bool) {
+	var out []Part
+	changed := false
+	for _, q := range parts {
+		// A downstream arrival cannot settle source ownership. A destination
+		// candidate needs an actual arrival in its own routing context.
+		if b := q.unselectedOwner; b != nil && (b.Source || b.VirtualRouter != arrivalVR) {
+			out = append(out, q)
+			continue
+		}
+		s := q.space(service)
+		if q.IngressInterface != "" || q.domain() != domain || !s.Overlaps(guess) {
+			out = append(out, q)
+			continue
+		}
+		changed = true
+		for _, rest := range s.Subtract(guess) {
+			out = append(out, q.withSpace(rest))
+		}
+	}
+	return out, changed
 }
 
 type transfer struct {
@@ -167,6 +274,9 @@ func (inv *Inventory) transfers(c Crossing, at gateway, domain string, packets t
 
 // outgoing includes the pieces a partial NAT rule leaves unchanged.
 func outgoing(path *query.Path) []query.Translation {
+	if len(path.NATUncertain) != 0 {
+		return nil
+	}
 	changes := path.Translations()
 	if len(changes) == 0 {
 		return []query.Translation{{Original: path.Original, Translated: path.Original}}
@@ -222,15 +332,7 @@ func (inv *Inventory) handOff(t *Trace, work works, next gateway, up Upstream, r
 	a := &assignment{ownership: OwnershipTransit}
 	if old != nil {
 		a.ownership, a.basis = old.ownership, slices.Clone(old.basis)
-		for _, q := range old.parts {
-			if q.IngressInterface != "" || q.domain() != up.Domain || !q.space(req.Service).Overlaps(up.Original) {
-				a.parts = append(a.parts, q)
-				continue
-			}
-			for _, left := range q.space(req.Service).Subtract(up.Original) {
-				a.parts = append(a.parts, q.withSpace(left))
-			}
-		}
+		a.parts, _ = withoutEstimate(old.parts, up.Domain, up.Original, req.Service, next.vr)
 	}
 	for _, zs := range inv.zonesOf(next.routingContext, up.Translated.Src) {
 		for _, zd := range inv.zonesOf(next.routingContext, up.Translated.Dst) {

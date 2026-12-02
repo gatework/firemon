@@ -4,6 +4,8 @@ Firewall policy automation for Hillstone StoneOS and Palo Alto PAN-OS: parse a r
 
 Module `github.com/gatework/firemon`, Go 1.26 or later.
 
+For operators and product owners, the Chinese [capability inventory and roadmap](docs/product-roadmap.md) tracks policy search, NAT investigation, change design, and the evidence required to pilot each capability.
+
 ## Install
 
 ```sh
@@ -11,6 +13,8 @@ go install github.com/gatework/firemon/cmd/firemon@latest
 ```
 
 ## Command line
+
+For a multi-device access request, `search --plan-out DIR` exports member plans and a content-addressed `.order` file. Keep these files together. After the change, `firemon verify --order FILE` rechecks the original flows from member receipts and observed configurations. Exit 0 closes the ticket. Exit 4 identifies missing evidence, drift or unresolved access.
 
 The everyday question is source, destination and service:
 
@@ -31,7 +35,7 @@ The inventory locates each part of the request by protected networks, zone bindi
 
 For missing access, the planner prices each eligible existing rule by the actual new objects, group members and rule references. At equal cost it prefers matching endpoints, logging, then device order. It verifies the selected change against the exact traffic and requested schedule. A new rule logs at session start and end by default. Use `--no-log` to disable logging or `log_setting` to select a PAN-OS forwarding profile.
 
-A five-tuple is identified as the standard application of its ports (tcp/22 is SSH), and rules for other applications do not match it. Rules by user, URL category or domain name, and scheduled rules inactive at the query time, are taken not to match. Each such assumption is listed under 前提 together with what it would change (ADR 0017). Use `--service app:SSH` when the application is different, `--user` and `--url-category` to settle those criteria, or `--strict` for the conservative reading. The default text and Markdown reports give the ticket decision, current access per flow and the rules on each assessed firewall. A modification shows the original field, added members and resulting rule. An addition identifies the insertion point and defines the proposed rule. Use `-v` to review zone and NAT evidence, assumptions and risks. The default report includes the recorded device syntax, the target member and both the change and rollback commands for a verified ticket. Use `-vv` for complete paths and alternative rules considered. Use `--no-design` for query only and `--resolve` for DNS. With `--at`, the report evaluates the supplied configuration at that instant. Design and export parameters apply to current-time requests. Exit codes are 0 for settled coverage or a confirmed same-side path, 3 for a verified change (or a definite missing permission with `--no-design`), 4 for confirmation, and 2 for usage errors.
+A five-tuple is identified as the standard application of its ports (tcp/22 is SSH), and rules for other applications do not match it. Rules by user, URL category or domain name, and scheduled rules inactive at the query time, are taken not to match. Each such assumption is listed under 前提 together with what it would change (ADR 0017). Use `--service app:SSH` when the application is different, `--user` and `--url-category` to settle those criteria, or `--strict` for the conservative reading. The default text and Markdown reports show each flow’s verdict and the deciding rules in the device’s own configuration syntax. When only a parsed model is available, the report identifies the missing source. For a verified change, it lists the target device, the fields to extend or the insertion point for a new rule, and the change and rollback commands. Use `-v` to see referenced objects and group members before the rules that use them, together with parsed rule fields, snapshot and HA evidence, and the basis for each decision. Use `-vv` to trace individual hops, NAT and alternative rules. Use `--no-design` for query only and `--resolve` for DNS. With `--at`, the report evaluates the supplied configuration at that instant. Design and export parameters apply to current-time requests. Exit codes are 0 for settled coverage or a confirmed same-side path, 3 for a verified change (or a definite missing permission with `--no-design`), 4 for confirmation, and 2 for usage errors.
 
 Operations (ADR 0018):
 
@@ -122,7 +126,7 @@ firemon search --environment lab --select id=fw1 --offline --src any --dst 10.0.
 
 # Policy convergence: unused objects, ineffective, broad and mergeable rules. The plan subcommand generates
 # safe cleanups as commands verified to keep every decision, with rollback
-firemon hits collect --host 10.0.0.2 --ssh-user ops --vendor paloalto --name pa1   # optional: read-only hit counters
+firemon hits collect --environment lab --select id=pa1   # optional: read-only hit counters
 firemon hits import --file counters.csv --name pa1                    # archive an existing observation
 firemon hits show --name pa1 -v                                      # inspect per-rule counters and timestamps
 firemon converge --environment lab --select id=pa1 --snapshot ID -v                              # list findings and evidence

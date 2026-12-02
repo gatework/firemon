@@ -51,8 +51,8 @@ func Verify(ctx context.Context, open Opener, guard Guard, journal apply.Journal
 // observe records the fresh fingerprint even for an unexpected result.
 func observe(ctx context.Context, s Session, j apply.Journal, req Request, p *checkedPlan, r *Receipt, now func() time.Time) error {
 	v := observationPlan{checkedPlan: p}
-	v.check = func(fw *firemon.Firewall, cfg *firemon.Config) (change.Readiness, error) {
-		if err := (progress{session: s, receipt: r}).active(ctx, req.Device, p.requireActive || cfg.HAEnabled); err != nil {
+	v.check = func(fw *firemon.Firewall) (change.Readiness, error) {
+		if err := (&progress{session: s, receipt: r}).active(ctx, req.Device, p.requireActive || fw.HAEnabled()); err != nil {
 			return 0, err
 		}
 		v.observed = evidence.Digest(fw.Fingerprint())
@@ -66,7 +66,7 @@ func observe(ctx context.Context, s Session, j apply.Journal, req Request, p *ch
 		}
 	}
 	var err error
-	r.Record, err = apply.Run(ctx, apply.Request[*firemon.Config]{Mode: apply.ModeDryRun, Plan: &v, Session: &readSession{Session: s, unversioned: req.UnversionedPAN, version: &r.LiveVersion}, Journal: j, Now: now})
+	r.Record, err = apply.Run(ctx, apply.Request[*firemon.Firewall]{Mode: apply.ModeDryRun, Plan: &v, Session: &readSession{Session: s, unversioned: req.UnversionedPAN, version: &r.LiveVersion}, Journal: j, Now: now})
 	if v.observed != "" {
 		r.Record.Observed = v.observed
 		r.Record.Unconfirmed = true
@@ -81,18 +81,17 @@ func observe(ctx context.Context, s Session, j apply.Journal, req Request, p *ch
 type observationPlan struct {
 	*checkedPlan
 	observed evidence.Digest
-	check    func(*firemon.Firewall, *firemon.Config) (change.Readiness, error)
+	check    func(*firemon.Firewall) (change.Readiness, error)
 }
 
-func (v *observationPlan) Precheck(cfg *firemon.Config) (change.Readiness, error) {
-	fw, err := firemon.Compile(cfg)
-	if err != nil {
-		return 0, err
+func (v *observationPlan) Precheck(fw *firemon.Firewall) (change.Readiness, error) {
+	if fw == nil {
+		return 0, firemon.ErrInvalidConfig
 	}
 	if fw.Vendor().PlatformKey() != v.target.Platform || fw.VirtualSystem() != "" {
 		return 0, ErrReviewMismatch
 	}
-	return v.check(fw, cfg)
+	return v.check(fw)
 }
 
 func (v *observationPlan) Commands() []change.Command { return nil }
@@ -103,19 +102,16 @@ func ReadBaseline(ctx context.Context, open Opener, guard Guard, target device.D
 	target = normalizeTarget(target)
 	err = guard.withDevice(ctx, target, string(review.Digest()), func(ctx context.Context) error {
 		op, closeErr := open(ctx, func(ctx context.Context, s Session) error {
-			var err error
-			if cfg, err = s.Read(ctx); err != nil {
+			fw, err := s.Read(ctx)
+			if err != nil {
 				return err
 			}
-			if cfg == nil {
+			if fw == nil {
 				return ErrDrift
 			}
+			cfg = fw.Config()
 			liveVersion = cfg.Version
-			if err := (progress{session: s, receipt: &Receipt{}}).active(ctx, target, review.RequireActive() || cfg.HAEnabled); err != nil {
-				return err
-			}
-			fw, err := firemon.Compile(cfg)
-			if err != nil {
+			if err := (&progress{session: s, receipt: &Receipt{}}).active(ctx, target, review.RequireActive() || fw.HAEnabled()); err != nil {
 				return err
 			}
 			if evidence.Digest(fw.Fingerprint()) == review.Baseline() {

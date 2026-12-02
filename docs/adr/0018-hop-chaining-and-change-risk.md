@@ -2,6 +2,8 @@
 
 Status: accepted (2026-11-21). Builds on 0006 (locating), 0010 (report and candidates) and 0017 (premises).
 
+CLI update (2026-12-02). Text and Markdown now show the recorded rule configuration and verified change and rollback commands by default. Use `-v` for referenced objects and parsed fields. The current verbosity levels are documented in the [operations guide](../operations-lifecycle.md#策略查询).
+
 ## Context
 
 A review of the reports on production backups found four gaps:

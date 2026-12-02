@@ -106,10 +106,12 @@ func TestClient_PANOSFingerprintAcrossSessions(t *testing.T) {
 	parser := paloalto.New(paloalto.Options{})
 	type contextKey struct{}
 	ctx := context.WithValue(t.Context(), contextKey{}, t.Name())
+	parseCalls := 0
 	parseLive := func(ctx context.Context, raw string) (*firemon.Config, error) {
 		if ctx.Value(contextKey{}) != t.Name() {
 			t.Fatal("configuration parser lost its operation context")
 		}
+		parseCalls++
 		return parser.ParseContext(ctx, raw)
 	}
 	c, err := netconnector.NewWithParser(firemon.VendorPaloAlto, "192.0.2.1", tr, credential.Static{Username: "admin", Password: secret.New("fixture")}, 0, 0, parseLive)
@@ -129,18 +131,21 @@ func TestClient_PANOSFingerprintAcrossSessions(t *testing.T) {
 		t.Fatalf("collected version %q, %v", cfg.Version, err)
 	}
 	op, closeErr := c.Open(ctx, func(ctx context.Context, s deploy.Session) error {
+		var prior *firemon.Firewall
 		for range 2 {
-			next, err := s.Read(ctx)
-			if err != nil {
-				return err
-			}
-			cur, err := firemon.Compile(next)
+			started := time.Now()
+			cur, err := s.Read(ctx)
 			if err != nil {
 				return err
 			}
 			if cur.Fingerprint() != fw.Fingerprint() {
 				t.Fatalf("snapshot %s, device %s", fw.Fingerprint(), cur.Fingerprint())
 			}
+			observed, bytes, at := s.Readback()
+			if observed != cur || (prior != nil && prior != cur) || bytes != raw || at.Before(started) || at.After(time.Now()) {
+				t.Fatal("unchanged device bytes must reuse their firewall and carry their latest observation time")
+			}
+			prior = cur
 		}
 		role, err := s.Role(ctx)
 		if failure.Primary(err) != failure.CodeUnsupported || role == firemon.HARoleActive {
@@ -150,6 +155,9 @@ func TestClient_PANOSFingerprintAcrossSessions(t *testing.T) {
 	})
 	if err := errors.Join(op, closeErr); err != nil {
 		t.Fatal(err)
+	}
+	if parseCalls != 1 {
+		t.Fatalf("identical deployment reads parsed %d times", parseCalls)
 	}
 	hitCommand := func(scope string) (string, error) { return paloalto.SecurityHitCommand(scope, "") }
 	parseHits := func(scope, raw string) (hits.Snapshot, error) {
@@ -168,7 +176,9 @@ func TestClient_PANOSFingerprintAcrossSessions(t *testing.T) {
 	if err != nil || other.Fingerprint == fw.Fingerprint() || other.Judge("web", time.Hour) != hits.VerdictUsed {
 		t.Fatalf("scoped counter collection: %+v, %v", other, err)
 	}
-
+	if parseCalls != 5 {
+		t.Fatalf("stable, changed and scoped counter reads took %d parser calls including deployment, want 5", parseCalls)
+	}
 }
 
 func TestClient_PANOSCommitEvidence(t *testing.T) {
@@ -178,6 +188,9 @@ func TestClient_PANOSCommitEvidence(t *testing.T) {
 		want         failure.Code
 	}{
 		{"confirmed", "Configuration committed successfully", failure.CodeUnset},
+		{"validation rejected", "Validation Error: Invalid object", failure.CodeRejected},
+		{"failed", "Commit failed", failure.CodeRejected},
+		{"job accepted", "Commit job enqueued with jobid 7", failure.CodeUnconfirmed},
 		{"unconfirmed", "", failure.CodeUnconfirmed},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

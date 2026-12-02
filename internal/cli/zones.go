@@ -51,11 +51,14 @@ func printZoneSuggestions(p *printer, ss []inventory.Suggestion) {
 		p.f("# 没有需要补充区域绑定的透明防火墙：每台都已在设备清单中声明，或没有二层区域\n")
 		return
 	}
-	p.f("# 透明（二层）防火墙的区域绑定建议：核对后粘贴到设备清单文件的 firewalls 下\n")
+	p.f("# 二层区域绑定草案。核对后将 zones 合并到清单中对应名称的设备，保留已有的快照、管理地址和角色设置。\n")
 	p.f("# protected: true 的区域是本墙保护的网段；外侧区域绑定 0.0.0.0/0\n")
 	p.f("firewalls:\n")
 	for _, s := range ss {
 		p.f("  # %q：可信度 %s%s\n", s.Cluster, s.Confidence, confidenceNote(s.Confidence))
+		if len(s.Members) > 1 {
+			p.f("  # 推断依据：成员 %q 的配置\n", s.EvaluatedMember)
+		}
 		if len(s.Members) > 1 && len(s.DeclaredActive) < len(s.Members) {
 			p.f("  # 清单缺少成员的主备角色，请核对设备状态后填写。\n")
 		}
