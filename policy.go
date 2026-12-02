@@ -188,7 +188,7 @@ type NATRule struct {
 	issues   []string
 }
 
-// Position returns the zero-based position in the NAT rule list.
+// Position returns the zero-based position in the physical NAT table.
 func (n *NATRule) Position() int { return n.position }
 
 // Spec returns the declarative rule. Its slices are shared and read-only.
@@ -262,11 +262,16 @@ func (n *NATRule) translation(side NATKind) Translation {
 
 // StaticMapping is a compiled one-to-one static NAT.
 type StaticMapping struct {
-	spec   StaticNAT
-	real   traffic.AddressSet
-	mapped traffic.AddressSet
-	issues []string
+	position                   int
+	spec                       StaticNAT
+	real                       traffic.AddressSet
+	mapped                     traffic.AddressSet
+	realUnknown, mappedUnknown bool
+	issues                     []string
 }
+
+// Position returns the zero-based position in the physical NAT table.
+func (m *StaticMapping) Position() int { return m.position }
 
 // Spec returns the declarative mapping.
 func (m *StaticMapping) Spec() StaticNAT { return m.spec }
@@ -276,6 +281,20 @@ func (m *StaticMapping) Real() traffic.AddressSet { return m.real }
 
 // Mapped returns the public addresses.
 func (m *StaticMapping) Mapped() traffic.AddressSet { return m.mapped }
+
+// MatchBounds returns upper bounds for the real and mapped addresses. Each
+// operand is resolved independently so a wholly known side can exclude
+// unrelated packets, even when the other side prevents exact translation.
+func (m *StaticMapping) MatchBounds() (inside, mapped traffic.AddressSet) {
+	inside, mapped = m.real, m.mapped
+	if m.realUnknown {
+		inside = traffic.AnyAddress()
+	}
+	if m.mappedUnknown {
+		mapped = traffic.AnyAddress()
+	}
+	return inside, mapped
+}
 
 // Issues returns why the mapping cannot be applied exactly.
 func (m *StaticMapping) Issues() []string { return slices.Clone(m.issues) }
@@ -304,14 +323,20 @@ func (m *StaticMapping) AppliesOutbound(from, to string) bool {
 }
 
 // ToMapped translates the real addresses in s to their mapped counterparts.
-// Addresses of s outside Real are dropped.
+// Addresses outside Real are dropped. An undecidable mapping has no exact result.
 func (m *StaticMapping) ToMapped(s traffic.AddressSet) traffic.AddressSet {
+	if !m.Decidable() {
+		return traffic.AddressSet{}
+	}
 	return shiftSet(s.Intersect(m.real), m.real, m.mapped)
 }
 
 // ToReal translates the mapped addresses in s to their real counterparts.
-// Addresses of s outside Mapped are dropped.
+// Addresses outside Mapped are dropped. An undecidable mapping has no exact result.
 func (m *StaticMapping) ToReal(s traffic.AddressSet) traffic.AddressSet {
+	if !m.Decidable() {
+		return traffic.AddressSet{}
+	}
 	return shiftSet(s.Intersect(m.mapped), m.mapped, m.real)
 }
 

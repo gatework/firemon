@@ -31,7 +31,7 @@ type checkFlags struct {
 	nat                   natFlags
 	name, description     string
 	plan, resolve         bool
-	verbosity             int
+	verbosity, flowPage   int
 	noDesign              bool
 	vr, at, schedule      string
 	noLog                 bool
@@ -69,6 +69,9 @@ func newCheckCmd(o *options) *cobra.Command {
 			return nil
 		},
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if cmd.Flags().Changed("flow-page") && f.flowPage < 1 {
+				return &usageError{errors.New("--flow-page 从 1 开始，请指定正整数页码")}
+			}
 			if f.file == "" && (f.src == "" || f.dst == "" || f.service == "") {
 				return &usageError{errors.New("需要 --src 源地址、--dst 目的地址和 --service 服务")}
 			}
@@ -111,6 +114,7 @@ func newCheckCmd(o *options) *cobra.Command {
 	fl.StringSliceVar(&f.users, "user", nil, "访问流量的源用户、用户组或角色，多个值用逗号分隔（设备登录用户用 --ssh-user）")
 	fl.StringSliceVar(&f.urlCategories, "url-category", nil, "请求的 URL 分类，用于判定按 URL 分类匹配的策略")
 	fl.CountVarP(&f.verbosity, "verbose", "v", "-v 补充区域判定、NAT、前提及变更依据；-vv 展开完整路径和候选策略")
+	fl.IntVar(&f.flowPage, "flow-page", 0, "逐对核对源目组合的页码，从 1 开始，每页最多 64 对；工单结论和变更方案涵盖整个请求")
 	f.nat.register(fl)
 	return cmd
 }
@@ -221,7 +225,7 @@ func (o *options) answer(cmd *cobra.Command, f checkFlags, inv *inventory.Invent
 		}
 	}
 	rep := report.Build(in.Notes, tr, fws, plans)
-	rep = rep.WithFlows(locatedFlows(tr, fws, in, located))
+	rep = withLocatedFlows(rep, tr, fws, in, located, f.flowPage)
 	result := newSearchReport(rep, f.plan)
 	if !result.NeedsReview {
 		if err := attachScripts(&result.Report, platforms); err != nil {
@@ -232,14 +236,14 @@ func (o *options) answer(cmd *cobra.Command, f checkFlags, inv *inventory.Invent
 	return answer{rep: result, plans: plans, trace: tr}, nil
 }
 
-// locatedFlows keeps individual address items for the requested server, or
+// withLocatedFlows keeps individual address items for the requested server, or
 // uses the public destination and port when that is the packet we traced.
-func locatedFlows(tr inventory.Trace, fws map[string]*firemon.Firewall, in intake.Request, located query.Request) []report.Flow {
+func withLocatedFlows(rep report.Report, tr inventory.Trace, fws map[string]*firemon.Firewall, in intake.Request, located query.Request, page int) report.Report {
 	dsts := in.DstItems
 	if !located.Dst.Equal(in.Dst) {
 		dsts = []traffic.AddressSet{located.Dst}
 	}
-	return report.Flows(tr, fws, in.SrcItems, dsts, located.Service)
+	return rep.WithFlowMatrix(tr, fws, in.SrcItems, dsts, located.Service, page)
 }
 
 // Output formats of search.
@@ -295,11 +299,19 @@ func (o *options) checkFleet(cmd *cobra.Command) (*inventory.Inventory, map[stri
 			return nil, nil, nil, err
 		}
 		name := cmp.Or(loaded.Config.Hostname, "firewall")
+		if o.evidence != nil && o.evidence.identity.Name != "" && o.inventoryFile != "" {
+			name = o.evidence.identity.Name
+		}
+		host := cmp.Or(loaded.Host, o.device.host)
+		name, zones, err := o.singleTopology(name, host)
+		if err != nil {
+			return nil, nil, nil, err
+		}
 		// The operator named the firewall: it answers for every address,
 		// so no part of the request is set aside as not crossing it.
 		everything := inventory.Protection{Firewall: name, Networks: []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0"), netip.MustParsePrefix("::/0")}}
-		inv, err := inventory.New([]inventory.Member{{Name: name, Host: cmp.Or(loaded.Host, o.device.host), Evidence: loaded.Evidence, Firewall: loaded.Firewall, Naming: p.Naming, Capabilities: p.Capabilities}},
-			inventory.Options{Now: o.deps.Now, Protections: []inventory.Protection{everything}})
+		inv, err := inventory.New([]inventory.Member{{Name: name, Host: host, Evidence: loaded.Evidence, Firewall: loaded.Firewall, Naming: p.Naming, Capabilities: p.Capabilities}},
+			inventory.Options{Now: o.deps.Now, Zones: zones, Protections: []inventory.Protection{everything}})
 		fws[name] = loaded.Firewall
 		return inv, map[string]bootstrap.Platform{name: p}, fws, err
 	}
@@ -413,7 +425,11 @@ func printPath(p *printer, path report.Path) {
 		if n.Position > 0 {
 			order = fmt.Sprintf("（第 %d 条，按顺序首条命中）", n.Position)
 		}
-		p.f("    %s %s%s：%s → %s\n", text(natSideText, n.Side, n.Side.String()), n.Rule, order, orDash(n.Traffic), n.Translated)
+		kind := text(natSideText, n.Side, n.Side.String())
+		if n.Static {
+			kind += "（静态映射）"
+		}
+		p.f("    %s %s%s：%s → %s\n", kind, n.Rule, order, orDash(n.Traffic), n.Translated)
 	}
 }
 

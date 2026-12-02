@@ -11,10 +11,10 @@ import (
 // conclusion, premises, a table of the flows, and per firewall the rules
 // to add or modify, the risks, the commands and their rollback.
 func printMarkdown(w io.Writer, result searchReport, v reportView) error {
-	rep := result.Report
+	rep := result.displayedReport()
 	p := &printer{w: w}
 	labels := deviceLabels(rep)
-	p.f("**结论**：%s%s\n", mdText(result.conclusion(v.dependsOn...)), flowSummary(rep.Flows))
+	p.f("**结论**：%s%s\n", mdText(result.conclusion(v.dependsOn...)), result.flowSummary())
 	for _, line := range publicationLines(rep.Flows) {
 		p.f("\n%s\n", mdText(line))
 	}
@@ -74,7 +74,7 @@ func mdFlows(p *printer, rep report.Report) {
 	}
 	p.f("\n| # | 源 | 目的 | 服务 | 防火墙 | 区域 | 命中策略 | 结果 |\n|---|---|---|---|---|---|---|---|\n")
 	for i, f := range rep.Flows {
-		first := []string{itoa(i + 1), anyAddrText(f.Src), anyAddrText(f.Dst), flowServiceText(f)}
+		first := []string{itoa(flowNumber(rep, i)), anyAddrText(f.Src), anyAddrText(f.Dst), flowServiceText(f)}
 		hops := f.PolicyHops()
 		if len(hops) == 0 {
 			fw, result := "—", text(flowStatusText, f.Status, f.Status.String())

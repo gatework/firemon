@@ -113,7 +113,7 @@ type NATHit struct {
 	// Translated is the rewritten address set.
 	Translated traffic.AddressSet
 	// Position is the rule's place in its NAT list (zero-based): NAT is
-	// first-match in order, like security rules. Static mappings report -1.
+	// first-match in order, like security rules.
 	Position int
 	// Space is the traffic this rule translates on the path.
 	Space traffic.Region
@@ -177,6 +177,8 @@ type Path struct {
 	// be decided (unknown zones or unresolvable objects); the path's
 	// decisions are then unknown.
 	NATUncertain []NATRef
+	// pendingSource holds post-DNAT packet bounds until path discovery splits them.
+	pendingSource []NATHit
 	// NATSkipped names disabled NAT rules that would otherwise have matched
 	// before the one that applied.
 	NATSkipped []NATRef
@@ -195,7 +197,11 @@ type Path struct {
 
 // Leaving bounds the traffic as it leaves the firewall. Translations maps
 // the exact source, destination and service combinations between devices.
+// The empty set signals that NAT could not establish an outgoing tuple.
 func (p *Path) Leaving() traffic.Space {
+	if len(p.NATUncertain) != 0 {
+		return traffic.Space{}
+	}
 	unchanged := traffic.NewRegion(p.Original)
 	var out traffic.Region
 	for _, t := range p.Translations() {

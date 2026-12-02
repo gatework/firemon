@@ -749,6 +749,31 @@
     "address:web-02": [
       "set address web-02 ip-netmask 172.16.0.11/32"
     ],
+    "nat:dnat-web": [
+      "set rulebase nat rules dnat-web from untrust",
+      "set rulebase nat rules dnat-web to untrust",
+      "set rulebase nat rules dnat-web source any",
+      "set rulebase nat rules dnat-web destination public-web",
+      "set rulebase nat rules dnat-web service service-http",
+      "set rulebase nat rules dnat-web destination-translation translated-address web-01",
+      "set rulebase nat rules dnat-web destination-translation translated-port 8080"
+    ],
+    "nat:snat-out": [
+      "set rulebase nat rules snat-out from [ trust dmz ]",
+      "set rulebase nat rules snat-out to untrust",
+      "set rulebase nat rules snat-out source any",
+      "set rulebase nat rules snat-out destination any",
+      "set rulebase nat rules snat-out to-interface ethernet1/1",
+      "set rulebase nat rules snat-out source-translation dynamic-ip-and-port interface-address interface ethernet1/1"
+    ],
+    "nat:static-web": [
+      "set rulebase nat rules static-web from dmz",
+      "set rulebase nat rules static-web to untrust",
+      "set rulebase nat rules static-web source web-02",
+      "set rulebase nat rules static-web destination any",
+      "set rulebase nat rules static-web source-translation static-ip translated-address 198.51.100.11",
+      "set rulebase nat rules static-web source-translation static-ip bi-directional yes"
+    ],
     "rule:Allow updates": [
       "set rulebase security rules \"Allow updates\" from trust",
       "set rulebase security rules \"Allow updates\" to untrust",

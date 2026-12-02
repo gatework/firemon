@@ -192,7 +192,7 @@ func printFlowTable(p *printer, rep report.Report, verbose bool) {
 			}
 			apps = "（" + capped(f.Applications, n, "个应用") + "）"
 		}
-		p.f("  流 %d  %s → %s  %s%s  %s\n", i+1, anyAddrText(f.Src), anyAddrText(f.Dst), trafficText(f.Service), apps, currentFlow(f))
+		p.f("  流 %d  %s → %s  %s%s  %s\n", flowNumber(rep, i), anyAddrText(f.Src), anyAddrText(f.Dst), trafficText(f.Service), apps, currentFlow(f))
 		if f.Inside != nil {
 			p.f("      两端都在 %s 的 %s 一侧\n", f.Inside.Cluster, f.Inside.Zone)
 		}
@@ -276,10 +276,20 @@ func wide(rep report.Report) bool {
 	return n > 6
 }
 
+func flowNumber(rep report.Report, index int) int {
+	if m := rep.FlowMatrix; m != nil && m.First > 0 {
+		return m.First + index
+	}
+	return index + 1
+}
+
 // flowTable reports whether the report lists its flows: several flows, or
 // one through several firewalls. One flow through one firewall is said
 // in full by the firewall section.
 func flowTable(rep report.Report) bool {
+	if m := rep.FlowMatrix; m != nil && m.Page > 0 {
+		return len(rep.Flows) > 0
+	}
 	return len(rep.Flows) > 1 || (len(rep.Flows) == 1 && len(rep.Flows[0].PolicyHops()) > 1)
 }
 
@@ -336,7 +346,7 @@ func configurationEvidence(d inventory.Device) string {
 		return ""
 	}
 	source := map[string]string{"snapshot": "快照", "file": "配置文件", "device": "在线设备", "model": "配置模型", "planned": "叠加前序计划"}[e.Source]
-	parts := []string{strings.TrimSpace(source + " " + cmp.Or(e.Snapshot, e.File))}
+	parts := []string{strings.TrimSpace(source + " " + cmp.Or(e.SnapshotID, e.Snapshot, e.File))}
 	if !e.CollectedAt.IsZero() {
 		parts = append(parts, "采集于 "+e.CollectedAt.Format(time.RFC3339))
 	} else if !e.ImportedAt.IsZero() {

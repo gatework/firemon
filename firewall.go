@@ -394,8 +394,11 @@ func (fw *Firewall) ruleSemanticIssues(spec SecurityRule) []Issue {
 }
 
 func (fw *Firewall) compileNAT(res *resolver) {
-	for i, spec := range fw.cfg.DynamicNATs {
-		n := &NATRule{position: i, spec: spec}
+	for _, spec := range fw.cfg.DynamicNATs {
+		if fw.Semantics().NATOrder == NATOrderSeparate {
+			spec.VirtualRouter = fw.Semantics().NATTableRouter(spec.VirtualRouter)
+		}
+		n := &NATRule{spec: spec}
 		src, dst := res.operands(spec.Source), res.operands(spec.Destination)
 		svc := res.serviceList(spec.Services)
 		n.match = traffic.Space{Src: src.set, Dst: dst.set, Service: svc.set}
@@ -421,8 +424,12 @@ func (fw *Firewall) compileNAT(res *resolver) {
 		fw.nat = append(fw.nat, n)
 	}
 	for _, spec := range fw.cfg.StaticNATs {
+		if fw.Semantics().NATOrder == NATOrderSeparate {
+			spec.VirtualRouter = fw.Semantics().NATTableRouter(spec.VirtualRouter)
+		}
 		inside, outside := res.operands([]AddressRef{spec.Real}), res.operands([]AddressRef{spec.Mapped})
-		m := &StaticMapping{spec: spec, real: inside.set, mapped: outside.set, issues: slices.Concat(inside.allProblems(), outside.allProblems())}
+		m := &StaticMapping{spec: spec, real: inside.set, mapped: outside.set,
+			realUnknown: !inside.exact(), mappedUnknown: !outside.exact(), issues: slices.Concat(inside.allProblems(), outside.allProblems())}
 		if m.Decidable() && !sameSize(m.real, m.mapped) {
 			m.issues = append(m.issues, "real and mapped addresses differ in size or are not contiguous")
 		}
@@ -430,6 +437,61 @@ func (fw *Firewall) compileNAT(res *resolver) {
 			fw.issue("static nat "+spec.ID, reason)
 		}
 		fw.statics = append(fw.statics, m)
+	}
+	fw.numberNATRules()
+}
+
+// numberNATRules gives each mapping its physical position, including disabled
+// rules. Separate tables restart for each router and kind of NAT.
+func (fw *Firewall) numberNATRules() {
+	if fw.Semantics().NATOrder == NATOrderSingle {
+		fw.numberSingleNATList()
+		return
+	}
+	type table struct {
+		router string
+		side   NATKind // unset is the static table
+	}
+	counts := make(map[table]int)
+	for _, n := range fw.nat {
+		key := table{fw.Semantics().NATTableRouter(n.spec.VirtualRouter), n.spec.TableSide()}
+		n.position = counts[key]
+		counts[key]++
+	}
+	for _, m := range fw.statics {
+		key := table{fw.Semantics().NATTableRouter(m.spec.VirtualRouter), NATKindUnset}
+		m.position = counts[key]
+		counts[key]++
+	}
+}
+
+func (fw *Firewall) numberSingleNATList() {
+	type row struct {
+		precedence int
+		position   *int
+		reverse    *int
+	}
+	rows := make([]row, 0, len(fw.nat)+len(fw.statics))
+	byID := make(map[string]int, len(fw.nat))
+	for _, n := range fw.nat {
+		byID[n.spec.ID] = len(rows)
+		rows = append(rows, row{precedence: n.spec.Precedence, position: &n.position})
+	}
+	for _, m := range fw.statics {
+		// PAN-OS exposes the reverse translation of a bidirectional rule
+		// at the very same position as its outbound declaration.
+		if i, ok := byID[m.spec.ID]; m.spec.InboundOnly && ok && m.spec.Precedence == rows[i].precedence {
+			rows[i].reverse = &m.position
+			continue
+		}
+		rows = append(rows, row{precedence: m.spec.Precedence, position: &m.position})
+	}
+	slices.SortStableFunc(rows, func(a, b row) int { return cmp.Compare(a.precedence, b.precedence) })
+	for i, row := range rows {
+		*row.position = i
+		if row.reverse != nil {
+			*row.reverse = i
+		}
 	}
 }
 

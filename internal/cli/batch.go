@@ -246,7 +246,7 @@ func (o *options) writeBatch(cmd *cobra.Command, format string, results []ticket
 		request := t.Src + " → " + t.Dst + " " + t.Service
 		verdict, change := "工单输入无效："+r.Error, "-"
 		if r.Report != nil {
-			verdict = r.Report.conclusion(r.DependsOn...) + flowSummary(r.Report.Flows)
+			verdict = r.Report.conclusion(r.DependsOn...) + r.Report.flowSummary()
 			change = changeSummary(*r.Report)
 		}
 		if md {

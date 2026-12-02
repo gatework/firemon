@@ -34,10 +34,10 @@ type reportView struct {
 // the existing rules that decide the request, and what to do. -v adds the
 // paths, NAT, input notes, inferences and candidates.
 func printReport(w io.Writer, result searchReport, v reportView) error {
-	rep := result.Report
+	rep := result.displayedReport()
 	p := &printer{w: w}
 	v.flows = flowTable(rep)
-	p.f("结论：%s%s\n", result.conclusion(v.dependsOn...), flowSummary(rep.Flows))
+	p.f("结论：%s%s\n", result.conclusion(v.dependsOn...), result.flowSummary())
 	for _, line := range publicationLines(rep.Flows) {
 		p.f("%s\n", line)
 	}
@@ -67,7 +67,7 @@ func printReport(w io.Writer, result searchReport, v reportView) error {
 		p.f("%s\n", cut("归属不唯一（多个防火墙同等声明，均已检查）："+a, v.verbose))
 	}
 	printZonePairs(p, rep)
-	printFlowTable(p, rep, v.verbose)
+	printFlowTable(p, rep, v.verbose || rep.FlowMatrix != nil && rep.FlowMatrix.Page > 0)
 	for _, f := range rep.Firewalls {
 		printFirewall(p, f, v)
 	}

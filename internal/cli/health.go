@@ -28,8 +28,8 @@ func newHealthCmd(o *options) *cobra.Command {
 		Example: "  firemon health --environment lab --select id=edge-a --offline -v\n  firemon health --environment lab --snapshot ID --topology fleet.yml --format markdown",
 		Args:    usageArgs(cobra.NoArgs),
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			if o.fixedSet == nil && o.profile == nil {
-				return &usageError{errors.New("请用 --environment 选择设备环境，或选择 --snapshot 固定快照")}
+			if o.file == "" && o.fixedSet == nil && o.profile == nil {
+				return &usageError{errors.New("请用 --device-config 指定单台配置文件、--environment 选择设备环境或 --snapshot 选择固定快照")}
 			}
 			return o.health(cmd, f)
 		},
@@ -253,6 +253,8 @@ func (o *options) reviewSourceArgs(args []string, memberOnly bool, cluster strin
 		args = append(args, "--live")
 	}
 	add("--snapshot", o.snapshotID)
+	add("--device-config", o.file)
+	add("--vendor", o.vendor)
 	if !memberOnly {
 		add("--topology", o.inventoryFile)
 	}

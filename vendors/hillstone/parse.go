@@ -73,6 +73,9 @@ func (p *Parser) ParseContext(ctx context.Context, text string) (*firemon.Config
 			return nil, err
 		}
 		s.dispatch(b)
+		if s.natOrderErr != nil {
+			return nil, s.natOrderErr
+		}
 	}
 	cfg := s.finish()
 	recordSource(cfg, blocks)
@@ -101,23 +104,20 @@ func (p *Parser) location() *time.Location {
 
 // state accumulates one parse.
 type state struct {
-	cfg       *firemon.Config
-	cursor    *parse.Cursor
-	loc       *time.Location
-	addresses *catalog[addressDraft]
-	services  *catalog[firemon.Service]
-	groups    *catalog[firemon.ServiceGroup]
-	schedules *catalog[firemon.Schedule]
-	zones     *catalog[firemon.Zone]
-	ifaces    *catalog[firemon.Interface]
-	routers   *catalog[firemon.VirtualRouter]
-	ruleIndex map[string]int
-	ruleGroup map[string]string // aggregate rule id -> group name
-	book      firemon.ServiceBook
-	// place is the placement keyword of the NAT rule being read ("top",
-	// "before ID", "after ID"); it appears in commands, never in a running
-	// configuration, which lists rules in order.
-	place string
+	cfg         *firemon.Config
+	cursor      *parse.Cursor
+	loc         *time.Location
+	addresses   *catalog[addressDraft]
+	services    *catalog[firemon.Service]
+	groups      *catalog[firemon.ServiceGroup]
+	schedules   *catalog[firemon.Schedule]
+	zones       *catalog[firemon.Zone]
+	ifaces      *catalog[firemon.Interface]
+	routers     *catalog[firemon.VirtualRouter]
+	ruleIndex   map[string]int
+	ruleGroup   map[string]string // aggregate rule id -> group name
+	book        firemon.ServiceBook
+	natOrderErr error
 }
 
 func newState(content *parse.Content, loc *time.Location) *state {

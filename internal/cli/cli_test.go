@@ -444,7 +444,7 @@ func TestRun_CheckFullMatch(t *testing.T) {
 	t.Parallel()
 	code, out, errOut := run(t, "", "search", "-v", "--vendor", "hillstone", fixtureDeviceConfig, hillstoneConf, "--timezone", "UTC",
 		"--src", "198.51.100.9", "--dst", "172.16.0.10", "--service", "tcp/443")
-	want := "结论：无需变更。当前配置已放通申请流量\n\n■ lab-fw1(192.0.2.1)：完全命中\n  配置依据：快照，指纹 <hash>\n" +
+	want := "结论：无需变更。当前配置已放通申请流量\n\n■ lab-fw1(192.0.2.1)：完全命中\n  配置依据：快照 <snapshot>，指纹 <hash>\n" +
 		`  ✓ 已放通  198.51.100.9 -> 172.16.0.10 tcp/443
       放通策略：策略 1 web-in（第 2 条）
 
@@ -472,6 +472,7 @@ exit
 
   处置：无需变更
 `
+	out = regexp.MustCompile(`快照 [0-9a-f]{64}，`).ReplaceAllString(out, "快照 <snapshot>，")
 	if code != cli.ExitOK || regexp.MustCompile(`指纹 [0-9a-f]{16}\n`).ReplaceAllString(out, "指纹 <hash>\n") != want {
 		t.Fatalf("code %d\n%s%s", code, out, errOut)
 	}
@@ -484,9 +485,9 @@ func TestRun_NAT(t *testing.T) {
 		conf, ip string
 		want     []string
 	}{
-		{paloaltoConf, "172.16.0.10", []string{"被发布：公网 198.51.100.80 tcp/80,tcp/8080 ⇒ 内部 172.16.0.10 tcp/8080  [NAT 规则 dnat-web（第 1 条），区域 untrust → untrust，已启用，未发现完整遮蔽]"}},
+		{paloaltoConf, "172.16.0.10", []string{"被发布：公网 198.51.100.80 tcp/80,tcp/8080 ⇒ 内部 172.16.0.10 tcp/8080  [NAT 规则 dnat-web（第 1 条），区域 untrust → untrust，部分流量已命中，其余需确认]"}},
 		{paloaltoConf, "198.51.100.80", []string{"入站目的转换：公网 198.51.100.80 tcp/80,tcp/8080 ⇒ 内部 172.16.0.10 tcp/8080"}},
-		{paloaltoConf, "172.16.0.11", []string{"[NAT 规则 static-web（第 3 条），区域 dmz → untrust，被前面的规则 snat-out 完全覆盖]", "被发布：公网 198.51.100.11 ⇒ 内部 172.16.0.11  [静态 NAT static-web，内部源区域 任意，映射可见区域 untrust，已启用，未发现完整遮蔽]"}},
+		{paloaltoConf, "172.16.0.11", []string{"[NAT 规则 static-web（第 3 条），区域 dmz → untrust，查询范围被前面的规则 snat-out 完全覆盖]", "被发布：公网 198.51.100.11 ⇒ 内部 172.16.0.11  [静态 NAT static-web（第 3 条），内部源区域 任意，映射可见区域 untrust，部分流量已命中，其余需确认]"}},
 		{hillstoneConf, "10.1.0.5", []string{"[NAT 规则 2（第 2 条），区域 任意 → 任意，已禁用]"}},
 		{hillstoneConf, "172.16.0.10", []string{"被发布：公网 198.51.100.80 tcp/80 ⇒ 内部 172.16.0.10 tcp/8080  [NAT 规则 1（第 1 条），区域 任意 → 任意，已启用，未发现完整遮蔽]"}},
 	} {
@@ -737,7 +738,7 @@ func TestOperatorCommandHelp(t *testing.T) {
 	for _, tt := range []struct {
 		path, want, unwanted string
 	}{
-		{"search", "--file 文本", "--device-config "},
+		{"search", "--device-config 文本", "--snapshot-name "},
 		{"collect", "--select 列表", "--device-config "},
 		{"cache import", "--dry-run", "--ssh-user "},
 		{"snapshot list", "--environment 文本", "--ssh-user "},

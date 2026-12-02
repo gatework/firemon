@@ -11,6 +11,7 @@ import (
 func (o *options) bindOperationFlags(root *cobra.Command) {
 	f := pflag.NewFlagSet("sources", pflag.ContinueOnError)
 	f.StringVar(&o.snapshotID, "snapshot", "", "设备环境中的固定配置快照 ID")
+	f.StringVar(&o.file, "device-config", "", "单台设备导出的运行配置文件，可直接离线核查")
 	f.StringVar(&o.vendor, "vendor", "", "设备厂商：hillstone 或 paloalto")
 	f.StringVar(&o.inventoryFile, "topology", "", "防火墙 HA 集群与安全区域归属 YAML")
 	f.StringVar(&o.book, "predefined-service", "", "设备上实际的预定义服务表（JSON），覆盖厂商默认值（见 predefined-service 命令）")
@@ -25,8 +26,6 @@ func (o *options) bindOperationFlags(root *cobra.Command) {
 		switch c.Name() {
 		case "hits", "converge":
 			c.PersistentFlags().StringVar(&o.hitsDirectory, "hits-dir", "", "物理成员的策略命中计数归档目录")
-		case "parse":
-			c.Flags().StringVar(&o.file, "device-config", "", "要解析的单台设备运行配置文件")
 		case "search", "health":
 			c.Flags().StringVar(&o.format, "format", "text", "报告格式（text、markdown、json）")
 		}
@@ -38,7 +37,7 @@ func (o *options) bindSources(c *cobra.Command, bind func(*cobra.Command, ...str
 	case "firemon parse", "firemon audit", "firemon migrate", "firemon predefined-service",
 		"firemon search", "firemon block", "firemon nat", "firemon health", "firemon usage", "firemon converge":
 		o.read.BindPersistent(c)
-		bind(c, "snapshot", "vendor", "timezone", "predefined-service")
+		bind(c, "device-config", "snapshot", "vendor", "timezone", "predefined-service")
 		o.device.register(c)
 	case "firemon cache", "firemon snapshot":
 		bind(c, "vendor")

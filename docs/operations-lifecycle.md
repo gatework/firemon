@@ -6,7 +6,9 @@ Firemon 的工作单元是一笔访问需求、一台物理设备和该设备的
 
 - 在环境清单中登记物理成员的稳定 ID、平台和管理地址。在拓扑文件中记录 HA 集群、活动成员及受保护网段。查询报告标出本次评估的物理成员。
 - `collect --environment lab --select id=edge` 在线读取配置并更新缓存。`cache import DIR --environment lab` 导入已有备份，输出固定快照 ID 与逐设备结果。
-- `parse --device-config FILE` 可直接检查一份导出的配置。自动识别、时区提取与解析读取同一份内容，显式厂商与文件不符时返回用法错误。
+- 单份导出的运行配置可直接用于离线查询。旧命令 `search --config FILE`、`nat --config FILE`、`usage --config FILE` 改用同一业务命令的 `--device-config FILE`，文件名可以自定。`parse`、`audit`、`health`、`block`、`converge`、`migrate` 和 `predefined-service` 也支持这个入口。自动识别、时区提取与解析读取同一份内容，显式厂商与文件不符时返回用法错误。
+- `nat --ip` 按查询地址一侧的端口反查。可用 `--src`、`--dst` 限定转换前的连接，`--virtual-router` 指定设备上的原生表，`--verbose` 查看配置依据、规则原文和未能核实的条件。生成的 `search` 命令沿用同一配置来源，继续检查访问策略的首匹配。
+- `search --flow-page N` 按输入的源、目的顺序逐对展示，每页最多 64 对，从 1 开始。超出末页时明细为空，整单结论、所需变更和退出码仍覆盖整个请求。
 - 复核工单时用 `--snapshot ID` 打开固定证据。`snapshot show ID` 列出当时纳入的成员及状态。按设备读取时核对身份、配置摘要与证据时间。
 
 设备清单中的 `zones[]` 和 `protected[]` 均可填写 `virtual_router`，省略时绑定设备默认路由器。两个租户使用相同前缀时，应在绑定中填写各自的虚拟路由器；查询可用 `--virtual-router` 指定其中一个。透明区域的网段及排除项来自设备清单，三层路径还要核对接口与路由。带管理标记的接口网段不参与转发归属。

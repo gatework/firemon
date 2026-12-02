@@ -60,6 +60,7 @@ func TestHealthOfflineSources(t *testing.T) {
 		fleet  bool
 		want   string
 	}{
+		{[]string{"--device-config", hillstoneConf}, false, "--device-config '" + hillstoneConf + "'"},
 		{[]string{"--offline", "--environment", "lab", "--host", "192.0.2.1"}, false, "--host '192.0.2.1'"},
 		{[]string{"--snapshot", id, "--environment", "lab", "--host", "192.0.2.1"}, false, "--snapshot '" + id + "'"},
 		{[]string{"--snapshot", id, "--environment", "lab", "--cluster", "LAB"}, true, "--cluster 'LAB'"},

@@ -135,6 +135,14 @@ func TestStore_StaleModel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	legacy := strings.Replace(string(body), `"nat_source": true`, `"nat_source": false`, 1)
+	if err := os.WriteFile(meta, []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sameModel, err := s.Load(t.Context(), "fw1")
+	if !errors.Is(err, filestore.ErrStale) || sameModel.Raw != string(raw) || sameModel.Model != firemon.ModelVersion {
+		t.Fatalf("legacy NAT evidence: model %d, original bytes %t, error %v", sameModel.Model, sameModel.Raw == string(raw), err)
+	}
 	old := strings.Replace(string(body), fmt.Sprintf(`"model": %d`, firemon.ModelVersion), `"model": 1`, 1)
 	if err := os.WriteFile(meta, []byte(old), 0o600); err != nil {
 		t.Fatal(err)

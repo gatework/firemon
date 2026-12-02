@@ -79,7 +79,8 @@ type Report struct {
 	Firewalls []Firewall `json:"firewalls"`
 	// Flows follow each source and destination item of the request through
 	// the firewalls it crosses; filled by the caller with Flows.
-	Flows []Flow `json:"flows,omitempty"`
+	Flows      []Flow      `json:"flows,omitempty"`
+	FlowMatrix *FlowMatrix `json:"flow_matrix,omitempty"`
 	// Premises are the assumptions the result rests on, over every firewall.
 	Premises []Premise `json:"premises,omitempty"`
 	// Devices group the result by firewall, in the order flows cross them;
@@ -209,12 +210,14 @@ type AppPorts struct {
 
 // NAT is one translation applied on a path.
 type NAT struct {
-	Side       firemon.NATKind `json:"side"`
-	Rule       string          `json:"rule"`
-	Static     bool            `json:"static,omitempty"`
-	Translated string          `json:"translated"`
-	// Position is the one-based place of the rule in its NAT list; zero for
-	// static mappings and uncertain entries.
+	// VirtualRouter identifies the physical NAT table when IDs are local.
+	VirtualRouter string          `json:"virtual_router,omitempty"`
+	Side          firemon.NATKind `json:"side"`
+	Rule          string          `json:"rule"`
+	Static        bool            `json:"static,omitempty"`
+	Translated    string          `json:"translated"`
+	// Position is the one-based position in the physical NAT table, or zero
+	// for an uncertain entry.
 	Position  int    `json:"position,omitempty"`
 	Traffic   string `json:"traffic,omitempty"`
 	Uncertain bool   `json:"uncertain,omitempty"`
@@ -681,7 +684,13 @@ func pathSummary(p query.Path) Path {
 		out.NAT = append(out.NAT, natLine(h))
 	}
 	for _, ref := range p.NATUncertain {
-		out.NAT = append(out.NAT, NAT{Rule: ref.ID(), Static: ref.Static != nil, Uncertain: true})
+		n := NAT{Rule: ref.ID(), Static: ref.Static != nil, Uncertain: true, Traffic: describe(traffic.NewRegion(p.Original), p)}
+		if ref.Rule != nil {
+			n.VirtualRouter = ref.Rule.Spec().VirtualRouter
+		} else if ref.Static != nil {
+			n.VirtualRouter = ref.Static.Spec().VirtualRouter
+		}
+		out.NAT = append(out.NAT, n)
 	}
 	return out
 }
@@ -693,9 +702,11 @@ func natLine(h query.NATHit) NAT {
 	}
 	switch {
 	case h.Rule != nil:
-		n.Rule, n.Position = h.Rule.Spec().ID, h.Position+1
+		spec := h.Rule.Spec()
+		n.Rule, n.VirtualRouter, n.Position = spec.ID, spec.VirtualRouter, h.Position+1
 	case h.Static != nil:
-		n.Rule, n.Static = h.Static.Spec().ID, true
+		spec := h.Static.Spec()
+		n.Rule, n.VirtualRouter, n.Static, n.Position = spec.ID, spec.VirtualRouter, true, h.Position+1
 	}
 	return n
 }

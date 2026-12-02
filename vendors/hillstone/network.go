@@ -1,6 +1,7 @@
 package hillstone
 
 import (
+	"fmt"
 	"net/netip"
 	"slices"
 	"strconv"
@@ -89,9 +90,9 @@ func (s *state) vrouter(b block, head *words) {
 			}
 			ok = s.route(vr, kw == "ipv6", w)
 		case "snatrule", "dnatrule":
-			ok = s.dynamicNAT(vr, kw, w)
+			ok = s.dynamicNAT(vr, kw, w, strings.TrimRight(l.Raw, "\r\n"))
 		case "bnatrule":
-			ok = s.staticNAT(vr, w)
+			ok = s.staticNAT(vr, w, strings.TrimRight(l.Raw, "\r\n"))
 		default:
 			continue
 		}
@@ -182,10 +183,14 @@ func looksLikeInterface(name string) bool {
 //	  trans-to (ip A | address-book "X") [port N] [load-balance] [log] [disable]
 //
 // OPERAND is address-book "X", ip PREFIX or range A B.
-func (s *state) dynamicNAT(vr, kw string, w *words) bool {
+func (s *state) dynamicNAT(vr, kw string, w *words, line string) bool {
 	n := firemon.DynamicNAT{VirtualRouter: vr}
 	var t firemon.Translation
+	var place string
 	for !w.done() {
+		if takeNATPlacement(w, &place) {
+			continue
+		}
 		if !s.natClause(&n, &t, w) {
 			return false
 		}
@@ -198,33 +203,46 @@ func (s *state) dynamicNAT(vr, kw string, w *words) bool {
 	} else {
 		n.TranslatedSource = t
 	}
-	s.insertNAT(n, kw == "dnatrule")
+	at, ok := placementIndex(s.cfg.DynamicNATs, place, func(o firemon.DynamicNAT) (string, bool) {
+		return o.ID, s.cfg.Semantics.SameNATTable(n, o)
+	})
+	if !ok {
+		s.natOrderErr = fmt.Errorf("hillstone: %s %s in virtual router %q: invalid placement %q", kw, n.ID, vr, place)
+		return false
+	}
+	s.cfg.DynamicNATs = slices.Insert(s.cfg.DynamicNATs, at, n)
+	s.cfg.AddNATSource(vr, n.TableSide(), n.ID, line)
 	return true
 }
 
-// insertNAT adds a rule at its placement among the rules of its list.
-func (s *state) insertNAT(n firemon.DynamicNAT, destination bool) {
-	place := s.place
-	s.place = ""
-	sameList := func(o firemon.DynamicNAT) bool {
-		return (o.TranslatedDestination.Mode == firemon.TranslationModeAddress) == destination
-	}
-	at := len(s.cfg.DynamicNATs)
-	kw, ref, _ := strings.Cut(place, " ")
-	switch kw {
+func takeNATPlacement(w *words, place *string) bool {
+	switch w.peek() {
 	case "top":
-		if i := slices.IndexFunc(s.cfg.DynamicNATs, sameList); i >= 0 {
-			at = i
-		}
+		*place = w.next()
 	case "before", "after":
-		if i := slices.IndexFunc(s.cfg.DynamicNATs, func(o firemon.DynamicNAT) bool { return o.ID == ref && sameList(o) }); i >= 0 {
-			at = i
+		*place = w.next() + " " + w.next()
+	default:
+		return false
+	}
+	return true
+}
+
+// placementIndex resolves the anchor only within the native table of this statement.
+func placementIndex[T any](rules []T, place string, localID func(T) (string, bool)) (int, bool) {
+	if place == "" {
+		return len(rules), true
+	}
+	kw, ref, _ := strings.Cut(place, " ")
+	for i, rule := range rules {
+		id, local := localID(rule)
+		if local && (kw == "top" || id == ref) {
 			if kw == "after" {
-				at++
+				i++
 			}
+			return i, true
 		}
 	}
-	s.cfg.DynamicNATs = slices.Insert(s.cfg.DynamicNATs, at, n)
+	return len(rules), kw == "top"
 }
 
 func (s *state) natClause(n *firemon.DynamicNAT, t *firemon.Translation, w *words) bool {
@@ -262,10 +280,6 @@ func (s *state) natClause(n *firemon.DynamicNAT, t *firemon.Translation, w *word
 	case "description":
 		n.Description = w.next()
 	case "sticky", "log", "load-balance":
-	case "top":
-		s.place = kw
-	case "before", "after":
-		s.place = kw + " " + w.next()
 	case "track-ping", "track-tcp":
 		w.next() // the tracked object
 	case "ingress-interface", "evr":
@@ -296,9 +310,13 @@ func translation(n *firemon.DynamicNAT, t *firemon.Translation, w *words) bool {
 }
 
 // staticNAT parses: bnatrule id N virtual OPERAND real OPERAND [disable].
-func (s *state) staticNAT(vr string, w *words) bool {
+func (s *state) staticNAT(vr string, w *words, line string) bool {
 	m := firemon.StaticNAT{VirtualRouter: vr}
+	var place string
 	for !w.done() {
+		if takeNATPlacement(w, &place) {
+			continue
+		}
 		switch w.next() {
 		case "id":
 			m.ID = w.next()
@@ -324,7 +342,15 @@ func (s *state) staticNAT(vr string, w *words) bool {
 	if m.ID == "" || (m.Real == firemon.AddressRef{}) || (m.Mapped == firemon.AddressRef{}) {
 		return false
 	}
-	s.cfg.StaticNATs = append(s.cfg.StaticNATs, m)
+	at, ok := placementIndex(s.cfg.StaticNATs, place, func(other firemon.StaticNAT) (string, bool) {
+		return other.ID, m.VirtualRouter == other.VirtualRouter
+	})
+	if !ok {
+		s.natOrderErr = fmt.Errorf("hillstone: bnatrule %s in virtual router %q: invalid placement %q", m.ID, vr, place)
+		return false
+	}
+	s.cfg.StaticNATs = slices.Insert(s.cfg.StaticNATs, at, m)
+	s.cfg.AddNATSource(vr, firemon.NATKindUnset, m.ID, line)
 	return true
 }
 

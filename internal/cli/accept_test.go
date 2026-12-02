@@ -2,10 +2,12 @@ package cli_test
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -429,5 +431,66 @@ func TestAccept_DeviceTimezone(t *testing.T) {
 	}
 	if got := zone("--timezone", "UTC"); got != "UTC" {
 		t.Errorf("chosen zone %q, want UTC", got)
+	}
+}
+
+func TestSearchFlowMatrixRetainsWholeTicket(t *testing.T) {
+	t.Parallel()
+	var srcs, dsts []string
+	for i := range 9 {
+		s := fmt.Sprintf("10.0.0.%d", 10+i)
+		if i < 4 {
+			s = fmt.Sprintf("203.0.113.%d", 10+i)
+		}
+		srcs = append(srcs, s)
+	}
+	for i := range 8 {
+		dsts = append(dsts, fmt.Sprintf("172.16.0.%d", 20+i))
+	}
+	args := []string{"search", "--device-config", hillstoneConf, "--src", strings.Join(srcs, ","), "--dst", strings.Join(dsts, ","), "--service", "tcp/80", "--no-design"}
+	type flow struct{ Src, Dst, Status string }
+	var whole, matches json.RawMessage
+	for page := range 4 {
+		extra := []string{"--json"}
+		if page > 0 {
+			extra = append(extra, "--flow-page", strconv.Itoa(page))
+		}
+		code, out, diag := run(t, "", append(args, extra...)...)
+		var result struct {
+			Disposition string
+			Flows       json.RawMessage
+			Firewalls   json.RawMessage
+			Matrix      struct {
+				Pairs       int `json:"combinations"`
+				Summary     int `json:"summary_items"`
+				Pages, Page int
+				Aggregated  bool
+				First       int `json:"first_item"`
+				Items       []flow
+			} `json:"flow_matrix"`
+		}
+		if err := json.Unmarshal(resultJSON(t, "search", out), &result); err != nil {
+			t.Fatal(err)
+		}
+		m := result.Matrix
+		if code != cli.ExitNotAllowed || diag != "" || result.Disposition != "change_required" || m.Pairs != 72 || m.Pages != 2 || m.Page != page || !m.Aggregated || m.Summary != 1 {
+			t.Fatalf("page %d: exit %d, disposition %s, matrix %+v, stderr %s", page, code, result.Disposition, m, diag)
+		}
+		if page == 0 {
+			whole, matches = result.Flows, result.Firewalls
+		}
+		if string(result.Flows) != string(whole) || string(result.Firewalls) != string(matches) || len(m.Items) != []int{0, 64, 8, 0}[page] {
+			t.Fatalf("page %d: changed whole-ticket summary or unexpected length %d", page, len(m.Items))
+		}
+		for i, f := range m.Items {
+			j := (page-1)*64 + i
+			want := "need-change"
+			if j < 32 {
+				want = "allowed"
+			}
+			if m.First != (page-1)*64+1 || f.Src != srcs[j/8] || f.Dst != dsts[j%8] || f.Status != want {
+				t.Fatalf("page %d, row %d: %+v", page, i, f)
+			}
+		}
 	}
 }

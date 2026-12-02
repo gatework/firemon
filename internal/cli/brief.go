@@ -13,9 +13,9 @@ import (
 
 // printBrief shows the current path decisions before any proposed change.
 func printBrief(w io.Writer, result searchReport, v reportView) error {
-	rep := result.Report
+	rep := result.displayedReport()
 	p := &printer{w: w}
-	p.f("结论：%s%s\n", result.conclusion(v.dependsOn...), flowSummary(rep.Flows))
+	p.f("结论：%s%s\n", result.conclusion(v.dependsOn...), result.flowSummary())
 	for _, line := range publicationLines(rep.Flows) {
 		p.f("%s\n", line)
 	}

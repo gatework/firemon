@@ -56,10 +56,11 @@ func (s FlowStatus) MarshalText() ([]byte, error) { return []byte(s.String()), n
 // Flow is one source item to one destination item of the request, the
 // unit an operator asks about, with each firewall it crosses in order.
 type Flow struct {
-	Domain  string `json:"domain,omitempty"`
-	Src     string `json:"src"`
-	Dst     string `json:"dst"`
-	Service string `json:"service"`
+	InputIssue string `json:"input_issue,omitempty"`
+	Domain     string `json:"domain,omitempty"`
+	Src        string `json:"src"`
+	Dst        string `json:"dst"`
+	Service    string `json:"service"`
 	// Applications are those the firewalls identify the flow as (inferred
 	// from the ports unless the request named them).
 	Applications []string `json:"applications,omitempty"`
@@ -112,6 +113,64 @@ type HopDecision struct {
 // maxFlows bounds the expansion of address lists. Named targets stay distinct.
 const maxFlows = 64
 
+// FlowMatrix describes the original endpoint combinations and an optional
+// bounded page. Report.Flows continues to summarize the entire ticket.
+type FlowMatrix struct {
+	Sources      int    `json:"source_items"`
+	Destinations int    `json:"destination_items"`
+	Pairs        int    `json:"combinations"`
+	SummaryItems int    `json:"summary_items"`
+	Aggregated   bool   `json:"aggregated"`
+	PageSize     int    `json:"page_size"`
+	Pages        int    `json:"pages"`
+	Page         int    `json:"page,omitempty"`
+	First        int    `json:"first_item,omitempty"`
+	Items        []Flow `json:"items,omitempty"`
+}
+
+// WithFlowMatrix attaches the whole-ticket summary and the requested
+// source-major page. A page begins at 1; zero requests just the summary.
+// Paging does not change device counts, plan proofs or the ticket verdict.
+func (r Report) WithFlowMatrix(t inventory.Trace, fws map[string]*firemon.Firewall, srcs, dsts []traffic.AddressSet, service traffic.ServiceSet, page int) Report {
+	r = r.WithFlows(Flows(t, fws, srcs, dsts, service))
+	m := &FlowMatrix{Sources: len(srcs), Destinations: len(dsts) + len(t.Domains), PageSize: maxFlows, Page: page, SummaryItems: len(r.Flows)}
+	m.Pairs = m.Sources * m.Destinations
+	m.Aggregated = m.Pairs > maxFlows
+	m.Pages = (m.Pairs + maxFlows - 1) / maxFlows
+	r.FlowMatrix = m
+	if m.Aggregated {
+		for i := range r.Firewalls {
+			r.Firewalls[i].FlowCounts.Aggregated = true
+		}
+	}
+	if page <= 0 || page > m.Pages {
+		return r
+	}
+	plans := publicationPlans(r.Firewalls)
+	start := (page - 1) * maxFlows
+	m.First = start + 1
+	for i := start; i < min(start+maxFlows, m.Pairs); i++ {
+		src, j := srcs[i/m.Destinations], i%m.Destinations
+		var dst traffic.AddressSet
+		var domain string
+		if j < len(dsts) {
+			dst = dsts[j]
+		} else {
+			target := t.Domains[j-len(dsts)]
+			dst, domain = target.Addresses, target.Name
+			if dst.IsEmpty() {
+				dst = traffic.AnyAddress()
+			}
+		}
+		f, ok := flowOf(t, fws, src, dst, service, domain)
+		if !ok {
+			f.Status = FlowUnlocated
+		}
+		m.Items = append(m.Items, publishedFlow(f, plans))
+	}
+	return r
+}
+
 // Flows splits the request into its source and destination items and
 // follows each pair through the firewalls of the trace: source owners
 // first, destination owners last.
@@ -146,10 +205,19 @@ func Flows(t inventory.Trace, fws map[string]*firemon.Firewall, srcs, dsts []tra
 
 func flowOf(t inventory.Trace, fws map[string]*firemon.Firewall, src, dst traffic.AddressSet, service traffic.ServiceSet, domain string) (Flow, bool) {
 	f := Flow{Src: src.String(), Dst: cmp.Or(domain, dst.String()), Domain: domain, Service: service.String(), space: traffic.Space{Src: src, Dst: dst, Service: service}}
-	if src.IsEmpty() || dst.IsEmpty() || domain == "" && src.Equal(dst) {
+	if src.IsEmpty() || dst.IsEmpty() {
 		return f, false
 	}
-	space := traffic.Space{Src: src, Dst: dst, Service: service}
+	// Equal networks can contain endpoints on different sides of a firewall.
+	_, singleHost := src.Single()
+	switch {
+	case domain == "" && singleHost && src.Equal(dst):
+		f.InputIssue = "same_endpoint"
+		return f, false
+	case !src.SharesFamily(dst):
+		f.Status, f.InputIssue = FlowUnlocated, "address_family_mismatch"
+		return f, true
+	}
 	type ordered struct {
 		hop       Hop
 		rank, seq int
@@ -158,9 +226,9 @@ func flowOf(t inventory.Trace, fws map[string]*firemon.Firewall, src, dst traffi
 	missing := slices.ContainsFunc(t.UnlocatedDomains, func(g inventory.DomainGap) bool {
 		return g.Domain == domain && g.Src.Overlaps(src) && g.Service.Overlaps(service)
 	})
-	unknown := slices.ContainsFunc(t.ZoneGaps, func(g inventory.ZoneGap) bool { return g.Domain == domain && g.Traffic.Overlaps(space) })
+	unknown := slices.ContainsFunc(t.ZoneGaps, func(g inventory.ZoneGap) bool { return g.Domain == domain && g.Traffic.Overlaps(f.space) })
 	denied := false
-	arrivals := arrivalsFor(t, space, domain)
+	arrivals := arrivalsFor(t, f.space, domain)
 	for _, c := range t.Crossings {
 		h, ok := hopOf(c, fws[c.Cluster], arrivals[c.Cluster], &f)
 		if !ok {
@@ -420,9 +488,11 @@ func addDecision(h *Hop, r *firemon.Rule, o query.Outcome, spaces []traffic.Spac
 
 // FlowCounts are the flows crossing one firewall by what it does to them.
 type FlowCounts struct {
-	Allowed    int `json:"allowed"`
-	NeedChange int `json:"need_change"`
-	Unknown    int `json:"unknown"`
+	// Aggregated counts summary ranges instead of individual endpoint pairs.
+	Aggregated bool `json:"aggregated,omitempty"`
+	Allowed    int  `json:"allowed"`
+	NeedChange int  `json:"need_change"`
+	Unknown    int  `json:"unknown"`
 }
 
 // WithFlows returns the report with its flows, counting on each firewall

@@ -95,7 +95,7 @@ Both `zones` and `protected` entries accept `virtual_router`. For example, `{zon
 
 `health` reports physical members, evaluated targets and rules on the evaluated members. Its follow-up commands reuse the selected source, settings and service definitions. Use `--cluster` to select part of a fleet.
 
-For a single device use `--select id=edge-a`. The `parse` command also accepts a single raw file via `--device-config FILE`. Use `firemon snapshot list` and `firemon snapshot show ID` to inspect imported evidence.
+For one environment member use `--select id=edge-a`. To query an exported running configuration directly, pass `--device-config FILE` to `search`, `nat`, `usage`, `parse`, `audit`, `health`, `block`, `converge`, `migrate` or `predefined-service`. Any filename works. Use `firemon snapshot list` and `firemon snapshot show ID` to inspect imported evidence.
 
 ```sh
 firemon collect --environment lab --select id=edge-a
@@ -106,6 +106,12 @@ firemon search --environment lab --select id=pa1 --offline --src 10.1.0.0/24 --d
 
 # Objects, diagnostics and rules that cannot be evaluated offline
 firemon parse --device-config fw1.txt
+
+# Check the original client, public address and port against a native NAT table
+firemon nat --device-config fw1.txt --ip 198.51.100.80 --src 203.0.113.9 --dst 198.51.100.80 --service tcp/80 --virtual-router trust-vr --verbose
+
+# Inspect up to 64 endpoint pairs per ticket. The verdict and plan cover every pair.
+firemon search --environment lab --snapshot ID --file tickets.csv --flow-page 2 --format markdown
 
 # Which objects and rules reference an address
 firemon usage --environment lab --select id=fw1 --offline --addr 198.51.100.11

@@ -73,6 +73,8 @@ type manifest struct {
 	Snapshot
 	RawHash    string `json:"raw_sha256,omitempty"`
 	ConfigHash string `json:"config_sha256,omitempty"`
+	// Older caches omitted native NAT statements from the parsed configuration.
+	NATSource bool `json:"nat_source,omitempty"`
 }
 
 // storedConfig keeps parser inputs with the content-hashed configuration.
@@ -209,8 +211,18 @@ func (s *Store) Load(ctx context.Context, device string) (Snapshot, error) {
 	if fw.Fingerprint() != m.Fingerprint || cfg.Vendor != m.Vendor {
 		return Snapshot{}, ErrCorrupt
 	}
-	m.Config = cfg
 	m.ServiceBook = collectedServices(stored.ServiceBook, cfg.Services)
+	if !m.NATSource && len(cfg.DynamicNATs)+len(cfg.StaticNATs) > 0 {
+		raw, err := s.readPart(ctx, m, rawFile, m.RawHash)
+		if err != nil {
+			return Snapshot{}, err
+		}
+		if len(raw) > 0 {
+			m.Raw, m.upgrade = string(raw), true
+			return m.Snapshot, ErrStale
+		}
+	}
+	m.Config = cfg
 	return m.Snapshot, nil
 }
 
@@ -291,7 +303,7 @@ func (s *Store) save(ctx context.Context, snap Snapshot, expected *string) (_ Sn
 		return Snapshot{}, errors.New("filestore: snapshot exceeds file size limit")
 	}
 	raw := []byte(snap.Raw)
-	m := manifest{Snapshot: snap, RawHash: digest(raw), ConfigHash: digest(config)}
+	m := manifest{Snapshot: snap, RawHash: digest(raw), ConfigHash: digest(config), NATSource: true}
 	meta, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {
 		return Snapshot{}, fmt.Errorf("filestore: encode metadata: %w", err)

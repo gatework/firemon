@@ -160,37 +160,38 @@ func (o *options) applyFileDefaults(cmd *cobra.Command, path string, settings ya
 }
 
 func (o *options) resolveEnvironment(cmd *cobra.Command, layout nbootstrap.Env, configured string, pinned bool) error {
-	if cmd.Flags().Lookup("environment") != nil {
-		list, _ := cmd.Flags().GetBool("list")
-		if pinned && o.read.Live {
-			return &usageError{fmt.Errorf("--live 与固定输入冲突")}
+	if cmd.Flags().Lookup("environment") == nil {
+		return nil
+	}
+	list, _ := cmd.Flags().GetBool("list")
+	if pinned && o.read.Live {
+		return &usageError{fmt.Errorf("--live 与固定输入冲突")}
+	}
+	namedHits := cmd.Parent() != nil && cmd.Parent().Name() == "hits" && cmd.Flags().Changed("name")
+	if !namedHits && !pinned && !list && (!o.noSettings || o.read.Environment != "") {
+		var err error
+		o.profile, err = layout.ReadEnvironment(cmd.Context(), o.read.Environment, configured)
+		if err != nil {
+			return &usageError{err}
 		}
-		namedHits := cmd.Parent() != nil && cmd.Parent().Name() == "hits" && cmd.Flags().Changed("name")
-		if !namedHits && !pinned && !list && (!o.noSettings || o.read.Environment != "") {
-			var err error
-			o.profile, err = layout.ReadEnvironment(cmd.Context(), o.read.Environment, configured)
-			if err != nil {
-				return &usageError{err}
-			}
-		}
-		if o.profile != nil {
-			override, _ := cmd.Flags().GetString("env-file")
-			o.profile.EnvFile = cmp.Or(override, o.profile.EnvFile)
-		}
-		if len(o.read.Select) > 0 && o.profile == nil && o.fixedSet == nil {
-			return &usageError{fmt.Errorf("--select 需要设备环境")}
-		}
-		o.forceCollect = cmd.CommandPath() == "firemon collect" && !list && !pinned
-		if o.read.Live && o.read.Offline {
-			return &usageError{fmt.Errorf("--live 与 --offline 冲突")}
-		}
-		localFleet := (cmd.Name() == "search" || cmd.Name() == "nat") && o.profile == nil && o.device.host == ""
-		if o.read.Live && localFleet {
-			return &usageError{fmt.Errorf("--live 需要设备环境或在线设备")}
-		}
-		if o.read.Offline && !pinned && !localFleet && (o.profile == nil && cmd.Name() != "hits" || o.forceCollect) {
-			return &usageError{fmt.Errorf("--offline 需要固定输入或环境查询")}
-		}
+	}
+	if o.profile != nil {
+		override, _ := cmd.Flags().GetString("env-file")
+		o.profile.EnvFile = cmp.Or(override, o.profile.EnvFile)
+	}
+	if (len(o.read.Select) > 0 || len(o.read.Exclude) > 0) && o.profile == nil && o.fixedSet == nil {
+		return &usageError{fmt.Errorf("--select/--exclude 需要设备环境或固定快照")}
+	}
+	o.forceCollect = cmd.CommandPath() == "firemon collect" && !list && !pinned
+	if o.read.Live && o.read.Offline {
+		return &usageError{fmt.Errorf("--live 与 --offline 冲突")}
+	}
+	localFleet := (cmd.Name() == "search" || cmd.Name() == "nat") && o.profile == nil && o.device.host == ""
+	if o.read.Live && localFleet {
+		return &usageError{fmt.Errorf("--live 需要设备环境或在线设备")}
+	}
+	if o.read.Offline && !pinned && !localFleet && (o.profile == nil && cmd.Name() != "hits" || o.forceCollect) {
+		return &usageError{fmt.Errorf("--offline 需要固定输入或环境查询")}
 	}
 	return nil
 }

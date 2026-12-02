@@ -3,6 +3,7 @@ package cli
 import (
 	"cmp"
 	"context"
+	"fmt"
 	"io"
 
 	"github.com/gatework/firemon"
@@ -191,6 +192,31 @@ func (o *options) backupTopology() (map[string]yamlfile.Firewall, []inventory.Zo
 		out[fw.Name] = fw
 	}
 	return out, zones, nil
+}
+
+// singleTopology restricts the declared zone bindings to the reviewed physical member.
+func (o *options) singleTopology(name, host string) (string, []inventory.ZoneBinding, error) {
+	roster, zones, err := o.backupTopology()
+	if err != nil {
+		return "", nil, err
+	}
+	if host != "" {
+		var matched string
+		for _, member := range roster {
+			if member.Host != host {
+				continue
+			}
+			if matched != "" {
+				return "", nil, &usageError{fmt.Errorf("拓扑中有多台设备使用管理地址 %s", host)}
+			}
+			matched = member.Name
+		}
+		name = cmp.Or(matched, name)
+		if member := roster[name]; member.Host != "" && member.Host != host {
+			return "", nil, &usageError{fmt.Errorf("拓扑设备 %s 的管理地址与 --host 不符", name)}
+		}
+	}
+	return name, slices.DeleteFunc(zones, func(z inventory.ZoneBinding) bool { return z.Firewall != name }), nil
 }
 
 // pairByName returns each member's cluster: the inventory file's when it
