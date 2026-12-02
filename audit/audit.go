@@ -2,6 +2,7 @@ package audit
 
 import (
 	"cmp"
+	"context"
 	"slices"
 	"strings"
 	"time"
@@ -22,6 +23,15 @@ const DefaultMaxSpaces = 5000
 
 // Run audits fw.
 func Run(fw *firemon.Firewall, opts Options) Report {
+	r, _ := RunContext(context.Background(), fw, opts)
+	return r
+}
+
+// RunContext audits fw and stops comparing rules when ctx is canceled.
+func RunContext(ctx context.Context, fw *firemon.Firewall, opts Options) (Report, error) {
+	if err := ctx.Err(); err != nil {
+		return Report{}, err
+	}
 	now := time.Now
 	if opts.Now != nil {
 		now = opts.Now
@@ -35,14 +45,20 @@ func Run(fw *firemon.Firewall, opts Options) Report {
 	rules := fw.Rules()
 	sure := make([]bool, len(rules))
 	for i, rule := range rules {
+		if err := ctx.Err(); err != nil {
+			return Report{}, err
+		}
 		sure[i] = certain(rule, at)
 	}
 	for i, rule := range rules {
+		if err := ctx.Err(); err != nil {
+			return Report{}, err
+		}
 		r.Findings = append(r.Findings, ruleFindings(rule, at)...)
 		if !sure[i] || rule.Match().IsEmpty() {
 			continue
 		}
-		f, complete := shadowing(rule, rules[:i], sure[:i], budget)
+		f, complete := shadowing(ctx, rule, rules[:i], sure[:i], budget)
 		if !complete {
 			r.Incomplete = append(r.Incomplete, rule.ID())
 		}
@@ -50,8 +66,14 @@ func Run(fw *firemon.Firewall, opts Options) Report {
 			r.Findings = append(r.Findings, *f)
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return Report{}, err
+	}
 	r.Findings = append(r.Findings, objectFindings(fw)...)
-	return r
+	if err := ctx.Err(); err != nil {
+		return Report{}, err
+	}
+	return r, nil
 }
 
 // certain reports whether a rule's match is exact, enabled and
@@ -92,14 +114,17 @@ func ruleFindings(r *firemon.Rule, at time.Time) []Finding {
 // shadowing finds the earlier rules covering r on every zone pair r applies
 // to. It returns nil when part of r remains reachable.
 // sure tells which earlier rules are certain.
-func shadowing(r *firemon.Rule, earlier []*firemon.Rule, sure []bool, budget int) (*Finding, bool) {
-	if !projectionsCovered(r, earlier, sure) {
+func shadowing(ctx context.Context, r *firemon.Rule, earlier []*firemon.Rule, sure []bool, budget int) (*Finding, bool) {
+	if !projectionsCovered(ctx, r, earlier, sure) {
 		return nil, true // some packet of r no earlier rule can match
 	}
 	remaining := traffic.NewRegion(r.Match())
 	var by []string
 	opposite := false
 	for i, e := range earlier {
+		if ctx.Err() != nil {
+			return nil, false
+		}
 		if remaining.IsEmpty() {
 			break
 		}
@@ -110,7 +135,7 @@ func shadowing(r *firemon.Rule, earlier []*firemon.Rule, sure []bool, budget int
 		opposite = opposite || e.Action() != r.Action()
 		remaining = remaining.Subtract(e.Match())
 		if remaining.Len() > budget {
-			return coveredAnyOrder(r, earlier, sure, budget)
+			return coveredAnyOrder(ctx, r, earlier, sure, budget)
 		}
 	}
 	if !remaining.IsEmpty() {
@@ -129,11 +154,14 @@ func shadowing(r *firemon.Rule, earlier []*firemon.Rule, sure []bool, budget int
 // earlier rule names is a packet of r nothing before it matches. Broad
 // rules ("any to any") end here instead of in a region that splits into
 // thousands of pieces.
-func projectionsCovered(r *firemon.Rule, earlier []*firemon.Rule, sure []bool) bool {
+func projectionsCovered(ctx context.Context, r *firemon.Rule, earlier []*firemon.Rule, sure []bool) bool {
 	m := r.Match()
 	var src, dst traffic.AddressSet
 	var svc traffic.ServiceSet
 	for i, e := range earlier {
+		if ctx.Err() != nil {
+			return false
+		}
 		if !sure[i] || !covers(e, r) {
 			continue
 		}
@@ -219,23 +247,34 @@ func anyFamily(src, dst traffic.AddressSet) bool {
 // rules all share r's action, r is redundant; when one has the opposite
 // action it may decide part of r, and r is reported shadowed, the reading
 // that asks a person to look. Either way r never takes effect.
-func coveredAnyOrder(r *firemon.Rule, earlier []*firemon.Rule, sure []bool, budget int) (*Finding, bool) {
+func coveredAnyOrder(ctx context.Context, r *firemon.Rule, earlier []*firemon.Rule, sure []bool, budget int) (*Finding, bool) {
 	m := r.Match()
-	var cands []*firemon.Rule
+	type candidate struct {
+		rule   *firemon.Rule
+		volume float64
+	}
+	var cands []candidate
 	for i, e := range earlier {
+		if ctx.Err() != nil {
+			return nil, false
+		}
 		if sure[i] && covers(e, r) && e.Match().Overlaps(m) {
 			if e.Match().ContainsSpace(m) {
 				return coverFinding(r, []*firemon.Rule{e}), true
 			}
-			cands = append(cands, e)
+			cands = append(cands, candidate{rule: e, volume: volume(e.Match().Intersect(m))})
 		}
 	}
-	slices.SortStableFunc(cands, func(a, b *firemon.Rule) int {
-		return cmp.Compare(volume(b.Match().Intersect(m)), volume(a.Match().Intersect(m)))
+	slices.SortStableFunc(cands, func(a, b candidate) int {
+		return cmp.Compare(b.volume, a.volume)
 	})
 	remaining := traffic.NewRegion(m)
 	var used []*firemon.Rule
-	for _, e := range cands {
+	for _, c := range cands {
+		if ctx.Err() != nil {
+			return nil, false
+		}
+		e := c.rule
 		if remaining.IsEmpty() {
 			break
 		}

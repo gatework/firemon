@@ -3,12 +3,76 @@ package cli_test
 import (
 	"encoding/json"
 	"os"
+	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/gatework/firemon/internal/cli"
 )
+
+func TestMigrationOutputLevels(t *testing.T) {
+	t.Parallel()
+	args := []string{"migrate", "--config", paloaltoConf, "--to", "hillstone"}
+	output := func(extra ...string) string {
+		t.Helper()
+		code, out, diag := run(t, "", append(args, extra...)...)
+		if code != cli.ExitUndecided || diag != "" {
+			t.Fatalf("%v: exit %d, stderr %q", extra, code, diag)
+		}
+		return out
+	}
+	dir := t.TempDir()
+	var full struct {
+		Commands []string
+		Readback string `json:"readback_fingerprint"`
+	}
+	if err := json.Unmarshal([]byte(output("--out", dir, "--json")), &full); err != nil || len(full.Commands) == 0 || full.Readback == "" {
+		t.Fatalf("incomplete JSON migration: %v", err)
+	}
+	short, detailed, script := output(), output("-v"), output("-vv")
+	if !strings.Contains(short, "需人工复核") || !strings.Contains(short, "本地解析") ||
+		!strings.Contains(short, full.Readback) || !strings.Contains(short, "static-web、dnat-web、snat-out") || !strings.Contains(short, "web-in → 2") || strings.Contains(short, "\n命令：") {
+		t.Errorf("unexpected summary: %s", short)
+	}
+	if !strings.Contains(detailed, "■ 无法翻译") || !strings.Contains(detailed, "■ 近似") || strings.Contains(detailed, "\n命令：") {
+		t.Errorf("unexpected detailed report: %s", detailed)
+	}
+	commands := strings.Join(full.Commands, "\n") + "\n"
+	if script != detailed+"\n命令：\n"+commands {
+		t.Error("-vv did not append the complete command sequence")
+	}
+	for name, want := range map[string]string{"report.txt": detailed, "commands.txt": commands} {
+		got, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil || string(got) != want {
+			t.Errorf("%s differs from the full output: %v", name, err)
+		}
+	}
+}
+
+func TestMigrationMappingTemplate(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "mapping.yaml")
+	args := []string{"migrate", "--config", paloaltoConf, "--to", "hillstone", "--init-mapping", path}
+	for _, conflict := range []string{"--mapping", "--out"} {
+		code, _, diag := run(t, "", append(args, conflict, path)...)
+		if code != cli.ExitUsage || !strings.Contains(diag, "--init-mapping") {
+			t.Fatalf("conflicting %s: %d %s", conflict, code, diag)
+		}
+	}
+	code, out, diag := run(t, "", append(args, "--format", "json")...)
+	var result struct {
+		Path string `json:"mapping_file"`
+	}
+	if code != cli.ExitOK || json.Unmarshal([]byte(out), &result) != nil || result.Path != path {
+		t.Errorf("mapping template: %d %s %s", code, out, diag)
+	}
+	if code, _, diag := run(t, "", args...); code != cli.ExitUsage || !strings.Contains(diag, "已存在") {
+		t.Errorf("existing mapping template: %d %s", code, diag)
+	}
+
+}
 
 // TestAccept_Matrix is the CLI acceptance matrix from the functional test
 // of round 9: every case fixes the exit code, a line the operator must
@@ -25,12 +89,12 @@ func TestAccept_Matrix(t *testing.T) {
 		never string
 	}{
 		// Verdicts and the exit code contract.
-		{"full match", []string{"search", "--src", "203.0.113.9", "--dst", "172.16.0.10", "--service", "tcp/80"}, cli.ExitOK, "结论：无需变更 —— 已有策略放通", ""},
-		{"deny needs a rule before it", []string{"search", "-v", "--src", "203.0.113.9", "--dst", "10.0.0.5", "--service", "tcp/80"}, cli.ExitNotAllowed, "会绕过它", ""},
+		{"full match", []string{"search", "--src", "203.0.113.9", "--dst", "172.16.0.10", "--service", "tcp/80"}, cli.ExitOK, "结论：无需变更。当前配置已放通申请流量", ""},
+		{"deny needs a rule before it", []string{"search", "-v", "--src", "203.0.113.9", "--dst", "10.0.0.5", "--service", "tcp/80"}, cli.ExitNotAllowed, "新策略排在拒绝策略 3 之前", ""},
 		{"range source, default deny", []string{"search", "--src", "10.0.0.5-10.0.0.9", "--dst", "203.0.113.208", "--service", "tcp/80"}, cli.ExitNotAllowed, "默认拒绝", ""},
 		{"undecided without design", []string{"search", "--src", "10.0.0.5", "--dst", "203.0.113.208", "--service", "tcp/443", "--no-design"}, cli.ExitUndecided, "需确认", ""},
 		{"undecided settled by a plan", []string{"search", "-v", "--src", "10.0.0.5", "--dst", "203.0.113.208", "--service", "tcp/443"}, cli.ExitNotAllowed, "由已验证的方案确保放通", "结论：需确认"},
-		{"time-bound hit", []string{"search", "--src", "10.0.0.5", "--dst", "203.0.113.208", "--service", "tcp/22", "--at", "2026-11-20T10:00:00+08:00", "--timezone", "Asia/Shanghai"}, cli.ExitOK, "限时策略", ""},
+		{"time-bound hit", []string{"search", "--src", "10.0.0.5", "--dst", "203.0.113.208", "--service", "tcp/22", "--at", "2026-11-20T10:00:00+08:00", "--timezone", "Asia/Shanghai"}, cli.ExitOK, "限时策略", "拟议变更"},
 		{"NAT translates to the packet family", []string{"search", "-v", "--src", "10.0.0.5", "--dst", "203.0.113.208", "--service", "tcp/443"}, cli.ExitNotAllowed, "源 NAT 1", "2001:db8:1::2"},
 		{"protocol number reads as ip/N", []string{"search", "--src", "10.0.0.5", "--dst", "172.16.0.10", "--service", "proto/47", "--no-design"}, cli.ExitNotAllowed, "172.16.0.10 ip/47", ""},
 		// ADR 0017: flows, full planned rules, premises and input hints.
@@ -44,6 +108,10 @@ func TestAccept_Matrix(t *testing.T) {
 		{"port zero", []string{"search", "--src", "10.0.0.5", "--dst", "172.16.0.10", "--service", "tcp/0"}, cli.ExitUsage, "无法识别", "已忽略"},
 		{"unreadable source", []string{"search", "--src", "bogus", "--dst", "172.16.0.10", "--service", "tcp/443"}, cli.ExitUsage, "无法识别", "已忽略"},
 		{"IPv4 to IPv6", []string{"search", "--src", "10.0.0.5", "--dst", "2001:db8::1", "--service", "tcp/443"}, cli.ExitUsage, "", ""},
+		// NAT and ACL decisions describe the whole request.
+		{"publication with existing ACL needs only NAT", []string{"search", "--src", "203.0.113.9", "--dst", "172.16.0.10", "--service", "tcp/8080", "--nat", "dnat", "--nat-ip", "198.51.100.82", "--nat-port", "9000"}, cli.ExitNotAllowed, "新增 1 条 NAT", "回退命令"},
+		{"publication needs a public address", []string{"search", "--src", "203.0.113.9", "--dst", "172.16.0.120", "--service", "tcp/8080", "--nat", "dnat"}, cli.ExitUndecided, "172.16.0.120 缺少可用公网地址，请用 --nat-ip 指定", "结论：需要新增策略"},
+		{"occupied publication needs review", []string{"search", "--format", "markdown", "--src", "203.0.113.9", "--dst", "172.16.0.120", "--service", "tcp/8080", "--nat", "dnat", "--nat-ip", "198.51.100.80", "--nat-port", "80"}, cli.ExitUndecided, "198.51.100.80 tcp/80 已发布到 172.16.0.10，请核对 --nat-ip 或 --nat-port", "**结论**：需要新增策略"},
 		// NAT both ways.
 		{"published server", []string{"nat", "--ip", "172.16.0.10"}, cli.ExitOK, "公网 198.51.100.80 tcp/80 ⇒ 内部 172.16.0.10 tcp/8080", "tcp/0"},
 		{"public address", []string{"nat", "--ip", "198.51.100.80"}, cli.ExitOK, "入站目的转换", ""},
@@ -51,7 +119,7 @@ func TestAccept_Matrix(t *testing.T) {
 		// Usage.
 		{"usage relations in Chinese", []string{"usage", "--addr", "172.16.0.10"}, cli.ExitOK, "包含所查地址", "superset"},
 		// Library reasons, in Chinese.
-		{"parse", []string{"parse"}, cli.ExitOK, "按应用匹配", ""},
+		{"parse", []string{"parse", "-v"}, cli.ExitOK, "按应用匹配", ""},
 		{"audit", []string{"audit"}, cli.ExitOK, "", ""},
 		{"converge", []string{"converge"}, cli.ExitOK, "", ""},
 		// Errors that say what is missing.
@@ -73,7 +141,7 @@ func TestAccept_Matrix(t *testing.T) {
 				t.Fatalf("unexpected %q\n%s", c.never, all)
 			}
 			for line := range strings.SplitSeq(all, "\n") {
-				if isCommand(line) {
+				if isCommand(line) || strings.Contains(line, "firemon ") {
 					continue
 				}
 				if m := english.FindString(line); m != "" {
@@ -99,28 +167,233 @@ func isCommand(line string) bool {
 	return false
 }
 
-// TestAccept_JSONAgreesWithExit: the JSON status says what the exit code
-// says, and lists are never null.
+// Status describes the current rules. NeedsReview describes the whole ticket,
+// including whether a verified plan settles the undecided traffic.
 func TestAccept_JSONAgreesWithExit(t *testing.T) {
 	t.Parallel()
 	for _, c := range []struct {
-		args   []string
-		code   int
-		status string
+		args        []string
+		code        int
+		status      string
+		disposition string
 	}{
-		{[]string{"--src", "203.0.113.9", "--dst", "172.16.0.10", "--service", "tcp/80"}, cli.ExitOK, "full-match"},
-		{[]string{"--src", "10.0.0.5", "--dst", "203.0.113.208", "--service", "tcp/443", "--no-design"}, cli.ExitUndecided, "indeterminate"},
+		{[]string{"--src", "203.0.113.9", "--dst", "172.16.0.10", "--service", "tcp/80"}, cli.ExitOK, "full-match", "no_change"},
+		{[]string{"--src", "10.0.0.5", "--dst", "203.0.113.208", "--service", "tcp/443", "--no-design"}, cli.ExitUndecided, "indeterminate", "review_required"},
+		{[]string{"--src", "10.0.0.5", "--dst", "203.0.113.208", "--service", "tcp/443"}, cli.ExitNotAllowed, "indeterminate", "verified_change"},
+		{[]string{"--src", "203.0.113.9", "--dst", "10.0.0.5", "--service", "tcp/80", "--no-design"}, cli.ExitNotAllowed, "blocked", "change_required"},
 	} {
 		code, out, errOut := run(t, "", append([]string{"search", "--json", "--config", hillstoneConf}, c.args...)...)
 		var rep struct {
-			Status    string            `json:"status"`
-			Firewalls []json.RawMessage `json:"firewalls"`
+			Status       string            `json:"status"`
+			Disposition  string            `json:"disposition"`
+			ReviewReason string            `json:"review_reason"`
+			Firewalls    []json.RawMessage `json:"firewalls"`
+			NeedsReview  *bool             `json:"needs_review"`
 		}
-		if err := json.Unmarshal(resultJSON(t, out), &rep); err != nil {
+		if err := json.Unmarshal([]byte(out), &rep); err != nil {
 			t.Fatalf("%v: %v\n%s%s", c.args, err, out, errOut)
 		}
-		if code != c.code || rep.Status != c.status || rep.Firewalls == nil {
-			t.Fatalf("%v: exit %d status %q firewalls %v, want %d %q", c.args, code, rep.Status, rep.Firewalls, c.code, c.status)
+		if code != c.code || rep.Status != c.status || rep.Disposition != c.disposition || (rep.ReviewReason != "") != (code == cli.ExitUndecided) || rep.Firewalls == nil || rep.NeedsReview == nil || *rep.NeedsReview != (code == cli.ExitUndecided) {
+			t.Fatalf("%v: exit %d status %q needs_review %v, want %d %q", c.args, code, rep.Status, rep.NeedsReview, c.code, c.status)
+		}
+	}
+}
+
+// Only the inventory records that both ends are on the same side. A raw
+// backup by itself cannot distinguish that from a missing route.
+func TestAccept_PathEvidence(t *testing.T) {
+	t.Parallel()
+	store, inv := fleet(t, "")
+	traffic := []string{"search", "--src", "10.0.0.5", "--service", "tcp/443", "--no-design"}
+	for _, tc := range []struct {
+		source                             []string
+		exit                               int
+		destination, status, verdict, clue string
+	}{
+		{[]string{"--config", paloaltoConf}, cli.ExitUndecided, "10.0.0.9", "no-firewall", "需确认", "路由"},
+		{[]string{"--config", paloaltoConf}, cli.ExitUndecided, "10.0.0.9,203.0.113.9", "full-match", "需确认", "路由"},
+		{[]string{"--snapshot-store", store, "--inventory", inv}, cli.ExitOK, "10.0.0.9", "no-firewall", "无需策略", "trust"},
+	} {
+		for _, format := range [][]string{nil, {"-v"}, {"-vv"}, {"--format", "markdown"}, {"--json"}} {
+			args := append(append(traffic, "--dst", tc.destination), tc.source...)
+			code, out, stderr := run(t, "", append(args, format...)...)
+			if code != tc.exit || stderr != "" {
+				t.Errorf("%v %v: exit %d, stderr %q", tc.source, format, code, stderr)
+				continue
+			}
+			if len(format) != 0 && format[0] == "--json" {
+				var result struct {
+					Status      string
+					NeedsReview *bool `json:"needs_review"`
+				}
+				if err := json.Unmarshal([]byte(out), &result); err != nil || result.Status != tc.status || result.NeedsReview == nil || *result.NeedsReview != (code == cli.ExitUndecided) {
+					t.Errorf("%v: status %s needs_review %v: %v", tc.source, result.Status, result.NeedsReview, err)
+				}
+				continue
+			}
+			first, _, _ := strings.Cut(out, "\n")
+			if !strings.Contains(first, "："+tc.verdict) || !strings.Contains(out, tc.clue) || (code == cli.ExitUndecided && strings.Contains(out, "无需策略")) {
+				t.Errorf("%v %v: %s", tc.source, format, out)
+			}
+		}
+	}
+}
+
+func TestAccept_BatchPathEvidence(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "tickets.csv")
+	if err := os.WriteFile(path, []byte("T1,10.0.0.5,10.0.0.9,tcp/443\nT2,192.0.2.7,10.0.0.9,tcp/443\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"search", "--config", paloaltoConf, "--file", path, "--no-design"}
+	for _, opts := range [][]string{nil, {"-v"}, {"--format", "markdown"}} {
+		code, out, stderr := run(t, "", append(args, opts...)...)
+		if code != cli.ExitUndecided || strings.Count(out, "需确认") < 2 || strings.Contains(out, "无需策略") || strings.Contains(out, "无需变更") {
+			t.Errorf("%v: exit %d, %s%s", opts, code, out, stderr)
+		}
+	}
+	code, out, stderr := run(t, "", append(args, "--json")...)
+	var result []struct {
+		Report struct {
+			NeedsReview *bool `json:"needs_review"`
+		}
+	}
+	if err := json.Unmarshal([]byte(out), &result); err != nil || code != cli.ExitUndecided || len(result) != 2 ||
+		result[0].Report.NeedsReview == nil || !*result[0].Report.NeedsReview || result[1].Report.NeedsReview == nil || *result[1].Report.NeedsReview {
+		t.Errorf("batch: exit %d, needs_review missing or wrong: %v %s", code, err, stderr)
+	}
+}
+
+// A later ticket is designed on verified earlier tickets. An earlier ticket
+// whose path is incomplete has no deployable plan for it to depend on.
+func TestAccept_BatchPartialPlan(t *testing.T) {
+	t.Parallel()
+	store, inv := fleet(t, "")
+	path := filepath.Join(t.TempDir(), "tickets.csv")
+	const rows = "T1,\"10.0.5.1,172.31.0.9\",203.0.113.208,udp/53\nT2,10.0.5.1,203.0.113.208,udp/53\n"
+	if err := os.WriteFile(path, []byte(rows), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, out, stderr := run(t, "", "search", "--json", "--file", path, "--snapshot-store", store, "--inventory", inv)
+	var got []struct {
+		Report struct {
+			NeedsReview bool `json:"needs_review"`
+			Status      string
+			Firewalls   []struct{ Scripts []json.RawMessage }
+		}
+	}
+	if err := json.Unmarshal([]byte(out), &got); err != nil || code != cli.ExitUndecided || len(got) != 2 {
+		t.Fatalf("batch: exit %d, %v %s", code, err, stderr)
+	}
+	for i, r := range got {
+		if r.Report.NeedsReview != (i == 0) || r.Report.Status != "need-new" || len(r.Report.Firewalls) != 1 || len(r.Report.Firewalls[0].Scripts) == 0 {
+			t.Errorf("ticket %d: status %s, needs_review %v or missing verified script", i+1, r.Report.Status, r.Report.NeedsReview)
+		}
+	}
+}
+
+// A publication is located using the IP and port the clients send to.
+func TestAccept_PublishedFlow(t *testing.T) {
+	t.Parallel()
+	args := []string{"search", "--json", "--config", hillstoneConf, "--src", "203.0.113.9", "--dst", "172.16.0.10",
+		"--service", "tcp/8080", "--nat", "dnat", "--nat-port", "80"}
+	for _, target := range [][]string{nil, {"--nat-ip", "198.51.100.80"}} {
+		code, out, stderr := run(t, "", append(args, target...)...)
+		var r struct {
+			Flows []struct {
+				Dst, Service, Status string
+				Hops                 []struct{ Decisions []struct{ Rule string } }
+			}
+			NeedsReview *bool `json:"needs_review"`
+		}
+		if err := json.Unmarshal([]byte(out), &r); err != nil || code != cli.ExitOK || r.NeedsReview == nil || *r.NeedsReview || len(r.Flows) != 1 ||
+			r.Flows[0].Dst != "198.51.100.80" || r.Flows[0].Service != "tcp/80" || r.Flows[0].Status != "allowed" || len(r.Flows[0].Hops) != 1 ||
+			len(r.Flows[0].Hops[0].Decisions) != 1 || r.Flows[0].Hops[0].Decisions[0].Rule != "1" {
+			t.Fatalf("published flow: exit %d, flows %+v, needs_review %v, %v %s", code, r.Flows, r.NeedsReview, err, stderr)
+		}
+	}
+}
+
+// The existing server ACL permits the backend, while a new public port
+// still needs its verified publication rule before a client can use it.
+func TestAccept_NewPublication(t *testing.T) {
+	t.Parallel()
+	args := []string{"search", "--config", hillstoneConf, "--host", "192.0.2.88",
+		"--src", "203.0.113.9", "--dst", "172.16.0.10", "--service", "tcp/8080", "--nat", "dnat", "--nat-ip", "198.51.100.82", "--nat-port", "9000"}
+	dir := t.TempDir()
+	code, out, stderr := run(t, "", append(args, "--json", "--plan-out", dir)...)
+	var got struct {
+		NeedsReview *bool `json:"needs_review"`
+		Flows       []struct {
+			Dst, Service, Status string
+			Hops                 []json.RawMessage
+			Publication          struct {
+				Backend, Service string
+				PlanStatus       string `json:"plan_status"`
+				BackendHops      []struct {
+					Decisions []struct{ Rule, Outcome string }
+				} `json:"backend_hops"`
+			}
+		}
+		Firewalls []struct {
+			Counts struct {
+				NeedChange int `json:"need_change"`
+			} `json:"flow_counts"`
+			Plan     struct{ Verified bool }
+			Artifact string
+		}
+	}
+	if err := json.Unmarshal([]byte(out), &got); err != nil || code != cli.ExitNotAllowed || got.NeedsReview == nil || *got.NeedsReview || len(got.Flows) != 1 || len(got.Firewalls) != 1 {
+		t.Fatalf("publication: exit %d, %v %s", code, err, stderr)
+	}
+	f := got.Flows[0]
+	if f.Dst != "198.51.100.82" || f.Service != "tcp/9000" || f.Status != "need-change" || len(f.Hops) != 0 ||
+		f.Publication.Backend != "172.16.0.10" || f.Publication.Service != "tcp/8080" || f.Publication.PlanStatus != "added" ||
+		len(f.Publication.BackendHops) != 1 || len(f.Publication.BackendHops[0].Decisions) != 1 || f.Publication.BackendHops[0].Decisions[0].Rule != "1" ||
+		f.Publication.BackendHops[0].Decisions[0].Outcome != "permit" {
+		t.Fatalf("public flow and backend evidence: %+v", f)
+	}
+	fw := got.Firewalls[0]
+	if _, err := os.Stat(fw.Artifact); err != nil || filepath.Dir(fw.Artifact) != dir || !fw.Plan.Verified || fw.Counts.NeedChange != 1 {
+		t.Fatalf("verified publication artifact: %+v, %v", fw, err)
+	}
+	for _, opts := range [][]string{nil, {"-v"}, {"-vv"}, {"--format", "markdown"}, {"--format", "markdown", "-vv"}} {
+		code, out, stderr := run(t, "", append(args, opts...)...)
+		if code != cli.ExitNotAllowed {
+			t.Fatalf("%v: exit %d %s", opts, code, stderr)
+		}
+		for _, want := range []string{"198.51.100.82 tcp/9000", "待新增 NAT", "172.16.0.10 tcp/8080", "web-in"} {
+			if !strings.Contains(out, want) {
+				t.Errorf("%v missing %q: %s", opts, want, out)
+			}
+		}
+		if strings.Contains(out, "回退命令") != slices.Contains(opts, "-vv") {
+			t.Errorf("%v: unexpected command detail level: %s", opts, out)
+		}
+	}
+}
+
+func TestAccept_BriefPremises(t *testing.T) {
+	t.Parallel()
+	config, err := os.ReadFile(paloaltoConf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const rule = `set rulebase security rules "Allow updates" `
+	raw := strings.Replace(string(config), rule+"action allow", rule+"action deny\n"+rule+"source-user alice\n"+rule+"category finance", 1)
+	path := filepath.Join(t.TempDir(), "premises.conf")
+	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, out, stderr := run(t, "", "search", "--config", path, "--src", "10.0.0.5", "--dst", "203.0.113.9", "--service", "tcp/443", "--no-design")
+	_, after, ok := strings.Cut(out, "前提：")
+	line, _, _ := strings.Cut(after, "\n")
+	if code != cli.ExitOK || !ok {
+		t.Fatalf("exit %d: %s%s", code, out, stderr)
+	}
+	for _, category := range []string{"应用", "用户", "URL 分类", "域名"} {
+		if !strings.Contains(line, category) {
+			t.Errorf("missing %s in %s", category, line)
 		}
 	}
 }
@@ -131,7 +404,10 @@ func TestAccept_JSONAgreesWithExit(t *testing.T) {
 func TestAccept_DeviceTimezone(t *testing.T) {
 	t.Parallel()
 	path := t.TempDir() + "/pa.conf"
-	if err := os.WriteFile(path, []byte("set deviceconfig system hostname pa\nset deviceconfig system timezone Asia/Tokyo\n"), 0o600); err != nil {
+	conf := strings.Repeat("# backup\n", 8192) + "set deviceconfig system hostname pa\n" +
+		"set deviceconfig system timezone Asia/Tokyo\n" +
+		"set address x description \"quoted text\nset deviceconfig system timezone UTC\nend\"\n"
+	if err := os.WriteFile(path, []byte(conf), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	zone := func(args ...string) string {

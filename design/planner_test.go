@@ -1,6 +1,8 @@
 package design_test
 
 import (
+	"context"
+	"errors"
 	"net/netip"
 	"slices"
 	"strings"
@@ -164,10 +166,55 @@ func TestPlanner_Override(t *testing.T) {
 	}
 }
 
+func TestCanceledPlanningReturnsNoAccessOrBlock(t *testing.T) {
+	t.Parallel()
+	fw, err := firemon.Compile(lab())
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := intent(t, "10.0.1.9", "172.16.0.10", "tcp/443")
+	// Cancel when the planner fixes the proof time, after the entry check.
+	planner := func() (context.Context, *design.Planner) {
+		ctx, cancel := context.WithCancel(t.Context())
+		t.Cleanup(cancel)
+		return ctx, design.New(fw, design.Options{Now: func() time.Time {
+			cancel()
+			return now
+		}})
+	}
+	ctx, access := planner()
+	if plan, err := access.PlanContext(ctx, in); !errors.Is(err, context.Canceled) || plan != nil {
+		t.Fatalf("canceled access returned plan=%t, error=%v", plan != nil, err)
+	}
+	ctx, block := planner()
+	if plan, err := block.PlanBlockContext(ctx, in); !errors.Is(err, context.Canceled) || plan != nil {
+		t.Fatalf("canceled block returned plan=%t, error=%v", plan != nil, err)
+	}
+}
+
 func TestApply_UnknownRule(t *testing.T) {
 	t.Parallel()
 	err := design.Apply(lab(), []design.Change{design.ExtendRule{RuleID: "nope", Field: design.FieldSource, Names: []string{"x"}}})
 	if err == nil {
 		t.Fatal("want error")
+	}
+}
+
+func TestApplyFailedReductionPreservesBaseline(t *testing.T) {
+	t.Parallel()
+	cfg := lab(rule("1", firemon.ActionPermit, "trust", "dmz", []firemon.AddressRef{firemon.NamedAddress("ops")}, nil))
+	before, err := firemon.Compile(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reduce := design.ReduceRule{RuleID: "1", Field: design.FieldSource, Names: []string{"ops"}}
+	for _, changes := range [][]design.Change{{reduce}, {design.AddAddress{Address: firemon.Address{Name: "extra"}}, reduce}} {
+		if err := design.Apply(cfg, changes); !errors.Is(err, design.ErrInUse) {
+			t.Fatalf("failed reduction: %v", err)
+		}
+		after, err := firemon.Compile(cfg)
+		if err != nil || before.Fingerprint() != after.Fingerprint() {
+			t.Fatal("failed reduction changed baseline")
+		}
 	}
 }

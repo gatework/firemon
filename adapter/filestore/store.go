@@ -1,10 +1,15 @@
 package filestore
 
 import (
+	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -19,6 +24,8 @@ var (
 	ErrInvalidName = errors.New("filestore: invalid device name")
 	ErrNotFound    = errors.New("filestore: snapshot not found")
 	ErrCorrupt     = errors.New("filestore: snapshot does not match its fingerprint")
+	// ErrChanged reports a different physical device or a superseded generation.
+	ErrChanged = errors.New("filestore: snapshot changed")
 	// ErrStale reports a snapshot stored by another model version: parse
 	// its raw text again and save it.
 	ErrStale = errors.New("filestore: snapshot stored by another version")
@@ -43,9 +50,49 @@ type Snapshot struct {
 	Fingerprint string         `json:"fingerprint"`
 	// Model is the firemon.ModelVersion the configuration was stored with.
 	Model int `json:"model,omitempty"`
+	// File identifies an imported backup. CollectedAt is the time of a
+	// device observation; ImportedAt is when the backup entered the store.
+	File       string    `json:"file,omitempty"`
+	ImportedAt time.Time `json:"imported_at,omitzero"`
+	// TimeZone is the parser's schedule time zone, retained for model upgrades.
+	TimeZone string `json:"time_zone,omitempty"`
 	// Config and Raw are stored in their own files.
 	Config *firemon.Config `json:"-"`
 	Raw    string          `json:"-"`
+	// ServiceBook is the effective predefined service book used by the
+	// parser. It belongs to the same generation as Config and Raw.
+	ServiceBook firemon.ServiceBook `json:"-"`
+	// revision identifies the published manifest for conditional refreshes.
+	revision string
+	upgrade  bool
+}
+
+// manifest atomically selects immutable bytes for both parts of a collection.
+// Empty hashes identify the original three-file layout.
+type manifest struct {
+	Snapshot
+	RawHash    string `json:"raw_sha256,omitempty"`
+	ConfigHash string `json:"config_sha256,omitempty"`
+}
+
+// storedConfig keeps parser inputs with the content-hashed configuration.
+// Older generations kept only the predefined objects in the parsed model.
+type storedConfig struct {
+	firemon.Config
+	ServiceBook firemon.ServiceBook `json:"predefined_services,omitempty"`
+}
+
+func collectedServices(book firemon.ServiceBook, services []firemon.Service) firemon.ServiceBook {
+	if book != nil {
+		return book
+	}
+	book = make(firemon.ServiceBook)
+	for _, s := range services {
+		if s.Predefined {
+			book[s.Name] = slices.Clone(s.Entries)
+		}
+	}
+	return book
 }
 
 // Files supplies private directories, bounded reads and durable atomic writes.
@@ -53,10 +100,11 @@ type Files interface {
 	PrepareDirectory(path string) error
 	Read(ctx context.Context, path string, limit int64) ([]byte, error)
 	Write(ctx context.Context, path string, body []byte) error
+	Lock(ctx context.Context, path string) (io.Closer, error)
 }
 
-// Store is a snapshot directory. It is safe for concurrent readers; writers
-// of the same device must be serialized by the caller.
+// Store is a snapshot directory. Readers see one published collection;
+// writers serialize publication per device across processes.
 type Store struct {
 	root  string
 	files Files
@@ -73,83 +121,106 @@ func New(root string, files Files) (*Store, error) {
 	return &Store{root: root, files: files}, nil
 }
 
-// Save stores snap as the device's latest snapshot. The fingerprint is
-// computed from the configuration.
+// Save stores snap as the device's latest snapshot. After a name is bound to
+// a management address, each new collection must identify the same address.
 func (s *Store) Save(ctx context.Context, snap Snapshot) (Snapshot, error) {
-	if err := validName(snap.Device); err != nil {
-		return Snapshot{}, err
-	}
-	if snap.Config == nil {
-		return Snapshot{}, errors.New("filestore: snapshot without configuration")
-	}
-	fw, err := firemon.Compile(snap.Config)
-	if err != nil {
-		return Snapshot{}, err
-	}
-	snap.Fingerprint, snap.Vendor, snap.Model = fw.Fingerprint(), snap.Config.Vendor, firemon.ModelVersion
-	dir := filepath.Join(s.root, snap.Device)
-	if err := s.files.PrepareDirectory(dir); err != nil {
-		return Snapshot{}, fmt.Errorf("filestore: %w", err)
-	}
-	config, err := json.Marshal(snap.Config)
-	if err != nil {
-		return Snapshot{}, fmt.Errorf("filestore: encode configuration: %w", err)
-	}
-	meta, err := json.MarshalIndent(snap, "", "  ")
-	if err != nil {
-		return Snapshot{}, fmt.Errorf("filestore: encode metadata: %w", err)
-	}
-	for _, f := range []struct {
-		name string
-		body []byte
-	}{{rawFile, []byte(snap.Raw)}, {configFile, config}, {metaFile, meta}} {
-		if err := s.files.Write(ctx, filepath.Join(dir, f.name), f.body); err != nil {
-			return Snapshot{}, fmt.Errorf("filestore: write %s: %w", f.name, err)
+	return s.save(ctx, snap, nil)
+}
+
+// Refresh replaces the collection selected by expected, obtained from
+// List, Load or Save. A nil expected creates a previously unrecorded name.
+// A concurrent publication or different physical target returns ErrChanged.
+func (s *Store) Refresh(ctx context.Context, snap Snapshot, expected *Snapshot) (Snapshot, error) {
+	revision := ""
+	if expected != nil {
+		if expected.Device != snap.Device || expected.revision == "" {
+			return Snapshot{}, ErrChanged
 		}
+		revision = expected.revision
 	}
-	return snap, nil
+	return s.save(ctx, snap, &revision)
+}
+
+// BindHost reconciles a recorded management address with one supplied by
+// the caller. Equivalent IP spellings and DNS host-name case are immaterial.
+func BindHost(recorded, requested string) (string, error) {
+	normalize := func(name string) string {
+		if a, err := netip.ParseAddr(name); err == nil {
+			return a.Unmap().String()
+		}
+		return strings.ToLower(strings.TrimSuffix(name, "."))
+	}
+	if recorded != "" && requested != "" && normalize(recorded) != normalize(requested) {
+		return "", ErrChanged
+	}
+	return normalize(cmp.Or(recorded, requested)), nil
 }
 
 // Load returns the device's latest snapshot with its configuration; Raw is
-// left empty (use Raw to read it).
+// left empty unless its model is stale, in which case the same generation's
+// raw text and metadata are returned with ErrStale for reparsing.
 func (s *Store) Load(ctx context.Context, device string) (Snapshot, error) {
-	snap, err := s.meta(ctx, device)
+	m, err := s.meta(ctx, device)
 	if err != nil {
 		return Snapshot{}, err
 	}
-	if snap.Model != firemon.ModelVersion {
-		return snap, ErrStale // the metadata says what to parse again
+	if m.Model != firemon.ModelVersion {
+		raw, err := s.readPart(ctx, m, rawFile, m.RawHash)
+		if err != nil {
+			return Snapshot{}, err
+		}
+		m.Raw, m.upgrade = string(raw), true
+		// Decode only parser inputs and the predefined objects that older
+		// writers retained. The old policy model itself can have changed.
+		body, err := s.readPart(ctx, m, configFile, m.ConfigHash)
+		if err != nil {
+			return Snapshot{}, err
+		}
+		var old struct {
+			TimeZone    string              `json:"time_zone"`
+			Services    []firemon.Service   `json:"services"`
+			ServiceBook firemon.ServiceBook `json:"predefined_services"`
+		}
+		if err := json.Unmarshal(body, &old); err != nil {
+			return Snapshot{}, fmt.Errorf("%w: %w", ErrCorrupt, err)
+		}
+		m.TimeZone = cmp.Or(m.TimeZone, old.TimeZone)
+		m.ServiceBook = collectedServices(old.ServiceBook, old.Services)
+		return m.Snapshot, ErrStale
 	}
-	body, err := s.files.Read(ctx, filepath.Join(s.root, device, configFile), maxFile)
+	body, err := s.readPart(ctx, m, configFile, m.ConfigHash)
 	if err != nil {
 		return Snapshot{}, fmt.Errorf("filestore: read configuration: %w", err)
 	}
-	var cfg firemon.Config
-	if err := json.Unmarshal(body, &cfg); err != nil {
+	var stored storedConfig
+	if err := json.Unmarshal(body, &stored); err != nil {
 		return Snapshot{}, fmt.Errorf("%w: %w", ErrCorrupt, err)
 	}
+	cfg := &stored.Config
 	if cfg.TimeZone != "" {
 		if cfg.Location, err = time.LoadLocation(cfg.TimeZone); err != nil {
 			return Snapshot{}, fmt.Errorf("filestore: time zone %q: %w", cfg.TimeZone, err)
 		}
 	}
-	fw, err := firemon.Compile(&cfg)
+	fw, err := firemon.Compile(cfg)
 	if err != nil {
 		return Snapshot{}, err
 	}
-	if fw.Fingerprint() != snap.Fingerprint {
+	if fw.Fingerprint() != m.Fingerprint || cfg.Vendor != m.Vendor {
 		return Snapshot{}, ErrCorrupt
 	}
-	snap.Config = &cfg
-	return snap, nil
+	m.Config = cfg
+	m.ServiceBook = collectedServices(stored.ServiceBook, cfg.Services)
+	return m.Snapshot, nil
 }
 
 // Raw returns the collected configuration text of a device.
 func (s *Store) Raw(ctx context.Context, device string) (string, error) {
-	if err := validName(device); err != nil {
+	m, err := s.meta(ctx, device)
+	if err != nil {
 		return "", err
 	}
-	body, err := s.files.Read(ctx, filepath.Join(s.root, device, rawFile), maxFile)
+	body, err := s.readPart(ctx, m, rawFile, m.RawHash)
 	if err != nil {
 		return "", fmt.Errorf("filestore: read raw configuration: %w", err)
 	}
@@ -162,9 +233,9 @@ func (s *Store) List(ctx context.Context) ([]Snapshot, error) {
 	if err != nil {
 		return nil, fmt.Errorf("filestore: %w", err)
 	}
-	var out []Snapshot
+	out := make([]Snapshot, 0, len(entries))
 	for _, e := range entries {
-		if !e.IsDir() || validName(e.Name()) != nil {
+		if !e.IsDir() || ValidateName(e.Name()) != nil {
 			continue
 		}
 		snap, err := s.meta(ctx, e.Name())
@@ -174,32 +245,154 @@ func (s *Store) List(ctx context.Context) ([]Snapshot, error) {
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, snap)
+		out = append(out, snap.Snapshot)
 	}
 	slices.SortFunc(out, func(a, b Snapshot) int { return strings.Compare(a.Device, b.Device) })
 	return out, nil
 }
 
-func (s *Store) meta(ctx context.Context, device string) (Snapshot, error) {
-	if err := validName(device); err != nil {
+func (s *Store) save(ctx context.Context, snap Snapshot, expected *string) (_ Snapshot, err error) {
+	if err := ValidateName(snap.Device); err != nil {
 		return Snapshot{}, err
 	}
-	body, err := s.files.Read(ctx, filepath.Join(s.root, device, metaFile), maxFile)
-	if errors.Is(err, os.ErrNotExist) {
-		return Snapshot{}, fmt.Errorf("%w: %s", ErrNotFound, device)
+	if snap.Config == nil {
+		return Snapshot{}, errors.New("filestore: snapshot without configuration")
 	}
+	fw, err := firemon.Compile(snap.Config)
 	if err != nil {
-		return Snapshot{}, fmt.Errorf("filestore: read metadata: %w", err)
+		return Snapshot{}, err
 	}
-	var snap Snapshot
-	if err := json.Unmarshal(body, &snap); err != nil {
-		return Snapshot{}, fmt.Errorf("%w: %w", ErrCorrupt, err)
+	snap.Fingerprint, snap.Vendor, snap.Model = fw.Fingerprint(), snap.Config.Vendor, firemon.ModelVersion
+	snap.TimeZone = snap.Config.TimeZone
+	if snap.TimeZone == "" && snap.Config.Location != nil {
+		snap.TimeZone = snap.Config.Location.String()
 	}
+	dir := filepath.Join(s.root, snap.Device)
+	if err := s.files.PrepareDirectory(dir); err != nil {
+		return Snapshot{}, fmt.Errorf("filestore: %w", err)
+	}
+	lock, err := s.files.Lock(ctx, filepath.Join(dir, ".write.lock"))
+	if err != nil {
+		return Snapshot{}, fmt.Errorf("filestore: lock snapshot: %w", err)
+	}
+	defer func() { err = errors.Join(err, lock.Close()) }()
+	newer, err := s.checkRevision(ctx, &snap, expected)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	if newer {
+		return s.Load(ctx, snap.Device)
+	}
+	config, err := json.Marshal(storedConfig{Config: *snap.Config, ServiceBook: snap.ServiceBook})
+	if err != nil {
+		return Snapshot{}, fmt.Errorf("filestore: encode configuration: %w", err)
+	}
+	if len(snap.Raw) > maxFile || len(config) > maxFile {
+		return Snapshot{}, errors.New("filestore: snapshot exceeds file size limit")
+	}
+	raw := []byte(snap.Raw)
+	m := manifest{Snapshot: snap, RawHash: digest(raw), ConfigHash: digest(config)}
+	meta, err := json.MarshalIndent(m, "", "  ")
+	if err != nil {
+		return Snapshot{}, fmt.Errorf("filestore: encode metadata: %w", err)
+	}
+	for _, f := range []struct {
+		name string
+		body []byte
+	}{{partName(rawFile, m.RawHash), raw}, {partName(configFile, m.ConfigHash), config}, {metaFile, meta}} {
+		if err := s.files.Write(ctx, filepath.Join(dir, f.name), f.body); err != nil {
+			return Snapshot{}, fmt.Errorf("filestore: write %s: %w", f.name, err)
+		}
+	}
+	snap.revision, snap.upgrade = digest(meta), false
+	snap.ServiceBook = collectedServices(snap.ServiceBook, snap.Config.Services)
 	return snap, nil
 }
 
-// validName accepts device names usable as one path element.
-func validName(name string) error {
+// checkRevision checks the physical binding under the publication lock.
+// A superseded model upgrade may read the newer collection as it stands.
+func (s *Store) checkRevision(ctx context.Context, snap *Snapshot, expected *string) (newer bool, err error) {
+	revision := snap.revision
+	if expected != nil {
+		revision = *expected
+	}
+	current, err := s.meta(ctx, snap.Device)
+	if errors.Is(err, ErrNotFound) {
+		if revision != "" && (expected != nil || snap.upgrade) {
+			return false, ErrChanged
+		}
+		snap.Host, err = BindHost("", snap.Host)
+		return false, err
+	}
+	if err != nil {
+		return false, err
+	}
+	if current.Vendor != snap.Vendor || (current.Host != "" && snap.Host == "") {
+		return false, ErrChanged
+	}
+	snap.Host, err = BindHost(current.Host, snap.Host)
+	if err != nil {
+		return false, err
+	}
+	if expected != nil && current.revision != revision {
+		return false, ErrChanged
+	}
+	return snap.upgrade && current.revision != revision, nil
+}
+
+func (s *Store) meta(ctx context.Context, device string) (manifest, error) {
+	if err := ValidateName(device); err != nil {
+		return manifest{}, err
+	}
+	body, err := s.files.Read(ctx, filepath.Join(s.root, device, metaFile), maxFile)
+	if errors.Is(err, os.ErrNotExist) {
+		return manifest{}, fmt.Errorf("%w: %s", ErrNotFound, device)
+	}
+	if err != nil {
+		return manifest{}, fmt.Errorf("filestore: read metadata: %w", err)
+	}
+	var snap manifest
+	if err := json.Unmarshal(body, &snap); err != nil {
+		return manifest{}, fmt.Errorf("%w: %w", ErrCorrupt, err)
+	}
+	if snap.Device != device || !validDigest(snap.Fingerprint) || (snap.RawHash == "") != (snap.ConfigHash == "") ||
+		(snap.RawHash != "" && (!validDigest(snap.RawHash) || !validDigest(snap.ConfigHash))) {
+		return manifest{}, ErrCorrupt
+	}
+	snap.revision = digest(body)
+	return snap, nil
+}
+
+func digest(b []byte) string {
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+func validDigest(s string) bool {
+	_, err := hex.DecodeString(s)
+	return len(s) == sha256.Size*2 && err == nil
+}
+
+func partName(name, hash string) string {
+	if hash == "" {
+		return name
+	}
+	return hash + "." + name
+}
+
+func (s *Store) readPart(ctx context.Context, m manifest, name, hash string) ([]byte, error) {
+	body, err := s.files.Read(ctx, filepath.Join(s.root, m.Device, partName(name, hash)), maxFile)
+	if err != nil {
+		return nil, err
+	}
+	if hash != "" && digest(body) != hash {
+		return nil, ErrCorrupt
+	}
+	return body, nil
+}
+
+// ValidateName checks that a device snapshot name is a single supported path element.
+func ValidateName(name string) error {
 	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`+"\x00") || len(name) > 128 {
 		return fmt.Errorf("%w: %q", ErrInvalidName, name)
 	}

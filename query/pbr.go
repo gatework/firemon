@@ -23,7 +23,10 @@ type routed struct {
 // traffic into a branch that takes it, conditioned on the entry matching,
 // and a branch that does not.
 func (e *search) policyRoute(pc natPiece, in hop) []routed {
-	rules := e.fw.PolicyRoutesFor(in.zone, in.iface)
+	rules := in.policyRoutes
+	if rules == nil {
+		rules = e.fw.PolicyRoutesFor(in.zone, in.iface)
+	}
 	work := []routed{{piece: pc}}
 	if len(rules) == 0 {
 		return work
@@ -59,7 +62,7 @@ func fold(parts []routed) []routed {
 		}
 		for j := range parts {
 			b := parts[j]
-			if j == i || b.out == nil || b.out.iface != a.out.iface || b.out.zone != a.out.zone || len(b.conditions) != n ||
+			if j == i || b.out == nil || b.out.iface != a.out.iface || b.out.zone != a.out.zone || b.out.nextHop != a.out.nextHop || len(b.conditions) != n ||
 				!slices.Equal(b.conditions[:n-1], a.conditions[:n-1]) || b.conditions[n-1] != (Condition{PolicyRoute: a.conditions[n-1].PolicyRoute}) {
 				continue
 			}
@@ -84,7 +87,8 @@ func (e *Engine) applyPolicyRoute(r *firemon.PBRRule, w routed, domain string, r
 	s := w.piece.translated
 	v := view{match: r.Match(), bound: r.Bound(), decidable: r.DecidableFor(domain != "")}
 	if domain != "" {
-		v = domainView(v, r.DstDomains(), r.DecidableFor(true), domain, resolved, s.Dst)
+		covered, possible := r.DomainBounds(domain)
+		v = domainView(v, covered, possible, resolved, s.Dst)
 	}
 	if v.skip {
 		return nil, []routed{w}
@@ -100,7 +104,7 @@ func (e *Engine) applyPolicyRoute(r *firemon.PBRRule, w routed, domain string, r
 		}
 		out := make([]routed, 0, len(exits))
 		for _, exit := range exits {
-			t.out = &hop{vr: exit.Route.VirtualRouter, zone: exit.Zone, iface: exit.Interface, prefixLen: -1}
+			t.out = &hop{vr: exit.Route.VirtualRouter, zone: exit.Zone, iface: exit.Interface, prefixLen: -1, nextHop: exit.NextHop}
 			out = append(out, t)
 		}
 		return out
@@ -127,10 +131,10 @@ func (e *Engine) applyPolicyRoute(r *firemon.PBRRule, w routed, domain string, r
 // restrict narrows a routed part to space s of its translated traffic.
 func (w routed) restrict(s traffic.Space) routed {
 	out := w
-	out.piece.translated = s
-	out.piece.original.Src = s.Src
-	if out.piece.dstHit == nil {
-		out.piece.original = s
+	out.piece.original, out.piece.translated = s, s
+	if w.piece.dstHit != nil {
+		nat := Translation{Original: w.piece.original, Translated: w.piece.translated, target: w.piece.mapped}
+		out.piece.original = nat.Before(s)
 	}
 	return out
 }

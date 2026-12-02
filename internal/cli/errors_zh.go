@@ -3,16 +3,13 @@ package cli
 import (
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
-	"os"
 	"regexp"
-	"strings"
-	"time"
 
 	"github.com/gatework/firemon"
 	"github.com/gatework/firemon/adapter/filestore"
 	"github.com/gatework/firemon/intake"
+	"github.com/gatework/firemon/internal/bootstrap"
 )
 
 // vendor parses a vendor flag with a Chinese error that says what to set.
@@ -33,7 +30,7 @@ func vendor(flag, value string) (firemon.Vendor, error) {
 // snapshotError explains a snapshot that cannot be loaded.
 func snapshotError(err error, name, store string) error {
 	if errors.Is(err, filestore.ErrNotFound) {
-		return &usageError{fmt.Errorf("快照 %s 不存在（快照目录 %s）：先用 firemon collect --name %s 保存，或用 --snapshot-store 指定快照目录", name, store, name)}
+		return &usageError{fmt.Errorf("快照 %s 不存在（快照目录 %s）：请用 firemon snapshot list 核对名称，或用 --snapshot-store 指定目录", name, store)}
 	}
 	return fmt.Errorf("读取快照 %s 失败：%w", name, err)
 }
@@ -57,6 +54,7 @@ var cobraErrors = []struct {
 	{regexp.MustCompile(`unknown shorthand flag: '(.)' in (\S+)`), "未知参数：-$1（$2）"},
 	{regexp.MustCompile(`flag needs an argument: (\S+)`), "参数 $1 需要一个值"},
 	{regexp.MustCompile(`invalid argument "([^"]*)" for "([^"]*)" flag: .*`), "参数 $2 的值 \"$1\" 无效"},
+	{regexp.MustCompile(`accepts 1 arg\(s\), received \d+`), "需要一个位置参数，请按命令帮助填写"},
 	{regexp.MustCompile(`accepts 0 arg\(s\), received \d+`), "不接受位置参数，请用 --参数名 值 的形式输入"},
 	{regexp.MustCompile(`accepts at most (\d+) arg\(s\), received (\d+)`), "最多接受 $1 个位置参数，实际给了 $2 个"},
 }
@@ -65,8 +63,14 @@ var cobraErrors = []struct {
 // and file errors in Chinese, everything else as it is.
 func localizeError(err error) string {
 	switch {
+	case errors.Is(err, bootstrap.ErrMultipleVirtualSystems):
+		return "配置包含多个虚拟系统，请分别提供各虚拟系统的配置再核对策略"
+	case errors.Is(err, bootstrap.ErrChangeVirtualSystem):
+		return "当前策略属于非默认虚拟系统，变更命令需要在该虚拟系统内单独审阅"
 	case errors.Is(err, intake.ErrFamilyMismatch):
 		return "源和目的的地址族不同（IPv4 与 IPv6）：没有报文会从一端到另一端，请检查输入"
+	case errors.Is(err, intake.ErrAmbiguousService):
+		return "服务名在设备服务表中有不同定义，请写明确的协议/端口（如 tcp/443）"
 	case errors.Is(err, intake.ErrInvalidItem):
 		return "输入中有无法识别的项（见上），请修正后重试：查询只按完整的输入回答"
 	case errors.Is(err, intake.ErrNoSource):
@@ -89,46 +93,4 @@ func localizeError(err error) string {
 		msg = c.re.ReplaceAllString(msg, c.repl)
 	}
 	return msg
-}
-
-// detectVendor names the vendor of a configuration file from its first
-// lines: PAN-OS set commands or a StoneOS version banner and commands; ""
-// when it cannot tell.
-func detectVendor(path string) string {
-	f, err := os.Open(path)
-	if err != nil {
-		return ""
-	}
-	defer f.Close()
-	head := make([]byte, 64<<10)
-	n, _ := io.ReadFull(f, head)
-	text := string(head[:n])
-	switch {
-	case strings.Contains(text, "\nset deviceconfig ") || strings.Contains(text, "\nset rulebase ") || strings.HasPrefix(text, "set "):
-		return "paloalto"
-	case strings.Contains(text, "StoneOS") || strings.Contains(text, "\nVersion 5.") || strings.Contains(text, "\nip vrouter ") || strings.Contains(text, "\nrule id "):
-		return "hillstone"
-	default:
-		return ""
-	}
-}
-
-// deviceTimezone returns the IANA time zone a configuration sets for the
-// device (PAN-OS "deviceconfig system timezone"), when it is valid.
-func deviceTimezone(path string) string {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return ""
-	}
-	for line := range strings.SplitSeq(string(raw), "\n") {
-		rest, ok := strings.CutPrefix(strings.TrimSpace(line), "set deviceconfig system timezone ")
-		if !ok {
-			continue
-		}
-		tz := strings.Trim(strings.TrimSpace(rest), `"`)
-		if _, err := time.LoadLocation(tz); err == nil {
-			return tz
-		}
-	}
-	return ""
 }

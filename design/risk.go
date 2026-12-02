@@ -108,7 +108,7 @@ func (p *Plan) Risks(fw *firemon.Firewall) []Risk {
 		return nil
 	}
 	cfg := fw.Config()
-	if Apply(cfg, p.Changes) != nil {
+	if applyChanges(cfg, p.Changes) != nil {
 		return nil
 	}
 	after, err := firemon.Compile(cfg)
@@ -127,7 +127,7 @@ func (p *Plan) Risks(fw *firemon.Firewall) []Risk {
 			continue
 		}
 		if r, ok := after.Rule(id); ok && r.Action() == firemon.ActionPermit {
-			out = append(out, permitRisks(r)...)
+			out = append(out, permitRisks(after, r)...)
 		}
 	}
 	for _, id := range p.Bypassed {
@@ -140,8 +140,11 @@ func (p *Plan) Risks(fw *firemon.Firewall) []Risk {
 }
 
 // permitRisks grades what a permit rule opens.
-func permitRisks(r *firemon.Rule) []Risk {
+func permitRisks(fw *firemon.Firewall, r *firemon.Rule) []Risk {
 	m := r.Match()
+	if r.DefaultPorts() {
+		m.Service, _ = fw.RuleServices(r, r.Applications())
+	}
 	var out []Risk
 	for _, side := range []traffic.AddressSet{m.Src, m.Dst} {
 		switch {

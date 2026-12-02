@@ -95,7 +95,7 @@ func (fw *Firewall) IdentifyApplications(s traffic.ServiceSet) []AppGuess {
 // holds, recursively and lowercase; false when name is not a group.
 func (fw *Firewall) ApplicationGroupMembers(name string) ([]string, bool) {
 	members, ok := fw.appGroups[strings.ToLower(name)]
-	return members, ok
+	return slices.Clone(members), ok
 }
 
 // expandAppGroups resolves application groups into their members, keeping
@@ -153,6 +153,44 @@ func (fw *Firewall) KnowsApplication(app string) bool {
 	}
 	_, ok := fw.appGroups[strings.ToLower(app)]
 	return ok
+}
+
+// RuleServices resolves the service operands of r, including the default
+// services of the supplied applications that r admits. An incomplete
+// object or application book yields the known subset and false.
+func (fw *Firewall) RuleServices(r *Rule, apps []string) (traffic.ServiceSet, bool) {
+	spec := r.Spec()
+	var set traffic.ServiceSet
+	exact := true
+	for _, name := range spec.Services {
+		service, ok := fw.services[name]
+		exact = exact && ok && service.exact()
+		if !service.overstated {
+			set = set.Union(service.set)
+		}
+	}
+	for _, e := range spec.ServiceEntries {
+		set = set.Union(e.Set())
+	}
+	if !r.DefaultPorts() {
+		if len(spec.Services)+len(spec.ServiceEntries) == 0 {
+			set = traffic.AnyService()
+		}
+		return set, exact
+	}
+	admitted := false
+	for _, app := range apps {
+		if !r.MatchesApplication(app) {
+			continue
+		}
+		admitted = true
+		ports, ok := fw.ApplicationPorts(app)
+		if !ok || ports.IsEmpty() {
+			exact = false
+		}
+		set = set.Union(ports)
+	}
+	return set, exact && admitted
 }
 
 // ApplicationDisplay returns how the configuration spells app: the

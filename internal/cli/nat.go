@@ -19,8 +19,8 @@ type natFlags struct {
 
 func (n *natFlags) register(f *pflag.FlagSet) {
 	f.StringVar(&n.mode, "nat", "", "同时设计 NAT：snat（源地址转换，PAT）、dnat（发布服务器端口）、static（一对一）")
-	f.StringVar(&n.address, "nat-ip", "", "公网地址：snat 的转换后源地址，或 dnat/static 发布的服务器地址")
-	f.Uint16Var(&n.port, "nat-port", 0, "dnat 发布的端口（默认与服务端口相同）")
+	f.StringVar(&n.address, "nat-ip", "", "公网侧地址：SNAT 转换后的源 IP，或 DNAT/一对一映射向客户端发布的 IP")
+	f.Uint16Var(&n.port, "nat-port", 0, "DNAT 的公网端口；--service 指定后端服务端口，默认内外端口相同")
 	f.StringVar(&n.iface, "egress", "", "snat 的出接口（默认按路由确定）")
 }
 
@@ -42,6 +42,9 @@ func (n *natFlags) intent() (*design.NATIntent, error) {
 		in.Mode = design.NATModeStatic
 	default:
 		return nil, fmt.Errorf("--nat %q：可选 snat、dnat 或 static", n.mode)
+	}
+	if n.iface != "" && in.Mode != design.NATModeSource {
+		return nil, errors.New("--egress 只用于 snat")
 	}
 	if n.address != "" {
 		a, err := netip.ParseAddr(strings.TrimSpace(n.address))

@@ -9,22 +9,23 @@ import (
 
 	"github.com/gatework/firemon/design"
 	"github.com/gatework/firemon/intake"
-	"github.com/gatework/firemon/traffic"
+	"github.com/gatework/firemon/internal/bootstrap"
+	"github.com/gatework/firemon/report"
 )
 
 func newBlockCmd(o *options) *cobra.Command {
-	var src, dst, service, name, description string
+	var src, dst, service, name, description, planOut string
 	var noLog bool
+	var verbosity int
 	cmd := &cobra.Command{
 		Use:   "block [--src 源] [--dst 目的] [--service 服务]",
-		Short: "全网封堵：在每台防火墙上拒绝某个地址或服务，已封堵的说明由哪条策略拒绝",
-		Long: "对库存中的每台防火墙（或 --config/--snapshot-name 指定的一台）检查这些流量是否在所有区域之间都被拒绝：\n" +
-			"  已被拒绝策略挡住的，说明是哪条策略；否则设计一条拒绝策略（区域为任意），放在第一条可能匹配这些流量的策略之前，\n" +
-			"  验证在所有区域之间都拒绝、其他流量不受影响，并给出命令与回退。只靠默认拒绝的也会新增显式封堵策略。\n" +
-			"源、目的省略表示任意，服务省略表示全部：\n" +
-			"  firemon block --dst 203.0.113.66                 封堵访问某个地址的全部流量\n" +
-			"  firemon block --src 198.51.100.7 --service 445   封堵某个地址访问 445 端口\n" +
-			"退出码：0 已全部封堵，3 有已验证的封堵方案待执行，4 需确认，2 输入、参数或文件错误，1 运行错误。",
+		Short: "核查指定流量是否已被显式拒绝，并设计封堵策略",
+		Long: "指定威胁来源（--src）或受保护目的地址（--dst），可用 --service 限定服务。\n" +
+			"对每台独立设备或每个 HA 集群，核查所有安全区域对的显式拒绝策略。仅由默认动作拒绝时，仍设计显式封堵。\n" +
+			"默认列出已封堵的拒绝策略，或待新增策略的定义及插入位置。新策略置于首条可能匹配的策略之前。验证封堵范围后可用 --plan-out 导出供 deploy 审阅。\n" +
+			"退出码 0 表示已全部封堵，3 表示已有待执行方案，4 表示至少一项需复核。",
+		Example: "  firemon block --dst 203.0.113.66\n" +
+			"  firemon block --config edge.conf --host 192.0.2.1 --src 198.51.100.7 --service tcp/445 --plan-out plans",
 		Args: func(_ *cobra.Command, args []string) error {
 			if len(args) > 0 {
 				return &usageError{errors.New("不接受位置参数：请用 --src、--dst、--service")}
@@ -36,13 +37,15 @@ func newBlockCmd(o *options) *cobra.Command {
 				return &usageError{errors.New("需要 --src 或 --dst 指定要封堵的地址")}
 			}
 			return o.block(cmd, blockRequest{src: cmp.Or(src, "any"), dst: cmp.Or(dst, "any"), service: cmp.Or(service, "any"),
-				name: name, description: description, noLog: noLog})
+				name: name, description: description, noLog: noLog, planOut: planOut, verbosity: verbosity})
 		},
 	}
 	f := cmd.Flags()
 	f.StringVar(&src, "src", "", "要封堵的源地址（省略为任意）")
 	f.StringVar(&dst, "dst", "", "要封堵的目的地址（省略为任意）")
 	f.StringVar(&service, "service", "", "要封堵的服务，例如 445、tcp/3389（省略为全部）")
+	f.StringVar(&planOut, "plan-out", "", "方案目录。每个已评估且需变更的设备导出一份，HA 集群仅导出本次评估成员的方案")
+	f.CountVarP(&verbosity, "verbose", "v", "-v 补充输入解析说明，-vv 增加设备变更和回退命令")
 	f.StringVar(&name, "name", "", "封堵策略名称，例如工单号（默认 B-日期-序号，如 B-20261118-001）")
 	f.StringVar(&description, "description", "", "封堵策略描述（默认 名称-By-Firemon）")
 	f.BoolVar(&noLog, "no-log", false, "封堵策略不记录日志（默认记录拒绝和会话结束）")
@@ -50,18 +53,24 @@ func newBlockCmd(o *options) *cobra.Command {
 }
 
 type blockRequest struct {
-	src, dst, service, name, description string
-	noLog                                bool
+	src, dst, service, name, description, planOut string
+	noLog                                         bool
+	verbosity                                     int
 }
 
 // blockResult is the JSON form of one firewall's block.
 type blockResult struct {
-	Cluster   string         `json:"cluster"`
-	Firewall  string         `json:"firewall"`
-	Members   []string       `json:"members"`
-	BlockedBy []string       `json:"blocked_by,omitempty"`
-	Plan      *design.Plan   `json:"plan,omitempty"`
-	Script    *design.Script `json:"script,omitempty"`
+	Disposition  string               `json:"disposition"`
+	ReviewReason string               `json:"review_reason,omitempty"`
+	Artifact     string               `json:"artifact,omitempty"`
+	Cluster      string               `json:"cluster"`
+	Firewall     string               `json:"firewall"`
+	Members      []string             `json:"members"`
+	BlockedBy    []string             `json:"blocked_by,omitempty"`
+	BlockedRules []report.RuleDetail  `json:"blocked_rules,omitempty"`
+	PlannedRules []report.PlannedRule `json:"planned_rules,omitempty"`
+	Plan         *design.Plan         `json:"plan,omitempty"`
+	Script       *design.Script       `json:"script,omitempty"`
 }
 
 func (o *options) block(cmd *cobra.Command, req blockRequest) error {
@@ -72,93 +81,121 @@ func (o *options) block(cmd *cobra.Command, req blockRequest) error {
 	opts := intakeOptions(platforms, fws)
 	in, err := intake.Parse(req.src, req.dst, req.service, opts)
 	if err != nil {
-		printNotes(&printer{w: cmd.OutOrStdout()}, in.Notes)
+		printNotes(inputPrinter(cmd, o.json), in.Notes)
 		return &usageError{err}
 	}
-	intent := design.Intent{Src: in.Src, Dst: in.Dst, Service: in.Service, Name: req.name, Description: req.description,
-		NoLog: req.noLog, LogSetting: o.logSetting}
-	if intent.Service.IsEmpty() {
-		intent.Service = traffic.AnyService()
-	}
-	var out []blockResult
-	pending, undecided := false, false
-	for _, cluster := range inv.Clusters() {
-		name := inv.Primary(cluster)
-		platform := platforms[name]
-		bp, err := design.New(inv.Firewall(cluster), design.Options{Now: o.deps.Now, Naming: platform.Naming, Capabilities: platform.Capabilities}).PlanBlock(intent)
+	intent := design.ForScope(in.Scope())
+	intent.Name, intent.Description = req.name, req.description
+	intent.NoLog, intent.LogSetting = req.noLog, o.logSetting
+	clusters := inv.Clusters()
+	out := make([]blockResult, 0, len(clusters))
+	var pending, undecided int
+	for _, cluster := range clusters {
+		target := reviewTarget(inv, platforms, cluster)
+		r, err := o.planBlock(cmd, intent, req.planOut, target)
 		if err != nil {
 			return err
 		}
-		r := blockResult{Cluster: cluster, Firewall: name, Members: inv.Members(cluster), BlockedBy: bp.BlockedBy, Plan: bp.Plan}
-		switch {
-		case !bp.Verified:
-			undecided = true
-		case len(bp.Changes) == 0:
-		default:
-			script, err := platform.Render(bp.Plan)
-			if err != nil {
-				return err
-			}
-			r.Script, pending = &script, true
+		switch r.Disposition {
+		case "review":
+			undecided++
+		case "planned":
+			pending++
 		}
 		out = append(out, r)
 	}
 	if o.json {
-		if err := writeJSON(cmd, out); err != nil {
+		if err := writeJSON(cmd.OutOrStdout(), out); err != nil {
 			return err
 		}
-	} else if err := printBlock(cmd, in.Notes, out); err != nil {
+	} else if err := printBlock(cmd, req, in.Notes, out, pending, undecided); err != nil {
 		return err
 	}
 	switch {
-	case undecided:
+	case undecided > 0:
 		return errUndecided
-	case pending:
+	case pending > 0:
 		return errNotAllowed
 	default:
 		return nil
 	}
 }
 
-func printBlock(cmd *cobra.Command, notes []intake.Note, out []blockResult) error {
-	p := &printer{w: cmd.OutOrStdout()}
-	todo := 0
-	for _, r := range out {
-		if len(r.Plan.Changes) > 0 || !r.Plan.Verified {
-			todo++
+func (o *options) planBlock(cmd *cobra.Command, intent design.Intent, dir string, target fleetCluster) (blockResult, error) {
+	r := blockResult{Cluster: target.Name}
+	for _, device := range target.Devices {
+		r.Members = append(r.Members, device.Name)
+		if device.Evaluated {
+			r.Firewall = device.Name
 		}
 	}
-	if todo == 0 {
-		p.f("结论：已在全部 %d 台防火墙上封堵\n", len(out))
-	} else {
-		p.f("结论：%d 台防火墙需要新增封堵策略（共 %d 台）\n", todo, len(out))
+	planner := design.New(target.Firewall, design.Options{Now: o.deps.Now, Naming: target.Platform.Naming, Capabilities: target.Platform.Capabilities})
+	bp, err := planner.PlanBlockContext(cmd.Context(), intent)
+	if err != nil {
+		return r, err
 	}
-	if len(notes) > 0 {
+	r.Plan, r.BlockedBy = bp.Plan, bp.BlockedBy
+	r.BlockedRules = report.RuleDefinitions(target.Firewall, bp.BlockedBy)
+	switch {
+	case !bp.Verified:
+		r.Disposition = "review"
+		r.ReviewReason = cmp.Or(zhReason(bp.VerifyError), strings.Join(bp.Unknown, "、"), "封堵范围尚未通过验证")
+	case len(bp.Changes) == 0:
+		r.Disposition = "blocked"
+	default:
+		script, err := target.Platform.Render(bp.Plan)
+		if errors.Is(err, bootstrap.ErrChangeVirtualSystem) {
+			r.Disposition, r.ReviewReason = "review", localizeError(err)
+			return r, nil
+		}
+		if err != nil {
+			return r, err
+		}
+		r.Disposition, r.Script = "planned", &script
+		r.PlannedRules = report.PlannedRules(target.Firewall, bp.Plan)
+		r.Artifact, err = o.exportPlan(cmd, dir, target, bp.Plan)
+		if err != nil {
+			return r, err
+		}
+	}
+	return r, nil
+}
+
+func printBlock(cmd *cobra.Command, req blockRequest, notes []intake.Note, out []blockResult, pending, undecided int) error {
+	p := &printer{w: cmd.OutOrStdout()}
+	members := 0
+	for _, r := range out {
+		members += len(r.Members)
+	}
+	p.f("封堵范围：%s → %s，服务 %s\n", req.src, req.dst, req.service)
+	p.f("结论：物理成员 %d 台，评估对象 %d 个。已显式封堵 %d，待执行 %d，需复核 %d。\n", members, len(out), len(out)-pending-undecided, pending, undecided)
+	if req.verbosity > 0 {
 		printNotes(p, notes)
 	}
 	for _, r := range out {
-		switch {
-		case r.Plan.Verified && len(r.Plan.Changes) == 0:
-			p.f("\n■ %s：已封堵（拒绝策略 %s）\n", r.Cluster, joinIDs(r.BlockedBy))
-		case r.Script == nil:
-			p.f("\n■ %s：需确认，封堵方案验证未通过（%s），不输出命令\n", r.Cluster, r.Plan.VerifyError)
-		default:
-			p.f("\n■ %s：需新增封堵策略\n", r.Cluster)
-			p.f("  处置：%s，在 %s 上执行%s（已验证：所有区域之间都拒绝这些流量，其他流量不受影响）\n", actionSummary(r.Plan), r.Firewall, haNote(devicesOf(r.Members), r.Firewall))
-			n := 0
-			for _, c := range r.Plan.Changes {
-				if line := ruleChangeText(c); line != "" {
-					n++
-					p.f("    %d. %s\n", n, line)
-				}
+		p.f("\n%s", r.Cluster)
+		if r.Cluster != r.Firewall || len(r.Members) > 1 {
+			p.f("（评估设备 %s）", r.Firewall)
+		}
+		switch r.Disposition {
+		case "blocked":
+			p.f("：已显式封堵，拒绝策略 %s\n", joinIDs(r.BlockedBy))
+			for _, rule := range r.BlockedRules {
+				printRuleDetail(p, rule)
 			}
-			p.f("    命令：\n")
-			for _, c := range r.Script.Commands {
-				p.f("      %s\n", c)
+		case "review":
+			p.f("：需复核，%s\n", r.ReviewReason)
+		case "planned":
+			p.f("：需新增封堵策略，已验证各区域间的封堵范围\n")
+			if r.Artifact != "" {
+				p.f("  方案文件 %s\n", r.Artifact)
 			}
-			p.f("    回退：\n")
-			for _, c := range r.Script.Rollback {
-				p.f("      %s\n", c)
+			for i, rule := range r.PlannedRules {
+				printPlannedRule(p, i+1, rule)
+			}
+			printPlanAnchors(p, r.PlannedRules, r.BlockedRules)
+			if req.verbosity >= 2 {
+				p.f("  下发命令\n%s  回退命令\n%s", commandText(r.Script.Commands), commandText(r.Script.Rollback))
 			}
 		}
 	}

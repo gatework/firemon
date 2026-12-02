@@ -71,7 +71,7 @@ func (e *Engine) evaluate(p *Path, at time.Time) {
 // reaches reports whether s overlaps undecided traffic.
 func (ev *evaluator) reaches(s traffic.Space) bool {
 	for _, pc := range ev.pieces {
-		if addressesOverlap(pc.space, s) && pc.space.Overlaps(s) {
+		if pc.space.Overlaps(s) {
 			return true
 		}
 	}
@@ -152,13 +152,15 @@ func (ev *evaluator) decide(r *firemon.Rule, match traffic.Space, o Outcome) {
 // replaces, and the rest. Pieces s does not touch stay where they are; the
 // list is copied only once a piece changes, since most rules touch none.
 func (ev *evaluator) split(s traffic.Space, onHit func(pc piece, hit traffic.Space) []piece) {
+	// All remaining pieces are subsets of the original policy space.
+	if len(ev.pieces) > 1 && !addressesOverlap(ev.path.Policy, s) {
+		return
+	}
 	var next []piece
+	var rest [3]traffic.Space
 	changed := false
 	for i, pc := range ev.pieces {
-		var hit traffic.Space
-		if addressesOverlap(pc.space, s) {
-			hit = pc.space.Intersect(s)
-		}
+		hit, outside := pc.space.Partition(s, rest[:0])
 		if hit.IsEmpty() {
 			if changed {
 				next = append(next, pc)
@@ -171,7 +173,7 @@ func (ev *evaluator) split(s traffic.Space, onHit func(pc piece, hit traffic.Spa
 			changed = true
 		}
 		next = append(next, onHit(pc, hit)...)
-		for _, rest := range pc.space.Subtract(s) {
+		for _, rest := range outside {
 			next = append(next, piece{space: rest, possible: pc.possible, assumed: pc.assumed})
 		}
 	}

@@ -2,6 +2,7 @@ package converge
 
 import (
 	"cmp"
+	"context"
 	"errors"
 	"fmt"
 	"runtime"
@@ -43,6 +44,8 @@ type Selection struct {
 type PlanOptions struct {
 	Now    func() time.Time
 	Naming design.Naming
+	// Workers caps concurrent rule proofs. Zero uses GOMAXPROCS.
+	Workers int
 }
 
 // Plan designs the changes that resolve the selected Safe findings and
@@ -53,6 +56,14 @@ type PlanOptions struct {
 // first. Deleting rules can leave more objects unused: review again after
 // applying.
 func Plan(fw *firemon.Firewall, rep Report, sel Selection, opts PlanOptions) (*design.Plan, error) {
+	return PlanContext(context.Background(), fw, rep, sel, opts)
+}
+
+// PlanContext plans a cleanup and stops the policy proof when ctx is canceled.
+func PlanContext(ctx context.Context, fw *firemon.Firewall, rep Report, sel Selection, opts PlanOptions) (*design.Plan, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	now := opts.Now
 	if now == nil {
 		now = time.Now
@@ -76,13 +87,21 @@ func Plan(fw *firemon.Firewall, rep Report, sel Selection, opts PlanOptions) (*d
 		}
 	}
 	for _, f := range chosen {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if err := b.add(f); err != nil {
 			return nil, err
 		}
 	}
-	return design.NewCleanupPlan(fw, b.changes(), now(), func(before, after *firemon.Firewall, at time.Time) error {
-		return verify(before, after, b.affected, b.merged, at)
-	})
+	ids := make([]string, len(chosen))
+	for i, f := range chosen {
+		ids[i] = f.ID
+	}
+	affected, merged, workers := b.affected, b.merged, opts.Workers
+	return design.NewCleanupPlanContext(ctx, fw, b.changes(), now(), func(ctx context.Context, before, after *firemon.Firewall, at time.Time) error {
+		return verify(ctx, before, after, affected, merged, at, workers)
+	}, ids...)
 }
 
 func selectFindings(rep Report, sel Selection) ([]Finding, error) {
@@ -293,7 +312,7 @@ func (b *builder) changes() []design.Change {
 
 // verify compares each affected rule's possible traffic across all relevant
 // time states. Merged rules must also preserve the union of their matches.
-func verify(fw, after *firemon.Firewall, affected []*firemon.Rule, merged []mergeCheck, at time.Time) error {
+func verify(ctx context.Context, fw, after *firemon.Firewall, affected []*firemon.Rule, merged []mergeCheck, at time.Time, workers int) error {
 	for _, m := range merged {
 		r, ok := after.Rule(m.keep)
 		if !ok || !(withinRegion(traffic.NewRegion(r.Match()), m.want) && withinRegion(m.want, traffic.NewRegion(r.Match()))) {
@@ -303,7 +322,7 @@ func verify(fw, after *firemon.Firewall, affected []*firemon.Rule, merged []merg
 	zones := zoneNames(fw.Config())
 	beforeEngine, afterEngine := query.New(fw, query.Options{}), query.New(after, query.Options{})
 	timed := slices.Concat(scheduledRules(fw), scheduledRules(after))
-	return parallel(affected, func(r *firemon.Rule) error {
+	return parallel(ctx, affected, workers, func(r *firemon.Rule) error {
 		if r.Ignored() || r.ExpiredAt(at) || r.Bound().IsEmpty() {
 			return nil
 		}
@@ -318,7 +337,7 @@ func verify(fw, after *firemon.Firewall, affected []*firemon.Rule, merged []merg
 			return fmt.Errorf("converge: schedule proof for rule %s: %w", r.ID(), err)
 		}
 		for _, instant := range times {
-			if err := sameDecisions(beforeEngine, afterEngine, r, zones, instant); err != nil {
+			if err := sameDecisions(ctx, beforeEngine, afterEngine, r, zones, instant); err != nil {
 				return err
 			}
 		}
@@ -333,18 +352,20 @@ func scheduledRules(fw *firemon.Firewall) []*firemon.Rule {
 
 // sameDecisions compares the decisions of rule r's traffic before and
 // after on every zone pair r applies to.
-func sameDecisions(before, after *query.Engine, r *firemon.Rule, zones []string, at time.Time) error {
+func sameDecisions(ctx context.Context, before, after *query.Engine, r *firemon.Rule, zones []string, at time.Time) error {
 	for _, pair := range pairsOf(r, zones) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		a, b := before.Evaluate(pair.from, pair.to, r.Bound(), at), after.Evaluate(pair.from, pair.to, r.Bound(), at)
 		if a.Incomplete || b.Incomplete {
 			return fmt.Errorf("converge: verification of rule %s exceeded the budget", r.ID())
 		}
-		// Each evaluation partitions the same bound among the outcomes
-		// (first match, then the default for the rest): when every
-		// outcome's region before lies within the same outcome's region
-		// after, the two partitions are equal, so one direction suffices.
-		for _, o := range []query.Outcome{query.OutcomePermit, query.OutcomeDeny, query.OutcomeDefault, query.OutcomeUnknown, query.OutcomeUnset} {
-			if !withinRegion(a.Region(o), b.Region(o)) {
+		// Both evaluations partition the same bound. Every packet must
+		// keep its disposition, logging, inspection and policy group.
+		observed := treatmentRegions(b)
+		for key, spaces := range treatmentRegions(a) {
+			if !withinRegion(traffic.DisjointRegion(spaces...), traffic.DisjointRegion(observed[key]...)) {
 				return fmt.Errorf("%w: rule %s, %s -> %s", ErrPolicyChanged, r.ID(), pair.from, pair.to)
 			}
 		}
@@ -352,22 +373,65 @@ func sameDecisions(before, after *query.Engine, r *firemon.Rule, zones []string,
 	return nil
 }
 
+type disposition struct {
+	outcome   query.Outcome
+	treatment treatment
+}
+
+func treatmentRegions(p query.Path) map[disposition][]traffic.Space {
+	regions := make(map[disposition][]traffic.Space)
+	for _, d := range p.Decisions {
+		key := disposition{outcome: d.Outcome}
+		if d.Rule != nil {
+			key.treatment = treatmentOf(d.Rule)
+		}
+		regions[key] = append(regions[key], d.Space.Spaces()...)
+	}
+	return regions
+}
+
 // parallel runs check for every rule on a bounded number of goroutines and
 // returns the first error in rule order, so the result does not depend on
 // scheduling. The engines are safe for concurrent use.
-func parallel(rules []*firemon.Rule, check func(*firemon.Rule) error) error {
-	errs := make([]error, len(rules))
-	sem := make(chan struct{}, runtime.GOMAXPROCS(0))
-	var wg sync.WaitGroup
-	for i, r := range rules {
-		wg.Add(1)
-		sem <- struct{}{}
-		go func() {
-			defer func() { <-sem; wg.Done() }()
-			errs[i] = check(r)
-		}()
+func parallel(ctx context.Context, rules []*firemon.Rule, workers int, check func(*firemon.Rule) error) error {
+	workers = max(1, min(cmp.Or(workers, runtime.GOMAXPROCS(0)), len(rules)))
+	if workers == 1 {
+		for _, r := range rules {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := check(r); err != nil {
+				return err
+			}
+		}
+		return ctx.Err()
 	}
+	errs := make([]error, len(rules))
+	work := make(chan int)
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Go(func() {
+			for i := range work {
+				if ctx.Err() != nil {
+					return
+				}
+				errs[i] = check(rules[i])
+			}
+		})
+	}
+dispatch:
+	for i := range rules {
+		select {
+		case work <- i:
+		case <-ctx.Done():
+			break dispatch
+		}
+	}
+	close(work)
 	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	for _, err := range errs {
 		if err != nil {
 			return err

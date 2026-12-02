@@ -20,6 +20,8 @@ type Capabilities struct {
 	MultiProtocolServices bool
 	// NegateAddresses: rules can negate their source or destination.
 	NegateAddresses bool
+	// NATZones permits explicit source and destination zone restrictions on NAT.
+	NATZones bool
 	// RuleTypes: rules can be intrazone or interzone only.
 	RuleTypes bool
 	// ApplicationDefault: services can be the applications' default ports.
@@ -45,6 +47,8 @@ type Capabilities struct {
 	// rule owns its bindings. An empty ID denotes ordered, numeric entries
 	// in one routing policy per ingress zone or interface.
 	PerRulePolicyRouteID string
+	// SymmetricReturn supports enforcing an established session's return path.
+	SymmetricReturn bool
 	// ApplicationAlias maps a source application to a target signature.
 	ApplicationAlias func(Vendor, string) (string, bool)
 	// ServiceApplication maps a portless service to a target application.

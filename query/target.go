@@ -1,7 +1,6 @@
 package query
 
 import (
-	"net/netip"
 	"slices"
 
 	"github.com/gatework/firemon"
@@ -119,67 +118,32 @@ func (e *Engine) applicationService(s traffic.ServiceSet, app string) traffic.Se
 // discoverDomain routes a domain target by its resolved addresses, or
 // through the default route when they are unknown.
 func (e *search) discoverDomain(req Request, table *firemon.RoutingTable, domain string) ([]Path, traffic.AddressSet, bool) {
-	if addrs := req.Resolved[domain]; len(addrs) > 0 {
-		var dst traffic.AddressSet
-		for _, a := range addrs {
-			dst = dst.Union(traffic.NewAddressSet(netip.PrefixFrom(a.Unmap(), a.Unmap().BitLen())))
-		}
-		r := req
-		r.Dst = dst
-		return e.discover(r, table)
+	dst := req.domainRoute
+	if dst.IsEmpty() {
+		dst = req.DomainAddresses(domain)
 	}
-	var paths []Path
-	for _, fam := range []traffic.AddressSet{traffic.AnyIPv4(), traffic.AnyIPv6()} {
-		r := req
-		r.Src, r.Dst = req.Src.Intersect(fam), fam
-		if r.Src.IsEmpty() {
-			continue
-		}
-		for _, in := range e.ingress(r, table) {
-			inTable := e.tableOf(in.vr, table)
-			def, ok := e.defaultEgress(r, inTable, fam)
-			if !ok {
-				continue
-			}
-			// An unresolved name leaves by the default route, so its address
-			// is one the default route forwards: not in any more specific route.
-			pc := natPiece{original: traffic.Space{Src: in.addrs, Dst: def.addrs, Service: r.Service}}
-			pc.translated = pc.original
-			for _, rt := range e.policyRoute(pc, in) {
-				out := def
-				if rt.out != nil {
-					if rt.out.iface == "" {
-						continue
-					}
-					out = *rt.out
-				}
-				out.addrs = rt.piece.translated.Dst
-				if !e.admit() {
-					return paths, traffic.AddressSet{}, true
-				}
-				paths = append(paths, e.routedPath(in, out, rt))
-			}
-		}
+	if dst.IsEmpty() {
+		// Discovery restricts unknown answers to the default route of each
+		// ingress before applying the ordinary NAT and forwarding stages.
+		dst = traffic.AnyAddress()
 	}
-	return paths, traffic.AddressSet{}, false
+	req.Dst = dst
+	return e.discover(req, table)
 }
 
-// defaultEgress is where traffic to an unknown Internet address leaves: the
-// interface of the default route, or the requested zone.
-func (e *Engine) defaultEgress(req Request, table *firemon.RoutingTable, family traffic.AddressSet) (hop, bool) {
-	if req.ToZone != "" {
-		return hop{vr: tableName(table), zone: req.ToZone, prefixLen: -1, addrs: req.Dst}, true
-	}
+// defaultDestinations excludes addresses covered by more specific routes.
+// Forwarding subsequently resolves all default exits, including next-VR.
+func defaultDestinations(table *firemon.RoutingTable, family traffic.AddressSet) traffic.AddressSet {
 	if table == nil {
-		return hop{}, false
+		return traffic.AddressSet{}
 	}
 	egress, _ := table.Lookup(family)
 	for _, g := range egress {
-		if g.Route.Destination.Bits() == 0 && g.Interface != "" {
-			return hop{vr: table.Name(), zone: g.Zone, iface: g.Interface, prefixLen: 0, addrs: g.Addresses}, true
+		if g.Route.Destination.Bits() == 0 && !g.Route.Discard {
+			return g.Addresses // every equal-cost default covers this same set
 		}
 	}
-	return hop{}, false
+	return traffic.AddressSet{}
 }
 
 // view is how one rule matches one path's target.
@@ -218,13 +182,6 @@ func (e *Engine) ruleView(r *firemon.Rule, p *Path) view {
 			// book leaves unclaimed.
 			v.decidable, v.certain, unknownApp = false, traffic.Space{}, true
 		}
-		if r.DefaultPorts() && v.decidable {
-			if ports, ok := e.admittedPorts(r, apps); ok {
-				v.match.Service, v.bound.Service = ports, ports
-			} else {
-				v.decidable = false
-			}
-		}
 	} else if ports, ok := e.appPorts[r]; ok {
 		v = appPortsView(v, r, ports, p)
 		if v.skip {
@@ -234,13 +191,28 @@ func (e *Engine) ruleView(r *firemon.Rule, p *Path) view {
 	if v = e.conditionView(r, p, v, named); v.skip {
 		return v
 	}
+	if unknownApp {
+		v.decidable, v.certain = false, traffic.Space{}
+	} else if named && r.DefaultPorts() {
+		ports, exact := e.fw.RuleServices(r, apps)
+		v.match.Service = ports
+		if exact {
+			v.bound.Service = ports
+		} else {
+			if v.decidable {
+				v.certain = v.match // an explicit service may still decide
+			}
+			v.decidable, unknownApp = false, true
+		}
+	}
 	if p.Domain == "" {
 		if !v.decidable && !p.strict && !unknownApp && byDomain(r) && r.DecidableWithout(e.settledKinds(named)...) {
 			v.domainPremise = true
 		}
 		return v
 	}
-	return domainView(v, r.DstDomains(), r.DecidableFor(true, named), p.Domain, p.DomainResolved, p.Policy.Dst)
+	covered, possible := r.DomainBounds(p.Domain)
+	return domainView(v, covered, possible, p.DomainResolved, p.Policy.Dst)
 }
 
 // matchApps are the applications a path is matched as: the family of an
@@ -253,23 +225,6 @@ func (p *Path) matchApps() []string {
 		return []string{p.Application}
 	}
 	return nil
-}
-
-// admittedPorts are the standard ports of the applications of apps that
-// an application-default rule admits; false when one is unknown.
-func (e *Engine) admittedPorts(r *firemon.Rule, apps []string) (traffic.ServiceSet, bool) {
-	var out traffic.ServiceSet
-	for _, a := range apps {
-		if !r.MatchesApplication(a) {
-			continue
-		}
-		ports, ok := e.fw.ApplicationPorts(a)
-		if !ok || ports.IsEmpty() {
-			return traffic.ServiceSet{}, false
-		}
-		out = out.Union(ports)
-	}
-	return out, !out.IsEmpty()
 }
 
 // appPortsView applies a rule's application-default service to a port-only
@@ -291,24 +246,26 @@ func appPortsView(v view, r *firemon.Rule, ports traffic.ServiceSet, p *Path) vi
 // its domain patterns match the name, its addresses match through the
 // resolution, and an unresolved name, which leaves by the default route,
 // may be any address that route forwards (dst).
-func domainView(v view, patterns traffic.DomainSet, decidableByName bool, domain string, resolved bool, dst traffic.AddressSet) view {
-	switch {
-	case patterns.Match(domain):
-		v.match.Dst, v.bound.Dst = traffic.AnyAddress(), traffic.AnyAddress()
-		if !v.certain.IsEmpty() {
-			v.certain.Dst = traffic.AnyAddress()
-		}
-	case resolved:
-		// The addresses decide; other domain patterns do not cover this name.
-	case v.match.Dst.ContainsSet(traffic.AnyIPv4()):
-	case v.match.Dst.IsEmpty() && !patterns.IsEmpty():
-		return view{skip: true} // domain-only entry for other names
-	case !v.match.Dst.Overlaps(dst) && decidableByName:
-		// The addresses are all routed elsewhere: the name cannot be one.
+func domainView(v view, covered, possible traffic.AddressSet, resolved bool, dst traffic.AddressSet) view {
+	v.bound.Dst = v.match.Dst.Union(possible)
+	v.match.Dst = v.match.Dst.Union(covered)
+	v.certain.Dst = v.certain.Dst.Union(covered)
+	if !v.bound.Dst.Overlaps(dst) {
 		return view{skip: true}
-	default:
-		// Addresses only: the unresolved name may or may not be one of them.
-		v.bound.Dst, v.decidable, v.certain = traffic.AnyAddress(), false, traffic.Space{}
+	}
+	if !resolved {
+		// One unresolved name represents a single target. A partial IP
+		// overlap leaves its membership unknown throughout this route.
+		if !v.certain.Dst.ContainsSet(dst) {
+			v.certain = traffic.Space{}
+		}
+		if !v.match.Dst.ContainsSet(dst) {
+			v.bound.Dst, v.decidable = dst, false
+		}
+	} else if v.decidable && !v.match.Dst.ContainsSet(dst.Intersect(v.bound.Dst)) {
+		// Only some names in a wildcard target match this rule. Definite
+		// literal addresses can still decide their part of the request.
+		v.certain, v.decidable = v.match, false
 	}
 	return v
 }

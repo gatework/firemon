@@ -30,6 +30,9 @@ func TestHelpIsChinese(t *testing.T) {
 			t.Errorf("command %q: long help is not Chinese", c.CommandPath())
 		}
 		check := func(f *pflag.Flag) {
+			if f.NoOptDefVal == "" && flagOperand(c, f) == "" {
+				t.Errorf("%s --%s has no value label", c.CommandPath(), f.Name)
+			}
 			if !hasHan(f.Usage) {
 				t.Errorf("command %q: flag --%s %q", c.CommandPath(), f.Name, f.Usage)
 			}

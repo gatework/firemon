@@ -167,3 +167,54 @@ func (r AddressRef) String() string {
 	}
 	return r.Name
 }
+
+// Domain names under the same exclusions share one address constraint.
+type domainEntry struct {
+	names    traffic.DomainSet
+	excluded traffic.AddressSet
+}
+
+type destinationDomains struct {
+	entries    []domainEntry
+	unknown    bool // a destination operand cannot be resolved even by name
+	overstated bool // an unresolved exclusion may remove a named member
+}
+
+func resolvedDomains(dst resolved[traffic.AddressSet], negated bool) destinationDomains {
+	if negated && !dst.exact() {
+		return destinationDomains{unknown: true}
+	}
+	return destinationDomains{entries: dst.domains, unknown: len(dst.problems) > 0, overstated: dst.overstated}
+}
+
+// DstDomains returns the domain patterns declared among the destination operands.
+func (d destinationDomains) DstDomains() traffic.DomainSet {
+	var names traffic.DomainSet
+	for _, entry := range d.entries {
+		names = names.Union(entry.names)
+	}
+	return names
+}
+
+// DomainBounds returns the addresses added by the domain and unresolved
+// destination operands, beyond the literal addresses in Match. The first
+// set applies to every name in the target, the second to at least one
+// possible name or unresolved member.
+func (d destinationDomains) DomainBounds(name string) (covered, possible traffic.AddressSet) {
+	if d.unknown {
+		possible = traffic.AnyAddress()
+	}
+	for _, e := range d.entries {
+		if e.names.Match(name) {
+			addrs := traffic.AnyAddress().Subtract(e.excluded)
+			covered = covered.Union(addrs)
+		} else if e.names.Overlaps(name) {
+			possible = possible.Union(traffic.AnyAddress().Subtract(e.excluded))
+		}
+	}
+	possible = possible.Union(covered)
+	if d.overstated {
+		covered = traffic.AddressSet{}
+	}
+	return covered, possible
+}

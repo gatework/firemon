@@ -1,9 +1,11 @@
 package netconnector
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	ncboot "github.com/gatework/net-connector/bootstrap"
 	nboot "github.com/gatework/netops/bootstrap"
@@ -20,13 +22,17 @@ import (
 // runtime evidence. Credentials are read only when collection is required.
 func ReadCounterOutput(ctx context.Context, env nboot.Env, profile nboot.Environment, inv *device.Inventory, d device.Device, mode cache.Mode, command string) (capture.Output, cache.Freshness, error) {
 	const dim evidence.Dimension = "policy_hits"
+	fleet := snapshot.NewFleet(profile.CacheDir, inv)
 	req := ops.RefreshRequest{
 		Devices: []device.Device{d}, Dimensions: []evidence.Dimension{dim},
-		Probes: ops.ProbeTable{dim: command}, Snapshots: snapshot.NewFleet(profile.CacheDir, inv),
+		Probes: ops.ProbeTable{dim: command}, Snapshots: fleet,
 		Policy: cache.Policy{Mode: mode, DefaultTTL: profile.RuntimeTTL},
 	}
 	if mode != cache.ModeOffline {
-		req.Dialer = ncboot.EnvironmentPort(env, profile)
+		// A complete answer may precede a failed session close. Preserve the
+		// answer in the receipt but never replace a confirmed cached observation.
+		run := &counterCollection{Fleet: fleet, Dialer: ncboot.EnvironmentPort(env, profile)}
+		req.Dialer, req.Snapshots = run, run
 	}
 	out, err := ops.Refresh(ctx, req)
 	var f cache.Freshness
@@ -40,6 +46,31 @@ func ReadCounterOutput(ctx context.Context, env nboot.Env, profile nboot.Environ
 		return capture.Output{}, f, errors.Join(ctx.Err(), err)
 	}
 	return chosenCounter(d, command, out.Captures, f, err)
+}
+
+// counterCollection handles exactly one device in a refresh. The original
+// responses remain available to the caller, including a command that answered
+// before the session failed. Its stored copy cannot replace confirmed counters.
+type counterCollection struct {
+	*snapshot.Fleet
+	ops.Dialer
+	terminal failure.Code
+}
+
+func (c *counterCollection) Open(ctx context.Context, d device.Device, run func(context.Context, ops.Session) error) (opErr, closeErr error) {
+	opErr, closeErr = c.Dialer.Open(ctx, d, run)
+	c.terminal = failure.Primary(errors.Join(opErr, closeErr))
+	return opErr, closeErr
+}
+
+func (c *counterCollection) MergeCommands(ctx context.Context, fresh capture.Capture) error {
+	if c.terminal != failure.CodeUnset {
+		fresh.Outputs = slices.Clone(fresh.Outputs)
+		for i := range fresh.Outputs {
+			fresh.Outputs[i].Failure = cmp.Or(fresh.Outputs[i].Failure, c.terminal)
+		}
+	}
+	return c.Fleet.MergeCommands(ctx, fresh)
 }
 
 // A failed session close or storage operation may accompany a complete counter.

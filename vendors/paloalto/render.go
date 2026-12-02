@@ -10,13 +10,20 @@ import (
 
 	"github.com/gatework/firemon"
 	"github.com/gatework/firemon/design"
+	"github.com/gatework/firemon/traffic"
 )
 
 // Renderer writes design plans as PAN-OS set commands.
 type Renderer struct{}
 
+// ErrChangeVirtualSystem reports an unqualified change outside the default policy namespace.
+var ErrChangeVirtualSystem = errors.New("paloalto: change commands require the default virtual system")
+
 // Render returns the commands of plan's changes and their rollback.
 func (Renderer) Render(plan *design.Plan) (design.Script, error) {
+	if plan.VirtualSystem != "" && len(plan.Changes) != 0 {
+		return design.Script{}, fmt.Errorf("%w: %q", ErrChangeVirtualSystem, plan.VirtualSystem)
+	}
 	var s design.Script
 	var rollback [][]string
 	for _, ch := range plan.Changes {
@@ -91,23 +98,31 @@ func describe(prefix, description string) []string {
 }
 
 func renderService(svc firemon.Service) ([]string, error) {
-	if len(svc.Entries) == 0 {
-		return nil, fmt.Errorf("paloalto: service %q has no entry", svc.Name)
+	if len(svc.Entries) == 0 || len(svc.Invalid) > 0 {
+		return nil, fmt.Errorf("paloalto: service %q has no complete port definition", svc.Name)
 	}
 	proto := svc.Entries[0].Protocol
-	var dst []string
-	src := svc.Entries[0].Src
+	var src, dst []traffic.PortRange
+	var match, source, destination traffic.ServiceSet
 	for _, e := range svc.Entries {
-		if !e.Protocol.HasPorts() || e.Protocol != proto || e.Src != src {
+		if e.AnyProtocol || !proto.HasPorts() || e.Protocol != proto || e.Set().IsEmpty() {
 			return nil, fmt.Errorf("paloalto: service %q: only one TCP, UDP or SCTP port set per service", svc.Name)
 		}
-		dst = append(dst, portText(e.Dst.Low, e.Dst.High))
+		src, dst = append(src, e.Src), append(dst, e.Dst)
+		match = match.Union(e.Set())
+		source = source.Union(traffic.NewService(proto, e.Src, traffic.AnyPort))
+		destination = destination.Union(traffic.PortService(proto, e.Dst))
 	}
-	line := "set service " + name(svc.Name) + " protocol " + proto.String() + " port " + strings.Join(dst, ",")
-	if !src.IsAny() {
-		line += " source-port " + portText(src.Low, src.High)
+	if !source.Intersect(destination).Equal(match) {
+		return nil, fmt.Errorf("paloalto: service %q needs different destinations for different source ports", svc.Name)
 	}
-	return append([]string{line}, describe("set service "+name(svc.Name), svc.Description)...), nil
+	prefix := "set service " + name(svc.Name)
+	protocol := prefix + " protocol " + proto.String()
+	out := []string{protocol + " port " + portListText(traffic.NewPortSet(dst...))}
+	if ports := traffic.NewPortSet(src...); !ports.IsAll() {
+		out = append(out, protocol+" source-port "+portListText(ports))
+	}
+	return append(out, describe(prefix, svc.Description)...), nil
 }
 
 func renderExtend(c design.ExtendRule) (do, undo []string, err error) {
@@ -255,11 +270,11 @@ func name(s string) string {
 	return s
 }
 
-func portText(lo, hi uint16) string {
-	if lo == hi {
-		return strconv.Itoa(int(lo))
+func portListText(ports traffic.PortSet) string {
+	if ports.IsAll() {
+		return "0-65535"
 	}
-	return strconv.Itoa(int(lo)) + "-" + strconv.Itoa(int(hi))
+	return ports.String()
 }
 
 // DeployCommands returns the rendered set commands followed by

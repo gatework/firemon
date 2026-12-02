@@ -7,7 +7,9 @@ import (
 
 	"github.com/gatework/firemon"
 	"github.com/gatework/firemon/design"
-	"github.com/gatework/firemon/internal/workflow"
+	"github.com/gatework/firemon/intake"
+	"github.com/gatework/netops/change"
+	"github.com/gatework/netops/device"
 )
 
 // intentFlags extend the traffic flags with what a new rule records.
@@ -29,46 +31,38 @@ func (i *intentFlags) register(cmd *cobra.Command) {
 	i.nat.register(f)
 }
 
-func (i *intentFlags) intent(book firemon.ServiceBook) (design.Intent, error) {
-	t, err := i.parse(book)
+func (i *intentFlags) intent(p *printer, opts intake.Options) (design.Intent, error) {
+	request, err := intake.Parse(i.src, i.dst, i.service, opts)
 	if err != nil {
-		return design.Intent{}, err
+		printNotes(p, request.Notes)
+		return design.Intent{}, &usageError{err}
 	}
 	nat, err := i.nat.intent()
 	if err != nil {
 		return design.Intent{}, &usageError{err}
 	}
-	return design.Intent{
-		Src: t.src, Dst: t.dst, Service: t.service,
-		FromZone: i.fromZone, ToZone: i.toZone, VirtualRouter: i.vr,
-		// As search: a deny that blocks the request is passed with a warning.
-		Name: i.name, Description: i.description, Schedule: i.schedule, Override: true, NAT: nat,
-		NoLog: i.noLog, LogSetting: i.logSetting,
-	}, nil
+	intent := design.ForScope(request.Scope())
+	intent.FromZone, intent.ToZone, intent.VirtualRouter = i.fromZone, i.toZone, i.vr
+	intent.Name, intent.Description, intent.Schedule = i.name, i.description, i.schedule
+	intent.NoLog, intent.LogSetting, intent.NAT = i.noLog, i.logSetting, nat
+	intent.Override = true // As in search, any denial bypass is shown for review.
+	return intent, nil
 }
 
 type proposalView struct {
 	*design.Plan
 	ChangeList []string      `json:"changes"`
-	Script     design.Script `json:"script"`
+	Target     device.Device `json:"target"`
+	Script     change.Script `json:"script"`
 }
 
-func printProposal(cmd *cobra.Command, asJSON bool, prop workflow.Proposal, fw *firemon.Firewall) error {
-	changes := make([]string, len(prop.Plan.Changes))
-	for i, c := range prop.Plan.Changes {
-		changes[i] = c.String()
+func printProposal(p *printer, plan *design.Plan, fw *firemon.Firewall, verbosity int) {
+	p.f("方案：%s，已验证：%s，变更 %d 项\n", text(planStatusText, plan.Status, plan.Status.String()), yesNo(plan.Verified), len(plan.Changes))
+	if verbosity > 0 {
+		p.f("配置基线 %s\n", plan.Baseline)
 	}
-	if asJSON {
-		return writeJSON(cmd, proposalView{Plan: prop.Plan, ChangeList: changes, Script: prop.Script})
-	}
-	for i, c := range prop.Plan.Changes {
-		changes[i] = changeText(c) // JSON keeps the stable English form above
-	}
-	p := &printer{w: cmd.OutOrStdout()}
-	plan := prop.Plan
-	p.f("方案：%s  已验证：%s  基线指纹：%s\n", text(planStatusText, plan.Status, plan.Status.String()), yesNo(plan.Verified), plan.Baseline[:16])
 	if plan.VerifyError != "" {
-		p.f("验证未通过：%s\n", plan.VerifyError)
+		p.f("验证未通过：%s\n", planNote(plan.VerifyError))
 	}
 	if n := plan.NAT; n != nil {
 		p.f("NAT：%s", text(natStatusText, n.Status, n.Status.String()))
@@ -104,13 +98,14 @@ func printProposal(cmd *cobra.Command, asJSON bool, prop workflow.Proposal, fw *
 	for _, w := range plan.Warnings {
 		p.f("注意：%s\n", planNote(w))
 	}
-	if len(changes) > 0 {
+	if len(plan.Changes) > 0 {
 		for _, w := range passedDenies(plan, fw) {
-			p.f("⚠ 新策略放在拒绝策略 %s 之前，将绕过它：请确认该放通符合安全要求\n", w)
+			p.f("风险：新策略排在拒绝策略 %s 之前，本次申请的流量将优先放通，请核对授权。\n", w)
 		}
-		p.f("\n变更：\n  %s\n", strings.Join(changes, "\n  "))
-		p.f("\n命令：\n%s\n", strings.Join(prop.Script.Commands, "\n"))
-		p.f("\n回退命令：\n%s\n", strings.Join(prop.Script.Rollback, "\n"))
+		if verbosity > 0 {
+			for _, c := range plan.Changes {
+				p.f("  %s\n", changeText(c))
+			}
+		}
 	}
-	return p.err
 }

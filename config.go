@@ -17,7 +17,7 @@ type Diagnostic struct {
 // ModelVersion numbers the shape of Config and what its fingerprint
 // covers. It changes whenever either does: a configuration stored by an
 // older version is parsed again from its text rather than trusted.
-const ModelVersion = 8
+const ModelVersion = 11
 
 // Config is the declarative configuration of one firewall as produced by a
 // vendor parser. Order is significant for Rules, DynamicNATs and
@@ -27,6 +27,10 @@ type Config struct {
 	Hostname  string    `json:"hostname,omitempty"`
 	Version   string    `json:"version,omitempty"`
 	Semantics Semantics `json:"semantics"`
+	// VirtualSystem identifies the policy namespace when it differs from the device default.
+	VirtualSystem string `json:"virtual_system,omitempty"`
+	// HAEnabled records configured HA membership. Runtime role is observed separately.
+	HAEnabled bool `json:"ha_enabled,omitempty"`
 	// Location is the device time zone for schedules; nil means UTC.
 	Location *time.Location `json:"-"`
 	// TimeZone is the IANA name of Location, kept so a stored configuration
@@ -51,7 +55,10 @@ type Config struct {
 	// ExternalUses are references from constructs the model does not
 	// evaluate, such as QoS pipes.
 	ExternalUses []ExternalUse `json:"external_uses,omitempty"`
-	Diagnostics  []Diagnostic  `json:"diagnostics,omitempty"`
+	// ExternalConstructs names parsed constructs outside the policy model,
+	// including ones that refer to no named object.
+	ExternalConstructs []Use        `json:"external_constructs,omitempty"`
+	Diagnostics        []Diagnostic `json:"diagnostics,omitempty"`
 	// Applications maps lowercase application names to their default
 	// ports, for application-default services and application queries.
 	Applications ServiceBook `json:"applications,omitempty"`
@@ -69,10 +76,7 @@ func (c *Config) Clone() *Config {
 	out := *c
 	out.VirtualRouters = slices.Clone(c.VirtualRouters)
 	out.Zones = slices.Clone(c.Zones)
-	out.Interfaces = cloneEach(c.Interfaces, func(i Interface) Interface {
-		i.Addresses, i.AddressObjects = slices.Clone(i.Addresses), slices.Clone(i.AddressObjects)
-		return i
-	})
+	out.Interfaces = cloneEach(c.Interfaces, cloneInterface)
 	out.Routes = cloneEach(c.Routes, func(r Route) Route {
 		r.Objects = slices.Clone(r.Objects)
 		return r
@@ -120,15 +124,30 @@ func (c *Config) Clone() *Config {
 	out.PolicyRoutes = cloneEach(c.PolicyRoutes, func(p PolicyRoute) PolicyRoute {
 		p.Source, p.Destination = slices.Clone(p.Source), slices.Clone(p.Destination)
 		p.Services, p.Conditions = slices.Clone(p.Services), cloneConditions(p.Conditions)
+		p.ReturnNextHops = slices.Clone(p.ReturnNextHops)
 		return p
 	})
 	out.PolicyBindings = slices.Clone(c.PolicyBindings)
 	out.ExternalUses = slices.Clone(c.ExternalUses)
+	out.ExternalConstructs = slices.Clone(c.ExternalConstructs)
 	out.Diagnostics = slices.Clone(c.Diagnostics)
 	out.Applications = c.Applications.With(nil)
-	out.ApplicationGroups = maps.Clone(c.ApplicationGroups)
-	out.Source = maps.Clone(c.Source)
+	out.ApplicationGroups = cloneStringLists(c.ApplicationGroups)
+	out.Source = cloneStringLists(c.Source)
 	return &out
+}
+
+func cloneStringLists(in map[string][]string) map[string][]string {
+	out := maps.Clone(in)
+	for k, values := range out {
+		out[k] = slices.Clone(values)
+	}
+	return out
+}
+
+func cloneInterface(i Interface) Interface {
+	i.Addresses, i.AddressObjects = slices.Clone(i.Addresses), slices.Clone(i.AddressObjects)
+	return i
 }
 
 func cloneRule(r SecurityRule) SecurityRule {

@@ -1,7 +1,9 @@
 package paloalto
 
 import (
+	"cmp"
 	"errors"
+	"fmt"
 	"regexp"
 	"strconv"
 	"strings"
@@ -13,6 +15,22 @@ import (
 
 // HitCountCommand reads the security rule hit counters of vsys1.
 const HitCountCommand = "show rule-hit-count vsys vsys-name vsys1 rule-base security rules all"
+
+// SecurityHitCommand selects counters for exactly the parsed policy namespace.
+// PAN-OS rule names are local to a virtual system.
+func SecurityHitCommand(virtualSystem, override string) (string, error) {
+	scope := cmp.Or(virtualSystem, "vsys1")
+	if !hitScopeName.MatchString(scope) {
+		return "", fmt.Errorf("paloalto: unsupported virtual system name %q", scope)
+	}
+	command := strings.Replace(HitCountCommand, "vsys1", scope, 1)
+	if override != "" && strings.Join(strings.Fields(override), " ") != command {
+		return "", fmt.Errorf("paloalto: expected security hit counters scoped to %q", scope)
+	}
+	return command, nil
+}
+
+var hitScopeName = regexp.MustCompile(`^[a-zA-Z0-9_.-]+$`)
 
 // ErrNoHitCounters reports output without any counter row.
 var ErrNoHitCounters = errors.New("paloalto: no rule hit counters in the output")
@@ -28,10 +46,27 @@ var stamp = regexp.MustCompile(`-|[A-Z][a-z]{2} [A-Z][a-z]{2} +\d{1,2} \d{2}:\d{
 // ParseHits reads the output of HitCountCommand. Timestamps are in the
 // device time zone loc.
 func ParseHits(text, firewall string, taken time.Time, loc *time.Location) (hits.Snapshot, error) {
-	s := hits.Snapshot{Firewall: firewall, Vendor: firemon.VendorPaloAlto, Taken: taken}
+	return ParseScopedHits("", text, firewall, taken, loc)
+}
+
+// ParseScopedHits checks scope headings against the requested security rulebase.
+// Some PAN-OS outputs omit the heading and rely on the explicitly scoped command.
+func ParseScopedHits(virtualSystem, text, firewall string, taken time.Time, loc *time.Location) (hits.Snapshot, error) {
+	scope := cmp.Or(virtualSystem, "vsys1")
+	// The policy model represents vsys1 as the default (empty namespace).
+	if virtualSystem == "vsys1" {
+		virtualSystem = ""
+	}
+	s := hits.Snapshot{Firewall: firewall, Vendor: firemon.VendorPaloAlto, VirtualSystem: &virtualSystem, Taken: taken}
 	for line := range strings.Lines(text) {
 		m := hitRow.FindStringSubmatch(strings.TrimRight(line, "\r\n"))
-		if m == nil || strings.HasPrefix(strings.TrimSpace(m[1]), "Rule Name") {
+		if m == nil {
+			if err := checkHitHeading(line, scope); err != nil {
+				return hits.Snapshot{}, err
+			}
+			continue
+		}
+		if strings.HasPrefix(strings.TrimSpace(m[1]), "Rule Name") {
 			continue
 		}
 		n, err := strconv.ParseUint(m[2], 10, 64)
@@ -63,4 +98,20 @@ func ParseHits(text, firewall string, taken time.Time, loc *time.Location) (hits
 		return hits.Snapshot{}, ErrNoHitCounters
 	}
 	return s, nil
+}
+
+// checkHitHeading rejects counters labeled for another namespace or rulebase.
+func checkHitHeading(line, scope string) error {
+	kind, value, ok := strings.Cut(strings.TrimSpace(line), ":")
+	if !ok {
+		return nil
+	}
+	value = strings.TrimSpace(value)
+	switch {
+	case strings.EqualFold(kind, "vsys") && value != scope:
+		return fmt.Errorf("paloalto: hit-count virtual system differs from %q", scope)
+	case strings.EqualFold(kind, "rulebase") && !strings.EqualFold(value, "security"):
+		return errors.New("paloalto: expected security rule hit counts")
+	}
+	return nil
 }

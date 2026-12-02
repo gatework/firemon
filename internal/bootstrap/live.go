@@ -11,15 +11,11 @@ import (
 
 // ConfigureLiveSSH fills device credentials and recording settings from the CLI environment.
 func ConfigureLiveSSH(s *netconnector.SSHConfig, vendor firemon.Vendor, getenv func(string) string, environ map[string]string) error {
-	platform, err := netconnector.PlatformKey(vendor)
-	if err != nil {
-		return err
-	}
-	prefix := "NC_" + strings.ToUpper(platform) + "_"
+	prefix := "NC_" + strings.ToUpper(vendor.PlatformKey()) + "_"
 	field := func(name string) string { return cmp.Or(getenv(prefix+name), getenv("NC_DEVICE_"+name)) }
 	s.Username = cmp.Or(s.Username, field("USERNAME"))
 	if s.Host == "" || s.Username == "" {
-		return errors.New("请用 --config 指定配置文件，或用 --host 和 --user 登录设备读取")
+		return errors.New("在线连接需要设备管理地址（--host）和登录账号（--ssh-user 或 NC_DEVICE_USERNAME）")
 	}
 	s.IdentityFile = cmp.Or(s.IdentityFile, field("IDENTITY_FILE"))
 	s.KeyPassphrase = cmp.Or(s.KeyPassphrase, field("KEY_PASSPHRASE"))

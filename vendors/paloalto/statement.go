@@ -1,6 +1,7 @@
 package paloalto
 
 import (
+	"context"
 	"strings"
 
 	"github.com/gatework/netops/parse"
@@ -32,9 +33,12 @@ func (w word) values() []string {
 // statements extracts the set commands of content. A quoted value may
 // continue over following lines (certificates and descriptions); those
 // lines belong to the statement. Other lines are returned as strays.
-func statements(content *parse.Content) (out []statement, strays []parse.Line) {
+func statements(ctx context.Context, content *parse.Content) (out []statement, strays []parse.Line, err error) {
 	lines := content.Lines()
 	for i := 0; i < len(lines); i++ {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
 		text := lines[i].Text
 		if !strings.HasPrefix(text, "set ") {
 			if strings.TrimSpace(text) != "" {
@@ -43,13 +47,25 @@ func statements(content *parse.Content) (out []statement, strays []parse.Line) {
 			continue
 		}
 		first := lines[i].Number
-		for strings.Count(text, `"`)%2 == 1 && i+1 < len(lines) {
-			i++
-			text += "\n" + lines[i].Text
+		if strings.Count(text, `"`)%2 == 1 {
+			var continued strings.Builder
+			continued.WriteString(text)
+			for i+1 < len(lines) {
+				if err := ctx.Err(); err != nil {
+					return nil, nil, err
+				}
+				i++
+				continued.WriteByte('\n')
+				continued.WriteString(lines[i].Text)
+				if strings.Count(lines[i].Text, `"`)%2 == 1 {
+					break
+				}
+			}
+			text = continued.String()
 		}
 		out = append(out, statement{words: splitWords(strings.TrimPrefix(text, "set ")), first: first, last: lines[i].Number})
 	}
-	return out, strays
+	return out, strays, nil
 }
 
 // splitWords tokenizes a statement body: quoted strings keep spaces and
@@ -131,3 +147,19 @@ func (p *path) scalar() string { return strings.Join(p.value(), " ") }
 
 // done reports whether every word was consumed.
 func (p *path) done() bool { return p.pos >= len(p.words) }
+
+// virtualSystem identifies local policy and object statements. Unqualified
+// local paths belong to the default vsys; network and shared paths are global.
+func (st statement) virtualSystem() string {
+	if len(st.words) < 2 {
+		return ""
+	}
+	switch st.words[0].text {
+	case "vsys":
+		return st.words[1].text
+	case "rulebase", "zone", "address", "address-group", "service", "service-group", "schedule", "external-list", "region":
+		return "vsys1"
+	default:
+		return ""
+	}
+}

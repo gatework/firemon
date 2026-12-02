@@ -1,12 +1,15 @@
 package hillstone_test
 
 import (
+	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/gatework/firemon"
+	"github.com/gatework/firemon/traffic"
 	"github.com/gatework/firemon/vendors/hillstone"
 )
 
@@ -18,50 +21,114 @@ func TestCorpus(t *testing.T) {
 	if dir == "" {
 		t.Skip("FIREMON_CORPUS not set")
 	}
-	paths, err := filepath.Glob(filepath.Join(dir, "*.txt"))
+	entries, err := os.ReadDir(dir)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal("corpus directory failures=1")
 	}
-	parsed := 0
-	for _, path := range paths {
-		raw, err := os.ReadFile(path)
+	counts := map[string]int{"devices": 0, "failures": 0}
+	for _, entry := range entries {
+		if filepath.Ext(entry.Name()) != ".txt" {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(dir, entry.Name()))
 		if err != nil {
-			t.Fatal(err)
+			counts["failures"]++
+			continue
 		}
 		text := string(raw)
 		if !strings.Contains(text[:min(len(text), 4096)], "\nVersion 5.") {
 			continue
 		}
-		parsed++
-		t.Run(filepath.Base(path), func(t *testing.T) {
-			t.Parallel()
-			cfg, err := hillstone.New(hillstone.Options{}).Parse(text)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if want := strings.Count(text, "\nrule id ") - strings.Count(text, "aggregate-type"); len(cfg.Rules) != want {
-				t.Errorf("rules: got %d, want %d", len(cfg.Rules), want)
-			}
-			fw, err := firemon.Compile(cfg)
-			if err != nil {
-				t.Fatal(err)
-			}
-			undecidable := 0
-			for _, r := range fw.Rules() {
-				if !r.Decidable() {
-					undecidable++
-				}
-			}
-			reasons := map[string]int{}
-			for _, d := range cfg.Diagnostics {
-				reasons[d.Reason]++
-			}
-			t.Logf("rules=%d undecidable=%d addresses=%d groups=%d services=%d routes=%d snat=%d diagnostics=%v issues=%d",
-				len(cfg.Rules), undecidable, len(cfg.Addresses), len(cfg.AddressGroups), len(cfg.Services), len(cfg.Routes),
-				len(cfg.DynamicNATs), reasons, len(fw.Issues()))
-		})
+		counts["devices"]++
+		if !checkCorpusConfig(text, counts) {
+			counts["failures"]++
+		}
 	}
-	if parsed == 0 {
-		t.Skip("no StoneOS configuration in corpus")
+	t.Logf("corpus %v", counts)
+	if counts["failures"] != 0 {
+		t.Fail()
+	} else if counts["devices"] == 0 {
+		t.Skip("no matching firewall configuration")
 	}
+}
+
+// A panic value or parser error can quote the configuration. Only the
+// success flag and aggregate model counts cross the private check boundary.
+func checkCorpusConfig(text string, counts map[string]int) (ok bool) {
+	defer func() {
+		if recover() != nil {
+			ok = false
+		}
+	}()
+	cfg, err := hillstone.New(hillstone.Options{}).Parse(text)
+	if err != nil {
+		return false
+	}
+	fw, err := firemon.Compile(cfg)
+	if err != nil {
+		return false
+	}
+	for _, r := range fw.Rules() {
+		if !r.Decidable() {
+			counts["undecidable"]++
+		}
+	}
+	counts["rules"] += len(cfg.Rules)
+	counts["addresses"] += len(cfg.Addresses)
+	counts["groups"] += len(cfg.AddressGroups)
+	counts["services"] += len(cfg.Services)
+	counts["routes"] += len(cfg.Routes)
+	counts["interfaces"] += len(cfg.Interfaces)
+	counts["nat"] += len(cfg.DynamicNATs)
+	counts["static"] += len(cfg.StaticNATs)
+	counts["diagnostics"] += len(cfg.Diagnostics)
+	counts["issues"] += len(fw.Issues())
+	return len(cfg.Rules) == strings.Count(text, "\nrule id ")-strings.Count(text, "aggregate-type") && checkAddressExclusions(cfg, fw, counts)
+}
+
+// Check the excluded addresses against each expanded object, including
+// groups that also have positive members. Only aggregate counts leave here.
+func checkAddressExclusions(cfg *firemon.Config, fw *firemon.Firewall, counts map[string]int) bool {
+	for key, lines := range cfg.Source {
+		name, ok := strings.CutPrefix(key, firemon.SourceAddress+":")
+		if !ok {
+			continue
+		}
+		set, exact := fw.Address(name)
+		for _, line := range lines {
+			f := strings.Fields(line)
+			if len(f) < 3 || f[0] != "exclude" {
+				continue
+			}
+			if !exact {
+				counts["unresolved_address_exclusions"]++
+				continue
+			}
+			excluded, ok := rawExclusion(f[1:])
+			if !ok || set.Overlaps(excluded) {
+				return false
+			}
+			counts["address_exclusions_checked"]++
+		}
+	}
+	return true
+}
+
+func rawExclusion(f []string) (traffic.AddressSet, bool) {
+	switch {
+	case f[0] == "range" && len(f) == 3:
+		set, err := traffic.ParseAddressSet(f[1] + "-" + f[2])
+		return set, err == nil
+	case f[0] == "ip" && len(f) == 2:
+		set, err := traffic.ParseAddressSet(f[1])
+		return set, err == nil
+	case f[0] == "ip" && len(f) == 3:
+		ip, e1 := netip.ParseAddr(f[1])
+		mask, e2 := netip.ParseAddr(f[2])
+		ones, bits := net.IPMask(mask.AsSlice()).Size()
+		if e1 == nil && e2 == nil && bits == ip.BitLen() {
+			return traffic.NewAddressSet(netip.PrefixFrom(ip, ones)), true
+		}
+	}
+	return traffic.AddressSet{}, false
 }

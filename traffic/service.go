@@ -207,6 +207,23 @@ func (s ServiceSet) IsAny() bool { return len(s.p) == 1 && s.p.equal(anyService.
 // Equal reports whether s and o hold the same tuples.
 func (s ServiceSet) Equal(o ServiceSet) bool { return s.p.equal(o.p) }
 
+// WithDestinationPort rewrites every port-carrying destination range of s to port;
+// other protocols keep their destination.
+func (s ServiceSet) WithDestinationPort(port uint16) ServiceSet {
+	var out ServiceSet
+	for r := range s.All() {
+		for p := int(r.ProtocolLow); p <= int(r.ProtocolHigh); p++ {
+			proto := Protocol(p)
+			if proto.HasPorts() {
+				out = out.Union(NewService(proto, r.Src, Port(port)))
+			} else {
+				out = out.Union(NewService(proto, r.Src, r.Dst))
+			}
+		}
+	}
+	return out
+}
+
 // ContainsSet reports whether every tuple of o is in s.
 func (s ServiceSet) ContainsSet(o ServiceSet) bool { return o.Subtract(s).IsEmpty() }
 
@@ -253,6 +270,19 @@ func (s ServiceSet) String() string {
 
 // MarshalText implements encoding.TextMarshaler with the String form.
 func (s ServiceSet) MarshalText() ([]byte, error) { return []byte(s.String()), nil }
+
+// UnmarshalText reads the canonical set representation used in reviewed plans.
+func (s *ServiceSet) UnmarshalText(text []byte) error {
+	if string(text) == "none" {
+		*s = ServiceSet{}
+		return nil
+	}
+	set, err := ParseServiceSet(string(text))
+	if err == nil {
+		*s = set
+	}
+	return err
+}
 
 func formatServiceRange(r ServiceRange) []string {
 	if r.IsAnyProtocol() && r.Src.IsAny() && r.Dst.IsAny() {
@@ -340,6 +370,13 @@ func parseProtocolRange(text string) (ServiceSet, error) {
 
 func parseICMP(p Protocol, rest string) (ServiceSet, error) {
 	typText, codeText, hasCode := strings.Cut(rest, "/")
+	if !hasCode && strings.Contains(typText, "-") {
+		raw, err := ParsePortRange(typText)
+		if err != nil {
+			return ServiceSet{}, err
+		}
+		return PortService(p, raw), nil
+	}
 	typ, err := strconv.ParseUint(typText, 10, 8)
 	if err != nil {
 		return ServiceSet{}, fmt.Errorf("%w: icmp type %q", ErrInvalidService, typText)

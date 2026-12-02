@@ -5,7 +5,7 @@ import (
 )
 
 // Skeleton returns a mapping to review before translating src: every
-// zone, interface and virtual router mapped to itself (the target's
+// zone, forwarding interface and virtual router mapped to itself (the target's
 // default router for the source's), every predefined service the rules use
 // mapped to the target's predefined service with the same ports when there
 // is one, and every application mapped to itself. An operator fills in the
@@ -23,7 +23,9 @@ func Skeleton(src *firemon.Config, t Target) (Mapping, error) {
 		m.Zones[z.Name] = z.Name
 	}
 	for _, i := range src.Interfaces {
-		m.Interfaces[i.Name] = i.Name
+		if !i.Management {
+			m.Interfaces[i.Name] = i.Name
+		}
 	}
 	for _, vr := range src.VirtualRouters {
 		m.VirtualRouters[vr.Name] = vr.Name

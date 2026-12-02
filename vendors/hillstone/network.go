@@ -65,7 +65,7 @@ func (s *state) iface(b block, head *words) {
 			}
 			w.next()
 			p, ok := interfacePrefix(w.next(), w.peek())
-			if !ok {
+			if !ok || p.Addr().Is6() != (kw == "ipv6") {
 				s.diagnose(l, "invalid interface address")
 				continue
 			}
@@ -87,7 +87,7 @@ func (s *state) vrouter(b block, head *words) {
 			if w.next() != "route" {
 				continue
 			}
-			ok = s.route(vr, w)
+			ok = s.route(vr, kw == "ipv6", w)
 		case "snatrule", "dnatrule":
 			ok = s.dynamicNAT(vr, kw, w)
 		case "bnatrule":
@@ -105,7 +105,7 @@ func (s *state) vrouter(b block, head *words) {
 
 // route parses: ip route PREFIX|ADDR MASK [NEXTHOP] ["INTERFACE"|INTERFACE]
 // [vrouter "VR"] [distance N] [weight N] [description "TEXT"].
-func (s *state) route(vr string, w *words) bool {
+func (s *state) route(vr string, ipv6 bool, w *words) bool {
 	dstText := w.next()
 	mask := ""
 	if !strings.Contains(dstText, "/") {
@@ -114,14 +114,17 @@ func (s *state) route(vr string, w *words) bool {
 		}
 	}
 	dst, ok := parsePrefix(dstText, mask)
-	if !ok {
+	if !ok || dst.Addr().Is6() != ipv6 {
 		return false
 	}
-	r := firemon.Route{VirtualRouter: vr, Destination: dst, Distance: 1}
+	r := firemon.Route{VirtualRouter: vr, Destination: dst, Distance: s.cfg.Semantics.StaticRouteDistance}
 	for !w.done() {
 		if !routeClause(&r, w) {
 			return false
 		}
+	}
+	if r.NextHop.IsValid() && r.NextHop.Is6() != ipv6 {
+		return false
 	}
 	s.cfg.Routes = append(s.cfg.Routes, r)
 	return true

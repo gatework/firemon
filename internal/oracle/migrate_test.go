@@ -2,7 +2,6 @@ package oracle_test
 
 import (
 	"fmt"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -23,8 +22,7 @@ import (
 // could take part in it translated exactly, the target must decide the
 // same action: the migrated policy behaves as the source, first match
 // included.
-func migrateLoop(t *testing.T, d device) (compared, explained int, failures []string) {
-	t.Helper()
+func migrateLoop(d device) (compared, explained int, failures []string) {
 	src := d.fw.Config()
 	to := firemon.VendorPaloAlto
 	if src.Vendor == firemon.VendorPaloAlto {
@@ -32,19 +30,19 @@ func migrateLoop(t *testing.T, d device) (compared, explained int, failures []st
 	}
 	p, err := bootstrap.Lookup(to, time.UTC, nil)
 	if err != nil {
-		t.Fatal(err)
+		return compared, explained, append(failures, err.Error())
 	}
 	target, err := bootstrap.MigrationTarget(p)
 	if err != nil {
-		t.Fatal(err)
+		return compared, explained, append(failures, err.Error())
 	}
 	res, err := migrate.Translate(src, migrate.Mapping{}, target)
 	if err != nil {
-		t.Fatal(err)
+		return compared, explained, append(failures, err.Error())
 	}
 	script, err := p.Render(res.Plan)
 	if err != nil {
-		t.Fatal(err)
+		return compared, explained, append(failures, err.Error())
 	}
 	text := strings.Join(script.Commands, "\n") + "\n"
 	if to == firemon.VendorPaloAlto {
@@ -52,11 +50,11 @@ func migrateLoop(t *testing.T, d device) (compared, explained int, failures []st
 	}
 	backCfg, err := p.Parse(text)
 	if err != nil {
-		t.Fatal(err)
+		return compared, explained, append(failures, err.Error())
 	}
 	back, err := firemon.Compile(backCfg)
 	if err != nil {
-		t.Fatal(err)
+		return compared, explained, append(failures, err.Error())
 	}
 	exact := map[string]bool{}    // source rule IDs translated exactly
 	origin := map[string]string{} // target rule ID -> source rule ID
@@ -197,31 +195,15 @@ func ruleID(r *firemon.Rule) string {
 }
 
 // TestMigrateLoop_Corpus proves translations on every configuration of
-// the private corpus; it prints counts and rule ids only (TST-3).
+// the private corpus; it prints aggregate counts only (TST-3).
 func TestMigrateLoop_Corpus(t *testing.T) {
 	t.Parallel()
-	dir := os.Getenv("FIREMON_CORPUS")
-	if dir == "" {
-		t.Skip("FIREMON_CORPUS not set")
-	}
-	paths, err := filepath.Glob(filepath.Join(dir, "*.txt"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, path := range paths {
-		t.Run(filepath.Base(path), func(t *testing.T) {
-			t.Parallel()
-			d, ok := loadDevice(t, path)
-			if !ok {
-				t.Skip("not a firewall configuration")
-			}
-			compared, explained, failures := migrateLoop(t, d)
-			t.Logf("same=%d explained=%d failures=%d", compared, explained, len(failures))
-			for _, f := range failures {
-				t.Error(f)
-			}
-		})
-	}
+	checkCorpus(t, func(d device, c corpusCounts) bool {
+		same, explained, failures := migrateLoop(d)
+		c["same"] += same
+		c["explained"] += explained
+		return len(failures) == 0
+	})
 }
 
 func TestMigrateLoop_Fixtures(t *testing.T) {
@@ -233,7 +215,7 @@ func TestMigrateLoop_Fixtures(t *testing.T) {
 		if !ok {
 			t.Fatal("fixture not recognised")
 		}
-		compared, explained, failures := migrateLoop(t, d)
+		compared, explained, failures := migrateLoop(d)
 		t.Logf("same=%d explained=%d", compared, explained)
 		for _, f := range failures {
 			t.Error(f)

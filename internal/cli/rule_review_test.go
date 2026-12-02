@@ -1,0 +1,121 @@
+package cli_test
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/gatework/firemon/internal/cli"
+	"github.com/gatework/firemon/report"
+)
+
+// The ticket must carry enough device evidence to approve the change at normal verbosity.
+func TestSearchRuleReview(t *testing.T) {
+	t.Parallel()
+	batch := filepath.Join(t.TempDir(), "tickets.csv")
+	if err := os.WriteFile(batch, []byte("A,10.0.0.5,203.0.113.208,tcp/80\nB,10.0.0.6,203.0.113.208,tcp/80\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name string
+		args []string
+		code int
+		once []string
+	}{
+		{"allowed", []string{"--config", hillstoneConf, "--src", "198.51.100.8,198.51.100.9", "--dst", "172.16.0.10", "--service", "tcp/443"}, cli.ExitOK,
+			[]string{"命中放通策略", "ID：1  名称：web-in  顺序：第 2 条", "区域：untrust → dmz", "目的地址：web-servers（172.16.0.10、172.16.0.20-172.16.0.29）", "服务：web（HTTP（tcp/80）、HTTPS（tcp/443）、TCP_8080（tcp/8080））", "应用：任意", "时间：永久", "日志：会话结束"}},
+		{"explicit deny and new policy", []string{"--config", paloaltoConf, "--src", "192.0.2.7", "--dst", "10.0.0.9", "--service", "tcp/443", "--name", "REQ-9"}, cli.ExitNotAllowed,
+			[]string{"命中拒绝策略", "ID：block-bad  名称：block-bad  顺序：第 1 条", "动作：拒绝", "源地址：192.0.2.0/24", "新增策略 REQ-9（置于策略 block-bad 之前）", "ID：REQ-9  名称：REQ-9  顺序：第 1 条", "服务：service-https（tcp/443）", "日志：会话开始+会话结束"}},
+		{"existing policy extension", []string{"--config", hillstoneConf, "--file", batch}, cli.ExitNotAllowed,
+			[]string{"修改策略 11 A", "修改前源地址：Host_10.0.0.5（10.0.0.5）", "新增源地址成员：Host_10.0.0.6（10.0.0.6）", "修改后策略定义", "源地址：Host_10.0.0.5（10.0.0.5）、Host_10.0.0.6（10.0.0.6）"}},
+		{"uncertain rule", []string{"--config", hillstoneConf, "--src", "10.0.0.5", "--dst", "203.0.113.208", "--service", "tcp/443", "--no-design", "--strict"}, cli.ExitUndecided,
+			[]string{"可能命中，需确认", "ID：9  名称：未命名", "未识别的匹配条件：unknown-keyword 42"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			for _, flags := range [][]string{nil, {"-v"}, {"--format", "markdown"}, {"--format", "markdown", "-v"}} {
+				args := append([]string{"search", "--timezone", "UTC"}, tc.args...)
+				code, out, diag := run(t, "", append(args, flags...)...)
+				if code != tc.code {
+					t.Fatalf("%v exit %d: %s%s", flags, code, out, diag)
+				}
+				out = strings.ReplaceAll(out, `\_`, "_")
+				for _, want := range tc.once {
+					if strings.Count(out, want) != 1 {
+						t.Fatalf("%v expected one %q\n%s", flags, want, out)
+					}
+				}
+				for _, raw := range []string{"变更命令：", "回退命令：", "未选择修改", "现有策略配置 "} {
+					if strings.Contains(out, raw) {
+						t.Errorf("%v should show %q only at -vv", flags, raw)
+					}
+				}
+			}
+		})
+	}
+	code, out, diag := run(t, "", "search", "--file", batch, "--config", hillstoneConf, "--timezone", "UTC", "--json")
+	var rows []struct {
+		Report struct {
+			Firewalls []struct{ Planned []report.PlannedRule }
+		}
+	}
+	if err := json.Unmarshal([]byte(out), &rows); err != nil || code != cli.ExitNotAllowed || len(rows) != 2 || len(rows[1].Report.Firewalls) != 1 || len(rows[1].Report.Firewalls[0].Planned) != 1 {
+		t.Fatalf("batch JSON: %d %v %s", code, err, diag)
+	}
+	modified := rows[1].Report.Firewalls[0].Planned[0]
+	added := modified.AddedMembers["source"]
+	if modified.Kind != "modify" || modified.Original == nil || modified.Rule.Rule != modified.Original.Rule || len(modified.Original.Source) != 1 || len(modified.Rule.Source) != 2 || len(added) != 1 || !slices.Equal(added[0].Values, []string{"10.0.0.6"}) {
+		t.Fatalf("incorrect before/after evidence: %+v", modified)
+	}
+}
+
+func TestReviewNestedGroupsAndInsertionAnchor(t *testing.T) {
+	t.Parallel()
+	raw, err := os.ReadFile(hillstoneConf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var groups strings.Builder
+	member := "web-servers"
+	for i := range 12 {
+		name := fmt.Sprintf("group-%d", i)
+		fmt.Fprintf(&groups, "address %q\n  member %q\nexit\n", name, member)
+		member = name
+	}
+	conf := strings.Replace(string(raw), "rule id 1\n", groups.String()+"rule id 1\n", 1)
+	conf = strings.Replace(conf, `dst-addr "web-servers"`, `dst-addr "group-11"`, 1)
+	path := filepath.Join(t.TempDir(), "nested.conf")
+	if err := os.WriteFile(path, []byte(conf), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"block", "--config", path, "--src", "198.51.100.8", "--dst", "172.16.0.10", "--service", "tcp/443", "--name", "TICKET", "--timezone", "UTC"}
+	code, out, diag := run(t, "", args...)
+	if code != cli.ExitNotAllowed || strings.Count(out, "ID：1  名称：web-in") != 1 || !strings.Contains(out, "插入位置参照策略（原配置）") || !strings.Contains(out, "group-0（web-servers（172.16.0.10、172.16.0.20-172.16.0.29）") || !strings.Contains(out, "需新建对象：Host_198.51.100.8") {
+		t.Fatalf("anchor did not describe the original nested group: %d %s%s", code, out, diag)
+	}
+	code, out, diag = run(t, "", append(args, "--json")...)
+	var rows []struct {
+		Planned []report.PlannedRule `json:"planned_rules"`
+	}
+	if err := json.Unmarshal([]byte(out), &rows); err != nil || code != cli.ExitNotAllowed || len(rows) != 1 || len(rows[0].Planned) != 1 {
+		t.Fatalf("missing anchor JSON: %v %d %s", err, code, diag)
+	}
+	pr := rows[0].Planned[0]
+	if pr.Anchor == nil || pr.Before != pr.Anchor.Rule || pr.Anchor.Name != "web-in" || len(pr.Anchor.Destination) != 1 || pr.Anchor.Destination[0].Name != "group-11" {
+		t.Fatalf("inserted before the wrong original rule: %+v", pr)
+	}
+	cycle := strings.Replace(conf, "address \"group-0\"\n  member \"web-servers\"", "address \"group-0\"\n  member \"group-11\"", 1)
+	if err := os.WriteFile(path, []byte(cycle), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, out, diag = run(t, "", "search", "--no-design", "--strict", "--config", path, "--src", "198.51.100.8", "--dst", "172.16.0.10", "--service", "tcp/443")
+	if code != cli.ExitUndecided || !strings.Contains(out, "group-11（循环引用，无法完整解析）") {
+		t.Fatalf("cycle was not identified as uncertain: %d %s%s", code, out, diag)
+	}
+
+}

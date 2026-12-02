@@ -189,22 +189,27 @@ func reduce(cfg *firemon.Config, c ReduceRule) error {
 	drop := func(ref firemon.AddressRef) bool { return !ref.IsInline() && slices.Contains(c.Names, ref.Name) }
 	switch c.Field {
 	case FieldSource:
-		r.Source = slices.DeleteFunc(r.Source, drop)
-		if len(r.Source) == 0 {
+		kept := slices.DeleteFunc(slices.Clone(r.Source), drop)
+		if len(kept) == 0 {
 			return fmt.Errorf("%w: rule %s would match any source", ErrInUse, c.RuleID)
 		}
+		r.Source = kept
 	case FieldDestination:
-		r.Destination = slices.DeleteFunc(r.Destination, drop)
-		if len(r.Destination) == 0 {
+		kept := slices.DeleteFunc(slices.Clone(r.Destination), drop)
+		if len(kept) == 0 {
 			return fmt.Errorf("%w: rule %s would match any destination", ErrInUse, c.RuleID)
 		}
+		r.Destination = kept
 	case FieldService:
-		r.Services = slices.DeleteFunc(r.Services, func(s string) bool { return slices.Contains(c.Names, s) })
-		if len(r.Services) == 0 && len(r.ServiceEntries) == 0 {
+		kept := slices.DeleteFunc(slices.Clone(r.Services), func(s string) bool { return slices.Contains(c.Names, s) })
+		if len(kept) == 0 && len(r.ServiceEntries) == 0 {
 			return fmt.Errorf("%w: rule %s would match any service", ErrInUse, c.RuleID)
 		}
+		r.Services = kept
 	case FieldUnset:
-		return fmt.Errorf("design: reduce rule %q: field unset", c.RuleID)
+		fallthrough
+	default:
+		return fmt.Errorf("design: reduce rule %q: invalid field %v", c.RuleID, c.Field)
 	}
 	return nil
 }

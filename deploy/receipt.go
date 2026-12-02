@@ -1,0 +1,324 @@
+package deploy
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+
+	"github.com/gatework/netops/apply"
+	"github.com/gatework/netops/change"
+	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/failure"
+
+	"github.com/gatework/firemon"
+)
+
+// Review is an immutable, digest-checked artifact, such as a planfile.Document.
+// Script includes device transaction boundaries for deployment and rollback.
+type Review interface {
+	Target() device.Device
+	Baseline() evidence.Digest
+	Expected() evidence.Digest
+	Digest() evidence.Digest
+	RequireActive() bool
+	Script() change.Script
+}
+
+// Session is the running configuration, driver persistence and HA evidence of
+// one open device connection.
+type Session interface {
+	apply.Session[*firemon.Config]
+	Device() device.Device
+	Role(ctx context.Context) (firemon.HARole, error)
+	Save(ctx context.Context) error
+	CommitState() (candidate, attempted, confirmed bool)
+	Readback() (*firemon.Config, string)
+}
+
+// Phase describes the evidence available for one operational step.
+type Phase string
+
+// Phases distinguish a skipped step, an outstanding attempt and its outcome.
+const (
+	Skipped     Phase = "skipped"
+	Pending     Phase = "pending"
+	Partial     Phase = "partial"
+	Confirmed   Phase = "confirmed"
+	Unconfirmed Phase = "unconfirmed"
+	Failed      Phase = "failed"
+)
+
+// Receipt retains the device result independently of the local snapshot update.
+type Receipt struct {
+	Record            apply.Record    `json:"execution"`
+	Settled           bool            `json:"settled"`
+	Previous          bool            `json:"previous,omitempty"`
+	ReviewDigest      evidence.Digest `json:"review_digest,omitempty"`
+	Role              firemon.HARole  `json:"ha_role,omitempty"`
+	Writes            Phase           `json:"writes"`
+	Readback          Phase           `json:"readback"`
+	Persistence       Phase           `json:"persistence"`
+	Snapshot          Phase           `json:"snapshot"`
+	ReportUnconfirmed bool            `json:"report_unconfirmed,omitempty"`
+	Interrupted       bool            `json:"interrupted,omitempty"`
+}
+
+// MayHaveWritten reports evidence that a command could have reached the
+// physical device. Candidate commands buffered locally are counted as
+// skipped until the driver is about to submit the batch.
+func (r Receipt) MayHaveWritten() bool {
+	if r.Record.Status == apply.StatusVerified || r.Record.Observed != "" ||
+		r.Persistence == Pending || r.Persistence == Confirmed || r.Persistence == Unconfirmed {
+		return true
+	}
+	if r.Writes == Skipped {
+		return false
+	}
+	return r.Record.Sent() || r.Writes == Pending || r.Writes == Partial || r.Writes == Confirmed || r.Writes == Unconfirmed
+}
+
+// persisted checks each journaled line against the redacted script and
+// requires its acknowledgements, verified readback and persistence evidence.
+func (r Receipt) persisted(commands []change.Command, expected evidence.Digest) bool {
+	rec := r.Record
+	return r.Settled && !r.ReportUnconfirmed && !rec.Unconfirmed && rec.Status == apply.StatusVerified &&
+		r.Writes == Confirmed && rec.Pending == nil && rec.Acked > 0 && rec.Acked == len(commands) &&
+		r.Readback == Confirmed && expected.Valid() && rec.Observed == expected && r.Persistence == Confirmed &&
+		slices.EqualFunc(commands, rec.Commands, func(cmd change.Command, logged string) bool { return cmd.Display() == logged })
+}
+
+// Executions retains command progress and the receipt shared by repeated
+// attempts on a device. Receipt returns found=false for an unknown execution.
+type Executions interface {
+	ReceiptReader
+	Execution(planID, deviceID string) apply.Journal
+	SaveReceipt(ctx context.Context, r Receipt) error
+}
+
+// ReceiptReader looks up an execution without changing the device or its journal.
+type ReceiptReader interface {
+	Receipt(ctx context.Context, planID, deviceID string) (r Receipt, found bool, err error)
+}
+
+// PreviousReview returns a prior physical write attempt for the reviewed
+// script. A pending or unconfirmed execution returns its receipt and error.
+// This read-only lookup can precede a live baseline read. Deploy repeats the
+// check while holding the device lease before writing.
+func PreviousReview(ctx context.Context, journal ReceiptReader, review Review) (Receipt, bool, error) {
+	if review == nil || journal == nil {
+		return Receipt{}, false, errors.New("deploy: journal and review required")
+	}
+	target, baseline, reviewed, wire := normalizeTarget(review.Target()), review.Baseline(), review.Digest(), review.Script().Commands
+	expected := review.Expected()
+	if err := target.Validate(); err != nil || target.Platform == "" || target.ID != firemon.ManagementID(target.Mgmt) || !baseline.Valid() || !expected.Valid() || !reviewed.Valid() || len(wire) == 0 {
+		return Receipt{}, false, errors.New("deploy: previous review needs the physical target, baseline, expected configuration, script and digest")
+	}
+	cmds := digest(wire)
+	id := apply.Identity{Device: target, PlanID: executionID(baseline, cmds), Baseline: baseline, PlanDigest: cmds}
+	return previous(ctx, journal, id, reviewed, wire, expected)
+}
+
+func previous(ctx context.Context, j ReceiptReader, id apply.Identity, review evidence.Digest, commands []change.Command, expected evidence.Digest) (Receipt, bool, error) {
+	r, found, err := j.Receipt(ctx, id.PlanID, id.Device.ID)
+	if err != nil {
+		return Receipt{}, false, err
+	}
+	if !found {
+		return previousCommandRecord(ctx, j, id)
+	}
+	old := r.Record.Identity
+	if old.PlanID != id.PlanID || old.PlanDigest != id.PlanDigest || old.Baseline != id.Baseline ||
+		old.Device.Mgmt.Unmap() != id.Device.Mgmt || old.Device.Platform != id.Device.Platform {
+		return Receipt{}, false, errors.New("deploy: journal identity differs from the requested execution")
+	}
+	if !r.MayHaveWritten() {
+		// Another alias or older batch can have sent commands even though
+		// the invocation represented by this receipt did not.
+		return previousCommandRecord(ctx, j, id)
+	}
+	r.Previous = true
+	if review != "" && r.ReviewDigest != review {
+		return r, true, fmt.Errorf("%w: equivalent execution exists under another review", ErrReviewMismatch)
+	}
+	if !r.persisted(commands, expected) {
+		return r, true, ErrUnconfirmedExecution
+	}
+	if r.Snapshot != Skipped && r.Snapshot != Confirmed {
+		return r, true, ErrSnapshot
+	}
+	return r, true, nil
+}
+
+// A command record predating phase receipts cannot establish persistence.
+// Only readers retaining that format can recover it for reconciliation.
+func previousCommandRecord(ctx context.Context, j ReceiptReader, id apply.Identity) (Receipt, bool, error) {
+	legacy, ok := j.(interface {
+		LegacyExecution(ctx context.Context, id apply.Identity) (apply.Record, bool, error)
+	})
+	if !ok {
+		return Receipt{}, false, nil
+	}
+	rec, found, err := legacy.LegacyExecution(ctx, id)
+	if err != nil || !found || !rec.Sent() {
+		return Receipt{}, false, err
+	}
+	r := Receipt{Record: rec, Previous: true, ReportUnconfirmed: true, Writes: Unconfirmed,
+		Readback: Unconfirmed, Persistence: Unconfirmed, Snapshot: Skipped}
+	if rec.Observed != "" {
+		r.Readback = Confirmed
+	}
+	return r, true, ErrUnconfirmedExecution
+}
+
+// Refresh stores the exact verified readback. It returns false when there is
+// no snapshot to refresh.
+type Refresh func(context.Context, *firemon.Config, string) (bool, error)
+
+// ErrUnconfirmedExecution reports an earlier attempt whose device outcome
+// needs reconciliation before another execution can be considered.
+var ErrUnconfirmedExecution = errors.New("deploy: previous execution needs reconciliation")
+
+// ErrSnapshot reports a local refresh failure after the device operation.
+var ErrSnapshot = errors.New("deploy: snapshot refresh failed")
+
+// progress records device evidence alongside the durable netops command journal.
+type progress struct {
+	store   Executions
+	journal apply.Journal
+	receipt *Receipt
+	session Session
+	plan    *checkedPlan
+}
+
+func (p progress) Write(ctx context.Context, record apply.Record) error {
+	r := p.receipt
+	r.Record = record
+	candidate, attempted, committed := p.session.CommitState()
+	switch {
+	case candidate:
+		phase, err := p.candidatePhase(ctx, record, attempted, committed)
+		r.Writes, r.Persistence = phase, phase
+		if err != nil {
+			return err
+		}
+	case record.Pending != nil && record.Status == apply.StatusUncertain:
+		r.Writes = Unconfirmed
+	case record.Pending != nil:
+		r.Writes = Pending
+	case len(record.Commands) > 0 && record.Acked == len(record.Commands):
+		r.Writes = Confirmed
+	case record.Acked > 0:
+		r.Writes = Partial
+	default:
+		// The intent journal can fail before the first physical write.
+		r.Writes = Skipped
+	}
+
+	switch {
+	case record.Observed != "":
+		r.Readback = Confirmed
+	case record.Stage == apply.StageVerify:
+		r.Readback = Unconfirmed
+	}
+	// Persist the replay guard before acknowledging an intent or an
+	// acknowledgement to the executor. Either journal failure stops writes.
+	if err := p.store.SaveReceipt(ctx, *r); err != nil {
+		return err
+	}
+	return p.journal.Write(ctx, record)
+}
+
+// Before the final write, a candidate exists only in the local buffer.
+// Recheck the running configuration and live HA role before journaling
+// the intent to submit the batch.
+func (p progress) candidatePhase(ctx context.Context, record apply.Record, attempted, committed bool) (Phase, error) {
+	switch {
+	case attempted && committed:
+		return Confirmed, nil
+	case attempted:
+		return Unconfirmed, nil
+	case record.Pending == nil || *record.Pending != len(record.Commands)-1:
+		return Skipped, nil
+	case record.Status != apply.StatusExecuting:
+		return Pending, nil
+	}
+	cfg, err := p.session.Read(ctx)
+	if err != nil {
+		return Skipped, err
+	}
+	if _, err := p.plan.Precheck(cfg); err != nil {
+		return Skipped, err
+	}
+	return Pending, nil
+}
+
+func (p progress) active(ctx context.Context, target device.Device, requireActive bool) error {
+	actual := normalizeTarget(p.session.Device())
+	if target.ID != actual.ID || target.Mgmt != actual.Mgmt || target.Platform != actual.Platform {
+		return errors.New("deploy: open session belongs to a different device")
+	}
+	role, err := p.session.Role(ctx)
+	p.receipt.Role = role
+	if err != nil {
+		return err
+	}
+	if role == firemon.HARoleStandby || (requireActive && role != firemon.HARoleActive) {
+		return errors.New("deploy: target is not confirmed active")
+	}
+	return nil
+}
+
+func (p progress) save(ctx context.Context, target device.Device, requireActive bool) error {
+	r := p.receipt
+	if r.Persistence == Confirmed {
+		return nil // The driver already confirmed the candidate commit.
+	}
+	// A member can lose its active role while commands run. A verified
+	// readback still describes the running state, but does not authorize save.
+	if err := p.active(ctx, target, requireActive); err != nil {
+		r.Record.Status, r.Record.Stage, r.Record.Failure = apply.StatusUncertain, "save", failure.CodeUnconfirmed
+		return fmt.Errorf("deploy: checking the target before save: %w", err)
+	}
+	r.Persistence = Pending
+	if err := p.store.SaveReceipt(ctx, *r); err != nil {
+		r.Persistence = Failed
+		r.Record.Status, r.Record.Stage, r.Record.Failure = apply.StatusUncertain, "save", failure.CodeStorage
+		return err
+	}
+	if err := p.session.Save(ctx); err != nil {
+		r.Persistence = Unconfirmed
+		r.Record.Status, r.Record.Stage, r.Record.Failure = apply.StatusUncertain, "save", failure.CodeUnconfirmed
+		return fmt.Errorf("deploy: persisting the running configuration: %w", err)
+	}
+	r.Persistence = Confirmed
+	// The device has acknowledged saving. Record that distinct fact even if
+	// cancellation or loss of the connection precedes final settlement.
+	pctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), apply.DefaultPersistTimeout)
+	defer cancel()
+	return p.store.SaveReceipt(pctx, *r)
+}
+
+func (p progress) refresh(ctx context.Context, refresh Refresh) error {
+	if refresh == nil {
+		return nil
+	}
+	r := p.receipt
+	r.Snapshot = Pending
+	if err := p.store.SaveReceipt(ctx, *r); err != nil {
+		r.Snapshot = Failed
+		return fmt.Errorf("%w: %w", ErrSnapshot, err)
+	}
+	cfg, raw := p.session.Readback()
+	done, err := refresh(ctx, cfg, raw)
+	if err != nil {
+		r.Snapshot = Failed
+		return fmt.Errorf("%w: %w", ErrSnapshot, err)
+	}
+	r.Snapshot = Skipped
+	if done {
+		r.Snapshot = Confirmed
+	}
+	return nil
+}

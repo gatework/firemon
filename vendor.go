@@ -17,6 +17,13 @@ const (
 	VendorPaloAlto
 )
 
+// The model keyword and transport identifier are two names for the same OS.
+var vendorNames = [...]struct{ keyword, platform string }{
+	VendorUnset:     {keyword: "unset"},
+	VendorHillstone: {keyword: "hillstone", platform: "hillstone"},
+	VendorPaloAlto:  {keyword: "paloalto", platform: "palo_alto"},
+}
+
 // ParseVendor accepts "hillstone" or "paloalto", ignoring case.
 func ParseVendor(text string) (Vendor, error) {
 	switch strings.ToLower(text) {
@@ -31,20 +38,22 @@ func ParseVendor(text string) (Vendor, error) {
 
 // String returns the vendor keyword accepted by ParseVendor.
 func (v Vendor) String() string {
-	switch v {
-	case VendorUnset:
-		return "unset"
-	case VendorHillstone:
-		return "hillstone"
-	case VendorPaloAlto:
-		return "paloalto"
-	default:
+	if int(v) >= len(vendorNames) {
 		return "invalid"
 	}
+	return vendorNames[v].keyword
+}
+
+// PlatformKey returns the device transport platform for this operating system.
+func (v Vendor) PlatformKey() string {
+	if !v.Valid() {
+		return ""
+	}
+	return vendorNames[v].platform
 }
 
 // Valid reports whether v is a supported vendor.
-func (v Vendor) Valid() bool { return v == VendorHillstone || v == VendorPaloAlto }
+func (v Vendor) Valid() bool { return v > VendorUnset && int(v) < len(vendorNames) }
 
 // MarshalText implements encoding.TextMarshaler.
 func (v Vendor) MarshalText() ([]byte, error) {
@@ -138,6 +147,9 @@ type Semantics struct {
 	// DefaultVirtualRouter is the routing context used when a request does
 	// not name one.
 	DefaultVirtualRouter string `json:"default_virtual_router,omitempty"`
+	// StaticRouteDistance is the administrative distance of a static route
+	// when the configuration omits it.
+	StaticRouteDistance uint32 `json:"static_route_distance,omitempty"`
 	// NATOrder selects how NAT rules apply; unset behaves as separate.
 	NATOrder NATOrder `json:"nat_order,omitempty"`
 	// StaticNATFirst applies static mappings before dynamic destination NAT

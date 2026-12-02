@@ -303,6 +303,19 @@ func (s AddressSet) String() string {
 // MarshalText implements encoding.TextMarshaler with the String form.
 func (s AddressSet) MarshalText() ([]byte, error) { return []byte(s.String()), nil }
 
+// UnmarshalText reads the canonical set representation used in reviewed plans.
+func (s *AddressSet) UnmarshalText(text []byte) error {
+	if string(text) == "none" {
+		*s = AddressSet{}
+		return nil
+	}
+	set, err := ParseAddressSet(string(text))
+	if err == nil {
+		*s = set
+	}
+	return err
+}
+
 // FormatRange writes r as an address, a prefix or "from-to".
 func FormatRange(r netipx.IPRange) string {
 	if r.From() == r.To() {

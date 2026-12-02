@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"time"
 
 	"github.com/gatework/netops/bootstrap"
 )
@@ -41,6 +42,11 @@ func ParseSettings(raw []byte) (Settings, error) {
 	var s Settings
 	if err := bootstrap.DecodeYAML(raw, &s); err != nil {
 		return Settings{}, fmt.Errorf("yamlfile: settings: %w", err)
+	}
+	if s.Timezone != "" {
+		if _, err := time.LoadLocation(s.Timezone); err != nil {
+			return Settings{}, errors.New("yamlfile: timezone 需要有效的 IANA 时区名称")
+		}
 	}
 	return s, nil
 }

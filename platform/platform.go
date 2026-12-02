@@ -6,10 +6,12 @@ package platform
 
 import (
 	"cmp"
+	"context"
 	"errors"
 	"fmt"
 	"time"
 
+	"github.com/gatework/netops/change"
 	"github.com/gatework/netops/parse"
 
 	"github.com/gatework/firemon"
@@ -32,10 +34,13 @@ type Platform struct {
 	Applications   firemon.ServiceBook
 	Naming         design.Naming
 	Parse          func(text string) (*firemon.Config, error)
+	ParseContext   func(context.Context, string) (*firemon.Config, error)
 	Render         func(plan *design.Plan) (design.Script, error)
 	DeployCommands func(script design.Script) []string
 	// HitCountCommand reads the rule hit counters; ParseHits reads its
 	// output.
+	hitCommandFor   func(virtualSystem, override string) (string, error)
+	parseScopedHits func(virtualSystem, text, firewall string, taken time.Time) (hits.Snapshot, error)
 	HitCountCommand string
 	ParseHits       func(text, firewall string, taken time.Time) (hits.Snapshot, error)
 	// HAStateCommand is the read-only command whose output tells the HA
@@ -46,6 +51,22 @@ type Platform struct {
 	HARole func(prompt, output string) firemon.HARole
 	// Capabilities describe what the vendor's configuration expresses.
 	Capabilities firemon.Capabilities
+}
+
+// HitCommand selects the read-only counter command for the observed configuration.
+func (p Platform) HitCommand(virtualSystem, override string) (string, error) {
+	if p.hitCommandFor != nil {
+		return p.hitCommandFor(virtualSystem, override)
+	}
+	return cmp.Or(override, p.HitCountCommand), nil
+}
+
+// ParseHitCounters checks the returned counters in their policy namespace.
+func (p Platform) ParseHitCounters(virtualSystem, text, firewall string, taken time.Time) (hits.Snapshot, error) {
+	if p.parseScopedHits != nil {
+		return p.parseScopedHits(virtualSystem, text, firewall, taken)
+	}
+	return p.ParseHits(text, firewall, taken)
 }
 
 // Options configure a platform.
@@ -73,7 +94,7 @@ func For(vendor firemon.Vendor, opts Options) (Platform, error) {
 		p := hillstone.New(hillstone.Options{Location: opts.Location, Services: opts.Services, Limits: opts.Limits})
 		return Platform{
 			Vendor: vendor, Services: hillstone.DefaultServices().With(opts.Services), Applications: hillstone.DefaultApplications(),
-			Parse: p.Parse, Render: hillstone.Renderer{}.Render, DeployCommands: hillstone.DeployCommands,
+			Parse: p.Parse, ParseContext: p.ParseContext, Render: hillstone.Renderer{}.Render, DeployCommands: hillstone.DeployCommands,
 			HitCountCommand: hillstone.HitCountCommand, ParseHits: hillstone.ParseHits,
 			HARole: hillstone.HARole, Capabilities: hillstone.Capabilities(),
 		}, nil
@@ -82,8 +103,11 @@ func For(vendor firemon.Vendor, opts Options) (Platform, error) {
 		loc := cmp.Or(opts.Location, time.UTC)
 		return Platform{
 			Vendor: vendor, Services: paloalto.DefaultServices().With(opts.Services), Applications: paloalto.DefaultApplications(), Naming: paloalto.Naming(),
-			Parse: p.Parse, Render: paloalto.Renderer{}.Render, DeployCommands: paloalto.DeployCommands,
-			HitCountCommand: paloalto.HitCountCommand,
+			Parse: p.Parse, ParseContext: p.ParseContext, Render: paloalto.Renderer{}.Render, DeployCommands: paloalto.DeployCommands,
+			HitCountCommand: paloalto.HitCountCommand, hitCommandFor: paloalto.SecurityHitCommand,
+			parseScopedHits: func(virtualSystem, text, firewall string, taken time.Time) (hits.Snapshot, error) {
+				return paloalto.ParseScopedHits(virtualSystem, text, firewall, taken, loc)
+			},
 			ParseHits: func(text, firewall string, taken time.Time) (hits.Snapshot, error) {
 				return paloalto.ParseHits(text, firewall, taken, loc)
 			},
@@ -106,6 +130,16 @@ func (p Platform) MigrationTarget() (migrate.Target, error) {
 	}
 	return migrate.Target{
 		Vendor: p.Vendor, Semantics: empty.Semantics, Capabilities: p.Capabilities, Sanitize: p.Naming.Sanitize, Services: p.Services,
-		Render: p.Render, Parse: p.Parse,
+		Render: p.Render, Parse: p.Parse, ParseContext: p.ParseContext,
 	}, nil
+}
+
+// DeploymentScript includes the exact transaction boundaries needed to apply
+// a rendered change and, separately, to roll it back.
+func (p Platform) DeploymentScript(s design.Script) change.Script {
+	out := change.Script{Commands: change.Commands(p.DeployCommands(s)...)}
+	if len(s.Rollback) > 0 {
+		out.Rollback = change.Commands(p.DeployCommands(design.Script{Commands: s.Rollback})...)
+	}
+	return out
 }
