@@ -207,7 +207,7 @@ func TestOrderFollowsCollectedMemberBytes(t *testing.T) {
 		if err := source.close(); err != nil {
 			t.Fatal(err)
 		}
-		s, err := o.environmentObservation(ctx, source, &m)
+		s, err := (orderEvidence{}).environmentObservation(ctx, o, source, m.orderMember)
 		if err != nil || s.Firewall == nil || !s.CollectedAt.Equal(when) || s.View != "dc" {
 			t.Fatalf("observation at %v: %v", when, err)
 		}
@@ -221,7 +221,7 @@ func TestOrderFollowsCollectedMemberBytes(t *testing.T) {
 	if _, err := archive.Import(ctx, root, config.Backup{Device: source.key, Text: string(raw), At: at.Add(2 * time.Minute)}, false); err != nil {
 		t.Fatal(err)
 	}
-	check, err := o.environmentObservation(ctx, source, &m)
+	check, err := (orderEvidence{}).environmentObservation(ctx, o, source, m.orderMember)
 	if err != nil || check.Fingerprint != drift.Fingerprint || !check.CollectedAt.Equal(drift.CollectedAt) {
 		t.Fatalf("import replaced physical observation: %v", err)
 	}
@@ -231,7 +231,7 @@ func TestOrderFollowsCollectedMemberBytes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = o.environmentObservation(ctx, source, &m); !errors.Is(err, filestore.ErrPending) {
+	if _, err = (orderEvidence{}).environmentObservation(ctx, o, source, m.orderMember); !errors.Is(err, filestore.ErrPending) {
 		t.Fatalf("older marker masked newer physical read: %v", err)
 	}
 }

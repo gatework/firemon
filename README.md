@@ -14,7 +14,7 @@ go install github.com/gatework/firemon/cmd/firemon@latest
 
 ## Command line
 
-For a multi-device access request, `search --plan-out DIR` exports member plans and a content-addressed `.order` file. Keep these files together. After the change, `firemon order verify FILE` rechecks the original flows from member receipts and observed configurations. When upgrading from v0.14.0, replace `verify --order FILE` with `order verify FILE`. The JSON schema is `firemon.order.verify.v1` and retains the original audit fields. Use `--journal DIR` to read an existing execution journal. Exit 0 closes the ticket. Exit 4 identifies missing evidence, drift or unresolved access.
+For a multi-device access request, `search --plan-out DIR` exports member plans and a content-addressed `.order` file. Keep these files together. After the change, `firemon order verify FILE` rechecks the original flows from member receipts and observed configurations. When upgrading from v0.14.0 or v0.15.0, replace `verify --order FILE` with `order verify FILE`. Model 13 orders and member plans can be replayed directly. Regenerate and review model 12 orders and plans from verified configuration text. Historical receipts remain bound to the original approval. The JSON schema is `firemon.order.verify.v1` and retains the original audit fields. Use `--journal DIR` to read an existing execution journal. Exit 0 closes the ticket. Exit 4 identifies missing evidence, drift or unresolved access.
 
 The everyday question is source, destination and service:
 

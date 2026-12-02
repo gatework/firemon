@@ -8,12 +8,14 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/spf13/cobra"
 
 	nbootstrap "github.com/gatework/netops/bootstrap"
 	"github.com/gatework/netops/cache"
+	"github.com/gatework/netops/config"
 	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/evidence"
 	netinv "github.com/gatework/netops/inventory"
@@ -25,7 +27,6 @@ import (
 	"github.com/gatework/firemon/adapter/filestore"
 	"github.com/gatework/firemon/adapter/netconnector"
 	"github.com/gatework/firemon/deploy"
-	"github.com/gatework/firemon/internal/bootstrap"
 	"github.com/gatework/firemon/internal/workflow"
 )
 
@@ -33,7 +34,7 @@ func newOrderCmd(o *options) *cobra.Command {
 	group := &cobra.Command{Use: "order", Short: "复核整张访问工单及参与设备的证据"}
 	cmd := &cobra.Command{
 		Use: "verify FILE", Short: "按原请求、物理成员回执与本地运行配置复核整单",
-		Long:    "读取 search --plan-out 导出的 .order。逐跳核对访问、NAT、前序依赖以及设备写入、回读和保存或提交回执。可指定变更后采集的配置快照。全部核实返回 0，证据待核实返回 4。\n从 v0.14.0 迁移时，将 verify --order FILE 改为 order verify FILE。保留原整单、成员方案和执行目录，可用 --journal DIR 指定旧回执。",
+		Long:    "读取 search --plan-out 导出的 .order。逐跳核对访问、NAT、前序依赖以及设备写入、回读和保存或提交回执。可指定变更后采集的配置快照。全部核实返回 0，证据待核实返回 4。\n旧入口 verify --order FILE 已迁至 order verify FILE。可复核模型 13 工单，用 --journal DIR 指定原执行目录。模型 12 工单须从配置原文重新导出并审阅。",
 		Example: "  firemon order verify ./plans/ORDER.order --environment lab --snapshot ID --json",
 		Args:    usageArgs(cobra.ExactArgs(1)),
 		RunE:    func(cmd *cobra.Command, args []string) error { return o.verifyOrder(cmd, args[0]) },
@@ -78,18 +79,6 @@ func (o *options) orderEnvironment() string {
 		return o.profile.Name
 	}
 	return ""
-}
-
-func (o *options) orderIdentity(host string) (device.Device, bool) {
-	for _, row := range o.fleetEvidence {
-		if sameMemberHost(row.identity.Mgmt.String(), host) {
-			return row.identity, true
-		}
-	}
-	if row := o.evidence; row != nil && sameMemberHost(row.identity.Mgmt.String(), host) {
-		return row.identity, true
-	}
-	return device.Device{}, false
 }
 
 // orderEvidence reads the fixed set, environment archive and local journal
@@ -147,32 +136,27 @@ func (m orderMember) matches(d device.Device) bool {
 	return m.matchesObserved(d) && (m.Source.Environment == "" || d.Labels["view"] == m.Source.View)
 }
 
-func (s orderEvidence) observation(ctx context.Context, o *options, m orderMember) (workflow.Loaded, bootstrap.Platform, error) {
-	var empty workflow.Loaded
-	var platform bootstrap.Platform
-	obs, err := s.config(ctx, m)
-	if err != nil {
-		return empty, platform, err
-	}
+func (s orderEvidence) parse(ctx context.Context, o *options, m orderMember, obs archive.Observation) (filestore.Snapshot, error) {
 	reader := *o
-	reader.device.host = m.Device.Host
-	reader.toolDir = "" // Verification parses in memory.
-	book := m.Services
-	if m.Timezone != "" && !reader.timezoneExplicit {
-		reader.timezone, reader.timezoneDefault = m.Timezone, false
+	reader.device.host, reader.toolDir = m.Device.Host, "" // Verification parses in memory.
+	if m.Zone != "" && !reader.timezoneExplicit {
+		reader.timezone, reader.timezoneDefault = m.Zone, false
 	}
+	book := m.Services
 	if o.book != "" {
 		book = s.book
 	}
-	platform, err = platformFor(m.Vendor, reader.timezone, book)
+	p, err := platformFor(m.Vendor, reader.timezone, book)
 	if err != nil {
-		return empty, platform, err
+		return filestore.Snapshot{}, err
 	}
-	loaded, platform, err := reader.parseObservation(ctx, platform, obs, &readEvidence{})
-	if err == nil && s.set != nil {
-		loaded.Evidence.Source, loaded.Evidence.SnapshotID = "snapshot", s.set.ID
+	loaded, p, err := reader.parseObservation(ctx, p, obs, &readEvidence{})
+	if err != nil {
+		return filestore.Snapshot{}, err
 	}
-	return loaded, platform, err
+	return filestore.Snapshot{Host: m.Device.Host, Vendor: p.Vendor, CollectedAt: obs.RecordedAt,
+		Environment: m.Source.Environment, Member: m.Source.Member, View: m.Source.View,
+		Fingerprint: loaded.Firewall.Fingerprint(), Firewall: loaded.Firewall, ServiceBook: p.ServiceOverrides}, nil
 }
 
 func (s orderEvidence) config(ctx context.Context, m orderMember) (archive.Observation, error) {
@@ -227,7 +211,7 @@ func (s orderEvidence) archived(ctx context.Context, m orderMember, ip netip.Add
 	if err != nil {
 		return empty, err
 	}
-	phase, err := publication.checkRead(ctx, obs, nil)
+	phase, err := publication.checkRead(ctx, archive.Observation{RecordedAt: obs.RecordedAt, Digest: obs.Digest}, nil)
 	if err != nil {
 		return empty, err
 	}
@@ -312,11 +296,26 @@ func (o *options) checkOrder(ctx context.Context, order workOrder, dir, journal 
 }
 
 func (s orderEvidence) checkMember(ctx context.Context, o *options, m *memberCheck, created, now time.Time) {
-	if _, err := netip.ParseAddr(m.Device.Host); err != nil || !m.Device.Evaluated {
-		m.Issues = append(m.Issues, "缺少已评估物理成员的管理地址")
+	if !m.Device.Evaluated {
+		m.Issues = append(m.Issues, "缺少已评估的物理成员")
 		return
 	}
-	loaded, platform, err := s.observation(ctx, o, m.orderMember)
+	if m.Source.Environment != "" {
+		current, err := s.boundObservation(ctx, o, m.orderMember)
+		if err != nil {
+			m.Issues = append(m.Issues, err.Error())
+			return
+		}
+		if current.Firewall != nil {
+			if s.set == nil {
+				m.Snapshot = current.Device
+				m.checkObservation(current, s.snapshots, created, now)
+				return
+			}
+			s.snapshots = append(slices.Clip(s.snapshots), current)
+		}
+	}
+	obs, err := s.config(ctx, m.orderMember)
 	if s.journal != nil && s.set == nil && errors.Is(err, errNoOrderObservation) {
 		m.checkSnapshot(ctx, s.journal, s.snapshots, created, now)
 		return
@@ -325,25 +324,89 @@ func (s orderEvidence) checkMember(ctx context.Context, o *options, m *memberChe
 		m.Issues = append(m.Issues, err.Error())
 		return
 	}
-	// A later named journal readback may supersede an older environment
-	// observation. An explicitly selected set always supplies the evidence.
 	if s.set == nil {
 		name, _ := m.snapshotName(s.snapshots)
 		for _, snap := range s.snapshots {
-			if snap.Device == name && snap.File == "" && snap.CollectedAt.After(loaded.Evidence.CollectedAt) {
+			if snap.Device == name && snap.File == "" && snap.CollectedAt.After(obs.RecordedAt) {
 				m.checkSnapshot(ctx, s.journal, s.snapshots, created, now)
 				return
 			}
 		}
 	}
-	m.observe(loaded, platform, s.snapshots, created, now)
+	observed, err := s.parse(ctx, o, m.orderMember, obs)
+	if err != nil {
+		m.Issues = append(m.Issues, err.Error())
+		return
+	}
+	if s.set != nil {
+		observed.Device = s.set.ID
+	}
+	m.Snapshot = observed.Device
+	m.checkObservation(observed, s.snapshots, created, now)
 }
 
-func (m *memberCheck) observe(loaded workflow.Loaded, platform bootstrap.Platform, snapshots []filestore.Snapshot, created, now time.Time) {
-	ev := loaded.Evidence
-	m.Snapshot = ev.SnapshotID
-	s := filestore.Snapshot{Device: m.Snapshot, Host: cmp.Or(loaded.Host, m.Device.Host), Vendor: platform.Vendor,
-		CollectedAt: ev.CollectedAt, File: ev.File, Persistence: ev.Persistence, Fingerprint: loaded.Firewall.Fingerprint(),
-		Firewall: loaded.Firewall, ServiceBook: platform.ServiceOverrides}
-	m.checkObservation(s, snapshots, created, now)
+// A pinned set and a journal readback must still agree with the original
+// member's latest publication. A cached file cannot supply a write marker.
+func (s orderEvidence) boundObservation(ctx context.Context, o *options, m orderMember) (filestore.Snapshot, error) {
+	if selected := o.orderEnvironment(); selected != "" && selected != m.Source.Environment {
+		return filestore.Snapshot{}, errors.New("所选环境与工单成员的配置来源不一致")
+	}
+	target, err := netconnector.Target(m.Vendor, m.Device.Host)
+	if err != nil {
+		return filestore.Snapshot{}, err
+	}
+	env, err := o.environmentForSource(ctx, target, m.Vendor, m.Source)
+	if err != nil {
+		return filestore.Snapshot{}, err
+	}
+	return s.environmentObservation(ctx, o, env, m)
+}
+
+// environmentObservation uses the acquisition marker's time and digest. Import time,
+// cached reads and fallback configuration cannot establish a physical observation.
+func (src orderEvidence) environmentObservation(ctx context.Context, o *options, env *environmentPublication, m orderMember) (filestore.Snapshot, error) {
+	s := filestore.Snapshot{Device: env.name() + "/" + env.member.ID, Environment: env.name(), Member: env.member.ID,
+		View: env.member.Labels["view"], Host: env.member.Mgmt.String(), Vendor: m.Vendor}
+	marker, err := env.read(ctx)
+	if err != nil || marker.At.IsZero() {
+		return s, err
+	}
+	if marker.Digest == "" {
+		s.PendingSince = marker.At
+		return s, env.pending()
+	}
+	a, err := archive.OpenExisting(filepath.Join(env.profile.CacheDir, "configurations"))
+	if err != nil {
+		return s, err
+	}
+	// A collector may have stored a newer physical read and stopped before
+	// publishing its marker. A known newer observation invalidates the old proof.
+	head, status, err := a.Status(ctx, env.key)
+	if err != nil {
+		return s, err
+	}
+	if head != nil && head.Checked.Equal(marker.At) && head.Version.Digest != marker.Digest {
+		return s, env.pending()
+	}
+	if status != nil && status.Receipt != nil && status.Receipt.Source == cache.SourceCollected {
+		for _, dim := range status.Receipt.Dimensions {
+			if dim.Dimension == "configuration" && dim.ObservedAt.After(marker.At) {
+				return s, env.pending()
+			}
+		}
+	}
+	// An import can become the archive head after a physical observation. The
+	// marker pins the exact observed bytes, including when a newer file differs.
+	raw, err := a.Get(ctx, config.Version{Digest: marker.Digest})
+	if err != nil {
+		return s, err
+	}
+	m.Device.Host = s.Host
+	parsed, err := src.parse(ctx, o, m, archive.Observation{Text: raw, RecordedAt: marker.At})
+	if err != nil {
+		return s, err
+	}
+	s.CollectedAt, s.Persistence, s.WriteReview = marker.At, string(marker.Persistence), string(marker.Review)
+	s.Firewall, s.Fingerprint, s.ServiceBook = parsed.Firewall, parsed.Fingerprint, parsed.ServiceBook
+	return s, nil
 }

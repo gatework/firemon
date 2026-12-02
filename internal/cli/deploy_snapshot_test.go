@@ -136,7 +136,7 @@ func TestAllowedRequestExportsObservationOnlyOrder(t *testing.T) {
 		if err != nil || code != 0 || len(files) != 1 || !strings.HasSuffix(files[0].Name(), ".order") || !strings.Contains(out, files[0].Name()) {
 			t.Fatalf("batch %v export: code %d dir %v: %s%s", batch, code, err, diag, out)
 		}
-		code, _, diag = runEnv(t, env, "", "verify", "--order", filepath.Join(dir, files[0].Name()), "--snapshot", id)
+		code, _, diag = runEnv(t, env, "", "order", "verify", filepath.Join(dir, files[0].Name()), "--snapshot", id)
 		if code != cli.ExitUndecided {
 			t.Fatalf("old import closed observation-only order: exit %d, %s", code, diag)
 		}
