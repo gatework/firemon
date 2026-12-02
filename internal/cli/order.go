@@ -20,7 +20,6 @@ import (
 	"github.com/gatework/netops/evidence"
 	netinv "github.com/gatework/netops/inventory"
 	"github.com/gatework/netops/store/archive"
-	"github.com/gatework/netops/store/disk"
 	"github.com/gatework/netops/store/snapshot"
 
 	"github.com/gatework/firemon"
@@ -95,16 +94,12 @@ type orderEvidence struct {
 
 // Opening observations during verification must not initialize a missing
 // journal or a parsed-cache directory in an older journal.
-type existingObservationFiles struct{ netconnector.PrivateFiles }
-
-func (existingObservationFiles) PrepareDirectory(path string) error { return disk.CheckPrivate(path) }
-
 func (o *options) orderEvidence(ctx context.Context, journal string) (s orderEvidence, err error) {
 	s.book, err = o.serviceBook()
 	if err != nil {
 		return s, err
 	}
-	s.journal, err = filestore.New(filepath.Join(journal, "observations"), existingObservationFiles{})
+	s.journal, err = filestore.New(filepath.Join(journal, "observations"), readOnlyFiles{})
 	if err == nil {
 		s.snapshots, err = s.journal.List(ctx)
 		if err != nil {

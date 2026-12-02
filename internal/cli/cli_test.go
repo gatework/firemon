@@ -3,6 +3,7 @@ package cli_test
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -32,7 +33,8 @@ func runEnv(t *testing.T, env map[string]string, stdin string, args ...string) (
 	if at := slices.Index(args, fixtureDeviceConfig); at >= 0 {
 		return runConfigFixture(t, env, stdin, args, at)
 	}
-	settings := t.TempDir() + "/settings.yaml"
+	home := t.TempDir()
+	settings := filepath.Join(home, "settings.yaml")
 	if err := os.WriteFile(settings, []byte("{}"), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -46,11 +48,39 @@ func runEnv(t *testing.T, env map[string]string, stdin string, args ...string) (
 			if k == "FIREMON_CONFIG" {
 				return settings
 			}
+			if k == "HOME" {
+				return home
+			}
 			return ""
 		},
 		Now: func() time.Time { return time.Date(2026, 11, 17, 10, 0, 0, 0, time.UTC) },
 	})
 	return code, out.String(), errw.String()
+}
+
+func TestOfflineParseLeavesDataRootUntouched(t *testing.T) {
+	t.Parallel()
+	data := filepath.Join(t.TempDir(), "data")
+	env := map[string]string{"GATEWORK_DATA_HOME": data}
+	parse := func() {
+		t.Helper()
+		code, out, diag := runEnv(t, env, "", "parse", "--device-config", paloaltoConf, "--offline", "--no-settings", "--json")
+		if code != 0 || !strings.Contains(out, "lab-pa1") || diag != "" {
+			t.Fatalf("parse: exit %d, %s, %s", code, out, diag)
+		}
+	}
+	parse()
+	if _, err := os.Stat(data); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("offline parse created a data directory: %v", err)
+	}
+	dir := filepath.Join(data, "environments", "default", "tools", "firemon", ".parsed")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	parse()
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+		t.Fatalf("offline parse populated an existing cache: %v, %v", entries, err)
+	}
 }
 
 func TestRun(t *testing.T) {

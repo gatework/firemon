@@ -2,6 +2,10 @@ package cli
 
 import (
 	"context"
+	"io"
+	"io/fs"
+
+	"github.com/gatework/netops/store/disk"
 
 	"github.com/gatework/firemon"
 	"github.com/gatework/firemon/adapter/filestore"
@@ -9,6 +13,16 @@ import (
 	"github.com/gatework/firemon/internal/bootstrap"
 	"github.com/gatework/firemon/internal/workflow"
 )
+
+// readOnlyFiles permits verified reads from existing private directories.
+// A cache miss falls back to parsing the source in memory.
+type readOnlyFiles struct{ netconnector.PrivateFiles }
+
+func (readOnlyFiles) PrepareDirectory(path string) error { return disk.CheckPrivate(path) }
+
+func (readOnlyFiles) Lock(context.Context, string) (io.Closer, error) { return nil, fs.ErrPermission }
+
+func (readOnlyFiles) Write(context.Context, string, []byte) error { return fs.ErrPermission }
 
 func (o *options) parseSource(ctx context.Context, source workflow.Source, raw, zone string) (workflow.Loaded, error) {
 	cfg, err := o.configParser(source.Platform, zone)(ctx, raw)
@@ -19,7 +33,11 @@ func (o *options) parseSource(ctx context.Context, source workflow.Source, raw, 
 }
 
 func (o *options) configParser(p bootstrap.Platform, zone string) netconnector.ContextParser {
+	var files filestore.Files = netconnector.PrivateFiles{}
+	if o.read.Offline || o.fixedSet != nil || o.file != "" {
+		files = readOnlyFiles{}
+	}
 	return func(ctx context.Context, raw string) (*firemon.Config, error) {
-		return filestore.Parsed(ctx, o.toolDir, netconnector.PrivateFiles{}, p.Vendor, zone, p.Services, raw, p.ParseContext)
+		return filestore.Parsed(ctx, o.toolDir, files, p.Vendor, zone, p.Services, raw, p.ParseContext)
 	}
 }
