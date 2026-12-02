@@ -33,7 +33,7 @@ func (s *state) rule(b block, head *words) { s.ruleIn(b, head, nil, nil) }
 //	    ...
 //	  exit
 //	exit
-func (s *state) policy(b block, head *words) {
+func (s *state) policy(b block, head *words) bool {
 	var from, to []string
 	for !head.done() {
 		switch head.next() {
@@ -43,21 +43,28 @@ func (s *state) policy(b block, head *words) {
 			to = []string{head.next()}
 		}
 	}
+	found := false
 	for i := 0; i < len(b.body); i++ {
 		w := newWords(b.body[i].Text)
 		if w.next() != "rule" {
 			continue
 		}
-		sub := block{head: b.body[i]}
-		for i++; i < len(b.body) && strings.TrimSpace(b.body[i].Text) != "exit"; i++ {
-			sub.body = append(sub.body, b.body[i])
+		found = true
+		sub := block{head: b.body[i], policy: &b}
+		start := i + 1
+		i = start
+		for i < len(b.body) && strings.TrimSpace(b.body[i].Text) != "exit" {
+			i++
 		}
+		sub.body = b.body[start:i]
 		s.mark(sub.head)
 		if i < len(b.body) {
+			sub.exit = b.body[i].Text
 			s.mark(b.body[i])
 		}
 		s.ruleIn(sub, w, from, to)
 	}
+	return found
 }
 
 // ruleIn parses one rule; from and to are the zones of an enclosing policy
@@ -67,6 +74,7 @@ func (s *state) ruleIn(b block, head *words, from, to []string) {
 		return
 	}
 	r := firemon.SecurityRule{ID: head.next()}
+	s.recordSource(b, firemon.SourceRule, r.ID)
 	if _, isGroup := s.ruleGroup[r.ID]; isGroup {
 		// A later block for a rule-group header changes the header; it
 		// never becomes a rule.

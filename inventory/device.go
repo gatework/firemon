@@ -13,6 +13,7 @@ import (
 // import has an import time; only a device observation has a collection time.
 type Evidence struct {
 	SnapshotID  string    `json:"snapshot_id,omitempty"`
+	Persistence string    `json:"persistence,omitempty"`
 	Source      string    `json:"source"`
 	Snapshot    string    `json:"snapshot,omitempty"`
 	File        string    `json:"file,omitempty"`

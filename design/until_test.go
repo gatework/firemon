@@ -59,6 +59,17 @@ func TestPlan_Until(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			observer := design.New(after, design.Options{Now: func() time.Time { return now }, Capabilities: firemon.Capabilities{RuleWindows: tt.windows}})
+			if res, nat, err := observer.ObserveAccess(t.Context(), in); err != nil || nat != "" || res.Verdict != query.VerdictAllowed {
+				t.Fatalf("reviewed time window: %v %q %v", res, nat, err)
+			}
+			// The current permit expires before this longer requested period.
+			// A point-in-time query would incorrectly report access as satisfied.
+			longer := in
+			longer.Until = until.Add(time.Hour)
+			if res, _, err := observer.ObserveAccess(t.Context(), longer); err == nil && res.Verdict == query.VerdictAllowed {
+				t.Fatal("temporary permit closed a longer request")
+			}
 			e := query.New(after, query.Options{})
 			if err := p.VerifyResult(after, until.Add(time.Hour)); err == nil {
 				t.Fatal("expired access verified")

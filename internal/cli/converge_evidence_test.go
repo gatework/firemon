@@ -30,7 +30,7 @@ func TestConvergeReviewWithdrawsUnverifiedCleanup(t *testing.T) {
 	for _, flags := range [][]string{nil, {"-v"}, {"-vv"}} {
 		code, out, diag := run(t, "", append(args, flags...)...)
 		if code != cli.ExitOK || !strings.Contains(out, "已验证全部判定不变") ||
-			!strings.Contains(out, "\n\n  变更命令：\ndelete address-group spare") || !strings.Contains(out, "\n\n  回退命令：\nset address web ip-netmask 192.0.2.1") ||
+			!strings.Contains(out, "\n\n  变更命令：\n\n    delete address-group spare") || !strings.Contains(out, "\n\n  回退命令：\n\n    set address web ip-netmask 192.0.2.1") ||
 			!strings.Contains(out, "清理脚本 "+filepath.Join(dir, "fixture-cleanup.txt")) || !strings.Contains(out, "回退脚本 "+filepath.Join(dir, "fixture-rollback.txt")) {
 			t.Fatalf("plan detail %v: exit %d, %s%s", flags, code, out, diag)
 		}
@@ -99,7 +99,7 @@ func TestConvergencePlanFollowup(t *testing.T) {
 		t.Fatalf("review: %d %s%s", code, out, diag)
 	}
 	for _, r := range reports {
-		followup := healthFollowupArgs(t, r.Next)
+		followup := followupArgs(t, r.Next)
 		for _, value := range []string{"converge", "plan", "--no-settings", inventory, id, "UTC", counter, "72h0m0s", r.Cluster} {
 			if !slices.Contains(followup, value) {
 				t.Fatalf("missing %s in %v", value, followup)
@@ -107,7 +107,7 @@ func TestConvergencePlanFollowup(t *testing.T) {
 		}
 		code, out, diag = runEnv(t, env, "", followup...)
 		if code != cli.ExitOK || !strings.Contains(out, "评估 1 份配置") || !strings.Contains(out, "删除地址对象 "+r.Cluster+"-spare") ||
-			!strings.Contains(out, "变更命令：\ndelete address "+r.Cluster+"-spare") || !strings.Contains(out, "回退命令：\nset address "+r.Cluster+"-spare") {
+			!strings.Contains(out, "变更命令：\n\n    delete address "+r.Cluster+"-spare") || !strings.Contains(out, "回退命令：\n\n    set address "+r.Cluster+"-spare") {
 			t.Fatalf("replay of %s: exit %d, stdout %s, stderr %s", r.Next, code, out, diag)
 		}
 	}
@@ -332,5 +332,10 @@ func TestHitsShowCounterEvidence(t *testing.T) {
 	code, out, diag := run(t, "", "hits", "show", "--name", "edge", "--hits-dir", store, "-v")
 	if code != cli.ExitOK || !strings.Contains(out, "计数复位") || !strings.Contains(out, "2026-07-01T00:00:00Z") {
 		t.Fatalf("counter detail: exit %d, %s%s", code, out, diag)
+	}
+	for _, want := range []string{"used 3 2", "ambiguous 不确定 2"} {
+		if !strings.Contains(strings.Join(strings.Fields(out), " "), want) {
+			t.Errorf("counter evidence missing %q: %s", want, out)
+		}
 	}
 }

@@ -2,6 +2,7 @@ package firemon_test
 
 import (
 	"encoding/json"
+	"slices"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -29,6 +30,29 @@ func TestConfig_JSONRoundTrip(t *testing.T) {
 	b, _ := firemon.Compile(&back)
 	if a.Fingerprint() != b.Fingerprint() {
 		t.Fatal("fingerprint changed by a JSON round trip")
+	}
+}
+
+// Fingerprinting normalizes declarations without reordering either the
+// caller's configuration or the compiled snapshot used for rendering.
+func TestFingerprintPreservesDeclarationOrder(t *testing.T) {
+	t.Parallel()
+	first := []firemon.Zone{{Name: "z"}, {Name: "a"}}
+	cfg := &firemon.Config{Vendor: firemon.VendorHillstone, Zones: slices.Clone(first)}
+	fw, err := firemon.Compile(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(cfg.Zones, first) || !slices.Equal(fw.Zones(), first) {
+		t.Fatal("fingerprinting reordered declarations")
+	}
+	slices.Reverse(cfg.Zones)
+	reordered, err := firemon.Compile(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reordered.Fingerprint() != fw.Fingerprint() {
+		t.Fatal("equivalent declarations have different fingerprints")
 	}
 }
 

@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -15,6 +16,7 @@ import (
 	"github.com/gatework/firemon"
 	"github.com/gatework/firemon/adapter/yamlfile"
 	"github.com/gatework/firemon/internal/bootstrap"
+	"github.com/gatework/firemon/inventory"
 	"github.com/gatework/firemon/migrate"
 )
 
@@ -29,7 +31,7 @@ func newMigrateCmd(o *options) *cobra.Command {
 		Use:   "migrate",
 		Short: "将源设备配置翻译为目标厂商命令，并标出需要复核的差异",
 		Long: "迁移前先用 --init-mapping 生成映射模板，核对两端的安全区域、接口、虚拟路由器、服务和应用。\n" +
-			"用 --mapping 翻译对象、路由、访问控制策略和 NAT，再按目标厂商语法在本地重新解析命令。\n" +
+			"用 --mapping 翻译对象、路由、访问控制策略和 NAT。按空目标设备生成迁移草案，在本地重新解析目标厂商命令。\n" +
 			"根据翻译差异复核禁用的拒绝策略和 NAT。退出码 4 表示存在需人工复核的迁移风险。",
 		Example: "  firemon migrate --environment lab --select id=edge-a --offline --to paloalto --init-mapping mapping.yaml\n" +
 			"  firemon migrate --environment lab --select id=edge-a --offline --to paloalto --mapping mapping.yaml --out draft",
@@ -86,43 +88,48 @@ func (o *options) migrate(cmd *cobra.Command, f migrateFlags) error {
 	if err != nil {
 		return err
 	}
-	return o.outputMigration(cmd, f, src.Vendor, to, res)
+	source := inventory.Device{
+		Name: cmp.Or(loaded.Config.Hostname, loaded.Evidence.Snapshot, "未命名设备"), Host: loaded.Host,
+		Evaluated: true, HA: loaded.Config.HAEnabled, Evidence: loaded.Evidence,
+	}
+	return o.outputMigration(cmd, f, source, src.Vendor, to, res)
 }
 
-func (o *options) outputMigration(cmd *cobra.Command, f migrateFlags, from, to firemon.Vendor, res migrate.Result) error {
+func (o *options) outputMigration(cmd *cobra.Command, f migrateFlags, source inventory.Device, from, to firemon.Vendor, res migrate.Result) error {
 	if err := cmd.Context().Err(); err != nil {
 		return err
 	}
 	if f.out != "" {
 		var report strings.Builder
-		printMigration(&printer{w: &report}, from, to, res, true)
+		printMigration(&printer{w: &report}, source, from, to, res, true)
 		if err := writeMigration(cmd.Context(), f.out, res.Script.Commands, report.String()); err != nil {
 			return err
 		}
 	}
 	if o.json {
-		if err := writeJSON(cmd, struct {
-			From           firemon.Vendor `json:"from"`
-			To             firemon.Vendor `json:"to"`
-			DisabledDenies []string       `json:"disabled_denies,omitempty"`
-			DisabledNATs   []string       `json:"disabled_nats,omitempty"`
-			NeedsReview    bool           `json:"needs_review"`
-			Items          []migrate.Item `json:"items"`
-			Commands       []string       `json:"commands"`
-			Readback       string         `json:"readback_fingerprint,omitempty"`
-			ReadbackIssue  string         `json:"readback_issue,omitempty"`
-		}{from, to, res.DisabledDenies, res.DisabledNATs, res.NeedsReview(), res.Items, res.Script.Commands, res.ReadbackFingerprint, res.ReadbackIssue}); err != nil {
+		if err := o.writeReadResult(cmd, struct {
+			SourceDevice   inventory.Device `json:"source_device"`
+			From           firemon.Vendor   `json:"from"`
+			To             firemon.Vendor   `json:"to"`
+			DisabledDenies []string         `json:"disabled_denies,omitempty"`
+			DisabledNATs   []string         `json:"disabled_nats,omitempty"`
+			NeedsReview    bool             `json:"needs_review"`
+			Items          []migrate.Item   `json:"items"`
+			Commands       []string         `json:"commands"`
+			Readback       string           `json:"readback_fingerprint,omitempty"`
+			ReadbackIssue  string           `json:"readback_issue,omitempty"`
+		}{source, from, to, res.DisabledDenies, res.DisabledNATs, res.NeedsReview(), res.Items, res.Script.Commands, res.ReadbackFingerprint, res.ReadbackIssue}); err != nil {
 			return err
 		}
 		return migrationStatus(res)
 	}
 	p := &printer{w: cmd.OutOrStdout()}
-	printMigration(p, from, to, res, f.verbosity > 0)
+	printMigration(p, source, from, to, res, f.verbosity > 0)
 	if f.verbosity >= 2 {
 		p.f("\n命令：\n%s", commandText(res.Script.Commands))
 	}
 	if f.out != "" {
-		p.f("\n命令与报告已写入 %s\n", f.out)
+		p.f("\n迁移草案 %s\n差异报告 %s\n", filepath.Join(f.out, "commands.txt"), filepath.Join(f.out, "report.txt"))
 	}
 	if p.err != nil {
 		return p.err
@@ -183,8 +190,8 @@ func writeSkeleton(cmd *cobra.Command, asJSON bool, src *firemon.Config, target 
 	return p.err
 }
 
-func printMigration(p *printer, from, to firemon.Vendor, res migrate.Result, detail bool) {
-	p.f("策略迁移报告：%s → %s\n", from, to)
+func printMigration(p *printer, source inventory.Device, from, to firemon.Vendor, res migrate.Result, detail bool) {
+	p.f("源设备 %s（%s） → 目标厂商 %s（从空配置生成迁移草案）\n", source.Label(), from, to)
 	if migrationStatus(res) != nil {
 		p.f("结论：需人工复核，修正下列问题后再安排下发。\n")
 	} else {
@@ -192,12 +199,13 @@ func printMigration(p *printer, from, to firemon.Vendor, res migrate.Result, det
 	}
 	p.f("完全等价 %d 项，近似 %d 项，无法翻译 %d 项\n",
 		res.Count(migrate.FidelityExact), res.Count(migrate.FidelityApproximate), res.Count(migrate.FidelityUntranslatable))
-	printDisabled(p, "禁用的拒绝策略", res.DisabledDenies)
-	if len(res.DisabledNATs) > 0 {
-		printDisabled(p, "需人工恢复的 NAT", res.DisabledNATs)
-	}
-	if res.ReadbackFingerprint != "" {
-		p.f("生成命令的本地解析指纹 %s\n", res.ReadbackFingerprint)
+	printMigrationRules(p, "禁用的拒绝策略", res.DisabledDenies, detail)
+	printMigrationRules(p, "需人工恢复的 NAT", res.DisabledNATs, detail)
+	if detail {
+		p.f("源配置依据：%s\n", configurationEvidence(source.Evidence))
+		if res.ReadbackFingerprint != "" {
+			p.f("迁移草案本地解析指纹 %s\n", res.ReadbackFingerprint)
+		}
 	}
 	if res.ReadbackIssue != "" {
 		p.f("生成命令的本地解析结果需复核：%s\n", zhReason(res.ReadbackIssue))
@@ -211,7 +219,7 @@ func printMigration(p *printer, from, to firemon.Vendor, res migrate.Result, det
 			}
 		}
 		if len(affected) > 0 {
-			p.f("翻译有差异的安全策略（源 → 目标）：%s\n", strings.Join(affected, "；"))
+			printMigrationRules(p, "翻译有差异的安全策略（源 → 目标）", affected, false)
 		}
 		p.f("用 -v 查看每项差异及原因，-vv 查看完整命令，或用 --out 保存报告和命令。\n")
 		return
@@ -235,10 +243,12 @@ func printMigration(p *printer, from, to firemon.Vendor, res migrate.Result, det
 	}
 }
 
-func printDisabled(p *printer, label string, ids []string) {
-	p.f("%s：%d 条", label, len(ids))
-	if len(ids) > 0 {
-		p.f("（%s）", strings.Join(ids, "、"))
+func printMigrationRules(p *printer, label string, rules []string, detail bool) {
+	p.f("%s：%d 条", label, len(rules))
+	if !detail && len(rules) > 4 {
+		p.f("（%s，另有 %d 条）", strings.Join(rules[:4], "、"), len(rules)-4)
+	} else if len(rules) > 0 {
+		p.f("（%s）", strings.Join(rules, "、"))
 	}
 	p.f("\n")
 }

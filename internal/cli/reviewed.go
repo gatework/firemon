@@ -9,6 +9,8 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/gatework/netops/change"
+	"github.com/gatework/netops/device"
+	roster "github.com/gatework/netops/inventory"
 	"github.com/gatework/netops/store/disk"
 
 	"github.com/gatework/firemon"
@@ -37,7 +39,7 @@ func (o *options) exportPlan(cmd *cobra.Command, dir string, t fleetCluster, pla
 		return "", &usageError{fmt.Errorf("%s 缺少有效管理地址，请在设备清单中填写，或为本地配置指定 --host：%w", member.Name, err)}
 	}
 	target.Name = member.Name
-	e, err := planfile.SealContext(cmd.Context(), t.Firewall, t.Platform, plan, target, change.Meta{Created: o.deps.Now().UTC(), Ticket: plan.Intent.Name}, member.HA || len(t.Devices) > 1)
+	e, err := o.sealReview(cmd, t, plan, target)
 	if err != nil {
 		return "", fmt.Errorf("%s 方案导出：%w", member.Name, err)
 	}
@@ -59,6 +61,57 @@ func (o *options) exportPlan(cmd *cobra.Command, dir string, t fleetCluster, pla
 	return path, nil
 }
 
+// sealReview records the inventory identity and acquisition settings of the evaluated
+// physical member. A standalone configuration can only bind the management endpoint.
+func (o *options) sealReview(cmd *cobra.Command, t fleetCluster, plan *design.Plan, target device.Device) (change.Envelope, error) {
+	member := t.Devices[0]
+	meta := change.Meta{Created: o.deps.Now().UTC(), Ticket: plan.Intent.Name}
+	active := member.HA || len(t.Devices) > 1
+	if o.fixedSet == nil && o.profile == nil {
+		return planfile.SealWithSource(cmd.Context(), t.Firewall, t.Platform, plan, target, meta, active, planfile.Source{Snapshot: member.Evidence.Snapshot})
+	}
+	b, err := o.reviewBinding(cmd, target)
+	if err != nil {
+		return change.Envelope{}, err
+	}
+	if err := o.bindSource(cmd, &b, t.Firewall, t.Platform); err != nil {
+		return change.Envelope{}, err
+	}
+	return planfile.SealBoundContext(cmd.Context(), t.Firewall, t.Platform, plan, meta, active, b)
+}
+
+func (o *options) reviewBinding(cmd *cobra.Command, target device.Device) (planfile.Binding, error) {
+	var b planfile.Binding
+	if set := o.fixedSet; set != nil {
+		for _, m := range set.Manifest.Members {
+			if m.Device.Mgmt == target.Mgmt && m.Device.Platform == target.Platform && m.Status == "available" {
+				return planfile.Binding{Target: m.Device, Environment: set.Manifest.Environment, Snapshot: set.ID}, nil
+			}
+		}
+		return b, errors.New("快照中缺少已评估的物理设备")
+	}
+	inv, err := roster.ReadFile(cmd.Context(), o.profile.Inventory)
+	if err != nil {
+		return b, err
+	}
+	d, ok := inv.ByAddr(target.Mgmt)
+	if !ok || d.Platform != target.Platform {
+		return b, errors.New("设备清单与已评估的物理设备不符")
+	}
+	observed := o.evidence
+	for i := range o.fleetEvidence {
+		if o.fleetEvidence[i].Device == d.ID {
+			observed = &o.fleetEvidence[i]
+			break
+		}
+	}
+	if observed == nil || observed.Receipt == nil || observed.Environment != o.profile.Name || observed.Device != d.ID ||
+		observed.Receipt.Device.Mgmt != d.Mgmt || observed.Receipt.Device.Platform != d.Platform || observed.View != d.Labels["view"] {
+		return b, errors.New("设备身份、环境或视图与采集回执不一致")
+	}
+	return planfile.Binding{Target: d, Environment: o.profile.Name}, nil
+}
+
 func reviewTarget(inv *inventory.Inventory, platforms map[string]bootstrap.Platform, cluster string) fleetCluster {
 	return fleetCluster{Name: cluster, Firewall: inv.Firewall(cluster), Platform: platforms[inv.Primary(cluster)], Devices: inv.Devices(cluster)}
 }
@@ -75,6 +128,9 @@ func (o *options) readReview(cmd *cobra.Command, path string) (*planfile.Documen
 		return nil, &usageError{err}
 	}
 	doc, err := planfile.Decode(b)
+	if errors.Is(err, planfile.ErrModelVersion) {
+		return nil, &usageError{fmt.Errorf("方案文件 %s 使用了不同版本的策略模型。请用当前版本从配置重新生成并复核方案：%w", path, err)}
+	}
 	if err != nil {
 		return nil, &usageError{fmt.Errorf("方案文件 %s 无法通过校验。请使用 --plan-out 导出的单设备 JSON 方案：%w", path, err)}
 	}
@@ -85,6 +141,9 @@ func (o *options) readReview(cmd *cobra.Command, path string) (*planfile.Documen
 		}
 	}
 	to := doc.Target()
+	if env := doc.ObservationSource().Environment; env != "" && o.read.Environment != "" && o.read.Environment != env {
+		return nil, &usageError{fmt.Errorf("方案来自环境 %s，与 --environment %s 不一致", env, o.read.Environment)}
+	}
 	if o.device.host == "" {
 		o.device.host = to.Mgmt.String()
 	}
@@ -99,9 +158,13 @@ func (o *options) readReview(cmd *cobra.Command, path string) (*planfile.Documen
 func previewReview(cmd *cobra.Command, asJSON bool, verbosity int, d *planfile.Document) error {
 	script := d.Script()
 	if asJSON {
-		return writeJSON(cmd, map[string]any{
+		result := map[string]any{
 			"target": d.Target(), "vendor": d.Vendor(), "baseline": d.Baseline(), "digest": d.Digest(), "require_active": d.RequireActive(), "expected": d.Expected(), "script": script,
-		})
+		}
+		if src := d.ObservationSource(); src != (planfile.Source{}) {
+			result["source"] = src
+		}
+		return writeJSON(cmd, result)
 	}
 	p := &printer{w: cmd.OutOrStdout()}
 	p.f("离线预览：目标设备 %s（%s），下发 %d 条，回退 %d 条。\n", d.Target().Label(), d.Vendor(), len(script.Commands), len(script.Rollback))
@@ -111,6 +174,15 @@ func previewReview(cmd *cobra.Command, asJSON bool, verbosity int, d *planfile.D
 	p.f("方案摘要 %s\n", d.Digest())
 	if verbosity > 0 {
 		p.f("配置基线 %s\n预期配置指纹 %s\n", d.Baseline(), d.Expected())
+		if src := d.ObservationSource(); src.Environment != "" {
+			p.f("方案来源：环境 %s，成员 %s", src.Environment, src.Member)
+			if src.View != "" {
+				p.f("，视图 %s", src.View)
+			}
+			p.f("\n")
+		} else if src.Snapshot != "" {
+			p.f("方案来源：快照 %s\n", src.Snapshot)
+		}
 	}
 	printCommands(p, "下发命令", script.Commands)
 	printCommands(p, "回退命令", script.Rollback)

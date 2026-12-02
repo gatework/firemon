@@ -17,6 +17,7 @@ type batchRule struct{ cluster, id string }
 
 type batchNAT struct {
 	batchRule
+	vr     string
 	side   firemon.NATKind
 	static bool
 }
@@ -33,7 +34,7 @@ type batchHistory struct {
 
 // dependencies identifies simulated changes a ticket reads or extends.
 // A hit on the original part of an extended rule remains independent.
-func (h batchHistory) dependencies(a answer) []string {
+func (h batchHistory) dependencies(a answer) ([]string, []int) {
 	needed := map[int]ticket{}
 	for _, crossing := range a.trace.Crossings {
 		h.permitOrigins(crossing, needed)
@@ -46,17 +47,18 @@ func (h batchHistory) dependencies(a answer) []string {
 		}
 		for _, path := range fw.Paths {
 			for _, n := range path.NAT {
-				if prev, ok := h.nat[batchNAT{batchRule{fw.Cluster, n.Rule}, n.Side, n.Static}]; ok {
+				if prev, ok := h.nat[batchNAT{batchRule{fw.Cluster, n.Rule}, n.VirtualRouter, n.Side, n.Static}]; ok {
 					needed[prev.Line] = prev
 				}
 			}
 		}
 	}
 	var labels []string
-	for _, line := range slices.Sorted(maps.Keys(needed)) {
+	lines := slices.Sorted(maps.Keys(needed))
+	for _, line := range lines {
 		labels = append(labels, cmp.Or(needed[line].ID, fmt.Sprintf(ticketLineLabel, line)))
 	}
-	return labels
+	return labels, lines
 }
 
 func (h batchHistory) permitOrigins(c inventory.Crossing, needed map[int]ticket) {
@@ -87,15 +89,18 @@ func (h batchHistory) record(rep report.Report, t ticket) {
 			switch n := c.(type) {
 			case design.AddStaticNAT:
 				key := batchRule{fw.Cluster, n.Mapping.ID}
-				h.nat[batchNAT{key, firemon.NATKindSource, true}] = t
-				h.nat[batchNAT{key, firemon.NATKindDestination, true}] = t
+				h.nat[batchNAT{key, n.Mapping.VirtualRouter, firemon.NATKindSource, true}] = t
+				h.nat[batchNAT{key, n.Mapping.VirtualRouter, firemon.NATKindDestination, true}] = t
 			case design.AddNAT:
 				key := batchRule{fw.Cluster, n.Rule.ID}
 				if n.Rule.TranslatedSource.Mode != firemon.TranslationModeUnset {
-					h.nat[batchNAT{key, firemon.NATKindSource, false}] = t
+					h.nat[batchNAT{key, n.Rule.VirtualRouter, firemon.NATKindSource, false}] = t
 				}
-				if n.Bidirectional || n.Rule.TranslatedDestination.Mode != firemon.TranslationModeUnset {
-					h.nat[batchNAT{key, firemon.NATKindDestination, false}] = t
+				if n.Bidirectional {
+					h.nat[batchNAT{key, "", firemon.NATKindDestination, true}] = t
+				}
+				if n.Rule.TranslatedDestination.Mode != firemon.TranslationModeUnset {
+					h.nat[batchNAT{key, n.Rule.VirtualRouter, firemon.NATKindDestination, false}] = t
 				}
 			}
 		}

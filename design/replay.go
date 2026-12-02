@@ -1,7 +1,6 @@
 package design
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -50,6 +49,9 @@ func (p *Plan) recordPart(planner *Planner, in Intent, at time.Time) error {
 				return fmt.Errorf("design: recorded NAT address: %w", err)
 			}
 			nat.Address = addr
+		}
+		if p.NAT.Interface != "" {
+			nat.Interface = p.NAT.Interface
 		}
 		claim.nat = &nat
 		claim.addedNAT = p.NAT.Rule
@@ -102,6 +104,23 @@ func (p *Plan) Steps() []Step {
 		steps[i] = Step{Intent: cloneIntent(part.intent), At: part.at, Block: part.block != nil, GroupThreshold: part.groupThreshold}
 	}
 	return steps
+}
+
+// ReviewedIntents returns the per-hop access requests with any selected NAT
+// address fixed, so later observations can be checked against the approved mapping.
+func (p *Plan) ReviewedIntents() []Intent {
+	if p == nil {
+		return nil
+	}
+	out := make([]Intent, len(p.parts))
+	for i, part := range p.parts {
+		out[i] = cloneIntent(part.intent)
+		if part.nat != nil {
+			nat := *part.nat
+			out[i].NAT = &nat
+		}
+	}
+	return out
 }
 
 func cloneIntent(in Intent) Intent {
@@ -264,23 +283,12 @@ func (part planPart) verifyResult(ctx context.Context, p *Planner, at time.Time)
 func (part planPart) verifyNAT(p *Planner, at time.Time) error {
 	in := part.intent
 	in.NAT = part.nat
-	out, _, _ := p.planNAT(in, at)
+	n, _, out := p.observeNAT(in, at)
 	if out.Status != NATStatusSatisfied {
 		return fmt.Errorf("%w: NAT %s", ErrPlanChanged, out.Status)
 	}
 	if part.addedNAT == "" {
 		return nil
-	}
-	n := natPlan{intent: in, req: in.Request(at), postRouting: p.fw.Semantics().NATOrder != firemon.NATOrderSingle}
-	n.req.VirtualRouter = cmp.Or(n.req.VirtualRouter, p.fw.Semantics().DefaultVirtualRouter)
-	if in.NAT.Mode != NATModeSource {
-		n.public = host(in.NAT.Address)
-		n.req.Dst = n.public
-		svc, err := publishedService(in.Service, in.NAT.Port)
-		if err != nil {
-			return err
-		}
-		n.req.Service = svc
 	}
 	return n.verifyMappingScope(part.staticBefore, p.fw, part.addedNAT, at)
 }

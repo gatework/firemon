@@ -10,6 +10,7 @@ import (
 	"github.com/gatework/firemon/design"
 	"github.com/gatework/firemon/intake"
 	"github.com/gatework/firemon/internal/bootstrap"
+	"github.com/gatework/firemon/inventory"
 	"github.com/gatework/firemon/report"
 )
 
@@ -22,10 +23,10 @@ func newBlockCmd(o *options) *cobra.Command {
 		Short: "核查指定流量是否已被显式拒绝，并设计封堵策略",
 		Long: "指定威胁来源（--src）或受保护目的地址（--dst），可用 --service 限定服务。\n" +
 			"对每台独立设备或每个 HA 集群，核查所有安全区域对的显式拒绝策略。仅由默认动作拒绝时，仍设计显式封堵。\n" +
-			"已显式封堵时列出拒绝策略。需要新增时，列出目标设备、已验证的插入位置、变更命令和回退命令。用 --plan-out 导出方案供 deploy 审阅。\n" +
+			"已显式封堵时显示命中拒绝策略的配置原文。需要新增时，列出目标设备、插入位置、变更命令和回退命令。插在已有策略之前时，可同时核对该策略原文。用 --plan-out 导出方案供 change show 审阅。\n" +
 			"退出码 0 表示已全部封堵，3 表示已有待执行方案，4 表示至少一项需复核。",
 		Example: "  firemon block --dst 203.0.113.66\n" +
-			"  firemon block --environment lab --select id=edge-a --offline --host 192.0.2.1 --src 198.51.100.7 --service tcp/445 --plan-out plans",
+			"  firemon block --environment lab --select id=edge-a --offline --src 198.51.100.7 --service tcp/445 --plan-out plans",
 		Args: func(_ *cobra.Command, args []string) error {
 			if len(args) > 0 {
 				return &usageError{errors.New("不接受位置参数：请用 --src、--dst、--service")}
@@ -45,7 +46,7 @@ func newBlockCmd(o *options) *cobra.Command {
 	f.StringVar(&dst, "dst", "", "要封堵的目的地址（省略为任意）")
 	f.StringVar(&service, "service", "", "要封堵的服务，例如 445、tcp/3389（省略为全部）")
 	f.StringVar(&planOut, "plan-out", "", "方案目录。每个已评估且需变更的设备导出一份，HA 集群仅导出本次评估成员的方案")
-	f.CountVarP(&verbosity, "verbose", "v", "补充源地址、目的地址和服务的解析说明")
+	f.CountVarP(&verbosity, "verbose", "v", "显示配置依据，展开策略引用的对象、组成员和策略字段，补充输入解析说明")
 	f.StringVar(&name, "name", "", "封堵策略名称，例如工单号（默认 B-日期-序号，如 B-20261118-001）")
 	f.StringVar(&description, "description", "", "封堵策略描述（默认 名称-By-Firemon）")
 	f.BoolVar(&noLog, "no-log", false, "封堵策略不记录日志（默认记录拒绝和会话结束）")
@@ -66,6 +67,7 @@ type blockResult struct {
 	Cluster      string               `json:"cluster"`
 	Firewall     string               `json:"firewall"`
 	Target       string               `json:"target"`
+	Evidence     inventory.Evidence   `json:"evidence"`
 	Members      []string             `json:"members"`
 	BlockedBy    []string             `json:"blocked_by,omitempty"`
 	BlockedRules []report.RuleDetail  `json:"blocked_rules,omitempty"`
@@ -128,6 +130,7 @@ func (o *options) planBlock(cmd *cobra.Command, intent design.Intent, dir string
 		r.Members = append(r.Members, device.Name)
 		if device.Evaluated {
 			r.Firewall = device.Name
+			r.Evidence = device.Evidence
 		}
 	}
 	planner := design.New(target.Firewall, design.Options{Now: o.deps.Now, Naming: target.Platform.Naming, Capabilities: target.Platform.Capabilities})
@@ -140,7 +143,11 @@ func (o *options) planBlock(cmd *cobra.Command, intent design.Intent, dir string
 	switch {
 	case !bp.Verified:
 		r.Disposition = "review"
-		r.ReviewReason = cmp.Or(zhReason(bp.VerifyError), strings.Join(bp.Unknown, "、"), "封堵范围尚未通过验证")
+		reasons := make([]string, 0, len(bp.Unknown))
+		for _, why := range bp.Unknown {
+			reasons = append(reasons, planNote(why))
+		}
+		r.ReviewReason = cmp.Or(planNote(bp.VerifyError), strings.Join(reasons, "、"), "封堵范围尚未通过验证")
 	case len(bp.Changes) == 0:
 		r.Disposition = "blocked"
 	default:
@@ -174,36 +181,56 @@ func printBlock(cmd *cobra.Command, req blockRequest, notes []intake.Note, out [
 		printNotes(p, notes)
 	}
 	for _, r := range out {
+		view := reportView{detail: req.verbosity > 0}
+		if view.detail {
+			view.objects = newRuleObjectSet(r.Plan)
+		}
 		p.f("\n目标设备 %s", r.Target)
 		if r.Cluster != r.Firewall || len(r.Members) > 1 {
 			p.f("（HA 集群 %s）", r.Cluster)
 		}
+		p.f("：%s\n", r.summary())
+		if view.detail {
+			p.f("  配置依据：%s\n", configurationEvidence(r.Evidence))
+		}
 		switch r.Disposition {
 		case "blocked":
-			p.f("：已显式封堵，拒绝策略 %s\n", joinIDs(r.BlockedBy))
 			for _, rule := range r.BlockedRules {
-				printRuleDetail(p, rule)
+				printCurrentRule(p, "命中拒绝策略", rule, view)
 			}
-		case "review":
-			p.f("：需复核，%s\n", r.ReviewReason)
 		case "planned":
-			p.f("：需新增封堵策略，已验证各区域间的封堵范围\n")
 			if r.Artifact != "" {
 				p.f("  方案文件 %s\n", r.Artifact)
 			}
+			view.printBlockAnchors(p, r.PlannedRules)
 			for i, rule := range r.PlannedRules {
-				printPlannedRule(p, i+1, rule)
+				view.printPlannedRule(p, i+1, rule)
 			}
-			printPlanAnchors(p, r.PlannedRules, r.BlockedRules)
 			printNativeScript(p, *r.Script)
 		}
 	}
 	return p.err
 }
 
-func joinIDs(ids []string) string {
-	if len(ids) == 0 {
-		return "-"
+func (r blockResult) summary() string {
+	switch r.Disposition {
+	case "blocked":
+		return "已显式封堵"
+	case "planned":
+		return "需新增封堵策略，已验证各区域间的封堵范围"
+	default:
+		return "需复核，" + r.ReviewReason
 	}
-	return strings.Join(ids, "、")
+}
+
+// printBlockAnchors shows each insertion point once in its original device syntax.
+func (v reportView) printBlockAnchors(p *printer, rules []report.PlannedRule) {
+	seen := make(map[string]bool)
+	for _, pr := range rules {
+		anchor := pr.Anchor
+		if anchor != nil && !seen[anchor.Rule] {
+			printCurrentRule(p, "插入位置参照策略（原配置）", *anchor, v)
+			seen[anchor.Rule] = true
+		}
+	}
 }

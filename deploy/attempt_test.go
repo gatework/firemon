@@ -71,15 +71,18 @@ func TestPersistedAttemptsReconcileOnlyOriginalWrite(t *testing.T) {
 	d := &device{text: raw, saveErr: errors.New("save acknowledgement lost")}
 	guard := testGuard(t)
 	var opens, refreshes int
-	connect := func(bootstrap.Platform) (deploy.Opener, deploy.Guard, deploy.Refresh, error) {
+	connect := func(bootstrap.Platform) (deploy.Opener, deploy.Guard, *deploy.Publication, error) {
 		opens++
-		return d.open, guard, func(context.Context, *firemon.Config, string) (bool, error) { refreshes++; return true, nil }, nil
+		return d.open, guard, &deploy.Publication{Name: "lab", Snapshot: func(context.Context, *firemon.Firewall, string, time.Time, deploy.Phase) error {
+			refreshes++
+			return nil
+		}}, nil
 	}
 	run := func(source string) (workflow.AttemptResult, error) {
 		return workflow.RunChange(t.Context(), root, p, source, p.Document.Digest(), connect, func() time.Time { return now })
 	}
 	failed, err := run("")
-	if err == nil || failed.ID == "" || failed.Persistence != deploy.Unconfirmed || failed.Readback != deploy.Confirmed || refreshes != 0 {
+	if err == nil || failed.ID == "" || failed.Persistence != deploy.Unconfirmed || failed.Readback != deploy.Confirmed || refreshes != 1 {
 		t.Fatal(failed, err)
 	}
 	writes, saves := len(d.writes), d.saves
@@ -107,16 +110,16 @@ func TestPersistedAttemptsReconcileOnlyOriginalWrite(t *testing.T) {
 	}
 	d.saveErr = nil
 	retry, err := run("")
-	if err != nil || retry.Previous || retry.ID == failed.ID || retry.Persistence != deploy.Confirmed || refreshes != 1 {
+	if err != nil || retry.Previous || retry.ID == failed.ID || retry.Persistence != deploy.Confirmed || refreshes != 2 {
 		t.Fatal(retry, err)
 	}
 	before := opens
 	repeat, err := run("")
-	if err != nil || !repeat.Previous || repeat.Origin != retry.ID || repeat.ID == retry.ID || opens != before || refreshes != 1 {
+	if err != nil || !repeat.Previous || repeat.Origin != retry.ID || repeat.ID == retry.ID || opens != before || refreshes != 2 {
 		t.Fatal(repeat, err)
 	}
 	confirmed, err := run(retry.ID)
-	if err != nil || confirmed.Observation != "expected" || confirmed.Record.Sent() || confirmed.Persistence != deploy.Confirmed || refreshes != 1 {
+	if err != nil || confirmed.Observation != "expected" || confirmed.Record.Sent() || confirmed.Persistence != deploy.Confirmed || refreshes != 2 {
 		t.Fatal(confirmed, err)
 	}
 	original, err := workflow.ShowAttempt(t.Context(), root, failed.ID)
@@ -141,11 +144,11 @@ type candidateBatch struct {
 	readErr    error
 }
 
-func (s *candidateBatch) Read(context.Context) (*firemon.Config, error) {
+func (s *candidateBatch) Read(context.Context) (*firemon.Firewall, error) {
 	if s.calls > 0 && s.readErr != nil {
 		return nil, s.readErr
 	}
-	return s.cfg.Clone(), nil
+	return firemon.Compile(s.cfg.Clone())
 }
 func (s *candidateBatch) Write(context.Context, change.Command) error {
 	return errors.New("unexpected per-line candidate acknowledgement")
@@ -201,7 +204,7 @@ func TestNativeCommitReadbackRecovery(t *testing.T) {
 	p, s := nativeFixture(t, root)
 	s.readErr = errors.New("readback connection lost")
 	guard := testGuard(t)
-	connect := func(bootstrap.Platform) (deploy.Opener, deploy.Guard, deploy.Refresh, error) {
+	connect := func(bootstrap.Platform) (deploy.Opener, deploy.Guard, *deploy.Publication, error) {
 		return func(ctx context.Context, run func(context.Context, deploy.Session) error) (error, error) {
 			return run(ctx, s), nil
 		}, guard, nil, nil

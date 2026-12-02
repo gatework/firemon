@@ -8,6 +8,7 @@ import (
 	"github.com/gatework/firemon"
 	"github.com/gatework/firemon/design"
 	"github.com/gatework/firemon/inventory"
+	"github.com/gatework/firemon/query"
 )
 
 // bridge builds a transparent firewall: two layer-2 zones with one port
@@ -124,6 +125,40 @@ func TestInventory_PlanOnlyCrossedParts(t *testing.T) {
 	for _, p := range plans {
 		if p.Part.Src.Contains(inside) {
 			t.Fatalf("%s designs traffic that stays behind l2-trust: %v", p.Cluster, p.Part.Src)
+		}
+	}
+}
+
+func TestNATLookupUsesTransparentBindings(t *testing.T) {
+	t.Parallel()
+	cfg := bridge(t).Config()
+	cfg.Semantics.NATOrder = firemon.NATOrderSeparate
+	cfg.DynamicNATs = []firemon.DynamicNAT{{ID: "source", From: []string{"l2-trust"}, To: []string{"l2-untrust"}, TranslatedSource: firemon.Translation{Mode: firemon.TranslationModeAddress, Addresses: []firemon.AddressRef{firemon.InlineAddress(firemon.HostEntry(netip.MustParseAddr("192.0.2.5")))}}}}
+	fw, err := firemon.Compile(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := netip.MustParsePrefix("10.40.30.0/24")
+	opts := inventory.Options{Protections: []inventory.Protection{{Firewall: "bridge", Zone: "l2-trust", Networks: []netip.Prefix{client}}},
+		Zones: []inventory.ZoneBinding{{Firewall: "bridge", Zone: "l2-untrust", Networks: []netip.Prefix{netip.MustParsePrefix("203.0.113.0/24")}}}}
+	req := request("10.40.30.8", "203.0.113.10", "tcp/443")
+	for _, test := range []struct {
+		conflict bool
+		want     query.NATState
+	}{{false, query.NATStateActive}, {true, query.NATStatePossible}} {
+		if test.conflict {
+			opts.Zones = append(opts.Zones, inventory.ZoneBinding{Firewall: "bridge", Zone: "l2-dmz", Networks: []netip.Prefix{client}})
+		}
+		inv, err := inventory.New([]inventory.Member{{Name: "bridge", Firewall: fw}}, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := inv.NATLookup("bridge", req.Src, req)
+		if len(got) != 1 || got[0].State != test.want || got[0].VirtualRouter != "mgt-vr" {
+			t.Errorf("conflict=%v: %+v", test.conflict, got)
+		}
+		if got := inv.NATLookup("bridge", req.Dst, req); len(got) != 0 {
+			t.Errorf("remote address cannot satisfy the source zone: %+v", got)
 		}
 	}
 }

@@ -15,7 +15,7 @@ func newAuditCmd(o *options) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:     "audit",
 		Short:   "检查单台防火墙的冗余、遮蔽、过期策略及闲置对象",
-		Long:    "根据配置检查放通范围、规则顺序、有效期和对象引用。默认按问题汇总，-v 列出受影响的策略、对象和判定依据。可用 firemon converge plan 验证可清理项，或用 firemon health 查看多台设备的处理优先级。",
+		Long:    "根据配置检查放通范围、规则顺序、有效期和对象引用。默认按问题汇总，-v 列出策略位置、对象类型和判定依据。用 firemon converge 复核哪些发现可纳入清理方案，用 firemon health 查看多台设备的处理优先级。",
 		Example: "  firemon audit --environment lab --select id=edge-a --offline -v",
 		Args:    usageArgs(cobra.NoArgs),
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -43,6 +43,17 @@ func newAuditCmd(o *options) *cobra.Command {
 // printAudit counts the findings by kind, in the order they first appear;
 // verbose lists each.
 func printAudit(p *printer, r audit.Report, fw *firemon.Firewall, verbose bool) {
+	if len(r.Incomplete) > 0 {
+		p.f("覆盖分析未完成的策略：%s\n", strings.Join(r.Incomplete, "、"))
+	}
+	if len(r.Findings) == 0 {
+		p.f("本次配置审计未发现问题项\n")
+		return
+	}
+	if verbose {
+		printAuditDetails(p, r, fw)
+		return
+	}
 	var kinds []audit.Kind
 	counts := map[audit.Kind]int{}
 	subjects := map[audit.Kind][]string{}
@@ -52,17 +63,8 @@ func printAudit(p *printer, r audit.Report, fw *firemon.Firewall, verbose bool) 
 		}
 		counts[f.Kind]++
 		if len(subjects[f.Kind]) < 4 {
-			subject := cmp.Or(f.Rule, f.Object)
-			if rule, ok := fw.Rule(f.Rule); ok {
-				subject = ruleLabel(rule)
-			}
-			if subject != "" {
-				subjects[f.Kind] = append(subjects[f.Kind], subject)
-			}
+			subjects[f.Kind] = append(subjects[f.Kind], auditSubject(f, fw, false))
 		}
-	}
-	if len(kinds) == 0 {
-		p.f("本次配置审计未发现问题项\n")
 	}
 	rows := [][]string{{"问题", "数量", "策略或对象"}}
 	for _, k := range kinds {
@@ -72,44 +74,40 @@ func printAudit(p *printer, r audit.Report, fw *firemon.Firewall, verbose bool) 
 		}
 		rows = append(rows, []string{text(auditKindText, k, k.String()), itoa(counts[k]), names})
 	}
-	if len(kinds) > 0 {
-		columns(p, "", rows)
-	}
-	if len(r.Incomplete) > 0 {
-		p.f("覆盖分析未完成的策略：%s\n", strings.Join(r.Incomplete, ","))
-	}
-	if !verbose {
-		if len(kinds) > 0 {
-			p.f("\n用 -v 查看逐项依据及覆盖它的策略。\n")
-		}
-		return
-	}
-	printAuditDetails(p, r, fw)
+	columns(p, "", rows)
+	p.f("\n用 -v 查看策略位置、对象类型及逐项依据。\n")
 }
 
 func printAuditDetails(p *printer, r audit.Report, fw *firemon.Firewall) {
 	detail := make([][]string, 0, len(r.Findings))
-	label := func(id string) string {
-		if rule, ok := fw.Rule(id); ok {
-			return configuredRule(rule)
-		}
-		return id
-	}
 	for _, f := range r.Findings {
-		subject := label(f.Rule)
-		if subject == "" {
-			subject = f.Object
-		}
 		d := zhReason(f.Detail)
 		if len(f.By) > 0 {
 			var covering []string
 			for _, id := range f.By {
-				covering = append(covering, label(id))
+				covering = append(covering, auditRule(fw, id, true))
 			}
 			d = "被 " + strings.Join(covering, "、") + " 覆盖"
 		}
-		detail = append(detail, []string{text(auditKindText, f.Kind, f.Kind.String()), subject, d})
+		detail = append(detail, []string{text(auditKindText, f.Kind, f.Kind.String()), auditSubject(f, fw, true), d})
 	}
 	p.f("\n")
 	p.table("问题\t策略/对象\t说明", detail)
+}
+
+func auditSubject(f audit.Finding, fw *firemon.Firewall, verbose bool) string {
+	if f.Object != "" {
+		return text(objectKindText, f.ObjectKind, f.ObjectKind.String()) + " " + f.Object
+	}
+	return auditRule(fw, f.Rule, verbose)
+}
+
+func auditRule(fw *firemon.Firewall, id string, verbose bool) string {
+	if r, ok := fw.Rule(id); ok {
+		if verbose {
+			return configuredRule(r)
+		}
+		return hitLabel(r.ID(), r.Spec().Name)
+	}
+	return "策略 " + id
 }

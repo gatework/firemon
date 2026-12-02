@@ -10,6 +10,7 @@ import (
 	"github.com/gatework/firemon"
 	"github.com/gatework/firemon/inventory"
 	"github.com/gatework/firemon/query"
+	"github.com/gatework/firemon/report"
 	"github.com/gatework/firemon/traffic"
 )
 
@@ -20,7 +21,7 @@ func newUsageCmd(o *options) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:     "usage --addr 地址",
 		Short:   "核对服务器下线或改址涉及的地址对象和策略",
-		Long:    "按配置中的地址范围核对变更影响。列出相等、落在查询范围内或部分重叠的对象和策略，标明出现在源端还是目的端。仅包含查询地址的较大网段默认汇总计数，-v 展开。",
+		Long:    "按配置中可解析的 IP 范围核对变更影响。列出相等、落在查询范围内或部分重叠的对象和策略，标明源端或目的端。较大网段默认汇总计数。-v 列出全部相关项，并在策略原文前展开引用对象。仅以域名定义的地址需要另行核对。",
 		Example: "  firemon usage --addr 172.16.0.10 --environment lab --select id=edge-a --offline\n  firemon usage --addr 172.16.0.0/24 --environment lab --topology fleet.yml -v",
 		Args:    usageArgs(cobra.NoArgs),
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -40,6 +41,16 @@ func newUsageCmd(o *options) *cobra.Command {
 				t := targets[i]
 				uses[i] = addressUse{Device: t.Label(), Cluster: t.Name, Evaluated: t.Devices[0],
 					Usage: query.New(t.Firewall, query.Options{Now: o.deps.Now}).Usage(a, withAny)}
+				if verbosity > 0 {
+					ids := make([]string, 0, len(uses[i].Rules))
+					for _, ref := range uses[i].Rules {
+						ids = append(ids, ref.Rule.ID())
+					}
+					uses[i].details = make(map[string]report.RuleDetail, len(ids))
+					for _, d := range report.RuleDefinitions(t.Firewall, ids) {
+						uses[i].details[d.Rule] = d
+					}
+				}
 				return nil
 			}); err != nil {
 				return err
@@ -54,7 +65,7 @@ func newUsageCmd(o *options) *cobra.Command {
 	}
 	cmd.Flags().StringVar(&addr, "addr", "", "要查找的地址、网段或范围")
 	cmd.Flags().BoolVar(&withAny, "include-any", false, "纳入任意地址对象及源端或目的端为任意地址的策略")
-	cmd.Flags().CountVarP(&verbosity, "verbose", "v", "同时列出只是包含该地址的网段对象和策略")
+	cmd.Flags().CountVarP(&verbosity, "verbose", "v", "展开更大网段的引用、策略引用对象及配置原文")
 	return cmd
 }
 
@@ -65,6 +76,7 @@ type addressUse struct {
 	Device    string
 	Cluster   string
 	Evaluated inventory.Device
+	details   map[string]report.RuleDetail
 }
 
 // precise reports a relation that a change of the searched addresses
@@ -94,7 +106,11 @@ func printUsage(p *printer, a traffic.AddressSet, uses []addressUse, verbose boo
 		}
 	}
 	if found == 0 {
-		p.f("结论：已核查 %d 个防火墙或 HA 集群，在可解析的地址范围中未找到与 %s 相关的对象或策略\n", len(uses), a)
+		scope := itoa(len(uses)) + " 个防火墙或 HA 集群"
+		if len(uses) == 1 {
+			scope = uses[0].Device
+		}
+		p.f("结论：已核查 %s，在可解析的地址范围中未找到与 %s 相关的对象或策略\n", scope, a)
 		return
 	}
 	p.f("结论：%s 涉及 %d 个防火墙或 HA 集群，共 %d 个对象、%d 条策略。其中 %d 项与查询范围相等、在其之内或部分重叠\n", a, found, objects, rules, exact)
@@ -109,7 +125,11 @@ func printUsage(p *printer, a traffic.AddressSet, uses []addressUse, verbose boo
 // printDeviceUsage writes one firewall: the precise references, then the
 // broader networks, counted unless verbose.
 func printDeviceUsage(p *printer, u addressUse, verbose bool) {
-	p.f("\n━━ %s\n", u.Device)
+	p.f("\n━━ %s", u.Device)
+	if u.Cluster != u.Evaluated.Name {
+		p.f("（集群 %s）", u.Cluster)
+	}
+	p.f("\n")
 	var broadObjects, broadRules int
 	for _, ob := range u.Objects {
 		if precise(ob.Relation) || verbose {
@@ -118,9 +138,19 @@ func printDeviceUsage(p *printer, u addressUse, verbose bool) {
 			broadObjects++
 		}
 	}
+	objects := newRuleObjectSet(nil)
 	for _, r := range u.Rules {
 		if precise(r.Source) || precise(r.Destination) || verbose {
 			p.f("  %s：%s\n", configuredRule(r.Rule), sidesText(r))
+			if d, ok := u.details[r.Rule.ID()]; ok {
+				objects.printBefore(p, "    ", d, false)
+				if len(d.ConfigLines) > 0 {
+					p.commandBlock("    ", "配置原文", d.ConfigLines)
+				} else {
+					p.f("    配置来源未记录该策略原文\n")
+				}
+				p.f("\n")
+			}
 		} else {
 			broadRules++
 		}
@@ -180,13 +210,14 @@ func usageJSON(uses []addressUse) any {
 		Relation string `json:"relation"`
 	}
 	type ruleView struct {
-		Rule        string         `json:"rule"`
-		Position    int            `json:"position"`
-		Action      firemon.Action `json:"action"`
-		Disabled    bool           `json:"disabled,omitempty"`
-		Incomplete  string         `json:"incomplete,omitempty"`
-		Source      string         `json:"source"`
-		Destination string         `json:"destination"`
+		Rule        string             `json:"rule"`
+		Position    int                `json:"position"`
+		Action      firemon.Action     `json:"action"`
+		Disabled    bool               `json:"disabled,omitempty"`
+		Incomplete  string             `json:"incomplete,omitempty"`
+		Source      string             `json:"source"`
+		Destination string             `json:"destination"`
+		Definition  *report.RuleDetail `json:"definition,omitempty"`
 	}
 	type deviceView struct {
 		Device    string           `json:"device"`
@@ -203,10 +234,14 @@ func usageJSON(uses []addressUse) any {
 		}
 		for _, r := range u.Rules {
 			spec := r.Rule.Spec()
-			d.Rules = append(d.Rules, ruleView{
+			view := ruleView{
 				Rule: ruleLabel(r.Rule), Position: r.Rule.Position() + 1, Action: spec.Action, Disabled: spec.Disabled, Incomplete: spec.Incomplete,
 				Source: usageRelation(r.Source), Destination: usageRelation(r.Destination),
-			})
+			}
+			if detail, ok := u.details[spec.ID]; ok {
+				view.Definition = &detail
+			}
+			d.Rules = append(d.Rules, view)
 		}
 		out = append(out, d)
 	}

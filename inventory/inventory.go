@@ -85,6 +85,8 @@ type Options struct {
 type Inventory struct {
 	members []member
 	claims  []claim
+	// unselectedClaims indexes only non-default, undeclared routing contexts.
+	unselectedClaims []int
 	// bindings are each cluster's zone bindings, longest prefix first.
 	bindings  map[routingContext][]binding
 	byAddress map[netip.Addr][]gateway // data-plane address -> receiving interfaces
@@ -172,6 +174,7 @@ func New(members []Member, opts Options) (*Inventory, error) {
 		return nil, err
 	}
 	inv.claims = claims
+	inv.unselectedClaims = unselectedClaimIndices(claims)
 	if inv.bindings, err = inv.buildBindings(protections, opts.Zones); err != nil {
 		return nil, err
 	}

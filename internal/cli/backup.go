@@ -3,7 +3,9 @@ package cli
 import (
 	"cmp"
 	"context"
+	"fmt"
 	"io"
+	"net/netip"
 
 	"github.com/gatework/firemon"
 	"github.com/gatework/netops/parse"
@@ -31,6 +33,23 @@ var (
 	// haBase is the cluster part of "<base>-FW<nn>" or "<base>FW<nn>".
 	haBase = regexp.MustCompile(`^(.+?)-?FW0*\d+$`)
 )
+
+// backupAddress reads the management address from a <name>-<IP>.txt backup label.
+func backupAddress(filename string) string {
+	name, ok := strings.CutSuffix(filename, ".txt")
+	if !ok {
+		return ""
+	}
+	for i := 1; i < len(name); i++ {
+		if name[i] != '-' {
+			continue
+		}
+		if _, err := netip.ParseAddr(name[i+1:]); err == nil {
+			return name[i+1:]
+		}
+	}
+	return ""
+}
 
 type backupConfig struct {
 	text, zone string
@@ -86,7 +105,7 @@ func (o *options) inventory(cmd *cobra.Command) (*inventory.Inventory, map[strin
 	if err != nil {
 		return nil, nil, err
 	}
-	topology, zones, err := o.backupTopology()
+	topology, zones, err := o.backupTopology(members)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -107,8 +126,6 @@ func (o *options) inventory(cmd *cobra.Command) (*inventory.Inventory, map[strin
 			Name: m.name, Cluster: fm.cluster, Firewall: m.loaded.Firewall, Naming: m.platform.Naming, Active: fm.active, Host: m.host, Capabilities: m.platform.Capabilities, Evidence: m.loaded.Evidence, RoleDeclared: fm.roleDeclared,
 		})
 	}
-	// Bindings of firewalls the backup does not hold do not apply.
-	zones = slices.DeleteFunc(zones, func(z inventory.ZoneBinding) bool { return !hasMember(members, z.Firewall) })
 	if described < len(members) {
 		p := &printer{w: cmd.ErrOrStderr()}
 		p.f("提示：从设备证据载入 %d 台防火墙（%d 个集群）；设备清单文件描述其中 %d 台的区域绑定，其余按各自路由判定归属\n",
@@ -177,26 +194,109 @@ func (o *options) firewallMembers(cmd *cobra.Command) ([]backupMember, error) {
 	return out, nil
 }
 
-// backupTopology reads the configured inventory file, when it is a file,
-// for the clusters, roles and zone bindings of the firewalls it names.
-func (o *options) backupTopology() (map[string]yamlfile.Firewall, []inventory.ZoneBinding, error) {
-	path := o.inventoryFile
-	if path == "" || isDir(path) {
-		return nil, nil, nil
+// backupTopology binds topology declarations to the physical member IDs used by the evidence source.
+func (o *options) backupTopology(members []backupMember) (map[string]yamlfile.Firewall, []inventory.ZoneBinding, error) {
+	var entries []yamlfile.Firewall
+	if path := o.inventoryFile; path != "" {
+		f, err := yamlfile.Load(path)
+		if err != nil {
+			return nil, nil, inventoryError(err, path)
+		}
+		entries = f.Firewalls
 	}
-	f, err := yamlfile.Load(path)
+	matched, err := matchBackupMembers(members, entries)
 	if err != nil {
-		return nil, nil, inventoryError(err, path)
+		return nil, nil, &usageError{err}
 	}
-	zones, err := f.ZoneBindings()
-	if err != nil {
-		return nil, nil, err
+	topology := make(map[string]yamlfile.Firewall, len(matched))
+	var present yamlfile.File
+	for i := range members {
+		if fw, ok := matched[i]; ok {
+			fw.Name = members[i].name
+			topology[fw.Name] = fw
+			present.Firewalls = append(present.Firewalls, fw)
+		}
 	}
-	out := make(map[string]yamlfile.Firewall, len(f.Firewalls))
-	for _, fw := range f.Firewalls {
-		out[fw.Name] = fw
+	zones, err := present.ZoneBindings()
+	return topology, zones, err
+}
+
+// matchBackupMembers matches the physical management address in the backup
+// filename first. Names without an address must identify exactly one member.
+func matchBackupMembers(members []backupMember, entries []yamlfile.Firewall) (map[int]yamlfile.Firewall, error) {
+	byAddr := make(map[netip.Addr]int, len(members))
+	byName := make(map[string][]int, len(members))
+	for i, m := range members {
+		addr, err := netip.ParseAddr(m.host)
+		if err != nil {
+			return nil, fmt.Errorf("备份 %s 的管理 IP 无效：%w", m.name, err)
+		}
+		addr = addr.Unmap()
+		if prev, ok := byAddr[addr]; ok {
+			return nil, fmt.Errorf("管理 IP %s 对应多份备份 %s、%s，请保留唯一的设备配置", addr, members[prev].name, m.name)
+		}
+		byAddr[addr] = i
+		short := strings.TrimSuffix(m.name, "-"+m.host)
+		byName[short] = append(byName[short], i)
+		if cfg := m.loaded.Config; cfg != nil && cfg.Hostname != "" && cfg.Hostname != short {
+			byName[cfg.Hostname] = append(byName[cfg.Hostname], i)
+		}
 	}
-	return out, zones, nil
+	matched := make(map[int]yamlfile.Firewall, len(entries))
+	for _, fw := range entries {
+		i, found, err := resolveBackupMember(fw, members, byAddr, byName)
+		if err != nil {
+			return nil, err
+		}
+		if !found {
+			continue
+		}
+		if prev, ok := matched[i]; ok {
+			return nil, fmt.Errorf("设备清单中的 %s 和 %s 重复登记同一份备份 %s", prev.Name, fw.Name, members[i].name)
+		}
+		matched[i] = fw
+	}
+	return matched, nil
+}
+
+func resolveBackupMember(fw yamlfile.Firewall, members []backupMember, byAddr map[netip.Addr]int, byName map[string][]int) (int, bool, error) {
+	name := strings.TrimSuffix(fw.Name, ".txt")
+	suffix := backupAddress(name + ".txt")
+	short := name
+	if suffix != "" {
+		short = strings.TrimSuffix(name, "-"+suffix)
+	}
+	candidates := byName[short]
+	namedAddr, _ := netip.ParseAddr(cmp.Or(suffix, name))
+	addr := namedAddr.Unmap()
+	if fw.Host != "" {
+		host, err := netip.ParseAddr(fw.Host)
+		if err != nil {
+			if len(candidates) == 0 && !namedAddr.IsValid() {
+				return 0, false, nil // An unrelated entry may use a DNS name.
+			}
+			return 0, false, fmt.Errorf("清单设备 %s 的 host %q 无法核对备份管理 IP：%w", fw.Name, fw.Host, err)
+		}
+		if addr.IsValid() && addr != host.Unmap() {
+			return 0, false, fmt.Errorf("清单设备 %s 的名称地址与 host %s 冲突", fw.Name, fw.Host)
+		}
+		addr = host.Unmap()
+	}
+	if addr.IsValid() {
+		i, ok := byAddr[addr]
+		if len(candidates) > 0 && (!ok || !slices.Contains(candidates, i)) {
+			return 0, false, fmt.Errorf("清单设备 %s 的管理 IP %s 与同名备份冲突，请核对 %s", fw.Name, addr, members[candidates[0]].name)
+		}
+		return i, ok, nil
+	}
+	switch len(candidates) {
+	case 0:
+		return 0, false, nil
+	case 1:
+		return candidates[0], true, nil
+	default:
+		return 0, false, fmt.Errorf("清单设备 %s 对应多份同名备份（%s、%s），请用 host 指定管理 IP", fw.Name, members[candidates[0]].host, members[candidates[1]].host)
+	}
 }
 
 // pairByName returns each member's cluster: the inventory file's when it
@@ -226,10 +326,6 @@ func pairByName(members []backupMember, topology map[string]yamlfile.Firewall) m
 		out[name] = fw.Cluster
 	}
 	return out
-}
-
-func hasMember(members []backupMember, name string) bool {
-	return slices.ContainsFunc(members, func(m backupMember) bool { return m.name == name })
 }
 
 func countClusters(fleet []fleetMember) int {

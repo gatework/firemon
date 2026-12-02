@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"time"
 
 	"github.com/gatework/netops/apply"
 	"github.com/gatework/netops/change"
@@ -29,12 +30,13 @@ type Review interface {
 // Session is the running configuration, driver persistence and HA evidence of
 // one open device connection.
 type Session interface {
-	apply.Session[*firemon.Config]
+	apply.Session[*firemon.Firewall]
 	Device() device.Device
 	Role(ctx context.Context) (firemon.HARole, error)
 	Save(ctx context.Context) error
 	CommitState() (candidate, attempted, confirmed bool)
-	Readback() (*firemon.Config, string)
+	// Readback returns the immutable firewall, source bytes and observation time of the last successful Read.
+	Readback() (*firemon.Firewall, string, time.Time)
 }
 
 // Phase describes the evidence available for one operational step.
@@ -55,9 +57,12 @@ type Receipt struct {
 	// Origin identifies the apply invocation whose physical progress this receipt records.
 	Origin string `json:"apply_attempt,omitempty"`
 	// Reconciliation is attached to the exact original receipt by its persistent reader.
-	Reconciliation    *Reconciliation `json:"reconciliation,omitempty"`
-	NativeCommit      bool            `json:"native_commit,omitempty"`
-	LiveVersion       string          `json:"live_version,omitempty"`
+	Reconciliation *Reconciliation `json:"reconciliation,omitempty"`
+	NativeCommit   bool            `json:"native_commit,omitempty"`
+	LiveVersion    string          `json:"live_version,omitempty"`
+	// CandidateBatch means the executor buffers logical commands before one
+	// device submission. Acked alone cannot establish their device outcome.
+	CandidateBatch    bool            `json:"candidate_batch,omitempty"`
 	Record            apply.Record    `json:"execution"`
 	Settled           bool            `json:"settled"`
 	Previous          bool            `json:"previous,omitempty"`
@@ -67,6 +72,10 @@ type Receipt struct {
 	Readback          Phase           `json:"readback"`
 	Persistence       Phase           `json:"persistence"`
 	Snapshot          Phase           `json:"snapshot"`
+	SnapshotName      string          `json:"snapshot_name,omitempty"`
+	Environment       string          `json:"environment,omitempty"`
+	Archive           Phase           `json:"archive,omitempty"`
+	ObservedAt        time.Time       `json:"observed_at,omitzero"`
 	ReportUnconfirmed bool            `json:"report_unconfirmed,omitempty"`
 	Interrupted       bool            `json:"interrupted,omitempty"`
 }
@@ -158,25 +167,30 @@ func previous(ctx context.Context, j ReceiptReader, id apply.Identity, review ev
 	if review != "" && r.ReviewDigest != review {
 		return r, true, fmt.Errorf("%w: equivalent execution exists under another review", ErrReviewMismatch)
 	}
+	var outcome error
 	if rec := r.Reconciliation; rec != nil && rec.Attempt != "" && rec.Observed == expected && r.Persistence == Confirmed {
 		r.Readback, r.ReportUnconfirmed = Confirmed, false
-		if r.Snapshot != Skipped && r.Snapshot != Confirmed {
-			return r, true, ErrSnapshot
-		}
-		return r, true, nil
+	} else if !r.persisted(commands, expected) {
+		outcome = ErrUnconfirmedExecution
 	}
-	if !r.persisted(commands, expected) {
-		return r, true, ErrUnconfirmedExecution
+	if r.Snapshot != Confirmed && (r.Snapshot != Skipped || r.SnapshotName != "") {
+		outcome = errors.Join(outcome, ErrSnapshot)
 	}
-	if r.Snapshot != Skipped && r.Snapshot != Confirmed {
-		return r, true, ErrSnapshot
+	if r.Environment != "" && r.Archive != Confirmed {
+		outcome = errors.Join(outcome, ErrArchive)
 	}
-	return r, true, nil
+	return r, true, outcome
 }
 
-// Refresh stores the exact verified readback. It returns false when there is
-// no snapshot to refresh.
-type Refresh func(context.Context, *firemon.Config, string) (bool, error)
+// Publication binds query sources to the physical member before deployment.
+// Begin marks their previous generation pending before the first physical
+// write. Each destination gets the same verified running configuration,
+// observation time and distinct device persistence outcome.
+type Publication struct {
+	Name, Environment string
+	Begin             func(context.Context, *firemon.Firewall, string, time.Time, time.Time) error
+	Snapshot, Archive func(context.Context, *firemon.Firewall, string, time.Time, Phase) error
+}
 
 // ErrUnconfirmedExecution reports an earlier attempt whose device outcome
 // needs reconciliation before another execution can be considered.
@@ -185,20 +199,26 @@ var ErrUnconfirmedExecution = errors.New("deploy: previous execution needs recon
 // ErrSnapshot reports a local refresh failure after the device operation.
 var ErrSnapshot = errors.New("deploy: snapshot refresh failed")
 
+// ErrArchive reports a failure publishing the observed bytes to an environment.
+var ErrArchive = errors.New("deploy: environment archive refresh failed")
+
 // progress records device evidence alongside the durable netops command journal.
 type progress struct {
-	read    func(context.Context) (*firemon.Config, error)
-	store   Executions
-	journal apply.Journal
-	receipt *Receipt
-	session Session
-	plan    *checkedPlan
+	read        func(context.Context) (*firemon.Firewall, error)
+	store       Executions
+	journal     apply.Journal
+	receipt     *Receipt
+	session     Session
+	plan        *checkedPlan
+	publication *Publication
+	begun       bool
 }
 
-func (p progress) Write(ctx context.Context, record apply.Record) error {
+func (p *progress) Write(ctx context.Context, record apply.Record) error {
 	r := p.receipt
 	r.Record = record
 	candidate, attempted, committed := p.session.CommitState()
+	r.CandidateBatch = candidate
 	switch {
 	case candidate:
 		phase, err := p.candidatePhase(ctx, record, attempted, committed)
@@ -222,8 +242,24 @@ func (p progress) Write(ctx context.Context, record apply.Record) error {
 	switch {
 	case record.Observed != "":
 		r.Readback = Confirmed
+		_, _, r.ObservedAt = p.session.Readback()
 	case record.Stage == apply.StageVerify:
 		r.Readback = Unconfirmed
+	}
+	if !p.begun && p.publication != nil && r.Writes == Pending && record.Pending != nil && record.Status == apply.StatusExecuting {
+		p.begun = true
+		if p.publication.Snapshot != nil {
+			r.Snapshot = Pending
+		}
+		if p.publication.Archive != nil {
+			r.Archive = Pending
+		}
+		if p.publication.Begin != nil {
+			fw, raw, observed := p.session.Readback()
+			if err := p.publication.Begin(ctx, fw, raw, observed, p.plan.now().UTC()); err != nil {
+				return fmt.Errorf("%w: marking current configuration pending: %w", ErrSnapshot, err)
+			}
+		}
 	}
 	// Persist the replay guard before acknowledging an intent or an
 	// acknowledgement to the executor. Either journal failure stops writes.
@@ -236,7 +272,7 @@ func (p progress) Write(ctx context.Context, record apply.Record) error {
 // Before the final write, a candidate exists only in the local buffer.
 // Recheck the running configuration and live HA role before journaling
 // the intent to submit the batch.
-func (p progress) candidatePhase(ctx context.Context, record apply.Record, attempted, committed bool) (Phase, error) {
+func (p *progress) candidatePhase(ctx context.Context, record apply.Record, attempted, committed bool) (Phase, error) {
 	switch {
 	case attempted && committed:
 		return Confirmed, nil
@@ -257,7 +293,7 @@ func (p progress) candidatePhase(ctx context.Context, record apply.Record, attem
 	return Pending, nil
 }
 
-func (p progress) active(ctx context.Context, target device.Device, requireActive bool) error {
+func (p *progress) active(ctx context.Context, target device.Device, requireActive bool) error {
 	actual := normalizeTarget(p.session.Device())
 	if target.ID != actual.ID || target.Mgmt != actual.Mgmt || target.Platform != actual.Platform {
 		return errors.New("deploy: open session belongs to a different device")
@@ -273,10 +309,14 @@ func (p progress) active(ctx context.Context, target device.Device, requireActiv
 	return nil
 }
 
-func (p progress) save(ctx context.Context, target device.Device, requireActive bool) error {
+func (p *progress) save(ctx context.Context, target device.Device, requireActive bool) error {
 	r := p.receipt
 	if r.Persistence == Confirmed {
 		return nil // The driver already confirmed the candidate commit.
+	}
+	if err := ctx.Err(); err != nil {
+		r.Record.Status, r.Record.Stage, r.Record.Failure = apply.StatusUncertain, "save", failure.CodeUnconfirmed
+		return err
 	}
 	// A member can lose its active role while commands run. A verified
 	// readback still describes the running state, but does not authorize save.
@@ -303,27 +343,34 @@ func (p progress) save(ctx context.Context, target device.Device, requireActive 
 	return p.store.SaveReceipt(pctx, *r)
 }
 
-func (p progress) refresh(ctx context.Context, refresh Refresh) error {
-	if refresh == nil {
+func (p *progress) publish(ctx context.Context) error {
+	if p.publication == nil {
 		return nil
 	}
 	r := p.receipt
-	r.Snapshot = Pending
-	if err := p.store.SaveReceipt(ctx, *r); err != nil {
-		r.Snapshot = Failed
-		return fmt.Errorf("%w: %w", ErrSnapshot, err)
+	fw, raw, at := p.session.Readback()
+	write := func(phase *Phase, cause error, publish func(context.Context, *firemon.Firewall, string, time.Time, Phase) error) error {
+		if publish == nil {
+			return nil
+		}
+		if fw == nil || fw != p.plan.observed || raw == "" || at.IsZero() {
+			*phase = Failed
+			return fmt.Errorf("%w: missing verified configuration observation", cause)
+		}
+		pctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), apply.DefaultPersistTimeout)
+		defer cancel()
+		err := publish(pctx, fw, raw, at, r.Persistence)
+		if err != nil {
+			*phase = Failed
+			err = fmt.Errorf("%w: %w", cause, err)
+		} else {
+			*phase = Confirmed
+		}
+		// One destination can succeed before the other fails or the process
+		// stops. Checkpoint each outcome. Settlement retries this checkpoint.
+		return errors.Join(err, p.store.SaveReceipt(pctx, *r))
 	}
-	cfg, raw := p.session.Readback()
-	done, err := refresh(ctx, cfg, raw)
-	if err != nil {
-		r.Snapshot = Failed
-		return fmt.Errorf("%w: %w", ErrSnapshot, err)
-	}
-	r.Snapshot = Skipped
-	if done {
-		r.Snapshot = Confirmed
-	}
-	return nil
+	return errors.Join(write(&r.Snapshot, ErrSnapshot, p.publication.Snapshot), write(&r.Archive, ErrArchive, p.publication.Archive))
 }
 
 // MatchesRecord checks the physical command journal against the portable approval.

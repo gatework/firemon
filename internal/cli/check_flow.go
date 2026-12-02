@@ -192,7 +192,7 @@ func printFlowTable(p *printer, rep report.Report, verbose bool) {
 			}
 			apps = "（" + capped(f.Applications, n, "个应用") + "）"
 		}
-		p.f("  流 %d  %s → %s  %s%s  %s\n", i+1, anyAddrText(f.Src), anyAddrText(f.Dst), trafficText(f.Service), apps, currentFlow(f))
+		p.f("  流 %d  %s → %s  %s%s  %s\n", flowNumber(rep, i), anyAddrText(f.Src), anyAddrText(f.Dst), trafficText(f.Service), apps, currentFlow(f))
 		if f.Inside != nil {
 			p.f("      两端都在 %s 的 %s 一侧\n", f.Inside.Cluster, f.Inside.Zone)
 		}
@@ -212,7 +212,11 @@ func printFlowTable(p *printer, rep report.Report, verbose bool) {
 // printHop writes one firewall on a flow's way: how the flow reaches it,
 // and the rules deciding it there with what they match.
 func printHop(p *printer, rep report.Report, mark string, h report.Hop, verbose bool) {
-	p.f("      %s %s  %s → %s\n", mark, h.Device.Label(), orDash(h.From), orDash(h.To))
+	p.f("      %s %s", mark, h.Device.Label())
+	if pair := zonePair(h.From, h.To); pair != "" {
+		p.f("  %s", pair)
+	}
+	p.f("\n")
 	for _, via := range h.Via {
 		p.f("         经 %s 的 NAT 转换后到达：%s\n", cmp.Or(deviceLabels(rep)[via.Cluster], via.Cluster), trafficText(via.Translated))
 	}
@@ -221,7 +225,14 @@ func printHop(p *printer, rep report.Report, mark string, h report.Hop, verbose 
 		ds = ds[:maxHopRules]
 	}
 	for _, d := range ds {
-		p.f("         %s  %s\n", outcomeMark(d.Outcome), decisionLabel(d))
+		pair := zonePair(d.From, d.To)
+		if pair != "" {
+			pair += "  "
+		}
+		p.f("         %s%s  %s\n", pair, outcomeMark(d.Outcome), decisionLabel(d))
+		if pair != "" && d.Traffic != "" {
+			p.f("            适用流量：%s\n", trafficText(cut(d.Traffic, verbose)))
+		}
 	}
 	if rest := len(h.Decisions) - len(ds); rest > 0 {
 		p.f("         另有 %d 条策略决定其中部分流量（-vv 查看）\n", rest)
@@ -276,11 +287,24 @@ func wide(rep report.Report) bool {
 	return n > 6
 }
 
+func flowNumber(rep report.Report, index int) int {
+	if m := rep.FlowMatrix; m != nil && m.First > 0 {
+		return m.First + index
+	}
+	return index + 1
+}
+
 // flowTable reports whether the report lists its flows: several flows, or
-// one through several firewalls. One flow through one firewall is said
-// in full by the firewall section.
+// one through several firewalls or zone pairs on the same firewall.
 func flowTable(rep report.Report) bool {
-	return len(rep.Flows) > 1 || (len(rep.Flows) == 1 && len(rep.Flows[0].PolicyHops()) > 1)
+	if m := rep.FlowMatrix; m != nil && m.Page > 0 {
+		return len(rep.Flows) > 0
+	}
+	if len(rep.Flows) != 1 {
+		return len(rep.Flows) > 1
+	}
+	hops := rep.Flows[0].PolicyHops()
+	return len(hops) > 1 || len(hops) == 1 && len(hopZoneRows(hops[0])) > 1
 }
 
 func outcomeMark(o query.Outcome) string {
@@ -330,23 +354,36 @@ func firewallLabel(f report.Firewall) string {
 	return inventory.Device{Name: cmp.Or(f.Firewall, f.Cluster)}.Label()
 }
 
-func configurationEvidence(d inventory.Device) string {
-	e := d.Evidence
+func configurationEvidence(e inventory.Evidence) string {
 	if e.Fingerprint == "" {
 		return ""
 	}
-	source := map[string]string{"snapshot": "快照", "file": "配置文件", "device": "在线设备", "model": "配置模型", "planned": "叠加前序计划"}[e.Source]
-	parts := []string{strings.TrimSpace(source + " " + cmp.Or(e.Snapshot, e.File))}
+	source := map[string]string{"snapshot": "快照", "file": "配置文件", "device": "在线设备", "archive": "环境缓存", "model": "配置模型", "planned": "叠加前序计划"}[e.Source]
+	parts := []string{strings.TrimSpace(source + " " + cmp.Or(e.SnapshotID, e.Snapshot, e.File))}
 	if !e.CollectedAt.IsZero() {
 		parts = append(parts, "采集于 "+e.CollectedAt.Format(time.RFC3339))
 	} else if !e.ImportedAt.IsZero() {
 		parts = append(parts, "导入于 "+e.ImportedAt.Format(time.RFC3339))
 	}
 	parts = append(parts, "指纹 "+e.Fingerprint[:min(16, len(e.Fingerprint))])
+	if note := runningSaveWarning(e); note != "" {
+		parts = append(parts, note)
+	}
 	if len(parts) == 3 {
 		return parts[0] + "\n    " + strings.Join(parts[1:], "，")
 	}
 	return strings.Join(parts, "，")
+}
+
+func runningSaveWarning(e inventory.Evidence) string {
+	switch e.Persistence {
+	case "", "confirmed":
+		return ""
+	case "failed":
+		return "运行配置已经验证，设备保存失败"
+	default:
+		return "运行配置已经验证，设备保存或提交未确认"
+	}
 }
 
 // haLine lists the peers registered with the member identified in the device heading.
@@ -361,61 +398,48 @@ func haLine(f report.Firewall) string {
 	return "HA 集群 " + f.Cluster + "，其他登记成员 " + strings.Join(others, "、")
 }
 
-// printPlannedRule writes a rule the plan adds or modifies in full.
-func printPlannedRule(p *printer, n int, pr report.PlannedRule) {
-	writePlannedRule(p, n, pr, false)
-}
-
-func writePlannedRule(p *printer, n int, pr report.PlannedRule, compact bool) {
+// printPlannedRule puts new objects before their first use, then shows the change.
+func (v reportView) printPlannedRule(p *printer, n int, pr report.PlannedRule) {
 	r := pr.Rule
+	if v.detail {
+		v.objects.printBefore(p, "    ", r, true)
+	}
+	indent := "      "
 	if pr.Kind == "add" {
 		anchor := "置于策略末尾"
 		if pr.Before != "" {
 			anchor = "置于策略 " + pr.Before + " 之前"
 		}
-		p.f("    %d. 新增策略 %s（%s）", n, cmp.Or(r.Name, r.Rule), anchor)
-		if compact {
-			p.f("\n      ID：%s  顺序：第 %d 条", r.Rule, r.Position)
+		p.f("\n    %d. 新增策略 %s（%s）", n, cmp.Or(r.Name, r.Rule), anchor)
+		if !v.detail {
+			if r.Rule != "" && r.Name != "" && r.Rule != r.Name {
+				p.f("  ID %s", r.Rule)
+			}
+			p.f("  %s\n", actionName(r.Action))
+			return
 		}
 		p.f("\n")
 	} else {
-		p.f("    %d. 修改%s\n", n, hitLabel(r.Rule, r.Name))
+		p.f("\n    %d. 修改%s\n", n, hitLabel(r.Rule, r.Name))
 		if before := pr.Original; before != nil {
 			for _, field := range pr.Fields {
 				label := map[string]string{"source": "源地址", "destination": "目的地址", "service": "服务"}[field]
-				p.f("       修改前%s：%s\n", label, reviewObjects(before.Members(field), false))
+				if v.detail {
+					p.f("      修改前%s：%s\n", label, ruleReferences(before.Members(field), false))
+				}
 				if added := pr.AddedMembers[field]; len(added) > 0 {
-					p.f("       新增%s成员：%s\n", label, reviewObjects(added, false))
+					p.f("      新增%s成员：%s\n", label, ruleReferences(added, false))
 				}
 			}
 		}
-		p.f("       修改后策略定义\n")
-	}
-	if pr.Kind == "add" && compact {
-		p.f("      区域：%s → %s\n      源地址：%s\n      目的地址：%s\n", zoneList(r.From), zoneList(r.To), reviewObjects(r.Source, r.NegateSource), reviewObjects(r.Destination, r.NegateDest))
-		p.f("      服务：%s  应用：%s\n      时间：%s  日志：%s\n", reviewObjects(r.Services, false), cmp.Or(strings.Join(r.Applications, "、"), "任意"), cmp.Or(timeBound(r), "永久"), strings.TrimPrefix(logText(r.Log), "日志 "))
-		printRuleConditions(p, r)
-	} else {
-		printRuleDetail(p, r)
-	}
-	if len(pr.Created) > 0 {
-		p.f("       需新建对象：%s\n", strings.Join(pr.Created, "、"))
-	}
-}
-
-// printPlanAnchors shows insertion targets that the current policy evidence hasn't already described.
-func printPlanAnchors(p *printer, planned []report.PlannedRule, existing []report.RuleDetail) {
-	var seen []string
-	for _, pr := range planned {
-		if a := pr.Anchor; a != nil && !slices.Contains(seen, a.Rule) {
-			if _, exists := ruleDetail(existing, a.Rule); exists {
-				continue
-			}
-			p.f("    插入位置参照策略（原配置）\n")
-			printRuleDetail(p, *a)
-			seen = append(seen, a.Rule)
+		if !v.detail {
+			return
 		}
+		p.f("\n      修改后策略定义\n")
+		indent += "  "
 	}
+	p.f("%sID：%s  顺序：第 %d 条\n", indent, r.Rule, r.Position)
+	printRuleFields(p, indent, r)
 }
 
 // warningNotes are the input notes shown without -v: readings that may
@@ -446,15 +470,19 @@ func anyTraffic(part string) string {
 // flowVerdict is a firewall's verdict in flows, matching the flow table.
 func flowVerdict(f report.Firewall) string {
 	c := f.FlowCounts
+	unit := " 条流"
+	if c.Aggregated {
+		unit = " 组汇总流量"
+	}
 	var parts []string
 	if c.Allowed > 0 {
-		parts = append(parts, "放通 "+itoa(c.Allowed)+" 条流")
+		parts = append(parts, "放通 "+itoa(c.Allowed)+unit)
 	}
 	if c.NeedChange > 0 {
-		parts = append(parts, "需变更 "+itoa(c.NeedChange)+" 条流")
+		parts = append(parts, "需变更 "+itoa(c.NeedChange)+unit)
 	}
 	if c.Unknown > 0 {
-		parts = append(parts, "需确认 "+itoa(c.Unknown)+" 条流")
+		parts = append(parts, "需确认 "+itoa(c.Unknown)+unit)
 	}
 	if len(parts) == 0 {
 		return firewallVerdict(f)

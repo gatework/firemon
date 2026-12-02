@@ -26,6 +26,7 @@ type Part struct {
 	VirtualRouter          string
 	IngressInterface       string
 	fromOtherVR, toOtherVR string
+	unselectedOwner        *Basis
 }
 
 func (p Part) space(service traffic.ServiceSet) traffic.Space {
@@ -115,6 +116,7 @@ type ZoneConflict struct {
 	OtherBoundZone     string // a second equal-rank binding for this traffic
 	OtherVirtualRouter string // another equally authoritative ownership context
 	UnknownZone        bool   // the supplied zone does not exist on this device
+	UnselectedVR       bool   // only an unselected VR has evidence for this endpoint
 }
 
 // ZoneGap is traffic whose path through a bridging cluster needs zone evidence.
@@ -342,13 +344,29 @@ func (w works) add(cluster string, o Ownership, p Part, basis ...Basis) {
 	}
 }
 
+// addUnselected records the exact packets needing a routing-context decision,
+// alongside any independent policy evidence from the other endpoint.
+func (w works) addUnselected(candidates []owned, p Part, source bool) {
+	for _, o := range candidates {
+		q := p
+		if source {
+			q.Src = o.set
+		} else {
+			q.Dst = o.set
+		}
+		b := basisOf(o, source)
+		q.unselectedOwner = &b
+		w.add(o.cluster, o.ownership, q)
+	}
+}
+
 // assign splits req into parts per cluster.
 func (inv *Inventory) assign(req query.Request, t *Trace) (map[string]*assignment, error) {
 	srcParts, srcRest, amb1 := inv.owners(req.Src, req.VirtualRouter)
 	t.Ambiguous = amb1
 	dstParts := inv.destinations(req, t)
 	if !srcRest.IsEmpty() {
-		srcParts = append(srcParts, owned{set: srcRest})
+		srcParts = append(srcParts, inv.unclaimed(srcRest, req.VirtualRouter))
 	}
 	work := works{}
 	add := work.add
@@ -358,14 +376,22 @@ func (inv *Inventory) assign(req query.Request, t *Trace) (map[string]*assignmen
 			if dp.domain != "" {
 				p.DstDomains = []string{dp.domain}
 			}
+			work.addUnselected(sp.unselected, p, true)
+			work.addUnselected(dp.unselected, p, false)
 			if sp.cluster == "" && dp.cluster == "" {
+				// Only packets with neither an owner nor routing-context evidence
+				// on either end can be excluded. A symbolic domain has no IP yet.
+				p.Src, p.Dst = sp.withoutCandidates(), dp.withoutCandidates()
+				if p.Src.IsEmpty() || !dp.set.IsEmpty() && p.Dst.IsEmpty() {
+					continue
+				}
 				if only := inv.Clusters(); len(only) == 1 && req.FromZone != "" && req.ToZone != "" {
 					zp := p
 					zp.FromZone, zp.ToZone = req.FromZone, req.ToZone
 					add(only[0], OwnershipZones, zp)
 					continue
 				}
-				t.Excluded.Src, t.Excluded.Dst = t.Excluded.Src.Union(sp.set), t.Excluded.Dst.Union(dp.set)
+				t.Excluded.Src, t.Excluded.Dst = t.Excluded.Src.Union(p.Src), t.Excluded.Dst.Union(p.Dst)
 				inv.bridgesMayCarry(t, p, req.Service)
 				continue
 			}
@@ -389,7 +415,7 @@ func (inv *Inventory) destinations(req query.Request, t *Trace) []destination {
 			out = append(out, destination{p, domain})
 		}
 		if !rest.IsEmpty() || domain != "" && addresses.IsEmpty() {
-			out = append(out, destination{owned{set: rest}, domain})
+			out = append(out, destination{inv.unclaimed(rest, req.VirtualRouter), domain})
 		}
 	}
 	add(req.Dst, "")
@@ -443,6 +469,11 @@ func (inv *Inventory) evaluate(cluster string, a *assignment, req query.Request)
 	m := inv.primary(cluster)
 	c := Crossing{Cluster: cluster, Firewall: m.name, Members: inv.clusterMembers(cluster), Devices: inv.Devices(cluster), Ownership: a.ownership, Parts: a.parts, Basis: a.basis}
 	for _, p := range a.parts {
+		if b := p.unselectedOwner; b != nil {
+			c.ZoneConflicts = append(c.ZoneConflicts, ZoneConflict{Domain: p.domain(), Source: b.Source, Space: p.zoneGap(cluster, req.Service).Traffic,
+				VirtualRouter: b.VirtualRouter, RouteZone: b.Zone, UnselectedVR: true})
+			continue
+		}
 		clean, conflicts, err := inv.boundParts(m, p, req, a.ownership)
 		if err != nil {
 			return Crossing{}, fmt.Errorf("inventory: %s: %w", m.name, err)

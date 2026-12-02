@@ -88,18 +88,8 @@ func (p *Planner) PlanContext(ctx context.Context, intent Intent) (*Plan, error)
 }
 
 func (p *Planner) plan(ctx context.Context, intent Intent) (*Plan, error) {
-	if !intent.Until.IsZero() {
-		if !p.now().Before(intent.Until) {
-			return p.unsettled(intent, "the requested access has expired"), nil
-		}
-		precision := time.Minute
-		if p.caps.RuleWindows {
-			precision = time.Second
-		}
-		if !intent.Until.Equal(intent.Until.Truncate(precision)) {
-			return p.unsettled(intent, "the device cannot represent the exact expiry"), nil
-		}
-		intent.Until = intent.Until.In(p.fw.Location())
+	if why := p.normalizeExpiry(&intent, p.now()); why != "" {
+		return p.unsettled(intent, why), nil
 	}
 	if intent.NAT == nil || intent.NAT.Mode == NATModeUnset {
 		return p.planAccess(ctx, intent)
@@ -215,6 +205,25 @@ func (p *Planner) planAccess(ctx context.Context, intent Intent) (*Plan, error) 
 		}
 	}
 	return plan, nil
+}
+
+// normalizeExpiry checks the remaining window against the device's precision.
+func (p *Planner) normalizeExpiry(intent *Intent, at time.Time) string {
+	if intent.Until.IsZero() {
+		return ""
+	}
+	if !at.Before(intent.Until) {
+		return "the requested access has expired"
+	}
+	precision := time.Minute
+	if p.caps.RuleWindows {
+		precision = time.Second
+	}
+	if !intent.Until.Equal(intent.Until.Truncate(precision)) {
+		return "the device cannot represent the exact expiry"
+	}
+	intent.Until = intent.Until.In(p.fw.Location())
+	return ""
 }
 
 // temporary picks the device representation of an expiry while keeping the original intent intact.

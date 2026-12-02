@@ -90,6 +90,15 @@ func TestBatchPriorRuleEvidence(t *testing.T) {
 			strings.Count(text, "需先执行工单 A、C，执行后此申请已放通") < 2 {
 			t.Errorf("%v: prior changes missing from the summary or ticket detail", flags)
 		}
+		b, c := "=== 工单 B（", "=== 工单 C（"
+		if slices.Contains(flags, "markdown") {
+			b, c = "# 工单 B\n", "# 工单 C\n"
+		}
+		_, tail, found := strings.Cut(text, b)
+		section, _, ended := strings.Cut(tail, c)
+		if !found || !ended || !strings.Contains(section, "前置工单模拟") || strings.Contains(section, "rule id 11") {
+			t.Errorf("%v: simulated rule presented without its provenance or as native evidence: %s", flags, section)
+		}
 	}
 }
 
@@ -220,17 +229,81 @@ func TestSearch_MixedSourceOutputLevels(t *testing.T) {
 					t.Fatalf("%s %v missing %q: %s", format, detail, value, out)
 				}
 			}
-			lastBlock := -1
-			for _, lines := range [][]string{device.Rules[0].Lines, device.Rules[1].Lines, script.Commands, script.Rollback} {
-				block := strings.Join(lines, "\n") + "\n"
-				at := strings.Index(out, block)
-				if len(lines) == 0 || strings.Count(out, block) != 1 || at <= lastBlock {
-					t.Fatalf("%s %v: section missing, duplicated, out of order, or changed: %q\n%s", format, detail, lines, out)
+			textOut := strings.ReplaceAll(out, `\_`, "_")
+			for _, dependency := range []struct{ definition, policy string }{
+				{"地址 public-web = 198.51.100.80", "命中放通策略"},
+				{"新增地址 Host_192.0.2.7 = 192.0.2.7", "新增策略 REQ-MIXED"},
+			} {
+				definition := strings.Index(textOut, dependency.definition)
+				if len(detail) == 0 {
+					if definition >= 0 {
+						t.Errorf("%s: default showed object definition %q", format, dependency.definition)
+					}
+				} else if strings.Count(textOut, dependency.definition) != 1 || definition >= strings.Index(textOut, dependency.policy) {
+					t.Errorf("%s %v expected one %q before %q\n%s", format, detail, dependency.definition, dependency.policy, out)
 				}
-				if format == "text" && (!strings.HasSuffix(out[:at], "\n\n") || !strings.HasPrefix(out[at+len(block):], "\n")) {
-					t.Fatalf("%v: native block lacks a paragraph boundary: %q", detail, lines[0])
+			}
+			if len(detail) == 0 {
+				for _, unwanted := range []string{"引用对象", "源 192.0.2.0/24 → 目的 任意", "源 Host_192.0.2.7 → 目的 public-web", "配置原文 · 策略"} {
+					if strings.Contains(textOut, unwanted) {
+						t.Errorf("%s: default duplicated native evidence with %q", format, unwanted)
+					}
+				}
+			} else if format == "text" {
+				for _, prefix := range []string{
+					"  命中拒绝策略\n    ID：block-bad",
+					"      源地址：192.0.2.0/24",
+					"    1. 新增策略 REQ-MIXED",
+					"      ID：REQ-MIXED",
+				} {
+					if !strings.Contains(out, "\n"+prefix) {
+						t.Errorf("%v: incorrect layout or missing evidence: %q", detail, prefix)
+					}
+				}
+			}
+			lastBlock := -1
+			for i, section := range []struct {
+				title string
+				pad   string
+				lines []string
+			}{
+				{"配置原文 · 策略 " + device.Rules[0].ID, "    ", device.Rules[0].Lines},
+				{"配置原文 · 策略 " + device.Rules[1].ID, "    ", device.Rules[1].Lines},
+				{"变更命令：lab-pa1", "  ", script.Commands},
+				{"回退命令：lab-pa1", "  ", script.Rollback},
+			} {
+				if i < len(device.Rules) && len(detail) == 0 {
+					role := []string{"命中拒绝策略", "命中放通策略"}[i]
+					section.title = role + " · " + device.Rules[i].ID
+					section.pad = "  "
+				}
+				pad := ""
+				if format == "text" {
+					pad = section.pad + "  "
+				}
+				block := expectedNativeText(section.lines, pad)
+				at := strings.Index(out, block)
+				if len(section.lines) == 0 || strings.Count(out, block) != 1 || at <= lastBlock {
+					t.Fatalf("%s %v: section missing, duplicated, out of order, or changed: %s\n%s", format, detail, section.title, out)
+				}
+				before, after := out[:at], out[at+len(block):]
+				if format == "text" {
+					header, separated := strings.CutSuffix(before, "\n\n")
+					title := header[strings.LastIndexByte(header, '\n')+1:]
+					if !separated || !strings.HasPrefix(title, section.pad+section.title) || !strings.HasPrefix(after, "\n") {
+						t.Fatalf("%v: missing or misplaced caption or margin for %s", detail, section.title)
+					}
+				} else {
+					header, fenced := strings.CutSuffix(before, "\n\n```text\n")
+					title := header[strings.LastIndexByte(header, '\n')+1:]
+					if !fenced || !strings.HasPrefix(title, "**"+section.title) || !strings.HasPrefix(after, "```\n") {
+						t.Fatalf("%v: missing Markdown caption or fence for %s", detail, section.title)
+					}
 				}
 				lastBlock = at
+			}
+			if got := strings.Contains(out, "配置依据："); got != (len(detail) > 0) {
+				t.Errorf("%s %v: wrong level for snapshot metadata", format, detail)
 			}
 			for _, label := range []string{"变更命令：lab-pa1", "回退命令：lab-pa1"} {
 				if strings.Count(out, label) != 1 {
@@ -239,6 +312,19 @@ func TestSearch_MixedSourceOutputLevels(t *testing.T) {
 			}
 		}
 	}
+}
+
+// expectedNativeText keeps each vendor line verbatim after its display margin.
+func expectedNativeText(lines []string, pad string) string {
+	var block strings.Builder
+	for _, line := range lines {
+		if line != "" {
+			block.WriteString(pad)
+		}
+		block.WriteString(line)
+		block.WriteByte('\n')
+	}
+	return block.String()
 }
 
 // converge and audit answer with a summary; -v lists the findings.
@@ -259,10 +345,15 @@ func TestConvergeAndAudit_SummaryByDefault(t *testing.T) {
 // An address reference in a disabled rule is still relevant to retiring a host.
 func TestAddressUsageShowsDisabledRule(t *testing.T) {
 	t.Parallel()
-	args := []string{"usage", fixtureDeviceConfig, hillstoneConf, "--addr", "172.16.0.10"}
+	// Rule 7 has a resolved source in this network and a domain-only destination.
+	args := []string{"usage", fixtureDeviceConfig, hillstoneConf, "--addr", "10.0.0.0/16"}
 	code, out, diag := run(t, "", args...)
 	if code != cli.ExitOK || !strings.Contains(out, "策略 7（第 3 条，放通，已禁用") {
 		t.Fatalf("disabled reference: %d %s%s", code, out, diag)
+	}
+	code, out, diag = run(t, "", "usage", fixtureDeviceConfig, hillstoneConf, "--addr", "192.0.2.77")
+	if code != cli.ExitOK || !strings.Contains(out, "未找到") || strings.Contains(out, "策略 7") {
+		t.Fatalf("domain-only destination is not a resolved IP reference: %d %s%s", code, out, diag)
 	}
 	code, out, diag = run(t, "", append(args, "--json")...)
 	var devices []struct {

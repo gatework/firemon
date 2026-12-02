@@ -62,15 +62,16 @@ func (o *options) validateDeviceFlags(cmd *cobra.Command) error {
 	return nil
 }
 
-func (d *deviceFlags) client(p bootstrap.Platform, getenv func(string) string, environ map[string]string) (*netconnector.Client, error) {
-	return d.profileClient(p, getenv, environ, nboot.SSHSettings{})
+func (o *options) deviceClient(p bootstrap.Platform, zone string) (*netconnector.Client, error) {
+	return o.profileDeviceClient(p, zone, nboot.SSHSettings{})
 }
 
-func (d *deviceFlags) profileClient(p bootstrap.Platform, getenv func(string) string, environ map[string]string, ssh nboot.SSHSettings) (*netconnector.Client, error) {
+func (o *options) profileDeviceClient(p bootstrap.Platform, zone string, ssh nboot.SSHSettings) (*netconnector.Client, error) {
+	d := o.device
 	s := netconnector.SSHConfig{SSH: ssh, Host: d.host, Username: d.user, Port: d.port, KnownHosts: cmp.Or(d.knownHosts, ssh.KnownHosts), CommandTimeout: d.timeout,
 		HAStateCommand: p.HAStateCommand, HARole: p.HARole}
-	if err := bootstrap.ConfigureLiveSSH(&s, p.Vendor, getenv, environ); err != nil {
+	if err := bootstrap.ConfigureLiveSSH(&s, p.Vendor, o.deps.Getenv, o.deps.Environ); err != nil {
 		return nil, &usageError{err}
 	}
-	return netconnector.NewSSHWithParser(p.Vendor, s, p.ParseContext)
+	return netconnector.NewSSHWithParser(p.Vendor, s, o.configParser(p, zone))
 }

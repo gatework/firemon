@@ -8,6 +8,8 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/gatework/firemon"
+	"github.com/gatework/firemon/internal/workflow"
+	"github.com/gatework/firemon/inventory"
 )
 
 func newParseCmd(o *options) *cobra.Command {
@@ -29,13 +31,15 @@ func newParseCmd(o *options) *cobra.Command {
 			if full {
 				return o.writeReadResult(cmd, loaded.Config)
 			}
-			s := summarize(loaded.Config, loaded.Firewall)
+			s := summarize(loaded)
 			if o.json {
 				return o.writeReadResult(cmd, s)
 			}
 			p := &printer{w: cmd.OutOrStdout()}
 			// PAN-OS set output carries no software version.
-			p.f("厂商 %s  主机名 %s  版本 %s  指纹 %s\n", s.Vendor, orDash(s.Hostname), cmp.Or(s.Version, "未知（配置中没有版本信息）"), s.Fingerprint[:16])
+			device := inventory.Device{Name: s.Hostname, Host: s.Host}
+			p.f("设备 %s  厂商 %s  版本 %s\n", orDash(device.Label()), s.Vendor, cmp.Or(s.Version, "未知（配置中没有版本信息）"))
+			p.f("配置依据：%s\n", configurationEvidence(s.Evidence))
 			if s.VirtualSystem != "" {
 				p.f("策略虚拟系统 %s\n", s.VirtualSystem)
 			}
@@ -71,11 +75,12 @@ func newParseCmd(o *options) *cobra.Command {
 
 // summary is the parse report.
 type summary struct {
+	inventory.Evidence
+	Host          string               `json:"host,omitempty"`
 	Vendor        firemon.Vendor       `json:"vendor"`
 	Hostname      string               `json:"hostname,omitempty"`
 	VirtualSystem string               `json:"virtual_system,omitempty"`
 	Version       string               `json:"version"`
-	Fingerprint   string               `json:"fingerprint"`
 	Counts        map[string]int       `json:"counts"`
 	Diagnostics   []firemon.Diagnostic `json:"diagnostics"`
 	// Issues are the configuration problems and what cannot be decided
@@ -86,7 +91,8 @@ type summary struct {
 
 var countOrder = []string{"zones", "interfaces", "routes", "addresses", "address_groups", "services", "service_groups", "schedules", "rules", "conditional_rules", "undecidable_rules", "static_nats", "dynamic_nats"}
 
-func summarize(cfg *firemon.Config, fw *firemon.Firewall) summary {
+func summarize(loaded workflow.Loaded) summary {
+	cfg, fw := loaded.Config, loaded.Firewall
 	undecidable, conditional := 0, 0
 	idle := map[string]bool{} // rules that decide nothing: disabled or incomplete
 	for _, r := range fw.Rules() {
@@ -106,7 +112,8 @@ func summarize(cfg *firemon.Config, fw *firemon.Firewall) summary {
 		}
 	}
 	return summary{
-		Vendor: cfg.Vendor, Hostname: cfg.Hostname, VirtualSystem: cfg.VirtualSystem, Version: cfg.Version, Fingerprint: fw.Fingerprint(),
+		Evidence: loaded.Evidence, Host: loaded.Host,
+		Vendor: cfg.Vendor, Hostname: cfg.Hostname, VirtualSystem: cfg.VirtualSystem, Version: cfg.Version,
 		Counts: map[string]int{
 			"zones": len(cfg.Zones), "interfaces": len(cfg.Interfaces), "routes": len(cfg.Routes),
 			"addresses": len(cfg.Addresses), "address_groups": len(cfg.AddressGroups), "services": len(cfg.Services),

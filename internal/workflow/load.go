@@ -43,6 +43,12 @@ func (src Source) Parse(ctx context.Context, text string) (Loaded, error) {
 	if err != nil {
 		return Loaded{}, err
 	}
+	return src.LoadParsed(ctx, text, cfg)
+}
+
+// LoadParsed compiles a decoded configuration and associates this observation
+// with it. Cached syntax never supplies the source, member or observation time.
+func (src Source) LoadParsed(ctx context.Context, text string, cfg *firemon.Config) (Loaded, error) {
 	loaded, err := FromConfig(cfg)
 	if err != nil {
 		return Loaded{}, err

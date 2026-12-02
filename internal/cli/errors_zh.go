@@ -45,7 +45,7 @@ var cobraErrors = []struct {
 	{regexp.MustCompile(`unknown flag: (\S+)`), "未知参数：$1"},
 	{regexp.MustCompile(`unknown shorthand flag: '(.)' in (\S+)`), "未知参数：-$1（$2）"},
 	{regexp.MustCompile(`flag needs an argument: (\S+)`), "参数 $1 需要一个值"},
-	{regexp.MustCompile(`invalid argument "([^"]*)" for "([^"]*)" flag: .*`), "参数 $2 的值 \"$1\" 无效"},
+	{regexp.MustCompile(`invalid argument "([^"]*)" for "([^"]*)" flag: [^（]*`), "参数 $2 的值 \"$1\" 无效"},
 	{regexp.MustCompile(`accepts 1 arg\(s\), received \d+`), "需要一个位置参数，请按命令帮助填写"},
 	{regexp.MustCompile(`accepts 0 arg\(s\), received \d+`), "不接受位置参数，请用 --参数名 值 的形式输入"},
 	{regexp.MustCompile(`accepts at most (\d+) arg\(s\), received (\d+)`), "最多接受 $1 个位置参数，实际给了 $2 个"},

@@ -13,9 +13,9 @@ import (
 
 // printBrief shows the current path decisions before any proposed change.
 func printBrief(w io.Writer, result searchReport, v reportView) error {
-	rep := result.Report
+	rep := result.displayedReport()
 	p := &printer{w: w}
-	p.f("结论：%s%s\n", result.conclusion(v.dependsOn...), flowSummary(rep.Flows))
+	p.f("结论：%s%s\n", result.conclusion(v.dependsOn...), result.flowSummary())
 	for _, line := range publicationLines(rep.Flows) {
 		p.f("%s\n", line)
 	}
@@ -34,21 +34,63 @@ func printBrief(w io.Writer, result searchReport, v reportView) error {
 		if f.Inside != nil {
 			p.f("  %s，区域 %s 同侧\n", f.Inside.Cluster, f.Inside.Zone)
 		}
-		for _, h := range f.PolicyHops() {
-			path := strings.TrimSpace(h.Device.Label() + "  " + zonePair(h.From, h.To))
-			decision := hopDecisions(h)
-			if term.Width(path)+term.Width(decision)+6 > 72 {
-				p.f("    %s\n      %s\n", path, decision)
-			} else {
-				p.f("    %s  %s\n", path, decision)
+		hops := f.PolicyHops()
+		for _, h := range hops {
+			for _, row := range hopZoneRows(h) {
+				printBriefHop(p, f, row, len(hops) == 1)
 			}
 		}
 	}
 	for _, f := range rep.Firewalls {
-		p.f("\n■ %s：%s\n", firewallLabel(f), firewallVerdict(f))
+		p.f("\n■ %s", firewallLabel(f))
+		if verdict := briefFirewallVerdict(f); verdict != "" {
+			p.f("：%s", verdict)
+		}
+		p.f("\n")
 		printDeviceWorkflow(p, f, v)
 	}
 	return p.err
+}
+
+func printBriefHop(p *printer, f report.Flow, h report.Hop, single bool) {
+	path := strings.TrimSpace(h.Device.Label() + "  " + zonePair(h.From, h.To))
+	decision := briefHopDecision(f, h, single)
+	if term.Width(path)+term.Width(decision)+6 > 72 {
+		p.f("    %s\n      %s\n", path, decision)
+	} else {
+		p.f("    %s  %s\n", path, decision)
+	}
+}
+
+// hopZoneRows presents alternative paths on the same physical device.
+func hopZoneRows(h report.Hop) []report.Hop {
+	if len(h.Decisions) < 2 || h.From != "" || h.To != "" {
+		return []report.Hop{h}
+	}
+	var rows []report.Hop
+	index := make(map[[2]string]int)
+	for _, d := range h.Decisions {
+		pair := [2]string{d.From, d.To}
+		i, ok := index[pair]
+		if !ok {
+			i = len(rows)
+			index[pair] = i
+			row := h
+			row.From, row.To, row.Decisions = d.From, d.To, nil
+			rows = append(rows, row)
+		}
+		rows[i].Decisions = append(rows[i].Decisions, d)
+	}
+	return rows
+}
+
+// Explicit permit and deny rules carry their own verdict beside the scope.
+func briefFirewallVerdict(f report.Firewall) string {
+	explicit := len(f.Rules) > 0 && (f.Status == report.StatusFullMatch || f.Status == report.StatusBlocked)
+	if explicit && !undecided(f) && (f.Plan == nil || f.Plan.NAT == nil) {
+		return ""
+	}
+	return firewallVerdict(f)
 }
 
 // briefWarnings are the lines that change how the answer reads.
@@ -67,29 +109,23 @@ func briefWarnings(p *printer, rep report.Report, v reportView) {
 	}
 }
 
-func briefChange(p *printer, f report.Firewall) {
-	if f.Plan == nil {
-		if f.Status == report.StatusFullMatch {
-			p.f("  处置：该设备已放通，无需变更或回退。\n")
-		} else {
-			p.f("  处置：仅核查现状；需要方案时去掉 --no-design。\n")
-		}
-		return
-	}
-	if f.Plan.NAT != nil {
+func briefChange(p *printer, f report.Firewall, v reportView) {
+	if f.Plan != nil && f.Plan.NAT != nil {
 		p.f("  NAT 设计：%s\n", natOutcomeText(f.Plan.NAT))
 	}
 	if !f.Plan.Ready() {
-		if f.Status == report.StatusFullMatch && firewallReview(f, true) == "" {
-			p.f("  处置：该设备已放通，无需变更或回退。\n")
-		} else if why := firewallReview(f, true); why != "" {
+		if why := firewallReview(f, f.Plan != nil); why != "" {
 			p.f("  处置：需确认。%s\n", why)
+		} else if f.Status == report.StatusFullMatch {
+			p.f("  处置：无需变更\n")
+		} else if f.Plan == nil {
+			p.f("  处置：仅核查现状；需要方案时去掉 --no-design。\n")
 		}
 		return
 	}
 	p.f("  拟议变更：%s\n", actionSummary(f.Plan))
 	for i, pr := range f.Planned {
-		writePlannedRule(p, i+1, pr, true)
+		v.printPlannedRule(p, i+1, pr)
 	}
 	for _, r := range f.Risks {
 		if r.Level >= design.RiskHigh || r.Code == design.RiskBypassDeny {
@@ -158,6 +194,19 @@ func zonePair(from, to string) string {
 	return orDash(from) + " → " + orDash(to)
 }
 
+// The flow already states the outcome when a single rule settles the whole path.
+func briefHopDecision(f report.Flow, h report.Hop, single bool) string {
+	if single && f.Publication == nil && len(h.Decisions) == 1 {
+		d := h.Decisions[0]
+		allowed := d.Outcome == query.OutcomePermit && f.Status == report.FlowAllowed
+		denied := d.Outcome == query.OutcomeDeny && f.Status == report.FlowNeedChange
+		if (allowed || denied) && d.Rule != "" && d.Rule != "(default)" {
+			return "策略 " + d.Rule
+		}
+	}
+	return hopDecisions(h)
+}
+
 // hopDecisions keeps each deciding rule next to its own outcome.
 func hopDecisions(h report.Hop) string {
 	if len(h.Decisions) == 0 {
@@ -174,6 +223,12 @@ func hopDecisions(h report.Hop) string {
 }
 
 func currentFlow(f report.Flow) string {
+	switch f.InputIssue {
+	case "same_endpoint":
+		return "源和目的为同一主机"
+	case "address_family_mismatch":
+		return "地址族不同，无法构成报文"
+	}
 	if f.Publication != nil {
 		return publicationAction(f)
 	}

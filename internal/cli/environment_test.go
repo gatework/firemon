@@ -127,6 +127,7 @@ func TestEnvironmentEvidence(t *testing.T) {
 	seen := time.Now().UTC()
 	checkEvidence(t, []string{"search", "--offline", "--src", "198.51.100.9", "--dst", "172.16.0.10", "--service", "tcp/443"}, 0, cache.SourceStored, false)
 	checkEvidence(t, []string{"parse", "--offline"}, 0, cache.SourceStored, false)
+	checkNATFollowup(t, dev)
 	checkEvidence(t, []string{"nat", "--ip", "192.0.2.1"}, 0, cache.SourceFallback, true)
 	checkEvidence(t, []string{"parse", "--live"}, cli.ExitError, cache.SourceUnavailable, true)
 	checkEvidence(t, []string{"hits", "collect", "--offline"}, cli.ExitError, cache.SourceUnavailable, true)
@@ -154,6 +155,37 @@ func TestEnvironmentEvidence(t *testing.T) {
 		t.Fatal("missing failed online attempt")
 	}
 	checkEvidence(t, []string{"hits", "collect", "--live"}, cli.ExitError, cache.SourceUnavailable, true)
+}
+
+// Reopen the actual command printed for a published port. A cached NAT
+// investigation must keep its member and archive even without SSH credentials.
+func checkNATFollowup(t *testing.T, dev device.Device) {
+	t.Helper()
+	rc, out, diag := run(t, "", "nat", "--environment", "lab", "--offline", "--select", "id="+dev.ID, "--ip", "172.16.0.10", "--service", "tcp/8080", "--src", "203.0.113.1")
+	if rc != cli.ExitOK {
+		t.Fatalf("NAT lookup %d: %s", rc, diag)
+	}
+	var next string
+	for line := range strings.Lines(out) {
+		if _, value, ok := strings.Cut(line, "访问复核："); ok && strings.Contains(value, "198.51.100.80") {
+			next = strings.TrimSpace(value)
+			break
+		}
+	}
+	if !strings.Contains(next, "--offline") || !strings.Contains(next, "--environment 'lab'") {
+		t.Fatalf("follow-up lost the reviewed archive: %s", next)
+	}
+	args := followupArgs(t, next)
+	rc, out, diag = run(t, "", append(args, "--json")...)
+	var r struct {
+		Read   []struct{ Environment, Device, Source string } `json:"freshness"`
+		Result struct {
+			Flows []struct{ Status string } `json:"flows"`
+		} `json:"result"`
+	}
+	if rc != cli.ExitOK || json.Unmarshal([]byte(out), &r) != nil || len(r.Read) != 1 || r.Read[0].Environment != "lab" || r.Read[0].Device != dev.ID || r.Read[0].Source != string(cache.SourceStored) || len(r.Result.Flows) != 1 || r.Result.Flows[0].Status != "allowed" {
+		t.Fatalf("replayed offline referral: exit %d evidence %+v flows %+v diag %s", rc, r.Read, r.Result.Flows, diag)
+	}
 }
 
 func checkEvidence(t *testing.T, args []string, want int, source cache.Source, failed bool) bool {

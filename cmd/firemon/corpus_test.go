@@ -22,20 +22,7 @@ func TestBinary_Corpus(t *testing.T) {
 	if dir == "" {
 		t.Skip("FIREMON_CORPUS not set")
 	}
-	bin := os.Getenv("FIREMON_BIN")
-	if bin == "" {
-		bin = filepath.Join(t.TempDir(), "firemon")
-		if err := exec.CommandContext(t.Context(), "go", "build", "-o", bin, ".").Run(); err != nil {
-			t.Fatal("building the CLI failed")
-		}
-	} else {
-		var err error
-		if bin, err = filepath.Abs(bin); err != nil {
-			t.Fatal("resolving the CLI path failed")
-		}
-	}
-	work := t.TempDir()
-	probe := binaryProbe{bin: bin, work: work}
+	bin := testBinary(t)
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		t.Fatal("reading the corpus directory failed")
@@ -71,7 +58,8 @@ func TestBinary_Corpus(t *testing.T) {
 			routes = stoneIPv6Routes(string(data))
 			ipv6Routes += len(routes)
 		}
-		n, failed := probe.backup(t, path, source, target, strconv.Itoa(devices), routes)
+		member := binaryProbe{bin: bin, work: t.TempDir()}
+		n, failed := member.backup(t, path, source, target, strconv.Itoa(devices), routes)
 		rules += n
 		if failed != "" {
 			failures[failed]++
@@ -83,12 +71,40 @@ func TestBinary_Corpus(t *testing.T) {
 	}
 }
 
+// testBinary selects an explicitly supplied artifact or builds this checkout
+// into a private directory. Test commands never replace the operator's CLI.
+func testBinary(t *testing.T) string {
+	t.Helper()
+	bin := os.Getenv("FIREMON_BIN")
+	if bin == "" {
+		bin = filepath.Join(t.TempDir(), "firemon")
+		if err := exec.CommandContext(t.Context(), "go", "build", "-o", bin, ".").Run(); err != nil {
+			t.Fatal("building the CLI failed")
+		}
+	} else {
+		var err error
+		if bin, err = filepath.Abs(bin); err != nil {
+			t.Fatal("resolving the CLI path failed")
+		}
+	}
+	return bin
+}
+
 type binaryProbe struct{ bin, work string }
 
 func (p binaryProbe) json(t *testing.T, result any, args ...string) int {
 	t.Helper()
 	out, code := p.run(t, append(args, "--json")...)
-	if json.Unmarshal(out, result) != nil {
+	var doc struct {
+		Schema    string
+		Generated string
+		Result    json.RawMessage
+	}
+	command := args[0]
+	if len(args) > 1 && !strings.HasPrefix(args[1], "-") {
+		command += "." + args[1]
+	}
+	if json.Unmarshal(out, &doc) != nil || doc.Schema != "firemon."+command+".v1" || doc.Generated == "" || json.Unmarshal(doc.Result, result) != nil {
 		return -1
 	}
 	return code
@@ -98,7 +114,7 @@ func (p binaryProbe) run(t *testing.T, args ...string) ([]byte, int) {
 	t.Helper()
 	cmd := exec.CommandContext(t.Context(), p.bin, args...)
 	cmd.Dir = p.work
-	cmd.Env = []string{"HOME=" + p.work, "TZ=UTC", "FIREMON_STORE=" + filepath.Join(p.work, "snapshots")}
+	cmd.Env = []string{"HOME=" + p.work, "TZ=UTC", "GATEWORK_ENVIRONMENT=lab"}
 	out, err := cmd.Output()
 	if err == nil {
 		return out, 0
@@ -109,6 +125,40 @@ func (p binaryProbe) run(t *testing.T, args ...string) ([]byte, int) {
 	return nil, -1
 }
 
+// importMember archives one configuration under a synthetic physical identity.
+func (p binaryProbe) importMember(t *testing.T, path, platform, name string) string {
+	t.Helper()
+	backups := filepath.Join(p.work, "import")
+	profiles := filepath.Join(p.work, ".gatework", "environments")
+	if err := os.MkdirAll(profiles, 0700); err != nil {
+		t.Fatal("creating environment directory failed")
+	}
+	if err := os.MkdirAll(backups, 0700); err != nil {
+		t.Fatal("creating backup directory failed")
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal("reading backup failed")
+	}
+	if platform == "paloalto" {
+		platform = "palo_alto"
+	}
+	for file, data := range map[string][]byte{
+		filepath.Join(profiles, "lab.yml"):             []byte("inventory: devices.yml\n"),
+		filepath.Join(profiles, "devices.yml"):         []byte("devices:\n  - {id: " + name + ", name: " + name + ", mgmt: 192.0.2.30, platform: " + platform + "}\n"),
+		filepath.Join(backups, name+"-192.0.2.30.txt"): raw,
+	} {
+		if err := os.WriteFile(file, data, 0600); err != nil {
+			t.Fatal("writing import fixture failed")
+		}
+	}
+	var r struct{ Snapshot string }
+	if p.json(t, &r, "cache", "import", backups, "--environment", "lab") != 0 || r.Snapshot == "" {
+		t.Fatal("importing configuration snapshot failed")
+	}
+	return r.Snapshot
+}
+
 func (p binaryProbe) backup(t *testing.T, path, source, target, name string, routes []ipv6Route) (int, string) {
 	t.Helper()
 	type summary struct {
@@ -116,20 +166,17 @@ func (p binaryProbe) backup(t *testing.T, path, source, target, name string, rou
 		Counts              struct{ Rules int }
 	}
 	var file, snap summary
-	if p.json(t, &file, "parse", "--config", path) != 0 || file.Vendor != source || len(file.Fingerprint) != 64 {
+	id := p.importMember(t, path, source, "member")
+	if p.json(t, &file, "parse", "--device-config", path) != 0 || file.Vendor != source || len(file.Fingerprint) != 64 {
 		return 0, "parse"
 	}
-	var stored struct{ Fingerprint string }
-	if p.json(t, &stored, "snapshot", "import", "--config", path, "--name", name) != 0 || stored.Fingerprint != file.Fingerprint {
-		return file.Counts.Rules, "collect"
-	}
-	if p.json(t, &snap, "parse", "--snapshot-name", name) != 0 || snap != file {
+	if p.json(t, &snap, "parse", "--snapshot", id) != 0 || snap != file {
 		return file.Counts.Rules, "snapshot"
 	}
-	if !p.sameHealth(t, path, name, snap.Counts.Rules) {
+	if !p.sameHealth(t, id, snap.Counts.Rules) {
 		return file.Counts.Rules, "health_sources"
 	}
-	if failed := p.cleanup(t, name, snap.Fingerprint); failed != "" {
+	if failed := p.cleanup(t, id, snap.Fingerprint); failed != "" {
 		return file.Counts.Rules, failed
 	}
 	dir := filepath.Join(p.work, "migration-"+name)
@@ -141,13 +188,14 @@ func (p binaryProbe) backup(t *testing.T, path, source, target, name string, rou
 		Readback      string   `json:"readback_fingerprint"`
 		ReadbackIssue string   `json:"readback_issue"`
 	}
-	code := p.json(t, &draft, "migrate", "--snapshot-name", name, "--to", target, "--out", dir)
+	code := p.json(t, &draft, "migrate", "--snapshot", id, "--to", target, "--out", dir)
 	needsReview := len(draft.Disabled) > 0 || len(draft.DisabledNATs) > 0 || draft.ReadbackIssue != ""
 	if draft.NeedsReview != needsReview || (code != 0 && code != 4) || (code == 4) != needsReview || (draft.Readback == "" && draft.ReadbackIssue == "") {
 		return file.Counts.Rules, "migration_status"
 	}
-	short, shortCode := p.run(t, "migrate", "--snapshot-name", name, "--to", target)
-	if shortCode != code || !bytes.Contains(short, []byte("禁用的拒绝策略：")) ||
+	short, shortCode := p.run(t, "migrate", "--snapshot", id, "--to", target)
+	if shortCode != code || !bytes.Contains(short, []byte("禁用的拒绝策略："+strconv.Itoa(len(draft.Disabled))+" 条")) ||
+		!bytes.Contains(short, []byte("需人工恢复的 NAT："+strconv.Itoa(len(draft.DisabledNATs))+" 条")) ||
 		bytes.Count(short, []byte("\n")) > 10 || bytes.Contains(short, []byte("需人工复核")) != needsReview {
 		return file.Counts.Rules, "migration_summary"
 	}
@@ -164,7 +212,7 @@ func (p binaryProbe) backup(t *testing.T, path, source, target, name string, rou
 	return file.Counts.Rules, ""
 }
 
-func (p binaryProbe) sameHealth(t *testing.T, path, name string, rules int) bool {
+func (p binaryProbe) sameHealth(t *testing.T, id string, rules int) bool {
 	t.Helper()
 	type device struct {
 		Counts map[string]int
@@ -179,8 +227,8 @@ func (p binaryProbe) sameHealth(t *testing.T, path, name string, rules int) bool
 		Devices []device
 	}
 	var file, snap assessment
-	if p.json(t, &file, "health", "--config", path) != 0 ||
-		p.json(t, &snap, "health", "--snapshot-name", name) != 0 ||
+	if p.json(t, &file, "health", "--environment", "lab", "--offline") != 0 ||
+		p.json(t, &snap, "health", "--snapshot", id) != 0 ||
 		file.Summary != snap.Summary || file.Summary.Members != 1 || file.Summary.Targets != 1 ||
 		file.Summary.Rules != rules || len(file.Devices) != 1 || len(snap.Devices) != 1 {
 		return false
@@ -190,16 +238,16 @@ func (p binaryProbe) sameHealth(t *testing.T, path, name string, rules int) bool
 		len(f.Score) > 0 && bytes.Equal(f.Score, s.Score)
 }
 
-func (p binaryProbe) cleanup(t *testing.T, name, baseline string) string {
+func (p binaryProbe) cleanup(t *testing.T, id, baseline string) string {
 	t.Helper()
-	dir := filepath.Join(p.work, "cleanup-"+name)
+	dir := filepath.Join(p.work, "cleanup")
 	var reports []struct {
 		Baseline string
 		Files    []string
 		Plan     *struct{ Verified bool }
 		Script   *struct{ Commands, Rollback []string }
 	}
-	code := p.json(t, &reports, "converge", "plan", "--snapshot-name", name, "--out", dir)
+	code := p.json(t, &reports, "converge", "plan", "--snapshot", id, "--out", dir)
 	if (code != 0 && code != 4) ||
 		len(reports) != 1 || reports[0].Baseline != baseline {
 		return "cleanup_status"
