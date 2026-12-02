@@ -4,6 +4,10 @@ All notable changes are documented here, following [Keep a Changelog](https://ke
 
 ## [Unreleased]
 
+## v0.11.2（2026-12-02）
+
+- 更新 NetOps v0.17.0 与 Net Connector v0.16.2，共用缓存读取、设备会话与多步配置校验。
+
 ## v0.11.1（2026-12-02）
 
 - 更新 Net Connector v0.16.1，PAN-OS 多步读取失败后保留之前成功的原始配置。
