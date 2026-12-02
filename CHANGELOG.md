@@ -4,6 +4,8 @@ All notable changes are documented here, following [Keep a Changelog](https://ke
 
 ## [Unreleased]
 
+## v0.14.0（2026-12-02）
+
 - `nat` 可按转换前源、目的及虚拟路由器复核映射，`--verbose` 显示原生规则、配置来源及未决的区域或首匹配条件。单台导出配置可直接交给 `search`、`nat`、`usage` 等命令的 `--device-config`。
 - `search --flow-page N` 每页展示最多 64 个源目组合，保留整单的匹配、变更方案和退出码。
 
