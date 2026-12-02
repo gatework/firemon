@@ -1,6 +1,7 @@
 package planfile
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -36,6 +37,7 @@ func fingerprint(m model) evidence.Digest { return evidence.Digest(m.fw.Fingerpr
 // recipe contains only reproducible inputs. Runtime proof closures, rendered
 // commands and caller-supplied verification flags cannot stand in for a proof.
 type recipe struct {
+	Binding  *Binding        `json:"binding,omitempty"`
 	Model    int             `json:"model"`
 	Vendor   firemon.Vendor  `json:"vendor"`
 	Expected evidence.Digest `json:"expected"`
@@ -169,6 +171,21 @@ func Seal(fw *firemon.Firewall, platform platform.Platform, p *design.Plan, targ
 
 // SealContext reproduces the reviewed change using the caller's operation context.
 func SealContext(ctx context.Context, fw *firemon.Firewall, platform platform.Platform, p *design.Plan, target device.Device, meta change.Meta, active bool) (change.Envelope, error) {
+	return seal(ctx, fw, platform, p, target, meta, active, nil)
+}
+
+// SealBoundContext includes the source inventory, SSH endpoint and parser inputs
+// in the reviewed digest while retaining the physical device as the execution key.
+func SealBoundContext(ctx context.Context, fw *firemon.Firewall, platform platform.Platform, p *design.Plan, meta change.Meta, active bool, b Binding) (change.Envelope, error) {
+	target := b.Target.Clone()
+	target.ID = firemon.ManagementID(target.Mgmt)
+	if err := b.Validate(target); err != nil {
+		return change.Envelope{}, err
+	}
+	return seal(ctx, fw, platform, p, target, meta, active, &b)
+}
+
+func seal(ctx context.Context, fw *firemon.Firewall, platform platform.Platform, p *design.Plan, target device.Device, meta change.Meta, active bool, binding *Binding) (change.Envelope, error) {
 	if ip, err := netip.ParseAddr(target.ID); target.ID == "" || (err == nil && ip.Unmap() == target.Mgmt.Unmap()) {
 		target.ID = firemon.ManagementID(target.Mgmt)
 	}
@@ -178,7 +195,7 @@ func SealContext(ctx context.Context, fw *firemon.Firewall, platform platform.Pl
 	if err := p.VerifyBeforeContext(ctx, fw, meta.Created); err != nil {
 		return change.Envelope{}, err
 	}
-	r := &recipe{Model: firemon.ModelVersion, Vendor: fw.Vendor(), Expected: evidence.Digest(p.ExpectedFingerprint()), Active: active || fw.HAEnabled(), Steps: p.Steps()}
+	r := &recipe{Binding: binding, Model: firemon.ModelVersion, Vendor: fw.Vendor(), Expected: evidence.Digest(p.ExpectedFingerprint()), Active: active || fw.HAEnabled(), Steps: p.Steps()}
 	r.Findings, r.Analyzed = p.CleanupSelection()
 	if meta.ID == "" {
 		meta.ID = "firemon-" + string(r.Expected)
@@ -212,6 +229,7 @@ func SealContext(ctx context.Context, fw *firemon.Firewall, platform platform.Pl
 
 // Document is a digest-checked artifact. Replay verifies its policy on a live baseline.
 type Document struct {
+	raw    []byte
 	plan   *change.Plan[model]
 	recipe *recipe
 	digest evidence.Digest
@@ -242,7 +260,12 @@ func Decode(data []byte) (*Document, error) {
 	if err := json.Unmarshal(data, &stamp); err != nil {
 		return nil, err
 	}
-	return &Document{plan: p, recipe: r, digest: stamp.Digest}, nil
+	if r.Binding != nil {
+		if err := r.Binding.Validate(p.Target()); err != nil {
+			return nil, err
+		}
+	}
+	return &Document{raw: bytes.Clone(data), plan: p, recipe: r, digest: stamp.Digest}, nil
 }
 
 // Target returns the reviewed physical device.
@@ -286,3 +309,20 @@ func (d *Document) ReplayContext(ctx context.Context, fw *firemon.Firewall, plat
 	}
 	return p, s, nil
 }
+
+// Bytes returns the original authenticated envelope without re-encoding its payload.
+func (d *Document) Bytes() []byte { return bytes.Clone(d.raw) }
+
+// CheckBinding checks the source attached locally to a portable approval.
+func (d *Document) CheckBinding(b Binding) error {
+	if err := b.Validate(d.Target()); err != nil {
+		return err
+	}
+	if d.recipe.Binding != nil && !d.recipe.Binding.Equal(b) {
+		return ErrReview
+	}
+	return nil
+}
+
+// ReviewedAt returns the instant the envelope was issued.
+func (d *Document) ReviewedAt() time.Time { return d.plan.Meta().Created }

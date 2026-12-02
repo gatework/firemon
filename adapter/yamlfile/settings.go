@@ -15,10 +15,8 @@ import (
 // commands need no repeated flags.
 type Settings struct {
 	Environment string `yaml:"environment,omitempty"`
-	// Store is the snapshot directory.
-	Store string `yaml:"store,omitempty"`
-	// Inventory is the inventory file.
-	Inventory string `yaml:"inventory,omitempty"`
+	Snapshot    string `yaml:"snapshot,omitempty"`
+	Topology    string `yaml:"topology,omitempty"`
 	// Timezone is the IANA zone of the devices' schedules.
 	Timezone string `yaml:"timezone,omitempty"`
 	// LogSetting is the log forwarding profile new PAN-OS rules use.

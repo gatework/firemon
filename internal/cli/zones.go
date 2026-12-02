@@ -16,17 +16,17 @@ func newZonesCmd(o *options) *cobra.Command {
 		Short: "核对透明和混合防火墙的安全区域与网段归属",
 	}
 	cmd.AddCommand(&cobra.Command{
-		Use:   "suggest [--backup-dir 备份目录] [--inventory 清单文件]",
+		Use:   "suggest",
 		Short: "从策略引用推断二层区域保护的 IPv4 网段，输出清单草案",
 		Long: "通过二层区域转发时，需要用区域与网段绑定来定位流量。本命令从已有策略的入区域与源地址、出区域与目的地址推断绑定，列出证据供管理员核对后录入设备清单。\n" +
 			"取 IPv4 /8 至 /32 的前缀，细于 /16 的按 /16 汇总。每个网段至少需要 2 条不同策略，且达到该区域最高条数的 10%。\n" +
 			"名称含 untrust、outside、external、wan 或 internet 的区域视为外侧。无此名称时选策略涉及网段最多的区域。\n" +
 			"可信度 high 表示建议网段与外侧观察网段无重叠，low 表示有重叠，none 表示缺少达到门槛的内侧网段。",
-		Example: "  firemon zones suggest --inventory fleet.yml --backup-dir ./backups",
+		Example: "  firemon zones suggest --environment lab --snapshot ID --topology fleet.yml",
 		Args:    usageArgs(cobra.NoArgs),
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			if o.inventoryFile == "" && o.backupDir == "" {
-				return &usageError{errors.New("需要 --backup-dir 备份目录，或 --inventory 清单文件与快照")}
+			if o.profile == nil && o.fixedSet == nil {
+				return &usageError{errors.New("请用 --environment 选择设备环境，或用 --snapshot 选择已导入的配置")}
 			}
 			inv, _, err := o.inventory(cmd)
 			if err != nil {
@@ -34,7 +34,7 @@ func newZonesCmd(o *options) *cobra.Command {
 			}
 			suggestions := inv.SuggestZones()
 			if o.json {
-				return writeJSON(cmd.OutOrStdout(), suggestions)
+				return writeJSON(cmd, suggestions)
 			}
 			p := &printer{w: cmd.OutOrStdout()}
 			printZoneSuggestions(p, suggestions)

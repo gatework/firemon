@@ -5,13 +5,16 @@ import (
 	"io"
 	"strings"
 
+	"github.com/spf13/cobra"
+
+	ncli "github.com/gatework/netops/cli"
 	"github.com/gatework/netops/term"
 
 	"github.com/gatework/firemon"
 )
 
-func writeJSON(w io.Writer, v any) error {
-	return term.WriteJSON(w, v)
+func writeJSON(cmd *cobra.Command, v any) error {
+	return ncli.WriteCommandResult(cmd, v, nil)
 }
 
 // printer accumulates text output and reports the first write error.

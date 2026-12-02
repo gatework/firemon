@@ -6,6 +6,8 @@ import (
 
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
+
+	ncli "github.com/gatework/netops/cli"
 )
 
 func hasHan(s string) bool {
@@ -21,6 +23,7 @@ func hasHan(s string) bool {
 func TestHelpIsChinese(t *testing.T) {
 	t.Parallel()
 	root := (&options{deps: &Deps{Getenv: func(string) string { return "" }}}).root(t.Context())
+	ncli.Configure(root)
 	var walk func(c *cobra.Command)
 	walk = func(c *cobra.Command) {
 		if !hasHan(c.Short) {
@@ -30,7 +33,8 @@ func TestHelpIsChinese(t *testing.T) {
 			t.Errorf("command %q: long help is not Chinese", c.CommandPath())
 		}
 		check := func(f *pflag.Flag) {
-			if f.NoOptDefVal == "" && flagOperand(c, f) == "" {
+			label, _ := pflag.UnquoteUsage(f)
+			if f.NoOptDefVal == "" && label == "" {
 				t.Errorf("%s --%s has no value label", c.CommandPath(), f.Name)
 			}
 			if !hasHan(f.Usage) {

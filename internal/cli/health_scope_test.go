@@ -2,6 +2,7 @@ package cli_test
 
 import (
 	"encoding/json"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -36,16 +37,11 @@ type healthScopeReport struct {
 func TestHealthOfflineSources(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	store := filepath.Join(dir, "snapshot store")
 	book := filepath.Join(dir, "operator's services.json")
 	if err := os.WriteFile(book, []byte(`{"TEST":["tcp/31415"]}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	common := []string{"--no-settings", "--predefined-service", book, "--timezone", "UTC"}
-	importArgs := append([]string{"snapshot", "import", "--config", hillstoneConf, "--name", "edge", "--snapshot-store", store}, common...)
-	if code, _, msg := run(t, "", importArgs...); code != cli.ExitOK {
-		t.Fatalf("import: exit %d, %s", code, msg)
-	}
 	conf, err := os.ReadFile(hillstoneConf)
 	if err != nil {
 		t.Fatal(err)
@@ -55,25 +51,27 @@ func TestHealthOfflineSources(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	badDefault := map[string]string{"FIREMON_INVENTORY": filepath.Join(dir, "absent.yaml")}
+	env, id := importFirewallDir(t, dir)
+	badDefault := maps.Clone(env)
+	badDefault["FIREMON_TOPOLOGY"] = filepath.Join(dir, "absent.yaml")
 	var baseline health.Device
 	for _, tc := range []struct {
 		source []string
 		fleet  bool
 		want   string
 	}{
-		{[]string{"--config", hillstoneConf, "--host", "192.0.2.1"}, false, "--host '192.0.2.1'"},
-		{[]string{"--snapshot-name", "edge", "--snapshot-store", store}, false, "--snapshot-name 'edge'"},
-		{[]string{"--backup-dir", dir, "--cluster", "LAB"}, true, "--cluster 'LAB'"},
+		{[]string{"--offline", "--environment", "lab", "--host", "192.0.2.1"}, false, "--host '192.0.2.1'"},
+		{[]string{"--snapshot", id, "--environment", "lab", "--host", "192.0.2.1"}, false, "--snapshot '" + id + "'"},
+		{[]string{"--snapshot", id, "--environment", "lab", "--cluster", "LAB"}, true, "--cluster 'LAB'"},
 	} {
-		env, members := badDefault, 1
+		settings, members := badDefault, 1
 		if tc.fleet {
-			env, members = nil, 2
+			settings, members = env, 2
 		}
 		args := append([]string{"health", "--json"}, tc.source...)
-		code, out, msg := runEnv(t, env, "", append(args, common...)...)
+		code, out, msg := runEnv(t, settings, "", append(args, common...)...)
 		var r healthScopeReport
-		if code != cli.ExitOK || json.Unmarshal([]byte(out), &r) != nil || len(r.Devices) != 1 || len(r.Priorities) != 1 {
+		if code != cli.ExitOK || json.Unmarshal(resultJSON(t, "health", out), &r) != nil || len(r.Devices) != 1 || len(r.Priorities) != 1 {
 			t.Fatalf("%s: exit %d: %s%s", tc.source[0], code, out, msg)
 		}
 		d := r.Devices[0]
@@ -87,8 +85,7 @@ func TestHealthOfflineSources(t *testing.T) {
 				t.Errorf("%s: follow-up missing %q: %s", tc.source[0], want, next)
 			}
 		}
-		if strings.Contains(next, "--cluster") != tc.fleet || strings.Contains(next, "--inventory") ||
-			tc.source[0] == "--snapshot-name" && !strings.Contains(next, "--snapshot-store '"+store+"'") {
+		if strings.Contains(next, "--cluster") != tc.fleet || strings.Contains(next, "--inventory") || tc.source[0] == "--snapshot" && !strings.Contains(next, id) {
 			t.Errorf("%s: wrong source in %s", tc.source[0], next)
 		}
 		if baseline.Cluster == "" {
@@ -99,22 +96,20 @@ func TestHealthOfflineSources(t *testing.T) {
 	}
 	roster := filepath.Join(dir, "fleet.yml")
 	const inventory = `firewalls:
-  - name: first
+  - name: LAB-FW01
     cluster: 'LAB, "West"'
-    snapshot: edge
     host: 192.0.2.1
-  - name: second
+  - name: LAB-FW02
     cluster: 'lab, "WEST"'
-    snapshot: edge
     host: 192.0.2.2
 `
 	if err := os.WriteFile(roster, []byte(inventory), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	fleet := []string{"health", "--inventory", roster, "--snapshot-store", store, "--json"}
-	code, out, diag := run(t, "", fleet...)
+	fleet := []string{"health", "--topology", roster, "--snapshot", id, "--json"}
+	code, out, diag := runEnv(t, env, "", fleet...)
 	var report healthScopeReport
-	if code != cli.ExitOK || json.Unmarshal([]byte(out), &report) != nil || len(report.Priorities) != 2 {
+	if code != cli.ExitOK || json.Unmarshal(resultJSON(t, "health", out), &report) != nil || len(report.Priorities) != 2 {
 		t.Fatalf("cluster selection: exit %d, %s%s", code, out, diag)
 	}
 	for _, pr := range report.Priorities {
@@ -122,13 +117,13 @@ func TestHealthOfflineSources(t *testing.T) {
 		if !slices.Contains(replay, "-v") {
 			t.Fatalf("expected a read-only convergence report, got %v", replay)
 		}
-		code, out, diag = run(t, "", append(replay, "--json")...)
+		code, out, diag = runEnv(t, env, "", append(replay, "--json")...)
 		var reviews []struct{ Cluster string }
-		if code != cli.ExitOK || json.Unmarshal([]byte(out), &reviews) != nil || len(reviews) != 1 || reviews[0].Cluster != pr.Cluster {
+		if code != cli.ExitOK || json.Unmarshal(resultJSON(t, "converge", out), &reviews) != nil || len(reviews) != 1 || reviews[0].Cluster != pr.Cluster {
 			t.Fatalf("follow-up did not select %q: exit %d, %s%s", pr.Cluster, code, out, diag)
 		}
 	}
-	code, out, diag = run(t, "", append(fleet, "--cluster", `"LaB, ""WeSt"""`)...)
+	code, out, diag = runEnv(t, env, "", append(fleet, "--cluster", `"LaB, ""WeSt"""`)...)
 	if code != cli.ExitUsage || out != "" || !strings.Contains(diag, "--cluster") {
 		t.Fatalf("ambiguous cluster: exit %d, %s%s", code, out, diag)
 	}
@@ -137,19 +132,22 @@ func TestHealthOfflineSources(t *testing.T) {
 func TestConflictingReviewSources(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	for _, source := range [][]string{{"--config", hillstoneConf}, {"--snapshot-name", "absent"}, {"--host", "192.0.2.1"}} {
-		for _, fleet := range []string{"--backup-dir", "--inventory"} {
-			args := append([]string{"health", fleet, dir}, source...)
-			code, out, diag := run(t, "", args...)
-			if code != cli.ExitUsage || out != "" || !strings.Contains(diag, fleet) || !strings.Contains(diag, source[0]) {
-				t.Errorf("%v: exit %d, stdout %q, stderr %q", args, code, out, diag)
-			}
-		}
-	}
-	for _, command := range []string{"health", "converge"} {
-		code, out, diag := run(t, "", command, "--cluster", "missing", "--config", filepath.Join(dir, "missing.conf"))
-		if code != cli.ExitUsage || out != "" || !strings.Contains(diag, "--cluster") {
-			t.Errorf("%s: expected invalid cluster before opening input: %d %q %q", command, code, out, diag)
+	env, id := importFirewallFiles(t, "edge", hillstoneConf)
+	for _, tc := range []struct {
+		args []string
+		flag string
+	}{
+		{[]string{"health", "--snapshot", id, "--live"}, "--snapshot"},
+		{[]string{"parse", "--device-config", hillstoneConf, "--snapshot", id}, "--snapshot"},
+		{[]string{"health", "--offline", "--live"}, "--offline"},
+		{[]string{"health", "--snapshot", id, "--host", "192.0.2.1", "--cluster", "missing"}, "--cluster"},
+		{[]string{"converge", "--snapshot", id, "--host", "192.0.2.1", "--cluster", "missing"}, "--cluster"},
+		{[]string{"health", "--backup-dir", dir}, "--backup-dir"},
+		{[]string{"converge", "--snapshot-name", "edge"}, "--snapshot-name"},
+	} {
+		code, out, diag := runEnv(t, env, "", tc.args...)
+		if code != cli.ExitUsage || out != "" || !strings.Contains(diag, tc.flag) {
+			t.Errorf("%v: exit %d, %q, %q", tc.args, code, out, diag)
 		}
 	}
 }
@@ -157,7 +155,7 @@ func TestConflictingReviewSources(t *testing.T) {
 func TestHealthUnreadableFollowup(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	config := filepath.Join(dir, "LAB's FW-192.0.2.5.txt")
+	config := filepath.Join(dir, "edge-192.0.2.5.txt")
 	book := filepath.Join(dir, "service'book.json")
 	settings := filepath.Join(dir, "settings.yml")
 	roster := filepath.Join(dir, "roster.yml")
@@ -173,44 +171,35 @@ set rulebase security rules incomplete-address action deny
 `,
 		book:     `{"LAB":["tcp/8043"]}`,
 		settings: "timezone: UTC\n",
-		roster:   "store: snapshots\nfirewalls:\n  - name: firewall\n    snapshot: saved\n",
+		roster:   "firewalls:\n  - name: edge\n",
 	} {
 		if err := os.WriteFile(name, []byte(content), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
-	store := filepath.Join(dir, "snapshots")
-	env := map[string]string{"FIREMON_CONFIG": settings}
-	code, _, msg := runEnv(t, env, "", "snapshot", "import", "--config", config, "--predefined-service", book, "--name", "saved", "--snapshot-store", store)
-	if code != cli.ExitOK {
-		t.Fatalf("import: exit %d, %s", code, msg)
-	}
-	for _, source := range [][]string{{"--backup-dir", dir}, {"--inventory", roster}} {
+	env, id := importFirewallDir(t, dir)
+	env["FIREMON_CONFIG"] = settings
+	for _, source := range [][]string{{"--snapshot", id, "--environment", "lab"}, {"--offline", "--environment", "lab", "--topology", roster}} {
 		args := append([]string{"health", "--predefined-service", book}, source...)
 		code, out, diag := runEnv(t, env, "", append(args, "--json")...)
 		var report healthScopeReport
-		if code != cli.ExitOK || json.Unmarshal([]byte(out), &report) != nil || len(report.Priorities) != 1 || len(report.Devices) != 1 ||
+		if code != cli.ExitOK || json.Unmarshal(resultJSON(t, "health", out), &report) != nil || len(report.Priorities) != 1 || len(report.Devices) != 1 ||
 			report.Priorities[0].Worst.Factor != health.FactorUnreadable {
 			t.Fatalf("%s: exit %d, %s%s", source[0], code, out, diag)
 		}
 		next := report.Priorities[0].Next
 		replay := healthFollowupArgs(t, next)
-		want := []string{"parse", "--settings", settings}
-		if source[0] == "--backup-dir" {
-			want = append(want, "--timezone", "UTC")
+		want := []string{"parse", "--settings", settings, "--timezone", "UTC", "--predefined-service", book, "--environment", "lab", "--offline"}
+		if source[0] == "--snapshot" {
+			want = append(want, "--snapshot", id)
 		}
-		want = append(want, "--predefined-service", book)
-		if source[0] == "--backup-dir" {
-			want = append(want, "--host", "192.0.2.5", "--config", config)
-		} else {
-			want = append(want, "--snapshot-name", "saved", "--snapshot-store", store)
-		}
+		want = append(want, "--host", "192.0.2.5")
 		if diff := cmp.Diff(want, replay); diff != "" {
-			t.Fatalf("follow-up arguments (-want +got):\n%s", diff)
+			t.Errorf("follow-up arguments (-want +got):\n%s", diff)
 		}
 		code, out, diag = runEnv(t, env, "", append(replay, "--json")...)
 		var parsed struct{ Fingerprint string }
-		if code != cli.ExitOK || json.Unmarshal([]byte(out), &parsed) != nil || parsed.Fingerprint != report.Devices[0].Evaluated.Evidence.Fingerprint {
+		if code != cli.ExitOK || json.Unmarshal(resultJSON(t, "parse", out), &parsed) != nil || parsed.Fingerprint != report.Devices[0].Evaluated.Evidence.Fingerprint {
 			t.Fatalf("parse did not reproduce evaluated configuration: exit %d, %s%s", code, out, diag)
 		}
 		for _, format := range []string{"text", "markdown"} {

@@ -18,9 +18,8 @@ import (
 type Firewall struct {
 	Name string `yaml:"name"`
 	// Host is the management address, shown with the name in reports.
-	Host     string `yaml:"host,omitempty"`
-	Cluster  string `yaml:"cluster,omitempty"`
-	Snapshot string `yaml:"snapshot,omitempty"`
+	Host    string `yaml:"host,omitempty"`
+	Cluster string `yaml:"cluster,omitempty"`
 	// Role is active or backup within the cluster; the active member is
 	// evaluated and planned on.
 	Role string `yaml:"role,omitempty"`
@@ -56,9 +55,6 @@ type Protected struct {
 
 // File is a decoded inventory file.
 type File struct {
-	// Store is the snapshot directory of the firewalls, relative to the
-	// inventory file; empty leaves the choice to the command line.
-	Store     string     `yaml:"store,omitempty"`
 	Firewalls []Firewall `yaml:"firewalls"`
 }
 
@@ -125,10 +121,6 @@ func (f *File) ZoneBindings() ([]inventory.ZoneBinding, error) {
 	}
 	return out, nil
 }
-
-// SnapshotOf returns the snapshot name of a firewall: its snapshot field,
-// or its name.
-func (fw Firewall) SnapshotOf() string { return cmp.Or(fw.Snapshot, fw.Name) }
 
 func (fw Firewall) bindings() ([]inventory.ZoneBinding, error) {
 	ps, err := fw.protections()

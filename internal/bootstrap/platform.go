@@ -45,16 +45,7 @@ func Lookup(vendor firemon.Vendor, loc *time.Location, book firemon.ServiceBook)
 	return platform.For(vendor, platform.Options{Location: loc, Services: book})
 }
 
-// OpenSnapshots opens the private device snapshot store.
-func OpenSnapshots(root string) (*filestore.Store, error) {
+// OpenHitStore opens the private rule counter store.
+func OpenHitStore(root string) (*filestore.Store, error) {
 	return filestore.New(root, netconnector.PrivateFiles{})
-}
-
-// Journal opens the deployment history shared by CLI invocations.
-func Journal(root string) (*filestore.Executions, string, error) {
-	j, err := filestore.OpenExecutions(root)
-	if err != nil {
-		return nil, "", err
-	}
-	return j, root, nil
 }

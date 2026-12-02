@@ -15,6 +15,7 @@ import (
 	"github.com/gatework/net-connector/transport/ssh"
 	"github.com/gatework/net-connector/vendors"
 
+	nboot "github.com/gatework/netops/bootstrap"
 	"github.com/gatework/netops/change"
 	"github.com/gatework/netops/credential"
 	"github.com/gatework/netops/device"
@@ -73,6 +74,7 @@ type Client struct {
 
 // SSHConfig contains the SSH settings accepted by the operator interface.
 type SSHConfig struct {
+	SSH                                      nboot.SSHSettings
 	Recorder                                 *record.Recorder
 	Host, Username, Password, EnablePassword string
 	IdentityFile, KeyPassphrase              string
@@ -105,12 +107,12 @@ func NewSSH(vendor firemon.Vendor, s SSHConfig, parse ParseFunc) (*Client, error
 
 // NewSSHWithParser passes the live operation context to the configuration parser.
 func NewSSHWithParser(vendor firemon.Vendor, s SSHConfig, parse ContextParser) (*Client, error) {
-	sd, err := ssh.New(ssh.Options{KnownHosts: s.KnownHosts})
+	sd, err := ssh.New(ssh.Options{KnownHosts: s.KnownHosts, HostKeys: ssh.Strict, Jump: s.SSH.Jump, Timeout: s.SSH.LoginTimeout, Legacy: s.SSH.Legacy})
 	if err != nil {
 		return nil, fmt.Errorf("netconnector: %w", err)
 	}
 	creds := credential.Static{IdentityFile: s.IdentityFile, KeyPassphrase: secret.New(s.KeyPassphrase), Username: s.Username, Password: secret.New(s.Password), EnablePassword: secret.New(s.EnablePassword)}
-	c, err := newClient(vendor, s.Host, sd, creds, s.Port, s.CommandTimeout, parse, s.Recorder)
+	c, err := newClient(vendor, s.Host, transport.Retrying{Dialer: sd, Retries: s.SSH.ConnectRetries}, creds, s.Port, s.CommandTimeout, parse, s.Recorder)
 	if err != nil {
 		return nil, err
 	}
@@ -134,7 +136,7 @@ func newClient(vendor firemon.Vendor, host string, t transport.Dialer, creds cre
 	if err != nil {
 		return nil, err
 	}
-	d, err := connector.NewDialer(connector.Options{Recorder: recorder, Registry: vendors.Builtin(), Credentials: creds, Transport: t, Port: port, Timeout: timeout})
+	d, err := connector.NewDialer(connector.Options{Identity: connector.IdentityEnforce, Recorder: recorder, Registry: vendors.Builtin(), Credentials: creds, Transport: t, Port: port, Timeout: timeout})
 	if err != nil {
 		return nil, fmt.Errorf("netconnector: %w", err)
 	}
@@ -258,9 +260,20 @@ func WithVersion(text, info string) string {
 // Open lends one session for a deployment and reports the operation and
 // close errors separately, as apply.Settle needs.
 func (c *Client) Open(ctx context.Context, run func(context.Context, deploy.Session) error) (opErr, closeErr error) {
-	return c.d.Open(ctx, c.dev, func(ctx context.Context, s *connector.Session) error {
-		return run(ctx, &session{s: s, vendor: c.vendor, parse: c.parse, roleCommand: c.roleCommand, readRole: c.readRole})
-	})
+	return c.OpenTarget(c.dev)(ctx, run)
+}
+
+// OpenTarget uses the inventory identity for login checks and authorization.
+func (c *Client) OpenTarget(target device.Device) deploy.Opener {
+	target = target.Clone()
+	return func(ctx context.Context, run func(context.Context, deploy.Session) error) (error, error) {
+		if target.Mgmt.Unmap() != c.dev.Mgmt || target.Platform != c.dev.Platform {
+			return errors.New("netconnector: reviewed target differs from endpoint"), nil
+		}
+		return c.d.Open(ctx, target, func(ctx context.Context, s *connector.Session) error {
+			return run(ctx, &session{s: s, vendor: c.vendor, parse: c.parse, roleCommand: c.roleCommand, readRole: c.readRole})
+		})
+	}
 }
 
 func (c *Client) with(ctx context.Context, run func(context.Context, *connector.Session) error) error {
@@ -297,7 +310,6 @@ type session struct {
 	raw                              string
 	config                           *firemon.Config
 	commitAttempted, commitConfirmed bool
-	pending                          []string // PAN-OS set commands awaiting the commit
 }
 
 // Read reads and parses the running configuration.
@@ -316,22 +328,19 @@ func (s *session) Read(ctx context.Context) (*firemon.Config, error) {
 	return cfg, err
 }
 
-// Write sends one deployment write. Hillstone lines go to the device one at
-// a time. PAN-OS set commands are collected and sent with CommitCommand as
-// one candidate batch whose commit the device must confirm.
+// Write sends a running-configuration command. Candidate changes require the full batch.
 func (s *session) Write(ctx context.Context, cmd change.Command) error {
-	if s.vendor != firemon.VendorPaloAlto {
-		return s.s.Write(ctx, cmd)
+	if s.vendor == firemon.VendorPaloAlto {
+		return failure.New(failure.CodeInvalid, "netconnector: candidate batch required")
 	}
-	if cmd.Text != CommitCommand {
-		s.pending = append(s.pending, cmd.Text)
-		return nil
+	return s.s.Write(ctx, cmd)
+}
+
+// Commit submits one candidate transaction and returns its device acknowledgement.
+func (s *session) Commit(ctx context.Context, body []string) error {
+	if s.vendor != firemon.VendorPaloAlto || len(body) == 0 {
+		return failure.New(failure.CodeInvalid, "netconnector: invalid candidate batch")
 	}
-	if len(s.pending) == 0 {
-		return failure.New(failure.CodeInvalid, "netconnector: empty commit")
-	}
-	body := s.pending
-	s.pending = nil
 	s.commitAttempted = true
 	_, err := s.s.Commit(ctx, body, driver.CommitOptions{})
 	s.commitConfirmed = err == nil

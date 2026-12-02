@@ -52,6 +52,12 @@ const (
 
 // Receipt retains the device result independently of the local snapshot update.
 type Receipt struct {
+	// Origin identifies the apply invocation whose physical progress this receipt records.
+	Origin string `json:"apply_attempt,omitempty"`
+	// Reconciliation is attached to the exact original receipt by its persistent reader.
+	Reconciliation    *Reconciliation `json:"reconciliation,omitempty"`
+	NativeCommit      bool            `json:"native_commit,omitempty"`
+	LiveVersion       string          `json:"live_version,omitempty"`
 	Record            apply.Record    `json:"execution"`
 	Settled           bool            `json:"settled"`
 	Previous          bool            `json:"previous,omitempty"`
@@ -63,6 +69,12 @@ type Receipt struct {
 	Snapshot          Phase           `json:"snapshot"`
 	ReportUnconfirmed bool            `json:"report_unconfirmed,omitempty"`
 	Interrupted       bool            `json:"interrupted,omitempty"`
+}
+
+// Reconciliation is a later read against the same approved policy and physical device.
+type Reconciliation struct {
+	Attempt  string          `json:"attempt"`
+	Observed evidence.Digest `json:"observed"`
 }
 
 // MayHaveWritten reports evidence that a command could have reached the
@@ -83,8 +95,14 @@ func (r Receipt) MayHaveWritten() bool {
 // requires its acknowledgements, verified readback and persistence evidence.
 func (r Receipt) persisted(commands []change.Command, expected evidence.Digest) bool {
 	rec := r.Record
+	if r.NativeCommit {
+		if len(commands) < 2 || commands[len(commands)-1].Text != "commit" {
+			return false
+		}
+		commands = commands[len(commands)-1:]
+	}
 	return r.Settled && !r.ReportUnconfirmed && !rec.Unconfirmed && rec.Status == apply.StatusVerified &&
-		r.Writes == Confirmed && rec.Pending == nil && rec.Acked > 0 && rec.Acked == len(commands) &&
+		(rec.Mode == apply.ModeExecute || rec.Mode == "") && r.Writes == Confirmed && rec.Pending == nil && rec.Acked > 0 && rec.Acked == len(commands) &&
 		r.Readback == Confirmed && expected.Valid() && rec.Observed == expected && r.Persistence == Confirmed &&
 		slices.EqualFunc(commands, rec.Commands, func(cmd change.Command, logged string) bool { return cmd.Display() == logged })
 }
@@ -99,7 +117,7 @@ type Executions interface {
 
 // ReceiptReader looks up an execution without changing the device or its journal.
 type ReceiptReader interface {
-	Receipt(ctx context.Context, planID, deviceID string) (r Receipt, found bool, err error)
+	Receipt(ctx context.Context, id apply.Identity) (r Receipt, found bool, err error)
 }
 
 // PreviousReview returns a prior physical write attempt for the reviewed
@@ -121,26 +139,31 @@ func PreviousReview(ctx context.Context, journal ReceiptReader, review Review) (
 }
 
 func previous(ctx context.Context, j ReceiptReader, id apply.Identity, review evidence.Digest, commands []change.Command, expected evidence.Digest) (Receipt, bool, error) {
-	r, found, err := j.Receipt(ctx, id.PlanID, id.Device.ID)
-	if err != nil {
-		return Receipt{}, false, err
-	}
-	if !found {
-		return previousCommandRecord(ctx, j, id)
+	r, found, err := j.Receipt(ctx, id)
+	if err != nil || !found {
+		return r, found, err
 	}
 	old := r.Record.Identity
 	if old.PlanID != id.PlanID || old.PlanDigest != id.PlanDigest || old.Baseline != id.Baseline ||
 		old.Device.Mgmt.Unmap() != id.Device.Mgmt || old.Device.Platform != id.Device.Platform {
 		return Receipt{}, false, errors.New("deploy: journal identity differs from the requested execution")
 	}
+	if rec := r.Reconciliation; rec != nil && rec.Attempt != "" && rec.Observed == id.Baseline {
+		return Receipt{}, false, nil // The original baseline was independently proved on this device.
+	}
 	if !r.MayHaveWritten() {
-		// Another alias or older batch can have sent commands even though
-		// the invocation represented by this receipt did not.
-		return previousCommandRecord(ctx, j, id)
+		return Receipt{}, false, nil
 	}
 	r.Previous = true
 	if review != "" && r.ReviewDigest != review {
 		return r, true, fmt.Errorf("%w: equivalent execution exists under another review", ErrReviewMismatch)
+	}
+	if rec := r.Reconciliation; rec != nil && rec.Attempt != "" && rec.Observed == expected && r.Persistence == Confirmed {
+		r.Readback, r.ReportUnconfirmed = Confirmed, false
+		if r.Snapshot != Skipped && r.Snapshot != Confirmed {
+			return r, true, ErrSnapshot
+		}
+		return r, true, nil
 	}
 	if !r.persisted(commands, expected) {
 		return r, true, ErrUnconfirmedExecution
@@ -149,27 +172,6 @@ func previous(ctx context.Context, j ReceiptReader, id apply.Identity, review ev
 		return r, true, ErrSnapshot
 	}
 	return r, true, nil
-}
-
-// A command record predating phase receipts cannot establish persistence.
-// Only readers retaining that format can recover it for reconciliation.
-func previousCommandRecord(ctx context.Context, j ReceiptReader, id apply.Identity) (Receipt, bool, error) {
-	legacy, ok := j.(interface {
-		LegacyExecution(ctx context.Context, id apply.Identity) (apply.Record, bool, error)
-	})
-	if !ok {
-		return Receipt{}, false, nil
-	}
-	rec, found, err := legacy.LegacyExecution(ctx, id)
-	if err != nil || !found || !rec.Sent() {
-		return Receipt{}, false, err
-	}
-	r := Receipt{Record: rec, Previous: true, ReportUnconfirmed: true, Writes: Unconfirmed,
-		Readback: Unconfirmed, Persistence: Unconfirmed, Snapshot: Skipped}
-	if rec.Observed != "" {
-		r.Readback = Confirmed
-	}
-	return r, true, ErrUnconfirmedExecution
 }
 
 // Refresh stores the exact verified readback. It returns false when there is
@@ -185,6 +187,7 @@ var ErrSnapshot = errors.New("deploy: snapshot refresh failed")
 
 // progress records device evidence alongside the durable netops command journal.
 type progress struct {
+	read    func(context.Context) (*firemon.Config, error)
 	store   Executions
 	journal apply.Journal
 	receipt *Receipt
@@ -244,7 +247,7 @@ func (p progress) candidatePhase(ctx context.Context, record apply.Record, attem
 	case record.Status != apply.StatusExecuting:
 		return Pending, nil
 	}
-	cfg, err := p.session.Read(ctx)
+	cfg, err := p.read(ctx)
 	if err != nil {
 		return Skipped, err
 	}
@@ -321,4 +324,13 @@ func (p progress) refresh(ctx context.Context, refresh Refresh) error {
 		r.Snapshot = Confirmed
 	}
 	return nil
+}
+
+// MatchesRecord checks the physical command journal against the portable approval.
+func MatchesRecord(review Review, rec apply.Record) bool {
+	id := rec.Identity
+	cmds := digest(review.Script().Commands)
+	to := review.Target()
+	return id.PlanID == executionID(review.Baseline(), cmds) && id.PlanDigest == cmds && id.Baseline == review.Baseline() &&
+		id.Device.Mgmt.Unmap() == to.Mgmt && id.Device.Platform == to.Platform
 }

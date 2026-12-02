@@ -35,8 +35,8 @@ func newConvergeCmd(o *options) *cobra.Command {
 		if err := cobra.NoArgs(cmd, args); err != nil {
 			return err
 		}
-		if cmd.Flags().Changed("select") && len(f.selection) == 0 {
-			return errors.New("--select 需要至少一个发现编号")
+		if cmd.Flags().Changed("finding") && len(f.selection) == 0 {
+			return errors.New("--finding 需要至少一个发现编号")
 		}
 		if cmd.Flags().Changed("hits") && f.hitsFile == "" {
 			return errors.New("--hits 需要计数文件路径")
@@ -54,7 +54,7 @@ func newConvergeCmd(o *options) *cobra.Command {
 		Short: "审查无效策略、闲置对象、可合并规则和策略风险",
 		Long: "按设备顺序分析策略覆盖关系，检查重复或闲置的对象，并列出过宽放通、未记录日志等人工复核项。默认按防火墙汇总，-v 列出每项发现的编号与依据。\n" +
 			"命中计数用于判断观察期内的使用情况。HA 集群需要逐个核对成员计数与配置，零命中策略列入人工复核。",
-		Example: "  firemon converge --snapshot-name edge-a -v\n  firemon converge --backup-dir ./backups --inventory fleet.yml --cluster edge",
+		Example: "  firemon converge --environment lab --snapshot ID --select id=edge-a -v\n  firemon converge --environment lab --snapshot ID --topology fleet.yml --cluster edge",
 		Args:    args,
 		RunE:    func(cmd *cobra.Command, _ []string) error { return o.converge(cmd, f) },
 	}
@@ -65,15 +65,15 @@ func newConvergeCmd(o *options) *cobra.Command {
 	fl.CountVarP(&f.verbosity, "verbose", "v", "逐项列出收敛发现的编号和判定依据")
 	plan := &cobra.Command{
 		Use: "plan", Short: "为可安全清理项生成并验证变更与回退方案",
-		Long:    "在当前配置上验证清理前后的访问判定一致。默认处理所有可安全清理的发现，也可用 --select 指定 converge -v 报告中的编号。默认按评估的物理成员列出将变更的策略、对象、设备命令和回退命令。可用 --out 保存两份脚本。",
-		Example: "  firemon converge plan --snapshot-name edge-a --out ./cleanup\n  firemon converge plan --snapshot-name edge-a --plan-out ./plans",
+		Long:    "在当前配置上验证清理前后的访问判定一致。默认处理所有可安全清理的发现，也可用 --finding 指定 converge -v 报告中的编号。默认按评估的物理成员列出将变更的策略、对象、设备命令和回退命令。可用 --out 保存两份脚本。",
+		Example: "  firemon converge plan --environment lab --snapshot ID --select id=edge-a --out ./cleanup\n  firemon converge plan --environment lab --snapshot ID --select id=edge-a --plan-out ./plans",
 		Args:    args,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			f.plan = true
 			return o.converge(cmd, f)
 		},
 	}
-	plan.Flags().StringSliceVar(&f.selection, "select", nil, "选择本次清理的发现编号（逗号分隔，与 converge -v 对应）")
+	plan.Flags().StringSliceVar(&f.selection, "finding", nil, "选择本次清理的发现编号（逗号分隔，与 converge -v 对应）")
 	plan.Flags().StringVar(&f.planOut, "plan-out", "", "将可执行的已验证方案按评估成员导出为 JSON，供 deploy 预演和下发")
 	plan.Flags().StringVar(&f.out, "out", "", "按评估成员写入清理与回退脚本的目录")
 	cmd.SetFlagErrorFunc(func(c *cobra.Command, err error) error {
@@ -170,7 +170,7 @@ func (o *options) exportCleanupPlans(cmd *cobra.Command, dir string, targets []f
 
 func (o *options) writeReviews(cmd *cobra.Command, reviews []review, f convergeFlags) error {
 	if o.json {
-		return writeJSON(cmd.OutOrStdout(), reviews)
+		return o.writeReadResult(cmd, reviews)
 	}
 	p := &printer{w: cmd.OutOrStdout()}
 	var roster []inventory.Device
@@ -193,7 +193,7 @@ func (o *options) reviewCounters(cmd *cobra.Command, f convergeFlags, targets []
 	if f.hitsFile != "" {
 		return o.reviewImportedCounters(cmd, f.hitsFile, targets, owners, at)
 	}
-	if o.snapshot == "" && (o.inventoryFile == "" || o.single() || o.backupDir != "") {
+	if o.fixedSet == nil && o.profile == nil {
 		for i, t := range targets {
 			if len(t.Devices) > 1 || (len(t.Devices) == 1 && t.Devices[0].HA) {
 				out[i] = clusterCounters(t, at)
@@ -201,7 +201,7 @@ func (o *options) reviewCounters(cmd *cobra.Command, f convergeFlags, targets []
 		}
 		return out, nil
 	}
-	store, err := bootstrap.OpenSnapshots(o.store)
+	store, err := bootstrap.OpenHitStore(o.store)
 	if err != nil {
 		return nil, err
 	}
@@ -556,7 +556,7 @@ func printCleanupPlan(p *printer, r review) {
 	}
 	if !plan.Verified {
 		// Never print commands that are not proven to keep every decision.
-		p.f("  清理方案验证未通过：%s。不输出命令；请用 --select 缩小范围后重试\n", cmp.Or(plan.VerifyError, "未验证"))
+		p.f("  清理方案验证未通过：%s。不输出命令；请用 --finding 缩小范围后重试\n", cmp.Or(plan.VerifyError, "未验证"))
 		return
 	}
 	if r.Script == nil || len(r.Script.Commands) == 0 {
@@ -578,5 +578,5 @@ func printCleanupPlan(p *printer, r review) {
 		}
 	}
 	printNativeScript(p, *r.Script)
-	p.f("  删除策略后可能产生新的未使用对象，下发后请再运行一次 converge\n")
+	p.f("\n  删除策略后可能产生新的未使用对象，下发后请再运行一次 converge\n")
 }

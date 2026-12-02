@@ -44,17 +44,17 @@ func (o *options) reviewTargets(cmd *cobra.Command, clusters []string) ([]fleetC
 	if cmd.Flags().Changed("cluster") && len(clusters) == 0 {
 		return nil, &usageError{errors.New("--cluster 需要集群名称")}
 	}
-	if !o.single() && (o.inventoryFile != "" || o.backupDir != "") {
+	if !o.single() && (o.profile != nil || o.fixedSet != nil) {
 		return o.fleetClusters(cmd, clusters)
 	}
 	if len(clusters) > 0 {
-		return nil, &usageError{errors.New("--cluster 需要 --backup-dir 备份目录或 --inventory 清单文件；单台设备已由配置、快照或管理地址指定")}
+		return nil, &usageError{errors.New("--cluster 需要 --environment 设备环境或 --snapshot 固定快照；单台设备已由配置、快照或管理地址指定")}
 	}
 	loaded, platform, err := o.load(cmd.Context())
 	if err != nil {
 		return nil, err
 	}
-	name := cmp.Or(o.snapshot, loaded.Config.Hostname, "firewall")
+	name := cmp.Or(loaded.Config.Hostname, "firewall")
 	device := inventory.Device{Name: name, Host: cmp.Or(loaded.Host, o.device.host), Evidence: loaded.Evidence, HA: loaded.Config.HAEnabled, Evaluated: true}
 	return []fleetCluster{{Name: name, Firewall: loaded.Firewall, Platform: platform, Devices: []inventory.Device{device}}}, nil
 }

@@ -1,99 +1,117 @@
-package cli
+package cli_test
 
 import (
-	"bytes"
+	"encoding/json"
 	"errors"
-	"strings"
-	"testing"
+	"os"
+	"path/filepath"
+	"slices"
 	"time"
 
-	"github.com/spf13/cobra"
+	"strings"
+	"testing"
 
-	"github.com/gatework/firemon"
-	"github.com/gatework/firemon/adapter/filestore"
-	"github.com/gatework/firemon/design"
-	"github.com/gatework/firemon/internal/bootstrap"
-	"github.com/gatework/firemon/internal/workflow"
+	"github.com/gatework/netops/change"
+	"github.com/gatework/netops/device"
+
+	"github.com/gatework/firemon/internal/cli"
 )
 
 func TestSnapshotRefreshDoesNotReplaceConcurrentCollection(t *testing.T) {
 	t.Parallel()
-	ctx := t.Context()
-	o := &options{store: t.TempDir(), device: deviceFlags{host: "192.0.2.1"}, deps: &Deps{Now: time.Now}}
-	s, err := bootstrap.OpenSnapshots(o.store)
+	dir := firewallFiles(t, "edge", paloaltoConf)
+	file := filepath.Join(dir, "edge-192.0.2.1.txt")
+	at := time.Date(2026, 11, 15, 10, 0, 0, 0, time.UTC)
+	if err := os.Chtimes(file, at, at); err != nil {
+		t.Fatal(err)
+	}
+	env, baseline := importFirewallDir(t, dir)
+	parse := func(source ...string) string {
+		t.Helper()
+		code, out, diag := runEnv(t, env, "", append([]string{"parse", "--select", "id=edge", "--json"}, source...)...)
+		var summary struct{ Fingerprint string }
+		if code != cli.ExitOK || json.Unmarshal(resultJSON(t, "parse", out), &summary) != nil || len(summary.Fingerprint) != 64 {
+			t.Fatalf("%v: %d %s%s", source, code, out, diag)
+		}
+		return summary.Fingerprint
+	}
+	first := parse("--snapshot", baseline)
+	raw, err := os.ReadFile(file)
 	if err != nil {
 		t.Fatal(err)
 	}
-	snap := filestore.Snapshot{Device: "edge", Host: o.device.host, Config: &firemon.Config{Vendor: firemon.VendorHillstone}, Raw: "baseline"}
-	if _, err := s.Save(ctx, snap); err != nil {
+	if err := os.WriteFile(file, append(raw, []byte("\nset address independently-added ip-netmask 192.0.2.14\n")...), 0600); err != nil {
 		t.Fatal(err)
 	}
-	refresh := o.snapshotRefresh(ctx, "", bootstrap.Platform{Vendor: snap.Config.Vendor})
-	if refresh == nil {
-		t.Fatal("snapshot was not selected")
-	}
-	snap.Raw = "independent collection"
-	if _, err := s.Save(ctx, snap); err != nil {
+	at = at.Add(time.Hour)
+	if err := os.Chtimes(file, at, at); err != nil {
 		t.Fatal(err)
 	}
-	if ok, err := refresh(ctx, snap.Config, "earlier device readback"); ok || !errors.Is(err, filestore.ErrChanged) {
-		t.Fatalf("stale refresh: updated %t, %v", ok, err)
+	latest := importSnapshot(t, env, dir)
+	second := parse("--snapshot", latest)
+	if latest == baseline || first == second || parse("--offline") != second {
+		t.Fatal("the later collection did not establish an independent baseline")
 	}
-	if raw, err := s.Raw(ctx, snap.Device); err != nil || raw != snap.Raw {
-		t.Fatalf("selected snapshot: %q, %v", raw, err)
+	code, out, diag := runEnv(t, env, "", "collect", "--snapshot", baseline)
+	if code != cli.ExitUsage || out != "" || parse("--snapshot", baseline) != first || parse("--offline") != second {
+		t.Fatalf("earlier fixed evidence displaced the independent collection: %d %s%s", code, out, diag)
 	}
 }
 
 func TestApplyPreviewShowsTargetAndTransactionBeforeWriting(t *testing.T) {
 	t.Parallel()
-	for _, vendor := range []firemon.Vendor{firemon.VendorPaloAlto, firemon.VendorHillstone} {
-		t.Run(vendor.String(), func(t *testing.T) {
+	for _, tc := range []struct{ vendor, config string }{{"paloalto", paloaltoConf}, {"hillstone", hillstoneConf}} {
+		t.Run(tc.vendor, func(t *testing.T) {
 			t.Parallel()
-			platform, err := bootstrap.Lookup(vendor, time.UTC, nil)
-			if err != nil {
-				t.Fatal(err)
+			env, id := importFirewallFiles(t, "edge", tc.config)
+			journal := t.TempDir()
+			call := func(args ...string) (int, string, string) {
+				t.Helper()
+				return runEnv(t, env, "", append(append([]string{"change"}, args...), "--journal", journal)...)
 			}
-			loaded, err := workflow.FromConfig(&firemon.Config{Vendor: vendor, Hostname: "edge"})
-			if err != nil {
-				t.Fatal(err)
+			type review struct {
+				Target         device.Device
+				Digest, Vendor string
+				Script         change.Script
 			}
-			loaded.Host = "192.0.2.1"
-			prop := workflow.Proposal{Plan: &design.Plan{Kind: design.PlanKindAccess, Status: design.StatusChange, Verified: true, Changes: []design.Change{design.AddRule{}}}, Script: design.Script{Commands: []string{"first", "second"}, Rollback: []string{"undo"}}}
-			cmd := &cobra.Command{}
-			var out, diag bytes.Buffer
-			cmd.SetOut(&out)
-			cmd.SetErr(&diag)
-			for _, asJSON := range []bool{false, true} {
-				diag.Reset()
-				if err := previewDeployment(cmd, asJSON, true, 0, prop, loaded, platform); err != nil {
-					t.Fatal(err)
+			code, out, diag := call("plan", "--snapshot", id, "--select", "id=edge", "--src", "10.0.5.1", "--dst", "172.16.0.40", "--service", "tcp/8443", "--json")
+			var plan, shown review
+			if code != cli.ExitOK || json.Unmarshal(resultJSON(t, "change.plan", out), &plan) != nil || len(plan.Digest) != 64 ||
+				plan.Target.ID != "edge" || plan.Target.Mgmt.String() != "192.0.2.1" || plan.Vendor != tc.vendor || len(plan.Script.Commands) < 2 || len(plan.Script.Rollback) == 0 {
+				t.Fatalf("plan: %d %s%s", code, out, diag)
+			}
+			code, out, diag = call("show", plan.Digest, "--json")
+			if code != cli.ExitOK || json.Unmarshal(resultJSON(t, "change.show", out), &shown) != nil || shown.Target.Label() != "edge(192.0.2.1)" || shown.Digest != plan.Digest ||
+				!slices.Equal(shown.Script.Commands, plan.Script.Commands) || !slices.Equal(shown.Script.Rollback, plan.Script.Rollback) {
+				t.Fatalf("structured preview: %d %s%s", code, out, diag)
+			}
+			code, out, diag = call("show", plan.Digest)
+			if code != cli.ExitOK || !strings.Contains(out, "edge(192.0.2.1)") || !strings.Contains(out, plan.Digest) {
+				t.Fatalf("target preview: %d %s%s", code, out, diag)
+			}
+			for _, commands := range [][]change.Command{plan.Script.Commands, plan.Script.Rollback} {
+				var lines []string
+				for _, c := range commands {
+					lines = append(lines, c.Display())
 				}
-				wire := strings.Join(platform.DeployCommands(prop.Script), "\n") + "\n"
-				if out.Len() != 0 || !strings.Contains(diag.String(), "edge(192.0.2.1)") || !strings.HasSuffix(diag.String(), wire) {
-					t.Fatalf("apply JSON=%t: stdout %q stderr %q", asJSON, out.String(), diag.String())
+				if strings.Count(out, "\n"+strings.Join(lines, "\n")+"\n") != 1 || (lines[len(lines)-1] == "commit") != (tc.vendor == "paloalto") {
+					t.Fatalf("device transaction missing or changed: %v\n%s", lines, out)
 				}
+			}
+			if _, err := os.Stat(filepath.Join(journal, "attempts")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("offline preview created an execution: %v", err)
 			}
 		})
 	}
 }
 
-func TestDeployRejectsUnknownApplicationBeforeDesign(t *testing.T) {
+func TestChangeRejectsUnknownApplicationBeforeDesign(t *testing.T) {
 	t.Parallel()
-	platform, err := bootstrap.Lookup(firemon.VendorPaloAlto, time.UTC, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	loaded, err := workflow.FromConfig(&firemon.Config{Vendor: platform.Vendor})
-	if err != nil {
-		t.Fatal(err)
-	}
-	cmd := &cobra.Command{}
-	cmd.SetContext(t.Context())
-	var diag bytes.Buffer
-	cmd.SetErr(&diag)
-	in := intentFlags{trafficFlags: trafficFlags{src: "192.0.2.1", dst: "192.0.2.20", service: "app:unknown-app"}}
-	prop, err := (&options{}).deployProposal(cmd, in, loaded, platform, nil)
-	if _, ok := errors.AsType[*usageError](err); !ok || prop.Plan != nil || !strings.Contains(diag.String(), "app:unknown-app") {
-		t.Errorf("unknown application produced plan %t, diagnostics %q, error %v", prop.Plan != nil, diag.String(), err)
+	env, id := importFirewallFiles(t, "edge", paloaltoConf)
+	root := t.TempDir()
+	code, out, diag := runEnv(t, env, "", "change", "plan", "--journal", root, "--snapshot", id, "--select", "edge", "--src", "192.0.2.1", "--dst", "192.0.2.20", "--service", "app:unknown-app")
+	files, err := os.ReadDir(root)
+	if code != cli.ExitUsage || !strings.Contains(diag, "app:unknown-app") || len(files) != 0 || err != nil {
+		t.Fatalf("invalid application: %d %s%s, ledger %v, %v", code, out, diag, files, err)
 	}
 }

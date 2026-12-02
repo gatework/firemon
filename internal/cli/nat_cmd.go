@@ -18,7 +18,7 @@ func newNATCmd(o *options) *cobra.Command {
 		Use:     "nat --ip 地址 [--service 服务]",
 		Short:   "追查内外地址的源 NAT、目的 NAT 和静态映射",
 		Long:    "输入内部地址查看出访转换或对外发布，输入公网地址反查内部服务器、映射端口或地址池。报告给出配置中的映射、规则顺序及遮蔽状态。要核对具体连接经过哪些区域、是否放通，请用 firemon search。",
-		Example: "  firemon nat --config edge.conf --ip 172.16.0.10\n  firemon nat --inventory fleet.yml --ip 198.51.100.80 --service tcp/80",
+		Example: "  firemon nat --environment lab --select id=edge-a --offline --ip 172.16.0.10\n  firemon nat --environment lab --topology fleet.yml --ip 198.51.100.80 --service tcp/80",
 		Args: func(_ *cobra.Command, args []string) error {
 			if len(args) > 0 {
 				return &usageError{errors.New("不接受位置参数：请用 --ip 地址")}

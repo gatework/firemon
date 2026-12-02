@@ -84,10 +84,16 @@ func New(open Opener, opts Options) *Deployer {
 
 // Request is one deployment.
 type Request struct {
-	Plan    *design.Plan
-	Device  device.Device
-	Review  Review
+	Plan   *design.Plan
+	Device device.Device
+	Review Review
+	// Confirm is the digest explicitly authorized by the caller for this write.
+	Confirm evidence.Digest
 	Refresh Refresh
+	// UnversionedPAN permits a set-format baseline without system metadata.
+	UnversionedPAN bool
+	// LiveVersion pins a software version observed while loading a portable baseline.
+	LiveVersion string
 }
 
 // CheckPlan reports whether plan proves the whole work order and can be sent.
@@ -112,6 +118,9 @@ func CheckPlan(plan *design.Plan) error {
 func (d *Deployer) Deploy(ctx context.Context, req Request) (Receipt, error) {
 	if err := CheckPlan(req.Plan); err != nil {
 		return Receipt{}, err
+	}
+	if req.Review == nil || !req.Confirm.Valid() || req.Confirm != req.Review.Digest() {
+		return Receipt{}, ErrReviewMismatch
 	}
 	if d.journal == nil || d.write == nil || d.open == nil {
 		return Receipt{}, errors.New("deploy: opener, journal and writer required")
@@ -151,7 +160,7 @@ func (d *Deployer) execute(ctx context.Context, req Request, p *checkedPlan) (Re
 		return prev, err
 	}
 	r := Receipt{
-		Record: apply.Record{Identity: id}, ReviewDigest: p.reviewDigest,
+		Record: apply.Record{Identity: id}, ReviewDigest: p.reviewDigest, LiveVersion: req.LiveVersion,
 		Writes: Skipped, Readback: Skipped, Persistence: Skipped, Snapshot: Skipped,
 	}
 	journal := d.journal.Execution(p.meta.ID, p.target.ID)
@@ -165,8 +174,13 @@ func (d *Deployer) execute(ctx context.Context, req Request, p *checkedPlan) (Re
 			return step.active(ctx, req.Device, p.requireActive)
 		}
 		p.verifyResult = func(fw *firemon.Firewall) error { return p.plan.VerifyResultContext(ctx, fw, p.now()) }
+		transport, err := p.transport(s, req.UnversionedPAN, &r)
+		if err != nil {
+			return err
+		}
+		step.read = transport.Read
 		rec, err := apply.Run(ctx, apply.Request[*firemon.Config]{
-			Plan: p, Session: s, Journal: step, Now: d.now,
+			Mode: apply.ModeExecute, Plan: p, Session: transport, Journal: step, Now: d.now,
 		})
 		if rec.Status != "" {
 			r.Record = rec
@@ -188,20 +202,17 @@ func (d *Deployer) execute(ctx context.Context, req Request, p *checkedPlan) (Re
 		}
 		r.Record.Status, r.Record.Stage, r.Record.Failure = apply.StatusFailed, apply.StagePrecheck, failure.Primary(opErr)
 	}
-	var changed bool
-	r.Record, changed = apply.Settle(r.Record, closeErr)
-	r.ReportUnconfirmed = r.Record.Unconfirmed || changed
+	// A separate save can fail after apply.Run has journaled verified readback.
+	if r.Record.Stage == "save" {
+		r.Record.Unconfirmed = true
+	}
+	r.ReportUnconfirmed = closeErr != nil
+	r.Record, closeErr = apply.Finalize(ctx, journal, r.Record, closeErr)
+	r.ReportUnconfirmed = r.ReportUnconfirmed || r.Record.Unconfirmed
 	r.Interrupted = failure.Cancelled(opErr)
 	r.Settled = true
 	pctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), apply.DefaultPersistTimeout)
 	defer cancel()
-	// Settle the netops record on close errors and after a failed save.
-	if changed || r.Record.Stage == "save" {
-		if err := journal.Write(pctx, r.Record); err != nil {
-			r.ReportUnconfirmed = true
-			closeErr = errors.Join(closeErr, err)
-		}
-	}
 	if err := d.journal.SaveReceipt(pctx, r); err != nil {
 		r.ReportUnconfirmed = true
 		closeErr = errors.Join(closeErr, err)
@@ -219,6 +230,7 @@ type checkedPlan struct {
 	commands      []change.Command
 	digest        evidence.Digest
 	reviewDigest  evidence.Digest
+	nativeCommit  bool
 	requireActive bool
 	now           func() time.Time
 	checkTarget   func(*firemon.Firewall, bool) error
@@ -280,7 +292,12 @@ func normalizeTarget(d device.Device) device.Device {
 }
 
 // Commands implements apply.Plan.
-func (p *checkedPlan) Commands() []change.Command { return slices.Clone(p.commands) }
+func (p *checkedPlan) Commands() []change.Command {
+	if p.nativeCommit {
+		return slices.Clone(p.commands[len(p.commands)-1:])
+	}
+	return slices.Clone(p.commands)
+}
 
 // Precheck implements apply.Plan: the device must still be the baseline.
 func (p *checkedPlan) Precheck(before *firemon.Config) (change.Readiness, error) {

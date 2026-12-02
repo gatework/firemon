@@ -16,7 +16,7 @@ func newAuditCmd(o *options) *cobra.Command {
 		Use:     "audit",
 		Short:   "检查单台防火墙的冗余、遮蔽、过期策略及闲置对象",
 		Long:    "根据配置检查放通范围、规则顺序、有效期和对象引用。默认按问题汇总，-v 列出受影响的策略、对象和判定依据。可用 firemon converge plan 验证可清理项，或用 firemon health 查看多台设备的处理优先级。",
-		Example: "  firemon audit --config edge.conf -v",
+		Example: "  firemon audit --environment lab --select id=edge-a --offline -v",
 		Args:    usageArgs(cobra.NoArgs),
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			loaded, _, err := o.load(cmd.Context())
@@ -31,7 +31,7 @@ func newAuditCmd(o *options) *cobra.Command {
 				return o.writeReadResult(cmd, r)
 			}
 			p := &printer{w: cmd.OutOrStdout()}
-			p.f("审计对象 %s，共 %d 条安全策略，发现 %d 项\n", cmp.Or(o.snapshot, loaded.Config.Hostname, loaded.Host, loaded.Evidence.File, "当前配置"), len(loaded.Config.Rules), len(r.Findings))
+			p.f("审计对象 %s，共 %d 条安全策略，发现 %d 项\n", cmp.Or(loaded.Config.Hostname, loaded.Host, loaded.Evidence.File, "当前配置"), len(loaded.Config.Rules), len(r.Findings))
 			printAudit(p, r, loaded.Firewall, verbosity > 0)
 			return p.err
 		},

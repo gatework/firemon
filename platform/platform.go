@@ -30,13 +30,14 @@ type Platform struct {
 	Vendor firemon.Vendor
 	// Services is the effective predefined service book: the vendor default
 	// overridden by the device book.
-	Services       firemon.ServiceBook
-	Applications   firemon.ServiceBook
-	Naming         design.Naming
-	Parse          func(text string) (*firemon.Config, error)
-	ParseContext   func(context.Context, string) (*firemon.Config, error)
-	Render         func(plan *design.Plan) (design.Script, error)
-	DeployCommands func(script design.Script) []string
+	ServiceOverrides firemon.ServiceBook
+	Services         firemon.ServiceBook
+	Applications     firemon.ServiceBook
+	Naming           design.Naming
+	Parse            func(text string) (*firemon.Config, error)
+	ParseContext     func(context.Context, string) (*firemon.Config, error)
+	Render           func(plan *design.Plan) (design.Script, error)
+	DeployCommands   func(script design.Script) []string
 	// HitCountCommand reads the rule hit counters; ParseHits reads its
 	// output.
 	hitCommandFor   func(virtualSystem, override string) (string, error)
@@ -93,7 +94,7 @@ func For(vendor firemon.Vendor, opts Options) (Platform, error) {
 	case firemon.VendorHillstone:
 		p := hillstone.New(hillstone.Options{Location: opts.Location, Services: opts.Services, Limits: opts.Limits})
 		return Platform{
-			Vendor: vendor, Services: hillstone.DefaultServices().With(opts.Services), Applications: hillstone.DefaultApplications(),
+			Vendor: vendor, ServiceOverrides: opts.Services, Services: hillstone.DefaultServices().With(opts.Services), Applications: hillstone.DefaultApplications(),
 			Parse: p.Parse, ParseContext: p.ParseContext, Render: hillstone.Renderer{}.Render, DeployCommands: hillstone.DeployCommands,
 			HitCountCommand: hillstone.HitCountCommand, ParseHits: hillstone.ParseHits,
 			HARole: hillstone.HARole, Capabilities: hillstone.Capabilities(),
@@ -102,7 +103,7 @@ func For(vendor firemon.Vendor, opts Options) (Platform, error) {
 		p := paloalto.New(paloalto.Options{Location: opts.Location, Services: opts.Services, Limits: opts.Limits})
 		loc := cmp.Or(opts.Location, time.UTC)
 		return Platform{
-			Vendor: vendor, Services: paloalto.DefaultServices().With(opts.Services), Applications: paloalto.DefaultApplications(), Naming: paloalto.Naming(),
+			Vendor: vendor, ServiceOverrides: opts.Services, Services: paloalto.DefaultServices().With(opts.Services), Applications: paloalto.DefaultApplications(), Naming: paloalto.Naming(),
 			Parse: p.Parse, ParseContext: p.ParseContext, Render: paloalto.Renderer{}.Render, DeployCommands: paloalto.DeployCommands,
 			HitCountCommand: paloalto.HitCountCommand, hitCommandFor: paloalto.SecurityHitCommand,
 			parseScopedHits: func(virtualSystem, text, firewall string, taken time.Time) (hits.Snapshot, error) {

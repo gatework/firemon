@@ -2,115 +2,75 @@ package cli
 
 import (
 	"fmt"
-	"strings"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 )
 
-// Register the flag definitions once. Each operation receives the flags for
-// the sources it can read and the destinations it can write.
-func (o *options) registerSharedFlags(root *cobra.Command) {
-	f := root.Flags()
-	o.read.Bind(root)
-	f.StringVar(&o.envFile, "env-file", "", "联机读取时使用的凭据文件（dotenv）")
-	f.StringVar(&o.settings, "settings", "", "读取指定的工具设置文件（YAML）")
-	f.BoolVar(&o.noSettings, "no-settings", false, "跳过自动发现的设置与凭据文件")
-	f.StringVar(&o.vendor, "vendor", "", "源设备厂商，可选 hillstone 或 paloalto")
-	f.StringVar(&o.file, "config", "", "本地运行配置备份，按文件内容识别厂商")
-	f.StringVar(&o.inventoryFile, "inventory", "", "设备清单（YAML），记录物理成员、HA 集群及各安全区域保护的网段")
-	f.StringVar(&o.backupDir, "backup-dir", "", "设备配置备份目录，文件名为 <设备名>-<管理IP>.txt，可配合 --inventory 定位转发路径")
-	f.StringVar(&o.snapshot, "snapshot-name", "", "读取具名配置快照，可用 firemon snapshot list 查看名称")
-	f.StringVar(&o.store, "snapshot-store", "", "保存配置快照与成员规则计数的本地目录")
-	f.StringVar(&o.book, "predefined-service", "", "分析时采用的预定义服务映射（JSON），覆盖同名内置项")
-	f.StringVar(&o.timezone, "timezone", "", "解释设备时间计划的 IANA 时区，例如 Asia/Shanghai")
-	f.StringVar(&o.format, "format", "text", "报告格式，可选 text 或 json")
-	f.BoolVar(&o.json, "json", false, "--format json 的简写")
-	o.device.register(root)
-}
-
-const (
-	storeFlags        = "snapshot-store"
-	analysisFlags     = "vendor timezone predefined-service"
-	connectionFlags   = "host ssh-user port known-hosts command-timeout env-file"
-	environmentFlags  = "environment select live offline"
-	singleSourceFlags = "config snapshot-name " + storeFlags + " " + analysisFlags + " " + connectionFlags
-	fleetSourceFlags  = singleSourceFlags + " inventory backup-dir"
-)
-
-// sourceFlags lists the applicable shared flags; workflow-specific flags are
-// registered by the command itself. Groups may also have a runnable default.
-func sourceFlags(path string) string {
-	switch path {
-	case "search", "nat", "usage":
-		return fleetSourceFlags + " " + environmentFlags
-	case "block", "converge", "converge plan":
-		return fleetSourceFlags
-	case "health":
-		return "config snapshot-name inventory backup-dir host " + storeFlags + " " + analysisFlags
-	case "parse", "audit":
-		return singleSourceFlags + " " + environmentFlags
-	case "migrate":
-		return singleSourceFlags
-	case "cache import", "cache status":
-		return "environment select host vendor"
-	case "collect", "hits collect":
-		return analysisFlags + " " + connectionFlags + " " + storeFlags + " " + environmentFlags
-	case "deploy":
-		return analysisFlags + " " + connectionFlags + " " + storeFlags
-	case "snapshot import":
-		return "config host " + storeFlags + " " + analysisFlags
-	case "snapshot list", "hits show", "hits import":
-		return storeFlags
-	case "zones suggest":
-		return "inventory backup-dir " + storeFlags + " timezone predefined-service"
-	case "predefined-service":
-		return "vendor config snapshot-name " + storeFlags + " predefined-service timezone"
-	default:
-		return ""
-	}
-}
-
-func shareCommandFlags(root *cobra.Command) {
-	var visit func(*cobra.Command)
-	visit = func(cmd *cobra.Command) {
-		if cmd.Runnable() {
-			path := strings.TrimPrefix(cmd.CommandPath(), root.Name()+" ")
-			names := "settings no-settings"
-			if path != "settings" {
-				names += " format"
-				if !strings.HasPrefix(path, "settings ") {
-					names += " json " + sourceFlags(path)
-				}
-			}
-			for name := range strings.FieldsSeq(names) {
-				if cmd.Flags().Lookup(name) == nil {
-					cmd.Flags().AddFlag(root.Flags().Lookup(name))
-				}
-			}
-		}
-		for _, sub := range cmd.Commands() {
-			visit(sub)
+// bindOperationFlags exposes evidence and report choices at their consuming command.
+func (o *options) bindOperationFlags(root *cobra.Command) {
+	f := pflag.NewFlagSet("sources", pflag.ContinueOnError)
+	f.StringVar(&o.snapshotID, "snapshot", "", "设备环境中的固定配置快照 ID")
+	f.StringVar(&o.vendor, "vendor", "", "设备厂商：hillstone 或 paloalto")
+	f.StringVar(&o.inventoryFile, "topology", "", "防火墙 HA 集群与安全区域归属 YAML")
+	f.StringVar(&o.book, "predefined-service", "", "设备上实际的预定义服务表（JSON），覆盖厂商默认值（见 predefined-service 命令）")
+	f.StringVar(&o.timezone, "timezone", "", "设备时区，用于时间计划，IANA 名称（默认取 $FIREMON_TIMEZONE、配置文件或本机时区）")
+	bind := func(c *cobra.Command, names ...string) {
+		for _, name := range names {
+			c.PersistentFlags().AddFlag(f.Lookup(name))
 		}
 	}
-	for _, sub := range root.Commands() {
-		visit(sub)
+	for _, c := range root.Commands() {
+		o.bindSources(c, bind)
+		switch c.Name() {
+		case "hits", "converge":
+			c.PersistentFlags().StringVar(&o.hitsDirectory, "hits-dir", "", "物理成员的策略命中计数归档目录")
+		case "parse":
+			c.Flags().StringVar(&o.file, "device-config", "", "要解析的单台设备运行配置文件")
+		case "search", "health":
+			c.Flags().StringVar(&o.format, "format", "text", "报告格式（text、markdown、json）")
+		}
 	}
 }
 
-func (o *options) prepareCommand(cmd *cobra.Command, _ []string) error {
-	if cmd.Name() == "help" || cmd.Name() == "completion" || cmd.HasSubCommands() && cmd.Name() != "converge" {
-		return nil
+func (o *options) bindSources(c *cobra.Command, bind func(*cobra.Command, ...string)) {
+	switch c.CommandPath() {
+	case "firemon parse", "firemon audit", "firemon migrate", "firemon predefined-service",
+		"firemon search", "firemon block", "firemon nat", "firemon health", "firemon usage", "firemon converge":
+		o.read.BindPersistent(c)
+		bind(c, "snapshot", "vendor", "timezone", "predefined-service")
+		o.device.register(c)
+	case "firemon cache", "firemon snapshot":
+		bind(c, "vendor")
+		c.PersistentFlags().StringVar(&o.device.host, "host", "", "按设备管理地址筛选")
+	case "firemon collect", "firemon hits collect":
+		bind(c, "vendor", "timezone", "predefined-service")
+	case "firemon hits import", "firemon zones suggest":
+		o.read.Bind(c)
+		bind(c, "snapshot", "vendor", "timezone", "predefined-service")
+	case "firemon change plan":
+		bind(c, "snapshot", "vendor", "timezone", "predefined-service")
 	}
-	if err := o.resolveFormat(cmd); err != nil {
-		return err
+	switch c.CommandPath() {
+	case "firemon search", "firemon block", "firemon converge", "firemon nat", "firemon health", "firemon usage", "firemon zones suggest":
+		bind(c, "topology")
+	case "firemon hits collect":
+		o.read.Bind(c)
+		o.device.register(c)
+	case "firemon change plan", "firemon change apply", "firemon change verify":
+		o.device.register(c)
 	}
-	if err := o.validateDeviceFlags(cmd); err != nil {
-		return err
+	for _, sub := range c.Commands() {
+		o.bindSources(sub, bind)
 	}
-	return o.resolveDefaults(cmd)
 }
 
 func (o *options) resolveFormat(cmd *cobra.Command) error {
+	format, _ := cmd.Flags().GetString("format")
+	if format == "" {
+		format = formatText
+	}
+	o.format = format
 	jsonFlag := cmd.Flags().Lookup("json")
 	if jsonFlag != nil && jsonFlag.Changed && jsonFlag.Value.String() == "true" {
 		if cmd.Flags().Changed("format") && o.format != formatJSON {

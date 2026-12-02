@@ -27,6 +27,7 @@ func printDeviceWorkflow(p *printer, f report.Firewall, v reportView) {
 		}
 	})
 	printExistingRules(p, f, v)
+	p.f("\n")
 	deviceProse(p, v.markdown, func(out *printer) {
 		if v.detail {
 			printAction(out, f, v)
@@ -48,7 +49,7 @@ func printDeviceWorkflow(p *printer, f report.Firewall, v reportView) {
 	}
 	if len(f.Scripts) > 0 {
 		deviceProse(p, v.markdown, func(out *printer) {
-			out.f("  人工执行时，先核对变更或回退结果，再按设备流程提交或保存配置。\n")
+			out.f("\n  人工执行时，先核对变更或回退结果，再按设备流程提交或保存配置。\n")
 		})
 	}
 }
@@ -60,7 +61,7 @@ func printSnapshotSummary(p *printer, r report.RuleDetail) {
 	if when != "" {
 		when += "（限时策略）"
 	}
-	p.f("       区域：%s → %s  应用：%s  时间：%s  日志：%s\n",
+	p.f("    区域：%s → %s  应用：%s\n    时间：%s  日志：%s\n",
 		zoneList(r.From), zoneList(r.To), cmp.Or(strings.Join(r.Applications, "、"), "任意"), cmp.Or(when, "永久"), strings.TrimPrefix(logText(r.Log), "日志 "))
 	for _, field := range []struct {
 		label   string
@@ -73,7 +74,7 @@ func printSnapshotSummary(p *printer, r report.RuleDetail) {
 			continue
 		}
 		if slices.ContainsFunc(field.objects, func(o report.Object) bool { return o.Name != "" }) {
-			p.f("       %s：%s\n", field.label, reviewObjects(field.objects, field.negate))
+			p.f("    %s：%s\n", field.label, reviewObjects(field.objects, field.negate))
 		}
 	}
 	printRuleConditions(p, r)
@@ -110,6 +111,6 @@ func nativeBlock(p *printer, markdown bool, title string, lines []string) {
 		p.f("\n**%s**\n\n", mdText(title))
 		mdCode(p, body)
 	} else {
-		p.f("  %s\n%s\n", title, body)
+		p.f("\n  %s\n\n%s\n", title, body)
 	}
 }

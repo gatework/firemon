@@ -31,8 +31,8 @@ func newMigrateCmd(o *options) *cobra.Command {
 		Long: "迁移前先用 --init-mapping 生成映射模板，核对两端的安全区域、接口、虚拟路由器、服务和应用。\n" +
 			"用 --mapping 翻译对象、路由、访问控制策略和 NAT，再按目标厂商语法在本地重新解析命令。\n" +
 			"根据翻译差异复核禁用的拒绝策略和 NAT。退出码 4 表示存在需人工复核的迁移风险。",
-		Example: "  firemon migrate --config source.conf --to paloalto --init-mapping mapping.yaml\n" +
-			"  firemon migrate --config source.conf --to paloalto --mapping mapping.yaml --out draft",
+		Example: "  firemon migrate --environment lab --select id=edge-a --offline --to paloalto --init-mapping mapping.yaml\n" +
+			"  firemon migrate --environment lab --select id=edge-a --offline --to paloalto --mapping mapping.yaml --out draft",
 		Args: usageArgs(cobra.NoArgs),
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if f.initMapping != "" && (f.mapping != "" || f.out != "") {
@@ -101,7 +101,7 @@ func (o *options) outputMigration(cmd *cobra.Command, f migrateFlags, from, to f
 		}
 	}
 	if o.json {
-		if err := writeJSON(cmd.OutOrStdout(), struct {
+		if err := writeJSON(cmd, struct {
 			From           firemon.Vendor `json:"from"`
 			To             firemon.Vendor `json:"to"`
 			DisabledDenies []string       `json:"disabled_denies,omitempty"`
@@ -176,7 +176,7 @@ func writeSkeleton(cmd *cobra.Command, asJSON bool, src *firemon.Config, target 
 		return err
 	}
 	if asJSON {
-		return writeJSON(cmd.OutOrStdout(), map[string]string{"mapping_file": path})
+		return writeJSON(cmd, map[string]string{"mapping_file": path})
 	}
 	p := &printer{w: cmd.OutOrStdout()}
 	p.f("映射文件骨架已写入 %s：请填写接口对应的目标端口，并核对服务与应用的对应关系\n", path)

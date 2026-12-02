@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -8,6 +9,8 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+
+	nboot "github.com/gatework/netops/bootstrap"
 
 	"github.com/gatework/firemon/adapter/netconnector"
 	"github.com/gatework/firemon/internal/bootstrap"
@@ -26,7 +29,7 @@ type deviceFlags struct {
 }
 
 func (d *deviceFlags) register(cmd *cobra.Command) {
-	f := cmd.Flags()
+	f := cmd.PersistentFlags()
 	f.StringVar(&d.host, "host", "", "设备管理 IP，在线读取时用于 SSH，本地导入或方案导出时用于标识设备")
 	f.StringVar(&d.user, "ssh-user", "", "SSH 登录账号；密码从 "+envPassword+" 读取")
 	f.IntVar(&d.port, "port", 22, "设备 SSH 端口")
@@ -60,7 +63,11 @@ func (o *options) validateDeviceFlags(cmd *cobra.Command) error {
 }
 
 func (d *deviceFlags) client(p bootstrap.Platform, getenv func(string) string, environ map[string]string) (*netconnector.Client, error) {
-	s := netconnector.SSHConfig{Host: d.host, Username: d.user, Port: d.port, KnownHosts: d.knownHosts, CommandTimeout: d.timeout,
+	return d.profileClient(p, getenv, environ, nboot.SSHSettings{})
+}
+
+func (d *deviceFlags) profileClient(p bootstrap.Platform, getenv func(string) string, environ map[string]string, ssh nboot.SSHSettings) (*netconnector.Client, error) {
+	s := netconnector.SSHConfig{SSH: ssh, Host: d.host, Username: d.user, Port: d.port, KnownHosts: cmp.Or(d.knownHosts, ssh.KnownHosts), CommandTimeout: d.timeout,
 		HAStateCommand: p.HAStateCommand, HARole: p.HARole}
 	if err := bootstrap.ConfigureLiveSSH(&s, p.Vendor, getenv, environ); err != nil {
 		return nil, &usageError{err}

@@ -1,5 +1,6 @@
 // Package deploy applies verified access and cleanup plans to a physical
-// firewall. [CheckPlan] requires proof for the complete request.
+// firewall. [CheckPlan] requires proof for the complete request. [Deployer.Deploy]
+// requires a review and an explicit confirmation of its digest.
 //
 // A [Guard] leases the device across baseline checks, writes, readback and
 // persistence. A candidate platform confirms its commit before readback.

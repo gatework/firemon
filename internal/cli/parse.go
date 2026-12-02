@@ -16,7 +16,7 @@ func newParseCmd(o *options) *cobra.Command {
 		Use:     "parse",
 		Short:   "核对配置指纹、对象数量及影响离线分析的问题",
 		Long:    "检查配置备份、快照或设备运行配置是否可用于策略分析。报告标识配置基线，汇总安全区域、接口、路由、对象、策略、NAT 和诊断。用 -v 定位原始行或受影响的策略。",
-		Example: "  firemon parse --config edge.conf -v\n  firemon parse --snapshot-name edge-a --format json",
+		Example: "  firemon parse --device-config edge.conf -v\n  firemon parse --environment lab --snapshot ID --select id=edge-a --format json",
 		Args:    usageArgs(cobra.NoArgs),
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if full && cmd.Flags().Changed("format") && !o.json {

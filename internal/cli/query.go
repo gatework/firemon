@@ -21,7 +21,7 @@ func newUsageCmd(o *options) *cobra.Command {
 		Use:     "usage --addr 地址",
 		Short:   "核对服务器下线或改址涉及的地址对象和策略",
 		Long:    "按配置中的地址范围核对变更影响。列出相等、落在查询范围内或部分重叠的对象和策略，标明出现在源端还是目的端。仅包含查询地址的较大网段默认汇总计数，-v 展开。",
-		Example: "  firemon usage --addr 172.16.0.10 --config edge.conf\n  firemon usage --addr 172.16.0.0/24 --inventory fleet.yml -v",
+		Example: "  firemon usage --addr 172.16.0.10 --environment lab --select id=edge-a --offline\n  firemon usage --addr 172.16.0.0/24 --environment lab --topology fleet.yml -v",
 		Args:    usageArgs(cobra.NoArgs),
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if addr == "" {

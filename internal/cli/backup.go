@@ -3,45 +3,34 @@ package cli
 import (
 	"cmp"
 	"context"
-	"fmt"
 	"io"
-	"net/netip"
+
+	"github.com/gatework/firemon"
+	"github.com/gatework/netops/parse"
+
 	"os"
-	"path/filepath"
+
 	"regexp"
 	"slices"
 	"strings"
 
-	"github.com/gatework/netops/parse"
+	"errors"
 
 	"github.com/spf13/cobra"
 
-	"github.com/gatework/firemon"
+	"github.com/gatework/firemon/adapter/netconnector"
+	"github.com/gatework/netops/store/backup"
+
 	"github.com/gatework/firemon/adapter/yamlfile"
 	"github.com/gatework/firemon/internal/bootstrap"
 	"github.com/gatework/firemon/internal/workflow"
 	"github.com/gatework/firemon/inventory"
 )
 
-// haBase is the cluster part of "<base>-FW<nn>" or "<base>FW<nn>".
-var haBase = regexp.MustCompile(`^(.+?)-?FW0*\d+$`)
-
-// backupAddress extracts the IP from "<name>-<IP>.txt". Both names and
-// IPv6 interface scopes may contain a hyphen.
-func backupAddress(filename string) string {
-	name, ok := strings.CutSuffix(filename, ".txt")
-	if !ok {
-		return ""
-	}
-	for i := 1; i < len(name); i++ {
-		if name[i] == '-' {
-			if _, err := netip.ParseAddr(name[i+1:]); err == nil {
-				return name[i+1:]
-			}
-		}
-	}
-	return ""
-}
+var (
+	// haBase is the cluster part of "<base>-FW<nn>" or "<base>FW<nn>".
+	haBase = regexp.MustCompile(`^(.+?)-?FW0*\d+$`)
+)
 
 type backupConfig struct {
 	text, zone string
@@ -85,21 +74,15 @@ func isDir(path string) bool {
 
 // backupMember is one firewall configuration of a backup directory.
 type backupMember struct {
-	name, file, host string
-	loaded           workflow.Loaded
-	platform         bootstrap.Platform
-	ha               bool
+	name, host string
+	loaded     workflow.Loaded
+	platform   bootstrap.Platform
+	ha         bool
 }
 
-// backupInventory builds the inventory from a configuration backup
-// directory instead of the snapshot store: every Hillstone and PAN-OS
-// configuration in it is a member. The configured inventory file (settings
-// or $FIREMON_INVENTORY), when there is one, supplies clusters, active
-// members and zone bindings for the firewalls it names; the others pair
-// into HA clusters by name ("X-FW01" with "X-FW02") when their
-// configuration runs HA, and own the networks their routes reach.
-func (o *options) backupInventory(cmd *cobra.Command, dir string) (*inventory.Inventory, map[string]bootstrap.Platform, error) {
-	members, err := o.backupMembers(cmd, dir)
+// inventory binds the selected firewall models to HA clusters and zone ownership.
+func (o *options) inventory(cmd *cobra.Command) (*inventory.Inventory, map[string]bootstrap.Platform, error) {
+	members, err := o.firewallMembers(cmd)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -113,7 +96,7 @@ func (o *options) backupInventory(cmd *cobra.Command, dir string) (*inventory.In
 	platforms := map[string]bootstrap.Platform{}
 	described := 0
 	for _, m := range members {
-		fm := fleetMember{name: m.name, snapshot: m.name, cluster: clusters[m.name]}
+		fm := fleetMember{name: m.name, cluster: clusters[m.name]}
 		if fw, ok := topology[m.name]; ok {
 			described++
 			fm.active, fm.roleDeclared = fw.Active(), fw.Role != ""
@@ -121,68 +104,76 @@ func (o *options) backupInventory(cmd *cobra.Command, dir string) (*inventory.In
 		fleet = append(fleet, fm)
 		platforms[m.name] = m.platform
 		invMembers = append(invMembers, inventory.Member{
-			Name: m.name, Cluster: fm.cluster, Firewall: m.loaded.Firewall, Naming: m.platform.Naming, Active: fm.active, Host: m.host, Capabilities: m.platform.Capabilities,
-			Evidence: m.loaded.Evidence, RoleDeclared: fm.roleDeclared,
+			Name: m.name, Cluster: fm.cluster, Firewall: m.loaded.Firewall, Naming: m.platform.Naming, Active: fm.active, Host: m.host, Capabilities: m.platform.Capabilities, Evidence: m.loaded.Evidence, RoleDeclared: fm.roleDeclared,
 		})
 	}
 	// Bindings of firewalls the backup does not hold do not apply.
 	zones = slices.DeleteFunc(zones, func(z inventory.ZoneBinding) bool { return !hasMember(members, z.Firewall) })
-	p := &printer{w: cmd.ErrOrStderr()}
-	p.f("提示：从备份目录 %s 载入 %d 台防火墙（%d 个集群）；设备清单文件描述其中 %d 台的区域绑定，其余按各自路由判定归属\n",
-		dir, len(members), countClusters(fleet), described)
-	if p.err != nil {
-		return nil, nil, p.err
+	if described < len(members) {
+		p := &printer{w: cmd.ErrOrStderr()}
+		p.f("提示：从设备证据载入 %d 台防火墙（%d 个集群）；设备清单文件描述其中 %d 台的区域绑定，其余按各自路由判定归属\n",
+			len(members), countClusters(fleet), described)
+		if p.err != nil {
+			return nil, nil, p.err
+		}
 	}
 	warnInventory(cmd.ErrOrStderr(), fleet, invMembers, zones)
 	inv, err := inventory.New(invMembers, inventory.Options{Now: o.deps.Now, Zones: zones})
 	return inv, platforms, err
 }
 
-// backupMembers parses every firewall configuration of dir, ordered by
-// name. Files of other vendors (switches, controllers) are skipped.
-func (o *options) backupMembers(cmd *cobra.Command, dir string) ([]backupMember, error) {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return nil, &usageError{fmt.Errorf("读取备份目录 %s 失败：%w", dir, err)}
+// firewallMembers reads the pinned set or the current environment with the same selectors.
+func (o *options) firewallMembers(cmd *cobra.Command) ([]backupMember, error) {
+	if o.fixedSet != nil {
+		rows, err := o.fixedMembers()
+		if err != nil {
+			return nil, err
+		}
+		index, err := backup.Open(cmd.Context(), o.fixedSet.ConfigDir())
+		if err != nil {
+			return nil, err
+		}
+		out := make([]backupMember, 0, len(rows))
+		for _, m := range rows {
+			loaded, p, err := o.readMember(cmd.Context(), index, m)
+			if err != nil {
+				return nil, err
+			}
+			o.fleetEvidence = append(o.fleetEvidence, fixedEvidence(o.fixedSet, m, loaded))
+			out = append(out, backupMember{name: m.Device.ID, host: m.Device.Mgmt.String(), loaded: loaded, platform: p, ha: loaded.Config.HAEnabled})
+		}
+		return out, nil
 	}
-	book, err := o.serviceBook()
+	if o.profile == nil {
+		return nil, &usageError{errors.New("请用 --environment 指定环境，或用 --snapshot 选择已导入的配置")}
+	}
+	env := gatework(o.deps.Getenv)
+	env.Environ = o.deps.Environ
+	configs, err := netconnector.OpenConfigurations(cmd.Context(), env, *o.profile)
+	if err != nil {
+		return nil, err
+	}
+	sel, filter, err := o.firewallSelection()
 	if err != nil {
 		return nil, err
 	}
 	var out []backupMember
-	for _, e := range entries {
-		host := backupAddress(e.Name())
-		if host == "" || !e.Type().IsRegular() {
+	for _, d := range configs.Inventory.Select(sel) {
+		if !filter.Match(d) {
 			continue
 		}
-		if err := cmd.Context().Err(); err != nil {
-			return nil, err
-		}
-		path := filepath.Join(dir, e.Name())
-		config, err := readBackup(cmd.Context(), path)
-		if err != nil {
-			return nil, fmt.Errorf("读取备份 %s：%w", e.Name(), err)
-		}
-		if !config.vendor.Valid() {
-			continue
-		}
-		p, err := platformFor(config.vendor, o.effectiveZone(config.zone), book)
+		reader := *o
+		loaded, p, err := reader.loadDevice(cmd.Context(), configs, d)
 		if err != nil {
 			return nil, err
 		}
-		loaded, err := (workflow.Source{Platform: p, File: path}).Parse(cmd.Context(), config.text)
-		if err != nil {
-			return nil, fmt.Errorf("备份 %s 解析失败：%w", e.Name(), err)
-		}
-		out = append(out, backupMember{
-			name: strings.TrimSuffix(e.Name(), ".txt"), file: path, host: host, loaded: loaded, platform: p,
-			ha: loaded.Config.HAEnabled,
-		})
+		o.fleetEvidence = append(o.fleetEvidence, *reader.evidence)
+		o.readErr = errors.Join(o.readErr, reader.readErr)
+		out = append(out, backupMember{name: d.ID, host: d.Mgmt.String(), loaded: loaded, platform: p, ha: loaded.Config.HAEnabled})
 	}
 	if len(out) == 0 {
-		return nil, &usageError{fmt.Errorf("备份目录 %s 中没有 Hillstone 或 PAN-OS 的配置（文件名应为 <名称>-<IP>.txt）", dir)}
+		return nil, &usageError{errors.New("所选环境中没有匹配的防火墙")}
 	}
-	slices.SortFunc(out, func(a, b backupMember) int { return strings.Compare(a.name, b.name) })
 	return out, nil
 }
 
@@ -190,7 +181,7 @@ func (o *options) backupMembers(cmd *cobra.Command, dir string) ([]backupMember,
 // for the clusters, roles and zone bindings of the firewalls it names.
 func (o *options) backupTopology() (map[string]yamlfile.Firewall, []inventory.ZoneBinding, error) {
 	path := o.inventoryFile
-	if path == "" {
+	if path == "" || isDir(path) {
 		return nil, nil, nil
 	}
 	f, err := yamlfile.Load(path)

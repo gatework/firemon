@@ -15,7 +15,7 @@ import (
 // Markdown for tickets, batch tickets designed one on the other.
 func TestSearch_Operations(t *testing.T) {
 	t.Parallel()
-	hs := []string{"--config", hillstoneConf, "--timezone", "UTC"}
+	hs := []string{fixtureDeviceConfig, hillstoneConf, "--timezone", "UTC"}
 	batch := filepath.Join(t.TempDir(), "tickets.csv")
 	rows := "工单号,源,目的,服务\nT-1,10.0.0.5,203.0.113.208,tcp/80\nT-2,10.0.0.6,203.0.113.208,tcp/80\n"
 	if err := os.WriteFile(batch, []byte(rows), 0o600); err != nil {
@@ -70,10 +70,10 @@ func TestBatchPriorRuleEvidence(t *testing.T) {
 	if err := os.WriteFile(path, []byte(rows), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	base := []string{"search", "--file", path, "--config", hillstoneConf, "--timezone", "UTC"}
+	base := []string{"search", "--file", path, fixtureDeviceConfig, hillstoneConf, "--timezone", "UTC"}
 	code, out, diag := run(t, "", append(base, "--json")...)
 	var results []batchTicketStatus
-	if code != cli.ExitNotAllowed || json.Unmarshal([]byte(out), &results) != nil || len(results) != 6 {
+	if code != cli.ExitNotAllowed || json.Unmarshal(resultJSON(t, "search", out), &results) != nil || len(results) != 6 {
 		t.Fatalf("exit %d: %s", code, diag)
 	}
 	for i, want := range [][]string{nil, {"A"}, {"A"}, {"A"}, {"A", "C"}, nil} {
@@ -100,10 +100,10 @@ func TestBatchPriorPublication(t *testing.T) {
 	if err := os.WriteFile(path, []byte("A"+row+"B"+row), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	code, out, diag := run(t, "", "search", "--file", path, "--config", hillstoneConf, "--nat", "dnat",
+	code, out, diag := run(t, "", "search", "--file", path, fixtureDeviceConfig, hillstoneConf, "--nat", "dnat",
 		"--nat-ip", "198.51.100.82", "--nat-port", "9000", "--json")
 	var tickets []batchTicketStatus
-	if code != cli.ExitNotAllowed || json.Unmarshal([]byte(out), &tickets) != nil || len(tickets) != 2 ||
+	if code != cli.ExitNotAllowed || json.Unmarshal(resultJSON(t, "search", out), &tickets) != nil || len(tickets) != 2 ||
 		tickets[1].Report.Status != "full-match" || !slices.Equal(tickets[1].DependsOn, []string{"A"}) {
 		t.Fatalf("second ticket should use the first ticket's NAT: exit %d, %v, %s", code, tickets, diag)
 	}
@@ -120,7 +120,7 @@ func TestBatchInputDiagnostics(t *testing.T) {
 		t.Fatal(err)
 	}
 	plans := filepath.Join(dir, "plans")
-	args := []string{"search", "--config", hillstoneConf, "--file", path, "--format", "json", "--plan-out", plans}
+	args := []string{"search", fixtureDeviceConfig, hillstoneConf, "--file", path, "--format", "json", "--plan-out", plans}
 	code, out, diag := run(t, "", args...)
 	var results []struct {
 		Ticket struct {
@@ -129,7 +129,7 @@ func TestBatchInputDiagnostics(t *testing.T) {
 		}
 		Error string
 	}
-	if err := json.Unmarshal([]byte(out), &results); err != nil || code != cli.ExitUsage || len(results) != 2 ||
+	if err := json.Unmarshal(resultJSON(t, "search", out), &results); err != nil || code != cli.ExitUsage || len(results) != 2 ||
 		results[0].Ticket.ID != "工单-001" || results[0].Ticket.Line != 3 || results[1].Error == "" || !strings.Contains(diag, "第 4 行") {
 		t.Fatalf("exit %d: %s%s", code, out, diag)
 	}
@@ -142,7 +142,7 @@ func TestBatchInputDiagnostics(t *testing.T) {
 		{"--src", "203.0.113.9", "--dst", "172.16.0.10", "--service", "80", "--no-design", "--until", "2026-12-31"},
 		{"--src", "203.0.113.9", "--dst", "172.16.0.10", "--service", "80", "--nat", "dnat", "--egress", "ethernet0/1"},
 	} {
-		code, out, diag := run(t, "", slices.Concat([]string{"search", "--config", hillstoneConf}, args)...)
+		code, out, diag := run(t, "", slices.Concat([]string{"search", fixtureDeviceConfig, hillstoneConf}, args)...)
 		if code != cli.ExitUsage || out != "" || diag == "" {
 			t.Errorf("%v: exit %d: %s%s", args, code, out, diag)
 		}
@@ -158,7 +158,7 @@ func TestSearch_BatchRuleIDs(t *testing.T) {
 	if err := os.WriteFile(batch, []byte("T-1,10.0.0.5,203.0.113.208,tcp/80\nT-2,10.0.0.6,203.0.113.210,tcp/8080\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	_, out, errOut := run(t, "", "search", "--json", "--file", batch, "--config", hillstoneConf, "--timezone", "UTC")
+	_, out, errOut := run(t, "", "search", "--json", "--file", batch, fixtureDeviceConfig, hillstoneConf, "--timezone", "UTC")
 	var results []struct {
 		Report struct {
 			Firewalls []struct {
@@ -170,7 +170,7 @@ func TestSearch_BatchRuleIDs(t *testing.T) {
 			} `json:"firewalls"`
 		} `json:"report"`
 	}
-	if err := json.Unmarshal([]byte(out), &results); err != nil || len(results) != 2 {
+	if err := json.Unmarshal(resultJSON(t, "search", out), &results); err != nil || len(results) != 2 {
 		t.Fatalf("%v\n%s%s", err, out, errOut)
 	}
 	ids := map[string]bool{}
@@ -193,7 +193,7 @@ func TestSearch_BatchRuleIDs(t *testing.T) {
 // block-bad. The proposal for the latter must never look like current access.
 func TestSearch_MixedSourceOutputLevels(t *testing.T) {
 	t.Parallel()
-	args := []string{"search", "--config", paloaltoConf, "--src", "203.0.113.9,192.0.2.7", "--dst", "198.51.100.80", "--service", "80", "--name", "REQ-MIXED"}
+	args := []string{"search", fixtureDeviceConfig, paloaltoConf, "--src", "203.0.113.9,192.0.2.7", "--dst", "198.51.100.80", "--service", "80", "--name", "REQ-MIXED"}
 	code, out, diag := run(t, "", append(args, "--json")...)
 	var ticket struct {
 		Firewalls []struct {
@@ -204,7 +204,7 @@ func TestSearch_MixedSourceOutputLevels(t *testing.T) {
 			Scripts []struct{ Commands, Rollback []string }
 		}
 	}
-	if err := json.Unmarshal([]byte(out), &ticket); err != nil || code != cli.ExitNotAllowed || len(ticket.Firewalls) != 1 || len(ticket.Firewalls[0].Scripts) != 1 || len(ticket.Firewalls[0].Rules) != 2 {
+	if err := json.Unmarshal(resultJSON(t, "search", out), &ticket); err != nil || code != cli.ExitNotAllowed || len(ticket.Firewalls) != 1 || len(ticket.Firewalls[0].Scripts) != 1 || len(ticket.Firewalls[0].Rules) != 2 {
 		t.Fatalf("missing raw ticket evidence: %v %s", err, diag)
 	}
 	device := ticket.Firewalls[0]
@@ -220,10 +220,17 @@ func TestSearch_MixedSourceOutputLevels(t *testing.T) {
 					t.Fatalf("%s %v missing %q: %s", format, detail, value, out)
 				}
 			}
+			lastBlock := -1
 			for _, lines := range [][]string{device.Rules[0].Lines, device.Rules[1].Lines, script.Commands, script.Rollback} {
-				if len(lines) == 0 || strings.Count(out, strings.Join(lines, "\n")+"\n") != 1 {
-					t.Fatalf("%s %v: section missing, duplicated or changed: %q\n%s", format, detail, lines, out)
+				block := strings.Join(lines, "\n") + "\n"
+				at := strings.Index(out, block)
+				if len(lines) == 0 || strings.Count(out, block) != 1 || at <= lastBlock {
+					t.Fatalf("%s %v: section missing, duplicated, out of order, or changed: %q\n%s", format, detail, lines, out)
 				}
+				if format == "text" && (!strings.HasSuffix(out[:at], "\n\n") || !strings.HasPrefix(out[at+len(block):], "\n")) {
+					t.Fatalf("%v: native block lacks a paragraph boundary: %q", detail, lines[0])
+				}
+				lastBlock = at
 			}
 			for _, label := range []string{"变更命令：lab-pa1", "回退命令：lab-pa1"} {
 				if strings.Count(out, label) != 1 {
@@ -238,8 +245,8 @@ func TestSearch_MixedSourceOutputLevels(t *testing.T) {
 func TestConvergeAndAudit_SummaryByDefault(t *testing.T) {
 	t.Parallel()
 	for _, cmd := range []string{"converge", "audit"} {
-		_, brief, errOut := run(t, "", cmd, "--config", hillstoneConf, "--timezone", "UTC")
-		_, detail, _ := run(t, "", cmd, "-v", "--config", hillstoneConf, "--timezone", "UTC")
+		_, brief, errOut := run(t, "", cmd, fixtureDeviceConfig, hillstoneConf, "--timezone", "UTC")
+		_, detail, _ := run(t, "", cmd, "-v", fixtureDeviceConfig, hillstoneConf, "--timezone", "UTC")
 		if lines := strings.Count(brief, "\n"); lines > 15 || lines == 0 {
 			t.Fatalf("%s summary has %d lines\n%s%s", cmd, lines, brief, errOut)
 		}
@@ -252,7 +259,7 @@ func TestConvergeAndAudit_SummaryByDefault(t *testing.T) {
 // An address reference in a disabled rule is still relevant to retiring a host.
 func TestAddressUsageShowsDisabledRule(t *testing.T) {
 	t.Parallel()
-	args := []string{"usage", "--config", hillstoneConf, "--addr", "172.16.0.10"}
+	args := []string{"usage", fixtureDeviceConfig, hillstoneConf, "--addr", "172.16.0.10"}
 	code, out, diag := run(t, "", args...)
 	if code != cli.ExitOK || !strings.Contains(out, "策略 7（第 3 条，放通，已禁用") {
 		t.Fatalf("disabled reference: %d %s%s", code, out, diag)
@@ -265,7 +272,7 @@ func TestAddressUsageShowsDisabledRule(t *testing.T) {
 			Disabled bool
 		}
 	}
-	if code != cli.ExitOK || json.Unmarshal([]byte(out), &devices) != nil || len(devices) != 1 {
+	if code != cli.ExitOK || json.Unmarshal(resultJSON(t, "usage", out), &devices) != nil || len(devices) != 1 {
 		t.Fatalf("usage JSON: %d %s", code, diag)
 	}
 	for _, rule := range devices[0].Rules {
@@ -280,7 +287,7 @@ func TestSearch_CurrentPermitWithWiderRequest(t *testing.T) {
 	t.Parallel()
 	// On Tuesday at 10:00 UTC rule 8 permits SSH during work hours.
 	// Neither permanent access nor a continuous grant to Thursday is covered.
-	cfg := []string{"search", "--config", hillstoneConf, "--timezone", "UTC"}
+	cfg := []string{"search", fixtureDeviceConfig, hillstoneConf, "--timezone", "UTC"}
 	request := []string{"--src", "10.0.0.5", "--dst", "203.0.113.208", "--service", "22"}
 	csv := filepath.Join(t.TempDir(), "tickets.csv")
 	if err := os.WriteFile(csv, []byte("EXT,10.0.0.5,203.0.113.208,22,,,2026-11-19\n"), 0o600); err != nil {
@@ -320,12 +327,13 @@ func TestSearch_CurrentPermitWithWiderRequest(t *testing.T) {
 
 func TestSnapshotDeadlineUsesRecordedZone(t *testing.T) {
 	t.Parallel()
-	store := t.TempDir()
-	source := []string{"--snapshot-name", "clock", "--snapshot-store", store}
-	code, _, diag := run(t, "", "snapshot", "import", "--name", "clock", "--snapshot-store", store, "--config", hillstoneConf, "--timezone", "America/New_York")
-	if code != cli.ExitOK {
-		t.Fatal(diag)
+	env, id := importFirewallFiles(t, "clock", hillstoneConf)
+	settings := filepath.Join(t.TempDir(), "firemon.yml")
+	if err := os.WriteFile(settings, []byte("timezone: America/New_York\nenvironment: lab\nsnapshot: "+id+"\n"), 0600); err != nil {
+		t.Fatal(err)
 	}
+	env["FIREMON_CONFIG"] = settings
+	source := []string{"--snapshot", id}
 	for _, tc := range []struct{ until, want string }{
 		{"2027-03-13", "3/13/2027 23:59:00"},
 		{"2027-03-14", "3/14/2027 23:59:00"},
@@ -333,7 +341,7 @@ func TestSnapshotDeadlineUsesRecordedZone(t *testing.T) {
 		{"2027-03-15T03:59:00Z", "3/14/2027 23:59:00"},
 	} {
 		args := append([]string{"search", "-vv", "--src", "10.0.0.5", "--dst", "203.0.113.208", "--service", "tcp/80", "--until", tc.until}, source...)
-		code, out, diag := runEnv(t, map[string]string{"FIREMON_TIMEZONE": "UTC"}, "", args...)
+		code, out, diag := runEnv(t, env, "", args...)
 		if code != cli.ExitNotAllowed || !strings.Contains(out, "expire-time "+tc.want) {
 			t.Errorf("--until %s: exit %d %s%s", tc.until, code, out, diag)
 		}
@@ -342,9 +350,9 @@ func TestSnapshotDeadlineUsesRecordedZone(t *testing.T) {
 		zone string
 		want int
 	}{
-		{"America/New_York", cli.ExitOK}, {"UTC", cli.ExitUsage}, {"Invalid/OperatorTimeZone", cli.ExitUsage},
+		{"America/New_York", cli.ExitOK}, {"UTC", cli.ExitOK}, {"Invalid/OperatorTimeZone", cli.ExitUsage},
 	} {
-		code, _, diag := run(t, "", append([]string{"parse", "--timezone", tc.zone}, source...)...)
+		code, _, diag := runEnv(t, env, "", append([]string{"parse", "--timezone", tc.zone}, source...)...)
 		if code != tc.want {
 			t.Errorf("--timezone %s: exit %d %s", tc.zone, code, diag)
 		}
@@ -357,7 +365,7 @@ func TestSettingsValidateTimezone(t *testing.T) {
 	if err := os.WriteFile(path, []byte("timezone: Invalid/OperatorTimeZone\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	for _, args := range [][]string{{"settings", "validate", path}, {"parse", "--settings", path, "--config", hillstoneConf}} {
+	for _, args := range [][]string{{"settings", "validate", path}, {"parse", "--settings", path, fixtureDeviceConfig, hillstoneConf}} {
 		if code, out, _ := run(t, "", args...); code != cli.ExitUsage || out != "" {
 			t.Errorf("%v: exit %d %s", args, code, out)
 		}

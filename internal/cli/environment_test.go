@@ -31,9 +31,9 @@ func TestFixedReadModes(t *testing.T) {
 		args []string
 		code int
 	}{
-		{[]string{"parse", "--config", hillstoneConf, "--offline", "--environment", "absent", "--env-file", missing}, cli.ExitOK},
-		{[]string{"search", "--config", hillstoneConf, "--offline", "--resolve", "--src", "198.51.100.9", "--dst", "lab.invalid", "--service", "tcp/443"}, cli.ExitUsage},
-		{[]string{"parse", "--snapshot-name", "named", "--live"}, cli.ExitUsage},
+		{[]string{"parse", "--device-config", hillstoneConf, "--offline", "--environment", "absent", "--env-file", missing}, cli.ExitOK},
+		{[]string{"search", fixtureDeviceConfig, hillstoneConf, "--offline", "--resolve", "--src", "198.51.100.9", "--dst", "lab.invalid", "--service", "tcp/443"}, cli.ExitUsage},
+		{[]string{"parse", "--snapshot", "named", "--live"}, cli.ExitUsage},
 		{[]string{"hits", "show", "--name", "named", "--live"}, cli.ExitUsage},
 		{[]string{"snapshot", "list", "--live"}, cli.ExitUsage},
 		{[]string{"deploy", "--apply", "--environment", "absent"}, cli.ExitUsage},
@@ -79,15 +79,15 @@ func TestCacheStatusSelection(t *testing.T) {
 			t.Fatalf("empty selector %v broadened the cache scope: %d %s%s", selector, code, out, diag)
 		}
 	}
-	// A configured Firemon fleet stays local even with an installed default environment.
-	if err := os.WriteFile(filepath.Join(dir, "default.yml"), []byte("invalid-profile: true"), 0o600); err != nil {
+	// An explicitly selected environment wins over a malformed default profile.
+	if err := os.WriteFile(filepath.Join(dir, "default.yml"), []byte("invalid-profile: true"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	missing := filepath.Join(home, "missing-firemon-inventory.yml")
-	_, _, diag = runEnv(t, map[string]string{"FIREMON_INVENTORY": missing}, "", "search", "--src", "192.0.2.1", "--dst", "192.0.2.2", "--service", "443")
-	if !strings.Contains(diag, missing) {
-		t.Fatalf("local inventory: %s", diag)
+	code, out, diag = run(t, "", "cache", "status", "--environment", "lab", "--select", "id=west", "--json")
+	if code != cli.ExitOK || json.Unmarshal([]byte(out), &doc) != nil || len(doc.Result.Devices) != 1 || doc.Result.Devices[0].ID != "west" {
+		t.Fatalf("explicit environment lost selection: %d %s%s", code, out, diag)
 	}
+
 }
 
 func TestEnvironmentEvidence(t *testing.T) {
@@ -159,22 +159,27 @@ func TestEnvironmentEvidence(t *testing.T) {
 func checkEvidence(t *testing.T, args []string, want int, source cache.Source, failed bool) bool {
 	t.Helper()
 	code, out, diag := run(t, "", append(args, "--environment", "lab", "--json")...)
+	command := args[0]
+	if command == "hits" {
+		command += "." + args[1]
+	}
 	var doc struct {
+		Schema    string
 		Result    json.RawMessage
-		Freshness struct {
+		Freshness []struct {
 			Skipped string
 			Attempt json.RawMessage
 			Receipt cache.Receipt
 			Failure failure.Code
 		}
 	}
-	if code != want || json.Unmarshal([]byte(out), &doc) != nil || doc.Freshness.Receipt.Source != source || (doc.Freshness.Failure != "") != failed || (string(doc.Result) == "null") != (want == cli.ExitError) {
+	if code != want || json.Unmarshal([]byte(out), &doc) != nil || len(doc.Freshness) != 1 || doc.Schema != "firemon."+command+".v1" || doc.Freshness[0].Receipt.Source != source || (doc.Freshness[0].Failure != "") != failed || (string(doc.Result) == "null") != (want == cli.ExitError) {
 		t.Fatalf("%v: code=%d stdout=%s stderr=%s", args, code, out, diag)
 	}
-	if source == cache.SourceFallback && doc.Freshness.Skipped == "" && len(doc.Freshness.Attempt) == 0 {
+	if source == cache.SourceFallback && doc.Freshness[0].Skipped == "" && len(doc.Freshness[0].Attempt) == 0 {
 		t.Fatalf("fallback missing attempted refresh: %s", out)
 	}
-	return len(doc.Freshness.Attempt) > 0
+	return len(doc.Freshness[0].Attempt) > 0
 }
 
 func configureFailedRefresh(t *testing.T, dir string) {

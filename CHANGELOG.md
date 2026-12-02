@@ -4,6 +4,12 @@ All notable changes are documented here, following [Keep a Changelog](https://ke
 
 ## [Unreleased]
 
+## v0.13.0（2026-12-02）
+
+- 用 `cache import DIR` 导入备份、`--snapshot ID` 复核固定证据。设备清单选择与防火墙 HA 拓扑分别由 `--environment`、`--topology` 指定。单文件解析使用 `parse --device-config FILE`。
+- `change show` 审阅导出的方案，`change plan --plan-file FILE` 校验目标并保存。`change apply DIGEST --confirm DIGEST` 返回独立执行 ID，供 `change verify` 复核。
+- 查询的 JSON 使用统一结果文档。设备筛选一律使用 `--select`，收敛计划使用 `--finding` 选择检查结果。策略命中计数按物理成员及其观测时间归档。
+
 ## v0.12.0（2026-12-02）
 
 - 访问工单按流量列出现状，再按防火墙展示命中的策略定义。修改方案包含修改前的字段、新增成员和修改后的定义，新策略标明插入位置。默认文本和 Markdown 工单直接列出评估设备、命中规则的厂商配置，以及已验证方案的变更和回退命令。

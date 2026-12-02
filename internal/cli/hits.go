@@ -27,7 +27,7 @@ func newHitsCmd(o *options) *cobra.Command {
 	parent := &cobra.Command{Use: "hits", Short: "采集、导入和查看物理成员的策略命中计数",
 		Long: "命中计数属于单个物理成员。收敛审查使用相应配置和观察窗口内的计数，评估集群时还需核对所有成员的证据。"}
 	live := &cobra.Command{
-		Use:     "collect [--environment 环境 | --host 地址 --vendor 厂商 --name 快照名]",
+		Use:     "collect [--environment 环境 | --host 地址 --vendor 厂商 --name 成员名]",
 		Short:   "读取指定物理成员的策略命中计数",
 		Long:    "直连设备时，比对采集前后的配置指纹并按 --name 归档。使用共享环境时，按 --select 选择物理成员，读取厂商默认策略集的计数（PAN-OS 为 vsys1 安全规则）。--offline 只读缓存，--live 强制刷新；JSON 附采集时间和回执。",
 		Example: "  firemon hits collect --host 192.0.2.10 --vendor paloalto --name edge-a\n  firemon hits collect --environment lab --select site=dc1 --offline --json",
@@ -57,7 +57,7 @@ func newHitsCmd(o *options) *cobra.Command {
 		},
 	}
 	imp := &cobra.Command{
-		Use:     "import --file 计数文件 --name 快照名",
+		Use:     "import --file 计数文件 --name 成员名",
 		Short:   "从 JSON 或 CSV 文件归档策略命中计数",
 		Long:    "CSV 需要表头 rule,hits，可选列为 last_hit、first_hit、reset 和 taken。时间使用 RFC 3339。taken 是设备采集时刻，导入时间单独记录。JSON 可保留设备身份、配置指纹和计数起点。",
 		Example: "  firemon hits import --name edge-a --file edge-a-counters.csv",
@@ -66,12 +66,12 @@ func newHitsCmd(o *options) *cobra.Command {
 	}
 	imp.Flags().StringVar(&file, "file", "", "设备策略命中计数文件（JSON 或 CSV）")
 	show := &cobra.Command{
-		Use:     "show --name 快照名",
+		Use:     "show --name 成员名",
 		Short:   "查看该成员最近归档的计数及观察时间",
 		Example: "  firemon hits show --name edge-a -v",
 		Args:    snapshotArgs(&name),
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			store, err := bootstrap.OpenSnapshots(o.store)
+			store, err := bootstrap.OpenHitStore(o.store)
 			if err != nil {
 				return err
 			}
@@ -86,7 +86,7 @@ func newHitsCmd(o *options) *cobra.Command {
 		},
 	}
 	for _, c := range []*cobra.Command{live, imp, show} {
-		c.Flags().StringVar(&name, "name", "", "命中计数所属物理成员的快照名称")
+		c.Flags().StringVar(&name, "name", "", "命中计数所属物理成员名称")
 		c.Flags().BoolVarP(&verbose, "verbose", "v", false, "逐条列出策略计数、首次命中、最近命中和复位时间")
 	}
 	parent.AddCommand(live, imp, show)
@@ -94,15 +94,26 @@ func newHitsCmd(o *options) *cobra.Command {
 }
 
 func (o *options) saveHits(cmd *cobra.Command, name, file string, verbose bool) error {
-	store, err := bootstrap.OpenSnapshots(o.store)
+	store, err := bootstrap.OpenHitStore(o.store)
 	if err != nil {
 		return err
 	}
-	baseline, err := o.loadStored(cmd.Context(), store, name)
-	if err != nil && !errors.Is(err, filestore.ErrNotFound) {
-		return err
+	baseline := filestore.Snapshot{Device: name}
+	if o.fixedSet != nil {
+		loaded, p, d, err := o.loadFixed(cmd.Context())
+		if err != nil {
+			return err
+		}
+		if d.ID != name {
+			return &usageError{fmt.Errorf("--name %s 与所选物理成员 %s 不符", name, d.ID)}
+		}
+		baseline.Host = d.Mgmt.String()
+		baseline.Vendor = p.Vendor
+		baseline.Config = loaded.Config
+		baseline.Fingerprint = loaded.Firewall.Fingerprint()
+		baseline.ServiceBook = p.Services
+		baseline.TimeZone = loaded.Config.Location.String()
 	}
-	baseline.Device = name
 	var snap hits.Snapshot
 	if file == "" {
 		snap, err = o.collectHits(cmd, baseline)
@@ -125,8 +136,6 @@ func (o *options) saveHits(cmd *cobra.Command, name, file string, verbose bool) 
 	}
 	return printHits(o, cmd, snap, source, verbose)
 }
-
-const hitsSchema = "firemon.hits.v1"
 
 func (o *options) environmentHits(cmd *cobra.Command, verbose bool) error {
 	ctx := cmd.Context()
@@ -188,7 +197,7 @@ func (o *options) reportCounterEvidence(cmd *cobra.Command, p bootstrap.Platform
 		}
 	}
 	if o.json {
-		return errors.Join(readErr, ncli.WriteResult(cmd.OutOrStdout(), hitsSchema, result, f))
+		return errors.Join(readErr, ncli.WriteCommandResult(cmd, result, []cache.Freshness{f}))
 	}
 	return readErr
 }
@@ -216,7 +225,7 @@ func (o *options) readHitFile(name, file string) (hits.Snapshot, error) {
 }
 
 func (o *options) collectHits(cmd *cobra.Command, baseline filestore.Snapshot) (hits.Snapshot, error) {
-	if _, err := snapshotHost(baseline.Host, o.device.host); err != nil {
+	if _, err := filestore.BindHost(baseline.Host, o.device.host); err != nil {
 		return hits.Snapshot{}, err
 	}
 	p, err := o.hitPlatform(baseline)
@@ -259,10 +268,10 @@ func (o *options) hitPlatform(baseline filestore.Snapshot) (bootstrap.Platform, 
 
 func printHits(o *options, cmd *cobra.Command, snap hits.Snapshot, source string, verbose bool) error {
 	if o.json {
-		return ncli.WriteResult(cmd.OutOrStdout(), hitsSchema, snap, struct {
+		return ncli.WriteCommandResult(cmd, snap, []struct {
 			Source     string    `json:"source"`
 			RecordedAt time.Time `json:"recorded_at,omitzero"`
-		}{source, snap.Taken})
+		}{{source, snap.Taken}})
 	}
 	seen := make(map[string]bool, len(snap.Counters))
 	index := snap.Indexed()
@@ -303,4 +312,24 @@ func hitTime(t time.Time) string {
 		return "未记录"
 	}
 	return t.Format(time.RFC3339)
+}
+
+func snapshotArgs(name *string, required ...string) cobra.PositionalArgs {
+	return usageArgs(func(cmd *cobra.Command, args []string) error {
+		if err := cobra.NoArgs(cmd, args); err != nil {
+			return err
+		}
+		if *name == "" {
+			return errors.New("请用 --name 指定物理成员名称")
+		}
+		if err := filestore.ValidateName(*name); err != nil {
+			return fmt.Errorf("--name %q 不是有效的成员名称，请填写单个目录名（最长 128 字节）", *name)
+		}
+		for _, flag := range required {
+			if cmd.Flags().Lookup(flag).Value.String() == "" {
+				return fmt.Errorf("%s 需要 --%s，请查看 %s --help", cmd.CommandPath(), flag, cmd.CommandPath())
+			}
+		}
+		return nil
+	})
 }

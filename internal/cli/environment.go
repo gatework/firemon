@@ -22,10 +22,10 @@ import (
 	"github.com/gatework/firemon/internal/workflow"
 )
 
-func newCacheCmd(o *options) *cobra.Command {
-	parent := cachecmd.Command(func(cmd *cobra.Command) (cachecmd.Scope, error) {
+func newCacheCmd(o *options, group cachecmd.Factory) *cobra.Command {
+	parent := group(func(cmd *cobra.Command) (cachecmd.Scope, error) {
 		if o.profile == nil {
-			return cachecmd.Scope{}, &usageError{errors.New("请使用 --environment 指定设备环境")}
+			return cachecmd.Scope{}, &usageError{fmt.Errorf("请使用 --environment 指定设备环境")}
 		}
 		sel, filter, err := o.firewallSelection()
 		if err != nil {
@@ -33,23 +33,15 @@ func newCacheCmd(o *options) *cobra.Command {
 		}
 		return cachecmd.Open(cmd.Context(), *o.profile, sel, filter.Match)
 	})
-	for _, cmd := range parent.Commands() {
-		cmd.Args = usageArgs(cmd.Args)
-		if cmd.Name() == "import" {
-			cmd.Use = "import 目录"
-			cmd.Long = "将配置备份或设备命令回显导入所选环境的本地缓存。按清单中的设备身份核对来源，使用 --dry-run 检查将更新的成员。"
-			cmd.Example = "  firemon cache import ./backups --environment lab --select site=dc1 --dry-run"
-		} else {
-			cmd.Long = "查看清单中所选物理成员的配置版本、运行回显覆盖及最近一次采集结果。"
-			cmd.Example = "  firemon cache status --environment lab --select id=edge-a"
-		}
-	}
+	parent.PersistentFlags().StringVar(&o.read.Environment, "environment", "", "设备清单与缓存所属环境")
+	parent.PersistentFlags().StringArrayVar(&o.read.Select, "select", nil, "设备选择器，可重复")
+	parent.PersistentFlags().StringArrayVar(&o.read.Exclude, "exclude", nil, "排除设备")
 	return parent
 }
 
 func (o *options) firewallSelection() (device.Selector, netconnector.FirewallFilter, error) {
 	var f netconnector.FirewallFilter
-	sel, err := device.ParseSelection(o.read.Select, nil)
+	sel, err := device.ParseSelection(o.read.Select, o.read.Exclude)
 	if err != nil {
 		return sel, f, &usageError{err}
 	}
@@ -88,13 +80,23 @@ func (o *options) loadEnvironment(ctx context.Context) (workflow.Loaded, bootstr
 	if err != nil {
 		return empty, p, err
 	}
-	found, selectedVendor, err := filter.Select(configs.Inventory, sel)
+	found, _, err := filter.Select(configs.Inventory, sel)
 	if err != nil {
 		return empty, p, &usageError{err}
 	}
+	return o.loadDevice(ctx, configs, found)
+}
+
+type configurationReader interface {
+	Read(ctx context.Context, d device.Device, mode cache.Mode) (archive.Observation, error)
+}
+
+func (o *options) loadDevice(ctx context.Context, configs configurationReader, found device.Device) (workflow.Loaded, bootstrap.Platform, error) {
+	var empty workflow.Loaded
+	selectedVendor, _ := netconnector.FirewallVendor(found.Platform)
 	o.vendor = selectedVendor.String()
 	o.device.host = found.Mgmt.String()
-	p, err = o.platform(ctx)
+	p, err := o.platform(ctx)
 	if err != nil {
 		return empty, p, err
 	}
@@ -153,10 +155,13 @@ func (o *options) parseObservation(ctx context.Context, p bootstrap.Platform, ob
 }
 
 func (o *options) writeReadResult(cmd *cobra.Command, v any) error {
-	if o.evidence == nil {
-		return writeJSON(cmd.OutOrStdout(), v)
+	if len(o.fleetEvidence) > 0 {
+		return ncli.WriteCommandResult(cmd, v, o.fleetEvidence)
 	}
-	return ncli.WriteCommandResult(cmd, v, o.evidence)
+	if o.evidence == nil {
+		return writeJSON(cmd, v)
+	}
+	return ncli.WriteCommandResult(cmd, v, []*readEvidence{o.evidence})
 }
 
 // evidenceReadError retains acquisition evidence even when there is no query result.

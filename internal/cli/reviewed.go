@@ -13,6 +13,7 @@ import (
 
 	"github.com/gatework/firemon"
 	"github.com/gatework/firemon/adapter/netconnector"
+	"github.com/gatework/firemon/deploy"
 	"github.com/gatework/firemon/design"
 	"github.com/gatework/firemon/internal/bootstrap"
 	"github.com/gatework/firemon/internal/workflow"
@@ -98,7 +99,7 @@ func (o *options) readReview(cmd *cobra.Command, path string) (*planfile.Documen
 func previewReview(cmd *cobra.Command, asJSON bool, verbosity int, d *planfile.Document) error {
 	script := d.Script()
 	if asJSON {
-		return writeJSON(cmd.OutOrStdout(), map[string]any{
+		return writeJSON(cmd, map[string]any{
 			"target": d.Target(), "vendor": d.Vendor(), "baseline": d.Baseline(), "digest": d.Digest(), "require_active": d.RequireActive(), "expected": d.Expected(), "script": script,
 		})
 	}
@@ -107,27 +108,43 @@ func previewReview(cmd *cobra.Command, asJSON bool, verbosity int, d *planfile.D
 	if d.RequireActive() {
 		p.f("下发前须确认目标为 HA 活动成员。\n")
 	}
+	p.f("方案摘要 %s\n", d.Digest())
 	if verbosity > 0 {
-		p.f("方案摘要 %s\n配置基线 %s\n预期配置指纹 %s\n", d.Digest(), d.Baseline(), d.Expected())
+		p.f("配置基线 %s\n预期配置指纹 %s\n", d.Baseline(), d.Expected())
 	}
 	printCommands(p, "下发命令", script.Commands)
 	printCommands(p, "回退命令", script.Rollback)
 	return p.err
 }
 
-func (o *options) deployProposal(cmd *cobra.Command, in intentFlags, loaded workflow.Loaded, platform bootstrap.Platform, doc *planfile.Document) (workflow.Proposal, error) {
+func (o *options) proposedChange(cmd *cobra.Command, in intentFlags, loaded workflow.Loaded, platform bootstrap.Platform, doc *planfile.Document) (*design.Plan, error) {
 	if doc != nil {
-		plan, s, err := doc.ReplayContext(cmd.Context(), loaded.Firewall, platform, o.deps.Now())
+		plan, _, err := doc.ReplayContext(cmd.Context(), loaded.Firewall, platform, o.deps.Now())
 		if errors.Is(err, planfile.ErrReview) {
-			return workflow.Proposal{}, fmt.Errorf("设备 %s 的当前配置或验证结果与已审阅方案不一致，请基于最新配置重新导出方案：%w", doc.Target().Label(), err)
+			return nil, fmt.Errorf("设备 %s 的当前配置或验证结果与已审阅方案不一致，请基于最新配置重新导出方案：%w", doc.Target().Label(), err)
 		}
-		return workflow.Proposal{Plan: plan, Script: s, Review: doc}, err
+		return plan, err
 	}
 	in.logSetting = o.logSetting
 	opts := intakeOptions(map[string]bootstrap.Platform{loaded.Host: platform}, map[string]*firemon.Firewall{loaded.Host: loaded.Firewall})
 	intent, err := in.intent(&printer{w: cmd.ErrOrStderr()}, opts)
 	if err != nil {
-		return workflow.Proposal{}, err
+		return nil, err
 	}
-	return workflow.Propose(cmd.Context(), loaded.Firewall, platform, intent, o.deps.Now)
+	return design.New(loaded.Firewall, design.Options{Now: o.deps.Now, Naming: platform.Naming, Capabilities: platform.Capabilities}).PlanContext(cmd.Context(), intent)
+}
+
+func printCommands(p *printer, label string, commands []change.Command) {
+	if len(commands) == 0 {
+		return
+	}
+	p.f("\n%s（%d 条）\n", label, len(commands))
+	for _, c := range commands {
+		p.f("%s\n", c.Display())
+	}
+}
+
+var deploymentPhaseText = map[deploy.Phase]string{
+	deploy.Skipped: "未执行", deploy.Pending: "待确认", deploy.Partial: "已部分写入",
+	deploy.Confirmed: "已确认", deploy.Unconfirmed: "结果未确认", deploy.Failed: "失败",
 }

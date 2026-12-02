@@ -7,7 +7,7 @@ import (
 	"regexp"
 
 	"github.com/gatework/firemon"
-	"github.com/gatework/firemon/adapter/filestore"
+
 	"github.com/gatework/firemon/intake"
 	"github.com/gatework/firemon/internal/bootstrap"
 )
@@ -27,18 +27,10 @@ func vendor(flag, value string) (firemon.Vendor, error) {
 	}
 }
 
-// snapshotError explains a snapshot that cannot be loaded.
-func snapshotError(err error, name, store string) error {
-	if errors.Is(err, filestore.ErrNotFound) {
-		return &usageError{fmt.Errorf("快照 %s 不存在（快照目录 %s）：请用 firemon snapshot list 核对名称，或用 --snapshot-store 指定目录", name, store)}
-	}
-	return fmt.Errorf("读取快照 %s 失败：%w", name, err)
-}
-
 // inventoryError explains an inventory file that cannot be read.
 func inventoryError(err error, path string) error {
 	if errors.Is(err, fs.ErrNotExist) {
-		return &usageError{fmt.Errorf("找不到设备清单文件 %s：用 --inventory 指定，或设置环境变量 FIREMON_INVENTORY", path)}
+		return &usageError{fmt.Errorf("找不到设备清单文件 %s：用 --topology 指定，或设置环境变量 FIREMON_TOPOLOGY", path)}
 	}
 	return &usageError{fmt.Errorf("设备清单文件 %s 有误：%w", path, err)}
 }

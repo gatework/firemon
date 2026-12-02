@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/spf13/cobra"
+	ncli "github.com/gatework/netops/cli"
 
 	"github.com/gatework/firemon"
 	"github.com/gatework/firemon/adapter/filestore"
@@ -68,22 +68,29 @@ func TestCounterExportRetainsUnconfirmedRows(t *testing.T) {
 	}
 	f := cache.Freshness{Device: device.Device{ID: "edge", Mgmt: netip.MustParseAddr("192.0.2.10")}, Receipt: &cache.Receipt{Source: cache.SourceCollected}, Failure: failure.CodeClosed}
 	output := capture.Output{Command: p.HitCountCommand, Raw: "rule id 1 hit count 7", RecordedAt: time.Now().UTC()}
-	cmd := &cobra.Command{}
 	var out bytes.Buffer
-	cmd.SetOut(&out)
-	o := options{json: true}
+	o := options{deps: &Deps{Getenv: func(string) string { return "" }, Stdout: &out}}
+	root := o.root(t.Context())
+	ncli.Configure(root)
+	root.SetOut(&out)
+	cmd, rest, err := root.Find([]string{"hits", "collect"})
+	if err != nil || len(rest) != 0 || cmd.CommandPath() != "firemon hits collect" {
+		t.Fatal(cmd, rest, err)
+	}
+	o.json = true
 	closeErr := failure.New(failure.CodeClosed, "close")
 	if err := o.reportCounterEvidence(cmd, p, output, f, closeErr, false); !errors.Is(err, closeErr) {
 		t.Fatal(err)
 	}
 	var doc struct {
-		Schema string
-		Result struct {
+		Schema    string
+		Freshness []cache.Freshness
+		Result    struct {
 			Counters    []hits.Counter
 			Unconfirmed bool
 		}
 	}
-	if err := json.Unmarshal(out.Bytes(), &doc); err != nil || doc.Schema != hitsSchema || !doc.Result.Unconfirmed || len(doc.Result.Counters) != 1 || doc.Result.Counters[0].Hits != 7 {
+	if err := json.Unmarshal(out.Bytes(), &doc); err != nil || doc.Schema != "firemon.hits.collect.v1" || len(doc.Freshness) != 1 || doc.Freshness[0].Device.ID != "edge" || doc.Freshness[0].Failure != failure.CodeClosed || doc.Freshness[0].Receipt.Source != cache.SourceCollected || !doc.Result.Unconfirmed || len(doc.Result.Counters) != 1 || doc.Result.Counters[0].Hits != 7 {
 		t.Fatalf("lost diagnostic counters: %s %v", out.Bytes(), err)
 	}
 	if _, err := hits.Decode(&out, time.Time{}, time.Time{}); !errors.Is(err, hits.ErrFormat) {

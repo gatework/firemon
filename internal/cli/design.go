@@ -8,8 +8,6 @@ import (
 	"github.com/gatework/firemon"
 	"github.com/gatework/firemon/design"
 	"github.com/gatework/firemon/intake"
-	"github.com/gatework/netops/change"
-	"github.com/gatework/netops/device"
 )
 
 // intentFlags extend the traffic flags with what a new rule records.
@@ -47,13 +45,6 @@ func (i *intentFlags) intent(p *printer, opts intake.Options) (design.Intent, er
 	intent.NoLog, intent.LogSetting, intent.NAT = i.noLog, i.logSetting, nat
 	intent.Override = true // As in search, any denial bypass is shown for review.
 	return intent, nil
-}
-
-type proposalView struct {
-	*design.Plan
-	ChangeList []string      `json:"changes"`
-	Target     device.Device `json:"target"`
-	Script     change.Script `json:"script"`
 }
 
 func printProposal(p *printer, plan *design.Plan, fw *firemon.Firewall, verbosity int) {
@@ -112,5 +103,5 @@ func printProposal(p *printer, plan *design.Plan, fw *firemon.Firewall, verbosit
 
 // printNativeScript preserves the vendor renderer's order and indentation in both directions.
 func printNativeScript(p *printer, script design.Script) {
-	p.f("  变更命令：\n%s  回退命令：\n%s", commandText(script.Commands), commandText(script.Rollback))
+	p.f("\n  变更命令：\n%s\n  回退命令：\n%s", commandText(script.Commands), commandText(script.Rollback))
 }

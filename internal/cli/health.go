@@ -21,15 +21,15 @@ type healthFlags struct {
 func newHealthCmd(o *options) *cobra.Command {
 	var f healthFlags
 	cmd := &cobra.Command{
-		Use:   "health [--config 配置文件 | --snapshot-name 快照名 | --backup-dir 备份目录 | --inventory 清单文件]",
+		Use:   "health",
 		Short: "评估策略健康分，定位优先处理的配置问题",
 		Long: "从本地配置、具名快照或设备清单审查策略。按独立防火墙或 HA 集群评分，每个集群注明实际评估的物理成员。\n" +
 			"汇总无效策略、过宽放通、日志缺失、闲置对象和解析问题，并给出沿用本次配置来源的处理命令。用 -v 查看各项扣分的占比和权重。",
-		Example: "  firemon health --config edge.conf -v\n  firemon health --inventory fleet.yml --backup-dir ./backups --format markdown",
+		Example: "  firemon health --environment lab --select id=edge-a --offline -v\n  firemon health --environment lab --snapshot ID --topology fleet.yml --format markdown",
 		Args:    usageArgs(cobra.NoArgs),
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			if o.file == "" && o.snapshot == "" && (o.device.host != "" || o.inventoryFile == "" && o.backupDir == "") {
-				return &usageError{errors.New("请用 --config 配置文件或 --snapshot-name 快照名评估单台，用 --backup-dir 备份目录或 --inventory 清单文件与快照评估清单中的设备")}
+			if o.fixedSet == nil && o.profile == nil {
+				return &usageError{errors.New("请用 --environment 选择设备环境，或选择 --snapshot 固定快照")}
 			}
 			return o.health(cmd, f)
 		},
@@ -106,7 +106,7 @@ func (o *options) health(cmd *cobra.Command, f healthFlags) error {
 		report.Priorities = append(report.Priorities, healthPriority{Priority: pr, NextCommand: o.healthCommand(pr, evaluated)})
 	}
 	if o.format == formatJSON {
-		return writeJSON(cmd.OutOrStdout(), report)
+		return o.writeReadResult(cmd, report)
 	}
 	p := &printer{w: cmd.OutOrStdout()}
 	printHealth(p, report, o.format == formatMarkdown, f.verbosity > 0)
@@ -237,23 +237,33 @@ func (o *options) reviewSourceArgs(args []string, memberOnly bool, cluster strin
 		add("--timezone", o.timezone)
 	}
 	add("--predefined-service", o.book)
+	if o.hitsDirectory != "" {
+		add("--hits-dir", o.hitsDirectory)
+	}
+	environment := o.read.Environment
+	if o.fixedSet != nil {
+		environment = o.fixedSet.Manifest.Environment
+	} else if o.profile != nil {
+		environment = o.profile.Name
+	}
+	add("--environment", environment)
+	if o.read.Offline {
+		args = append(args, "--offline")
+	} else if o.read.Live {
+		args = append(args, "--live")
+	}
+	add("--snapshot", o.snapshotID)
+	if !memberOnly {
+		add("--topology", o.inventoryFile)
+	}
 	if memberOnly || o.single() {
-		if o.single() {
-			add("--vendor", o.vendor)
-		}
 		add("--host", member.Host)
-		if member.Evidence.Snapshot != "" {
-			add("--snapshot-name", member.Evidence.Snapshot)
-			add("--snapshot-store", o.store)
-		} else {
-			add("--config", member.Evidence.File)
-		}
 	} else {
-		add("--inventory", o.inventoryFile)
-		if o.backupDir != "" {
-			add("--backup-dir", o.backupDir)
-		} else {
-			add("--snapshot-store", o.store)
+		for _, v := range o.read.Select {
+			add("--select", v)
+		}
+		for _, v := range o.read.Exclude {
+			add("--exclude", v)
 		}
 		// The cluster flag parses comma-separated fields after shell quoting.
 		if strings.ContainsAny(cluster, ",\"\r\n") {

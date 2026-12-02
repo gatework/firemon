@@ -20,7 +20,7 @@ func TestLayout(t *testing.T) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "firemon.yml"), []byte("timezone: Asia/Shanghai\ninventory: firemon/inventory.yaml\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "firemon.yml"), []byte("timezone: Asia/Shanghai\ntopology: firemon/inventory.yaml\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, ".env"), []byte("FIREMON_PASSWORD=file\nFIREMON_ENABLE_PASSWORD=file\nFIREMON_TIMEZONE=UTC\n"), 0o600); err != nil {
@@ -33,7 +33,7 @@ func TestLayout(t *testing.T) {
 		t.Errorf("settings discovered at %q", got)
 	}
 	data := filepath.Join(home, ".local", "share", "gatework", "firemon")
-	if got := defaultStore(getenv); got != filepath.Join(data, "snapshots") {
+	if got := defaultStore(getenv); got != filepath.Join(data, "hits") {
 		t.Errorf("store %q", got)
 	}
 	if got := defaultJournalRoot(getenv); got != filepath.Join(data, "deploy") {
@@ -44,13 +44,13 @@ func TestLayout(t *testing.T) {
 	cmd := &cobra.Command{}
 	cmd.SetContext(t.Context())
 	cmd.Flags().String("env-file", "", "")
-	cmd.Flags().String("inventory", "", "")
+	cmd.Flags().String("topology", "", "")
 	cmd.Flags().String("timezone", "", "")
-	cmd.Flags().String("store", "", "")
+	cmd.Flags().String("hits-dir", "", "")
 	if err := o.resolveDefaults(cmd); err != nil {
 		t.Fatal(err)
 	}
-	if o.timezone != "UTC" || o.store != filepath.Join(data, "snapshots") ||
+	if o.timezone != "UTC" || o.store != filepath.Join(data, "hits") ||
 		o.inventoryFile != filepath.Join(dir, "firemon", "inventory.yaml") {
 		t.Errorf("defaults timezone=%q store=%q inventory=%q", o.timezone, o.store, o.inventoryFile)
 	}

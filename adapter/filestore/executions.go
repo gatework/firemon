@@ -2,6 +2,7 @@ package filestore
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"slices"
 
 	"github.com/gatework/netops/apply"
+	"github.com/gatework/netops/evidence"
 	"github.com/gatework/netops/store"
 	"github.com/gatework/netops/store/journal"
 
@@ -41,8 +43,82 @@ func receiptPath(planID, deviceID string) string {
 	return "receipts/" + store.Name(planID) + "/" + store.Name(deviceID) + ".json"
 }
 
-// Receipt returns the last durable receipt of this plan on this physical device.
-func (j *Executions) Receipt(ctx context.Context, planID, deviceID string) (r deploy.Receipt, found bool, err error) {
+// Receipt resolves all physical write evidence in one lookup. A sent command
+// journal without phase evidence is returned as an unresolved physical attempt.
+func (j *Executions) Receipt(ctx context.Context, id apply.Identity) (deploy.Receipt, bool, error) {
+	r, found, err := j.physicalReceipt(ctx, id.PlanID, id.Device.ID)
+	if err != nil {
+		return r, found, err
+	}
+	if found && r.MayHaveWritten() {
+		key, err := resolutionPath(r)
+		if err != nil {
+			return r, false, err
+		}
+		var v deploy.Reconciliation
+		switch err := j.files.ReadJSON(ctx, key, 4096, &v); {
+		case err == nil:
+			r.Reconciliation = &v
+		case !errors.Is(err, store.ErrNotFound):
+			return r, false, err
+		}
+		return r, true, nil
+	}
+	rec, sent, err := j.priorCommands(ctx, id)
+	if err != nil || !sent {
+		return r, found, err
+	}
+	r = deploy.Receipt{Record: rec, Previous: true, ReportUnconfirmed: true, Writes: deploy.Unconfirmed, Readback: deploy.Unconfirmed, Persistence: deploy.Unconfirmed, Snapshot: deploy.Skipped}
+	if rec.Observed != "" {
+		r.Readback = deploy.Confirmed
+	}
+	return r, true, deploy.ErrUnconfirmedExecution
+}
+
+// Reconcile attaches an independently journaled dry read to the exact previous receipt.
+func (j *Executions) Reconcile(ctx context.Context, r deploy.Receipt, v deploy.Reconciliation) error {
+	at, err := journal.OpenAttempt(ctx, j.files.Root(), v.Attempt)
+	if err != nil {
+		return err
+	}
+	id := r.Record.Identity
+	rec, err := at.Record(ctx, at.Plan, firemon.ManagementID(id.Device.Mgmt))
+	if err != nil {
+		return err
+	}
+	if !v.Observed.Valid() || rec.Observed != v.Observed || rec.Unconfirmed || rec.Mode != apply.ModeDryRun || rec.Sent() ||
+		(rec.Status != apply.StatusDryRun && rec.Status != apply.StatusSatisfied) ||
+		string(r.ReviewDigest) != at.Plan || rec.Identity.PlanDigest != id.PlanDigest || rec.Identity.Baseline != id.Baseline ||
+		rec.Identity.Device.Mgmt.Unmap() != id.Device.Mgmt.Unmap() || rec.Identity.Device.Platform != id.Device.Platform {
+		return deploy.ErrReviewMismatch
+	}
+	key, err := resolutionPath(r)
+	if err != nil {
+		return err
+	}
+	_, err = j.files.WriteJSON(ctx, key, v)
+	return err
+}
+
+// SaveReceipt atomically replaces the current receipt.
+func (j *Executions) SaveReceipt(ctx context.Context, r deploy.Receipt) error {
+	id := r.Record.Identity
+	_, err := j.files.WriteJSON(ctx, receiptPath(id.PlanID, id.Device.ID), r)
+	return err
+}
+
+// Another attempt with the same wire commands has a distinct receipt and cannot
+// inherit this reconciliation.
+func resolutionPath(r deploy.Receipt) (string, error) {
+	r.Previous, r.Reconciliation = false, nil
+	b, err := json.Marshal(r)
+	if err != nil {
+		return "", fmt.Errorf("filestore: encode original deployment receipt: %w", err)
+	}
+	return "reconciliations/" + string(evidence.DigestOf(b)) + ".json", nil
+}
+
+func (j *Executions) physicalReceipt(ctx context.Context, planID, deviceID string) (r deploy.Receipt, found bool, err error) {
 	records, err := deviceRecords(ctx, j.files, path.Dir(receiptPath(planID, deviceID)), planID, deviceID,
 		func(r deploy.Receipt) apply.Identity { return r.Record.Identity })
 	if err != nil || len(records) == 0 {
@@ -91,10 +167,10 @@ func deviceRecords[T any](ctx context.Context, files *store.Store, dir, planID, 
 	return matches, nil
 }
 
-// LegacyExecution finds a possibly sent command record without a deployment
+// priorCommands finds a possibly sent command record without a deployment
 // receipt. Older releases keyed their record by the first 16 hex digits of
 // the wire digest. The full digest, baseline and physical device must agree.
-func (j *Executions) LegacyExecution(ctx context.Context, id apply.Identity) (apply.Record, bool, error) {
+func (j *Executions) priorCommands(ctx context.Context, id apply.Identity) (apply.Record, bool, error) {
 	if id.PlanID == "" || !id.PlanDigest.Valid() || !id.Baseline.Valid() {
 		return apply.Record{}, false, errors.New("filestore: incomplete execution identity")
 	}
@@ -122,13 +198,6 @@ func (j *Executions) LegacyExecution(ctx context.Context, id apply.Identity) (ap
 		}
 	}
 	return apply.Record{}, false, nil
-}
-
-// SaveReceipt atomically replaces the current receipt.
-func (j *Executions) SaveReceipt(ctx context.Context, r deploy.Receipt) error {
-	id := r.Record.Identity
-	_, err := j.files.WriteJSON(ctx, receiptPath(id.PlanID, id.Device.ID), r)
-	return err
 }
 
 // NewBatch uses UTC+8 seconds with an optional two-digit collision suffix.

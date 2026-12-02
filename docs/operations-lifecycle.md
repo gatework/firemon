@@ -4,10 +4,10 @@ Firemon 的工作单元是一笔访问需求、一台物理设备和该设备的
 
 ## 设备管理
 
-- **登记物理设备。** 设备清单保存厂商、管理地址、成员、快照别名和受保护网段。HA 查询报告指出参与计算的成员及配置来源。导出变更时，以该成员的管理地址作为设备 ID 和租约标识，以设备名作为展示名称。
-- **形成基线。** `collect --host 管理地址 --vendor 厂商 --name 快照名` 从设备采集运行配置，`snapshot import --config 备份 --name 快照名` 导入已有备份。`snapshot list` 列出已保存的配置基线。`adapter/filestore` 将原文和解析模型按内容保存，最后原子发布包含两个摘要的元数据。写入中断后可继续读取上一代。
-- **识别备份。** `--backup-dir` 从文件名提取 IPv4 或 IPv6 管理地址，再按配置语法识别厂商。`--config` 与显式 `--vendor` 冲突时，采集会报告错误。自动识别、时区提取和解析使用同一次读取的内容。
-- **重新使用基线。** 从快照别名打开配置时检查厂商、管理地址和指纹。已绑定管理地址的别名再次导入备份时，须提供同一地址。模型版本 11 会从原文重新解析旧快照，以恢复分行声明的服务端口、IPv6 路由及 PAN-OS 策略所属的虚拟系统。旧版本导出的变更方案需要重新生成和审阅。重解析期间若有新快照发布，读取方返回新一代。部署读回尝试更新已过期的基线时返回版本冲突。
+- 在环境清单中登记物理成员的稳定 ID、平台和管理地址。在拓扑文件中记录 HA 集群、活动成员及受保护网段。查询报告标出本次评估的物理成员。
+- `collect --environment lab --select id=edge` 在线读取配置并更新缓存。`cache import DIR --environment lab` 导入已有备份，输出固定快照 ID 与逐设备结果。
+- `parse --device-config FILE` 可直接检查一份导出的配置。自动识别、时区提取与解析读取同一份内容，显式厂商与文件不符时返回用法错误。
+- 复核工单时用 `--snapshot ID` 打开固定证据。`snapshot show ID` 列出当时纳入的成员及状态。按设备读取时核对身份、配置摘要与证据时间。
 
 设备清单中的 `zones[]` 和 `protected[]` 均可填写 `virtual_router`，省略时绑定设备默认路由器。两个租户使用相同前缀时，应在绑定中填写各自的虚拟路由器；查询可用 `--virtual-router` 指定其中一个。透明区域的网段及排除项来自设备清单，三层路径还要核对接口与路由。带管理标记的接口网段不参与转发归属。
 
@@ -37,7 +37,7 @@ Firemon 的工作单元是一笔访问需求、一台物理设备和该设备的
 ## 配置下发
 
 - **封存审阅内容。** `planfile.Seal` 写入物理目标、模型版本、初始和预期指纹、可重建的工单或安全清理项，以及完整正向、回退命令。SDK 的 `deploy.Review` 可直接接收解码后的 `*planfile.Document`。厂商驱动通过 `deploy.Writer` 返回包含事务边界的两套命令。
-- **执行前复查。** `deploy --plan-file` 默认离线展示目标、变更摘要、下发与回退命令。显式执行时先查历史回执，在单设备租约内重查基线、目标与同一会话的 HA 角色。已有待提交的候选变更、未确认的活动成员、变化的基线或不同的命令序列都会阻止写入。
+- **执行前复查。** `change show FILE` 离线展示目标、变更摘要、下发与回退命令。显式执行时先查历史回执，在单设备租约内重查基线、目标与同一会话的 HA 角色。已有待提交的候选变更、未确认的活动成员、变化的基线或不同的命令序列都会阻止写入。
 - **判读回执。** 分别查看已发送命令、回读、PAN-OS 提交或 StoneOS 保存、会话结束以及本地快照刷新。遇到已发送或可能已发送的旧批次记录，依据回执核对设备。若设备已经持久化但快照刷新失败，重新采集即可补充本地记录。
 - **复查物理成员。** 同一管理地址的多个设备清单别名共用执行记录。PAN-OS 提交前在同一会话复查基线和 HA 角色，StoneOS 保存前复查角色。另一次审阅遇到旧回执时，按原回执展示已经发送的命令。回滚脚本须与原审阅摘要相符。历史回执的实测配置指纹必须等于审阅方案的预期指纹。缺少证明或指纹不一致时，离线查询和加锁执行入口均将该批次视为待核实。
 
@@ -74,18 +74,20 @@ AlgoSec FireFlow 在实施后将设备策略与访问工单复核。本项目把
 下面使用文档示例地址。用备份设计时，`--host` 标识该备份所属的管理地址。使用已经记录地址的快照或设备清单，也可以直接导出。
 
 ```sh
-firemon search --config edge.conf --host 192.0.2.10 \
+firemon search --environment lab --snapshot "$SNAPSHOT" --host 192.0.2.10 \
   --src 10.0.1.5 --dst 172.16.0.40 --service app:ssh --name REQ-104 \
   --plan-out ./review
-firemon block --snapshot-name edge --dst 203.0.113.66 --plan-out ./review
-firemon converge plan --snapshot-name edge --plan-out ./review
+firemon block --environment lab --snapshot "$SNAPSHOT" --select id=edge --dst 203.0.113.66 --plan-out ./review
+firemon converge plan --environment lab --snapshot "$SNAPSHOT" --select id=edge --plan-out ./review
 ```
 
 导出文件名包含成员名和完整摘要。每个文件对应一台设备，批量工单在这台设备上共享原始基线，并按工单顺序复验。把需要执行的文件路径赋给 `PLAN`，先预览，再在变更窗口内执行。
 
 ```sh
-firemon deploy --plan-file "$PLAN" -vv
-firemon deploy --plan-file "$PLAN" --ssh-user ops --apply --refresh-snapshot edge
+firemon change show "$PLAN" -vv
+firemon change plan --environment lab --snapshot "$SNAPSHOT" --select id=edge --plan-file "$PLAN"
+firemon change apply "$DIGEST" --confirm "$DIGEST"
+firemon change verify "$ATTEMPT"
 ```
 
 摘要用于比对工单中审阅的文件。设备登录、执行确认和可选的 `--authz` 授权策略负责控制操作权限。若运行配置已经改变，重新导出并审阅新方案。回执分别记录命令写入、配置回读、设备保存或提交、会话收尾和本地快照刷新。同一份已发送的方案再次提交时，可以查看已记录的结果。
@@ -106,7 +108,7 @@ StoneOS 从备份的排除行核对地址对象和对象组的展开结果。PAN
 
 | 环节 | 运维人员给定的输入 | 验收条件 |
 | --- | --- | --- |
-| 设备管理 | 已绑定地址的快照别名，再导入另一管理地址的备份 | 导入返回地址冲突，旧快照仍能按原指纹打开。 |
+| 设备管理 | 在环境清单中将快照地址改配给另一台设备，再重放旧快照 | 读取拒绝身份不匹配的设备。 |
 | 策略查询 | 仅允许 TCP 源端口 3010 到目的端口 443 的规则，后接拒绝规则 | 分别以源端口 3010 和 4010 查询，同一目的端口得到放通和拒绝。 |
 | 策略设计 | PAN-OS 上同一对端点，输入 `--service app:ping` | 放通与封堵各生成带明确应用和 `application-default` 的规则，审批摘要列出应用。更换 ICMP 类型或应用后，原判定保持一致。 |
 | 配置下发 | 重新打开一份历史方案，回执中的命令和确认数同时被截短 | 离线查询和持有租约的执行入口均报告回执不完整，设备不收到第二批命令。 |

@@ -59,7 +59,7 @@ func newCheckCmd(o *options) *cobra.Command {
 		Example: "  # 核查两个源地址访问同一目的的 TCP 端口（使用已配置的快照和设备清单）\n" +
 			"  firemon search --src 192.0.2.5,198.51.100.3 --dst 203.0.113.10 --service 8011\n" +
 			"  # 使用配置备份核对透明防火墙的区域间访问\n" +
-			"  firemon search --config edge.txt --from-zone trust --to-zone dmz --src 10.0.0.5 --dst 172.16.0.10 --service tcp/443 --no-design -v\n" +
+			"  firemon search --environment lab --select id=edge-a --offline --from-zone trust --to-zone dmz --src 10.0.0.5 --dst 172.16.0.10 --service tcp/443 --no-design -v\n" +
 			"  # 按 CSV 顺序评估工单，输出带现有策略和变更、回退命令的 Markdown 工单\n" +
 			"  firemon search --file tickets.csv --format markdown",
 		Args: func(_ *cobra.Command, args []string) error {
@@ -280,7 +280,7 @@ func attachScripts(rep *report.Report, platforms map[string]bootstrap.Platform) 
 // single reports a command run on one firewall named by --config,
 // --snapshot-name or --host rather than on the inventory.
 func (o *options) single() bool {
-	return o.profile != nil || o.file != "" || o.snapshot != "" || o.device.host != ""
+	return o.file != "" || o.device.host != ""
 }
 
 // checkFleet loads the inventory: one firewall from --config or --snapshot-name,
@@ -292,7 +292,7 @@ func (o *options) checkFleet(cmd *cobra.Command) (*inventory.Inventory, map[stri
 		if err != nil {
 			return nil, nil, nil, err
 		}
-		name := cmp.Or(o.snapshot, loaded.Config.Hostname, "firewall")
+		name := cmp.Or(loaded.Config.Hostname, "firewall")
 		// The operator named the firewall: it answers for every address,
 		// so no part of the request is set aside as not crossing it.
 		everything := inventory.Protection{Firewall: name, Networks: []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0"), netip.MustParsePrefix("::/0")}}

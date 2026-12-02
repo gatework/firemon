@@ -25,7 +25,7 @@ func newBlockCmd(o *options) *cobra.Command {
 			"已显式封堵时列出拒绝策略。需要新增时，列出目标设备、已验证的插入位置、变更命令和回退命令。用 --plan-out 导出方案供 deploy 审阅。\n" +
 			"退出码 0 表示已全部封堵，3 表示已有待执行方案，4 表示至少一项需复核。",
 		Example: "  firemon block --dst 203.0.113.66\n" +
-			"  firemon block --config edge.conf --host 192.0.2.1 --src 198.51.100.7 --service tcp/445 --plan-out plans",
+			"  firemon block --environment lab --select id=edge-a --offline --host 192.0.2.1 --src 198.51.100.7 --service tcp/445 --plan-out plans",
 		Args: func(_ *cobra.Command, args []string) error {
 			if len(args) > 0 {
 				return &usageError{errors.New("不接受位置参数：请用 --src、--dst、--service")}
@@ -106,7 +106,7 @@ func (o *options) block(cmd *cobra.Command, req blockRequest) error {
 		out = append(out, r)
 	}
 	if o.json {
-		if err := writeJSON(cmd.OutOrStdout(), out); err != nil {
+		if err := writeJSON(cmd, out); err != nil {
 			return err
 		}
 	} else if err := printBlock(cmd, req, in.Notes, out, pending, undecided); err != nil {

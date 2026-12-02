@@ -278,7 +278,7 @@ func portListText(ports traffic.PortSet) string {
 }
 
 // DeployCommands returns the rendered set commands followed by
-// CommitCommand: the deployment session collects the set commands and
+// CommitCommand: the deployment session submits the set commands and
 // commits them atomically as one candidate batch.
 func DeployCommands(s design.Script) []string {
 	if len(s.Commands) == 0 {
@@ -287,8 +287,8 @@ func DeployCommands(s design.Script) []string {
 	return append(slices.Clone(s.Commands), CommitCommand)
 }
 
-// CommitCommand ends a deployment: the session commits the set commands
-// before it as one candidate batch.
+// CommitCommand ends a deployment: the session sends the preceding commands
+// as one native candidate batch.
 const CommitCommand = "commit"
 
 // maxNameLength is the PAN-OS limit for object and rule names.

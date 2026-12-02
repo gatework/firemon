@@ -8,17 +8,20 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gatework/firemon"
+	"github.com/gatework/netops/cli/cachecmd"
+	"github.com/gatework/netops/store/snapshot"
+
 	nbootstrap "github.com/gatework/netops/bootstrap"
-	ncli "github.com/gatework/netops/cli"
 
 	"github.com/gatework/firemon/adapter/yamlfile"
+	ncli "github.com/gatework/netops/cli"
 	"github.com/gatework/netops/cli/settings"
 
 	"github.com/gatework/netops/term"
 
 	"github.com/spf13/cobra"
 
-	"github.com/gatework/firemon"
 	"github.com/gatework/firemon/internal/bootstrap"
 	"github.com/gatework/firemon/internal/workflow"
 )
@@ -46,7 +49,7 @@ const (
 	// ExitUndecided reports a result that needs a person: rules that
 	// cannot be evaluated offline, a NAT publication that would take over
 	// another server's address, or a change that failed verification.
-	ExitUndecided = 4
+	ExitUndecided = term.ExitUndecided
 )
 
 var (
@@ -60,6 +63,7 @@ var (
 func Run(ctx context.Context, args []string, deps Deps) int {
 	o := &options{deps: &deps}
 	root := o.root(ctx)
+	ncli.Configure(root)
 	root.SetArgs(args)
 	root.SetIn(deps.Stdin)
 	root.SetOut(deps.Stdout)
@@ -68,9 +72,13 @@ func Run(ctx context.Context, args []string, deps Deps) int {
 	if o.readErr != nil && (err == nil || errors.Is(err, errNotAllowed) || errors.Is(err, errUndecided)) {
 		err = o.readErr
 	}
-	dump, _ := cmd.Flags().GetBool("dump")
-	if read, ok := errors.AsType[*evidenceReadError](err); ok && (o.json || dump) {
-		err = errors.Join(err, ncli.WriteCommandResult(cmd, nil, read.freshness))
+	if read, ok := errors.AsType[*evidenceReadError](err); ok {
+		jsonOutput, _ := cmd.Flags().GetBool("json")
+		format, _ := cmd.Flags().GetString("format")
+		dump, _ := cmd.Flags().GetBool("dump")
+		if jsonOutput || format == "json" || dump {
+			err = errors.Join(err, ncli.WriteCommandResult(cmd, nil, []any{read.freshness}))
+		}
 	}
 	switch {
 	case err == nil:
@@ -117,63 +125,74 @@ func (e *usageError) Unwrap() error { return e.err }
 
 // options are the flags shared by every command.
 type options struct {
-	read         ncli.ReadOptions
-	profile      *nbootstrap.Environment
-	evidence     *readEvidence
-	readErr      error
-	envFile      string
-	forceCollect bool
-	settings     string
-	noSettings   bool
-	deps         *Deps
-	vendor       string
-	file         string
-	snapshot     string
-	store        string
-	book         string
+	hitsDirectory    string
+	format           string
+	timezoneExplicit bool
+	fixedSet         *snapshot.Set
+	fleetEvidence    []readEvidence
+	read             ncli.ReadOptions
+	readErr          error
+	profile          *nbootstrap.Environment
+	evidence         *readEvidence
+	forceCollect     bool
+	settings         string
+	noSettings       bool
+	deps             *Deps
+	vendor           string
+	file             string
+	snapshotID       string
+	store            string
+	book             string
 	// inventoryFile holds the operator inventory.
 	inventoryFile string
-	backupDir     string
 	timezone      string
 
 	// timezoneDefault reports no time zone chosen by flag, environment or
 	// settings: a configuration that names its own is read in it.
-	timezoneDefault  bool
-	timezoneExplicit bool
+	timezoneDefault bool
 	// logSetting is the log forwarding profile of new rules (settings file).
 	logSetting string
 	device     deviceFlags
-	format     string
 	json       bool
 }
 
 func (o *options) root(ctx context.Context) *cobra.Command {
+	deps := o.deps
 	root := &cobra.Command{
 		Use:           "firemon",
-		Short:         "核查防火墙访问、审阅策略变更并验证执行结果",
-		Long:          "用 StoneOS 或 PAN-OS 配置核查访问路径、设计变更及复核策略使用情况。\n核查访问先用 search。审阅已导出的变更用 deploy --plan-file 文件，执行时加 --apply。",
-		Example:       "  firemon search --config edge.conf --src 10.0.0.5 --dst 172.16.0.10 --service tcp/443\n  firemon health --inventory fleet.yml --backup-dir ./backups",
+		Short:         "防火墙策略查询、设计、收敛、迁移与下发（山石 StoneOS、Palo Alto PAN-OS）",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}
 	root.Version = ncli.Version()
-	root.Flags().Bool("version", false, "显示版本")
+	root.Example = "  firemon search --environment lab --select role=edge --offline --src 192.0.2.1 --dst 198.51.100.2 --service tcp/443\n  firemon snapshot list --environment lab"
 	root.SetVersionTemplate("firemon {{.Version}}\n")
-	o.registerSharedFlags(root)
-	root.SetFlagErrorFunc(func(cmd *cobra.Command, err error) error {
-		if cmd.Name() == "deploy" && err.Error() == "unknown flag: --snapshot-name" {
-			return &usageError{fmt.Errorf("%w，执行并验证变更后更新指定快照请用 --apply --refresh-snapshot 名称", err)}
+	f := root.PersistentFlags()
+	f.StringVar(&o.settings, "settings", "", "工具运行设置 YAML 文件")
+	f.BoolVar(&o.noSettings, "no-settings", false, "跳过自动发现的设置与凭据文件")
+	root.MarkFlagsMutuallyExclusive("settings", "no-settings")
+	f.StringVar(&o.read.Environment, "environment", "", "设备环境")
+	f.BoolVar(&o.json, "json", false, "输出 JSON")
+
+	root.SetFlagErrorFunc(func(_ *cobra.Command, err error) error { return &usageError{err} })
+	//nolint:contextcheck // cobra hands the command context to resolveDefaults through cmd.Context()
+	root.PersistentPreRunE = func(cmd *cobra.Command, _ []string) error {
+		if cmd == root || cmd.Name() == "help" || cmd.Name() == "completion" || cmd.Parent() != nil && (cmd.Parent().Name() == "settings" || cmd.Parent().Name() == "completion") {
+			return nil
 		}
-		return &usageError{fmt.Errorf("%w（查看 %s --help）", err, cmd.CommandPath())}
-	})
-	root.PersistentPreRunE = o.prepareCommand
+		if err := o.validateDeviceFlags(cmd); err != nil {
+			return err
+		}
+		if err := o.resolveFormat(cmd); err != nil {
+			return err
+		}
+		return o.resolveDefaults(cmd)
+	}
 	root.SetContext(ctx)
-	settingsCmd := settings.Command(gatework(o.deps.Getenv), func(body []byte) error { _, err := yamlfile.ParseSettings(body); return err })
-	configureSettings(settingsCmd, o)
-	root.AddCommand(settingsCmd)
-	root.AddCommand(newCacheCmd(o), newCheckCmd(o), newNATCmd(o), newBlockCmd(o), newDeployCmd(o), newCollectCmd(o), newSnapshotCmd(o), newHitsCmd(o), newConvergeCmd(o), newHealthCmd(o), newZonesCmd(o), newAuditCmd(o), newMigrateCmd(o), newParseCmd(o), newServicesCmd(o), newUsageCmd(o)) //nolint:contextcheck // cobra hands the context to RunE through cmd.Context()
-	shareCommandFlags(root)
-	localizeHelp(root)
+	root.AddCommand(settings.Command(gatework(deps.Getenv), settings.WithSnapshotIDs(func(body []byte) error { _, err := yamlfile.ParseSettings(body); return err }, "snapshot")))
+	root.AddCommand(newCacheCmd(o, cachecmd.Command), newCacheCmd(o, cachecmd.Snapshots), newCheckCmd(o), newNATCmd(o), newBlockCmd(o), newChangeCmd(o), newCollectCmd(o), newHitsCmd(o), newConvergeCmd(o), newHealthCmd(o), newZonesCmd(o), newAuditCmd(o), newMigrateCmd(o), newParseCmd(o), newServicesCmd(o), newUsageCmd(o)) //nolint:contextcheck // cobra hands the context to RunE through cmd.Context()
+	o.bindOperationFlags(root)
+	(ncli.Groups{Inspect: []string{"audit", "converge", "health", "parse"}, Change: []string{"migrate", "block"}, Data: []string{"hits"}}).Apply(root)
 	return root
 }
 
@@ -186,7 +205,7 @@ func (o *options) platform(ctx context.Context) (bootstrap.Platform, error) {
 func (o *options) sourcePlatform(ctx context.Context) (bootstrap.Platform, string, error) {
 	name := o.vendor
 	if name == "" && !o.single() {
-		return bootstrap.Platform{}, "", &usageError{errors.New("该命令一次处理一台防火墙：请用 --snapshot-name 快照名、--config 配置文件或 --host 设备地址指定（已保存的快照见 firemon snapshot list）")}
+		return bootstrap.Platform{}, "", &usageError{errors.New("该命令一次处理一台防火墙：请用 --environment 和 --select 选择设备，或提供 --snapshot 快照 ID")}
 	}
 	var cfg backupConfig
 	if o.file != "" {
@@ -231,11 +250,12 @@ func platformFor(v firemon.Vendor, zone string, book firemon.ServiceBook) (boots
 
 // load reads the configuration from --config, --snapshot-name or the device.
 func (o *options) load(ctx context.Context) (workflow.Loaded, bootstrap.Platform, error) {
+	if o.fixedSet != nil {
+		l, p, _, err := o.loadFixed(ctx)
+		return l, p, err
+	}
 	if o.profile != nil {
 		return o.loadEnvironment(ctx)
-	}
-	if o.snapshot != "" {
-		return o.loadSnapshot(ctx)
 	}
 	p, raw, err := o.sourcePlatform(ctx)
 	if err != nil {

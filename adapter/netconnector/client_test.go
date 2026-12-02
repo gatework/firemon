@@ -197,13 +197,10 @@ func TestClient_PANOSCommitEvidence(t *testing.T) {
 				t.Fatal(err)
 			}
 			opErr, closeErr := c.Open(t.Context(), func(ctx context.Context, s deploy.Session) error {
-				if err := s.Write(ctx, change.Command{Text: line}); err != nil {
-					return err
+				if err := s.Write(ctx, change.Command{Text: line}); err == nil {
+					t.Fatal("candidate line acknowledged without a device commit")
 				}
-				if candidate, attempted, confirmed := s.CommitState(); !candidate || attempted || confirmed {
-					t.Fatal("locally buffered command recorded as committed")
-				}
-				err := s.Write(ctx, change.Command{Text: netconnector.CommitCommand})
+				err := s.(deploy.CandidateSession).Commit(ctx, []string{line})
 				if candidate, attempted, confirmed := s.CommitState(); !candidate || !attempted || confirmed != (err == nil) {
 					t.Fatal("commit evidence disagrees with driver")
 				}
