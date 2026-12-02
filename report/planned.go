@@ -46,6 +46,10 @@ func PlannedRules(fw *firemon.Firewall, plan *design.Plan) []PlannedRule {
 	if err != nil {
 		return nil
 	}
+	return plannedRules(fw, after, plan)
+}
+
+func plannedRules(fw, after *firemon.Firewall, plan *design.Plan) []PlannedRule {
 	created := createdNames(plan.Changes)
 	var out []PlannedRule
 	for _, c := range plan.Changes {
@@ -65,6 +69,19 @@ func PlannedRules(fw *firemon.Firewall, plan *design.Plan) []PlannedRule {
 		}
 	}
 	return out
+}
+
+// preview binds the rule details and risk findings to one simulated configuration.
+func (f *Firewall) preview(fw *firemon.Firewall) {
+	if f.Plan == nil || !f.Plan.Verified || len(f.Plan.Changes) == 0 {
+		return
+	}
+	after, risks, err := f.Plan.Preview(fw)
+	if err != nil {
+		return
+	}
+	f.Risks = risks
+	f.Planned = plannedRules(fw, after, f.Plan)
 }
 
 // createdNames are the objects a plan creates.

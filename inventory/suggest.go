@@ -27,9 +27,11 @@ type ZoneSuggestion struct {
 
 // Suggestion is the proposal for one firewall.
 type Suggestion struct {
-	Cluster string           `json:"cluster"`
-	Members []string         `json:"members"`
-	Zones   []ZoneSuggestion `json:"zones,omitempty"`
+	Cluster string   `json:"cluster"`
+	Members []string `json:"members"`
+	// EvaluatedMember identifies the configuration from which the suggestions were inferred.
+	EvaluatedMember string           `json:"evaluated_member"`
+	Zones           []ZoneSuggestion `json:"zones,omitempty"`
 	// DeclaredActive contains only members whose inventory role was stated.
 	// True means active, false means backup.
 	DeclaredActive map[string]bool `json:"-"`
@@ -61,6 +63,7 @@ func (inv *Inventory) SuggestZones() []Suggestion {
 		}
 		s := suggestFor(m.fw)
 		s.Cluster = cluster
+		s.EvaluatedMember = m.name
 		s.DeclaredActive = make(map[string]bool)
 		for _, peer := range inv.members {
 			if peer.cluster != cluster {

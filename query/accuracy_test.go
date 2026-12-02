@@ -156,3 +156,165 @@ func TestM3_StaticSourceNATIsFirstMatch(t *testing.T) {
 		t.Fatalf("the first mapping wins: %s -> %s", h.Static.Spec().ID, h.Translated)
 	}
 }
+
+func TestNATTranslationAddressFamily(t *testing.T) {
+	t.Parallel()
+	for _, order := range []firemon.NATOrder{firemon.NATOrderSingle, firemon.NATOrderSeparate} {
+		for _, side := range []firemon.NATKind{firemon.NATKindSource, firemon.NATKindDestination} {
+			t.Run(order.String()+"/"+side.String(), func(t *testing.T) {
+				t.Parallel()
+				for _, compatible := range []bool{false, true} {
+					cfg := lab(firemon.AddressStageOriginal, permit("web", "", "", "", "", "https"))
+					cfg.Semantics.NATOrder = order
+					pool := firemon.Translation{Mode: firemon.TranslationModeAddress, Addresses: []firemon.AddressRef{inline("2001:db8::7/128")}}
+					if compatible {
+						pool.Addresses = append(pool.Addresses, inline("172.16.0.7/32"))
+					}
+					n := firemon.DynamicNAT{ID: "mapping"}
+					if side == firemon.NATKindSource {
+						n.TranslatedSource = pool
+					} else {
+						n.TranslatedDestination = pool
+						cfg.Routes = nil // Only the compatible backend has a route.
+					}
+					cfg.DynamicNATs = []firemon.DynamicNAT{n}
+					res := queryOne(t, cfg, req(t, "10.0.0.9", "198.51.100.7", "tcp/443"))
+					if len(res.Paths) != 1 {
+						t.Fatalf("compatible %v: got %d paths, verdict %v", compatible, len(res.Paths), res.Verdict)
+					}
+					p := res.Paths[0]
+					if !compatible {
+						if res.Verdict != query.VerdictIndeterminate || len(p.NATUncertain) != 1 || p.NATUncertain[0].ID() != n.ID || len(p.Translations()) != 0 {
+							t.Fatalf("incompatible pool: verdict %v, uncertain %v, translations %v", res.Verdict, p.NATUncertain, p.Translations())
+						}
+						continue
+					}
+					translations := p.Translations()
+					if res.Verdict != query.VerdictAllowed || len(translations) != 1 {
+						t.Fatalf("dual-stack pool: verdict %v, translations %v", res.Verdict, translations)
+					}
+					got := translations[0].Translated
+					mapped := got.Src
+					if side == firemon.NATKindDestination {
+						mapped = got.Dst
+					}
+					if !mapped.Equal(addrs(t, "172.16.0.7")) {
+						t.Fatalf("IPv4 packet translated to %v", got)
+					}
+				}
+			})
+		}
+	}
+}
+
+// A configured one-to-one mapping with an unprovable translation still
+// participates in first match on the side and zones it could match.
+func TestUncertainStaticMapping(t *testing.T) {
+	t.Parallel()
+	v4Inside, v4Public := inline("10.0.0.9/32"), inline("198.51.100.7/32")
+	v6, missing := inline("2001:db8::7/128"), firemon.AddressRef{Name: "missing"}
+	for _, order := range []firemon.NATOrder{firemon.NATOrderSingle, firemon.NATOrderSeparate} {
+		for _, tc := range []struct {
+			name, src, dst               string
+			real, mapped                 firemon.AddressRef
+			noRoute, disabled, uncertain bool
+		}{
+			{"inbound cross-family", "203.0.113.1", "198.51.100.7", v6, v4Public, true, false, true},
+			{"outbound cross-family", "10.0.0.9", "203.0.113.9", v4Inside, v6, false, false, true},
+			{"unknown real", "203.0.113.1", "198.51.100.7", missing, v4Public, false, false, true},
+			{"unknown mapped", "10.0.0.9", "203.0.113.9", v4Inside, missing, false, false, true},
+			{"unknown source selector", "10.0.0.8", "203.0.113.9", missing, v4Public, false, false, true},
+			{"unknown destination selector", "203.0.113.1", "198.51.100.8", v4Inside, missing, false, false, true},
+			{"other real", "10.0.0.8", "203.0.113.9", v4Inside, missing, false, false, false},
+			{"other mapped", "203.0.113.1", "198.51.100.8", missing, v4Public, false, false, false},
+			{"other egress", "10.0.0.9", "172.16.0.12", v4Inside, missing, false, false, false},
+			{"disabled", "203.0.113.1", "198.51.100.7", v6, v4Public, false, true, false},
+		} {
+			t.Run(order.String()+"/"+tc.name, func(t *testing.T) {
+				t.Parallel()
+				cfg := lab(firemon.AddressStageOriginal, permit("web", "", "", "", "", "https"))
+				cfg.Semantics.NATOrder = order
+				if tc.noRoute {
+					cfg.Routes = nil
+				}
+				cfg.StaticNATs = []firemon.StaticNAT{{ID: "one-to-one", Real: tc.real, Mapped: tc.mapped, From: []string{"trust"}, Zones: []string{"untrust"}, Disabled: tc.disabled}}
+				r := queryOne(t, cfg, req(t, tc.src, tc.dst, "tcp/443"))
+				if len(r.Paths) != 1 {
+					t.Fatalf("expected a path, got %v", r)
+				}
+				p := r.Paths[0]
+				if tc.uncertain {
+					if r.Verdict != query.VerdictIndeterminate || len(p.NATUncertain) != 1 || p.NATUncertain[0].ID() != "one-to-one" || len(p.Translations()) != 0 {
+						t.Fatalf("unproven static translation: %v, uncertain %v, translations %v", r.Verdict, p.NATUncertain, p.Translations())
+					}
+				} else if r.Verdict != query.VerdictAllowed || len(p.NATUncertain) != 0 {
+					t.Fatalf("excluded mapping affected unrelated traffic: %v, uncertain %v", r.Verdict, p.NATUncertain)
+				}
+			})
+		}
+	}
+}
+
+func TestPartialUncertainSourceNAT(t *testing.T) {
+	t.Parallel()
+	for _, stage := range []firemon.AddressStage{firemon.AddressStageOriginal, firemon.AddressStageTranslated} {
+		t.Run(stage.String(), func(t *testing.T) {
+			t.Parallel()
+			cfg := lab(stage, permit("web", "", "", "", ""))
+			cfg.Semantics.NATOrder = firemon.NATOrderSeparate
+			pool := func(s string, port uint16) firemon.Translation {
+				return firemon.Translation{Mode: firemon.TranslationModeAddress, Addresses: []firemon.AddressRef{inline(s)}, Port: port}
+			}
+			cfg.DynamicNATs = []firemon.DynamicNAT{
+				{ID: "web", Services: []string{"http"}, TranslatedDestination: pool("172.16.0.5/32", 443)},
+				{ID: "family", Source: []firemon.AddressRef{inline("10.0.0.9/32")}, Destination: []firemon.AddressRef{inline("172.16.0.5/32")}, Services: []string{"https"}, TranslatedSource: pool("2001:db8::7/128", 0)},
+				{ID: "fallback", TranslatedSource: pool("192.0.2.7/32", 0)},
+			}
+			r := req(t, "10.0.0.9-10.0.0.10", "198.51.100.7", "tcp/80<-5000,tcp/443")
+			r.Strict = true
+			fw, err := firemon.Compile(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			e := query.New(fw, query.Options{})
+			combined, err := e.Query(r)
+			if err != nil || combined.Verdict == query.VerdictAllowed {
+				t.Fatalf("combined verdict: %v, error: %v", combined.Verdict, err)
+			}
+			for _, src := range []string{"10.0.0.9", "10.0.0.10"} {
+				for _, port := range []string{"tcp/80<-5000", "tcp/443"} {
+					one := req(t, src, "198.51.100.7", port)
+					one.Strict = true
+					single, err := e.Query(one)
+					if err != nil || len(single.Paths) != 1 {
+						t.Fatalf("single query: %v, %v", single, err)
+					}
+					matches := 0
+					for _, p := range combined.Paths {
+						if !p.Original.Overlaps(one.Space()) {
+							continue
+						}
+						matches++
+						if p.Verdict != single.Verdict {
+							t.Fatalf("%s: combined %s, single %s", one.Space(), p.Verdict, single.Verdict)
+						}
+						if src == "10.0.0.9" && port == "tcp/80<-5000" {
+							if p.Verdict != query.VerdictIndeterminate || len(p.NATUncertain) != 1 || p.NATUncertain[0].ID() != "family" || len(p.Translations()) != 0 || !p.Leaving().IsEmpty() {
+								t.Fatalf("unresolved translation for %s: %+v", p.Original, p)
+							}
+						} else if p.Verdict != query.VerdictAllowed || !p.Leaving().Src.Equal(addrs(t, "192.0.2.7")) {
+							t.Fatalf("fallback for %s: %s, leaving %s", p.Original, p.Verdict, p.Leaving())
+						}
+					}
+					if matches != 1 {
+						t.Fatalf("%s occurred on %d paths", one.Space(), matches)
+					}
+				}
+			}
+			limited, err := query.New(fw, query.Options{MaxPaths: 1}).Query(r)
+			if err != nil || !limited.Incomplete || len(limited.Paths) > 1 {
+				t.Fatalf("path budget: %+v, %v", limited, err)
+			}
+		})
+	}
+}

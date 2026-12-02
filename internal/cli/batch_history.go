@@ -17,6 +17,7 @@ type batchRule struct{ cluster, id string }
 
 type batchNAT struct {
 	batchRule
+	vr     string
 	side   firemon.NATKind
 	static bool
 }
@@ -46,7 +47,7 @@ func (h batchHistory) dependencies(a answer) ([]string, []int) {
 		}
 		for _, path := range fw.Paths {
 			for _, n := range path.NAT {
-				if prev, ok := h.nat[batchNAT{batchRule{fw.Cluster, n.Rule}, n.Side, n.Static}]; ok {
+				if prev, ok := h.nat[batchNAT{batchRule{fw.Cluster, n.Rule}, n.VirtualRouter, n.Side, n.Static}]; ok {
 					needed[prev.Line] = prev
 				}
 			}
@@ -88,15 +89,18 @@ func (h batchHistory) record(rep report.Report, t ticket) {
 			switch n := c.(type) {
 			case design.AddStaticNAT:
 				key := batchRule{fw.Cluster, n.Mapping.ID}
-				h.nat[batchNAT{key, firemon.NATKindSource, true}] = t
-				h.nat[batchNAT{key, firemon.NATKindDestination, true}] = t
+				h.nat[batchNAT{key, n.Mapping.VirtualRouter, firemon.NATKindSource, true}] = t
+				h.nat[batchNAT{key, n.Mapping.VirtualRouter, firemon.NATKindDestination, true}] = t
 			case design.AddNAT:
 				key := batchRule{fw.Cluster, n.Rule.ID}
 				if n.Rule.TranslatedSource.Mode != firemon.TranslationModeUnset {
-					h.nat[batchNAT{key, firemon.NATKindSource, false}] = t
+					h.nat[batchNAT{key, n.Rule.VirtualRouter, firemon.NATKindSource, false}] = t
 				}
-				if n.Bidirectional || n.Rule.TranslatedDestination.Mode != firemon.TranslationModeUnset {
-					h.nat[batchNAT{key, firemon.NATKindDestination, false}] = t
+				if n.Bidirectional {
+					h.nat[batchNAT{key, "", firemon.NATKindDestination, true}] = t
+				}
+				if n.Rule.TranslatedDestination.Mode != firemon.TranslationModeUnset {
+					h.nat[batchNAT{key, n.Rule.VirtualRouter, firemon.NATKindDestination, false}] = t
 				}
 			}
 		}

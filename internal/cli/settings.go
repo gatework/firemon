@@ -9,11 +9,12 @@ import (
 	"os"
 	"path/filepath"
 
-	ncli "github.com/gatework/netops/cli"
+	"time"
 
 	"github.com/spf13/cobra"
 
 	nbootstrap "github.com/gatework/netops/bootstrap"
+	ncli "github.com/gatework/netops/cli"
 	"github.com/gatework/netops/cli/cachecmd"
 
 	"github.com/gatework/firemon/adapter/yamlfile"
@@ -67,7 +68,7 @@ func (o *options) resolveDefaults(cmd *cobra.Command) error {
 		o.profile, err = layout.ReadEnvironment(cmd.Context(), o.read.Environment, settings.Environment)
 		return err
 	}
-	if cmd.Parent() != nil && cmd.Parent().Name() == "order" {
+	if cmd.CommandPath() == "firemon order verify" {
 		if err := o.resolveOrderInput(cmd, layout, settings); err != nil {
 			return err
 		}
@@ -154,6 +155,11 @@ func (o *options) applyFileDefaults(cmd *cobra.Command, path string, settings ya
 		// Nothing chosen: the configuration's own time zone, else local.
 		o.timezoneDefault = o.timezone == ""
 		o.timezone = cmp.Or(o.timezone, "Local")
+	}
+	if flags.Lookup("timezone") != nil {
+		if _, err := time.LoadLocation(o.timezone); err != nil || o.timezone == "" {
+			return &usageError{fmt.Errorf("时区 %q 无效，请用 --timezone 指定 IANA 名称", o.timezone)}
+		}
 	}
 	o.store = cmp.Or(o.hitsDirectory, filepath.Join(o.toolDir, "hits"))
 	return nil

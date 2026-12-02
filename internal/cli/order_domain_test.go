@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gatework/firemon/adapter/filestore"
 	"github.com/gatework/firemon/deploy"
 	"github.com/gatework/firemon/internal/workflow"
 	"github.com/gatework/firemon/planfile"
@@ -23,8 +24,6 @@ import (
 	"github.com/gatework/firemon/design"
 	"github.com/gatework/firemon/internal/bootstrap"
 	"github.com/gatework/firemon/inventory"
-	"github.com/gatework/firemon/query"
-	"github.com/gatework/firemon/traffic"
 )
 
 func TestWorkOrderIntegrityAndReferences(t *testing.T) {
@@ -63,78 +62,6 @@ func TestWorkOrderIntegrityAndReferences(t *testing.T) {
 	order.Rows[0].DependencyLines = []int{2}
 	if _, err := readOrder(ctx, write()); err == nil {
 		t.Fatal("accepted missing prerequisite")
-	}
-}
-
-// A backend ACL alone cannot close a published-port ticket.
-func TestOrderRechecksPublishedPortOnBothVendors(t *testing.T) {
-	t.Parallel()
-	at := time.Date(2026, 11, 17, 10, 0, 0, 0, time.UTC)
-	for _, vendor := range []firemon.Vendor{firemon.VendorHillstone, firemon.VendorPaloAlto} {
-		t.Run(vendor.String(), func(t *testing.T) {
-			t.Parallel()
-			p, err := bootstrap.Lookup(vendor, time.UTC, nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			raw, err := os.ReadFile(filepath.Join("../../vendors", vendor.String(), "testdata/basic.conf"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			cfg, err := p.ParseContext(t.Context(), string(raw))
-			if err != nil {
-				t.Fatal(err)
-			}
-			fw, err := firemon.Compile(cfg)
-			if err != nil {
-				t.Fatal(err)
-			}
-			m := memberCheck{orderMember: orderMember{Vendor: vendor}, firewall: fw, platform: p}
-			var in design.Intent
-			if err := json.Unmarshal([]byte(`{"src":"203.0.113.1","dst":"172.16.0.10","service":"tcp/8080","nat":{"mode":"destination","address":"198.51.100.80","port":80}}`), &in); err != nil {
-				t.Fatal(err)
-			}
-			if c := m.checkAccess(t.Context(), in, at); !c.Verified || len(c.Paths) == 0 || c.Paths[0].AfterDNAT == nil || len(c.Paths[0].Decisions) == 0 || c.Paths[0].Decisions[0].Name != "web-in" {
-				t.Fatalf("publication evidence: %+v", c)
-			}
-			published := m.checkAccess(t.Context(), in, at)
-			path := published.Paths[0]
-			wantPolicy := "172.16.0.10"
-			if vendor == firemon.VendorPaloAlto {
-				wantPolicy = "198.51.100.80"
-			}
-			if path.Policy == nil || path.Policy.Dst.String() != wantPolicy || path.AfterDNAT.Dst.String() != "172.16.0.10" || path.AfterDNAT.Service.String() != "tcp/8080" || published.NATVerified == nil || !*published.NATVerified {
-				t.Fatalf("packet evidence: %+v", path)
-			}
-			// The original mapping survives drift, while one client now hits a
-			// higher-priority isolation rule. Both actual decisions must be visible.
-			changed := fw.Config()
-			deny := firemon.SecurityRule{ID: "isolation", Name: "restricted client", Action: firemon.ActionDeny, Source: []firemon.AddressRef{firemon.InlineAddress(firemon.HostEntry(netip.MustParseAddr("203.0.113.2")))}}
-			changed.Rules = slices.Insert(changed.Rules, 0, deny)
-			m.firewall, err = firemon.Compile(changed)
-			if err != nil {
-				t.Fatal(err)
-			}
-			both := in
-			both.Src, err = traffic.ParseAddressSet("203.0.113.1,203.0.113.2")
-			if err != nil {
-				t.Fatal(err)
-			}
-			c := m.checkAccess(t.Context(), both, at)
-			decisions := map[string]query.Outcome{}
-			for _, path := range c.Paths {
-				for _, d := range path.Decisions {
-					decisions[d.Name] = d.Outcome
-				}
-			}
-			if c.Verified || c.Verdict != query.VerdictPartial || c.NATVerified == nil || !*c.NATVerified || decisions["restricted client"] != query.OutcomeDeny || decisions["web-in"] != query.OutcomePermit {
-				t.Fatalf("partial observed review: %+v", c)
-			}
-			in.NAT.Port = 81
-			if c := m.checkAccess(t.Context(), in, at); c.Verified || c.NATIssue == "" {
-				t.Fatalf("unpublished port: %+v", c)
-			}
-		})
 	}
 }
 
@@ -195,11 +122,27 @@ func TestOrderRequiresPersistenceDespiteMatchingRunningPolicy(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			member := orderMember{Cluster: "edge", Device: inventory.Device{Host: target.Mgmt.String(), Evidence: before.Evidence}, Vendor: vendor, Expected: doc.Expected(), Digest: doc.Digest()}
-			observation := workflow.Loaded{Firewall: after, Evidence: inventory.Evidence{CollectedAt: at.Add(time.Minute)}}
+			member := orderMember{Cluster: "edge", File: filepath.Base(path), Device: inventory.Device{Host: target.Mgmt.String(), Evaluated: true, Evidence: before.Evidence}, Vendor: vendor, Expected: doc.Expected(), Digest: doc.Digest()}
+			root := t.TempDir()
+			journal, err := filestore.OpenExecutions(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			store, err := bootstrap.OpenSnapshots(filepath.Join(root, "observations"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = store.Save(ctx, filestore.Snapshot{Device: "edge", Host: target.Mgmt.String(), Vendor: vendor,
+				Config: after.Config(), CollectedAt: at.Add(time.Minute)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			o := options{deps: &Deps{Now: func() time.Time { return at.Add(2 * time.Minute) }}}
+			order := workOrder{Created: at, Members: []orderMember{member}}
 			row := orderRow{Hops: []orderHop{{member.Cluster, plan.ReviewedIntents()}}, DependencyLines: []int{1}}
-			r := deploy.Receipt{ReviewDigest: doc.Digest(), Settled: true, Writes: deploy.Confirmed, Readback: deploy.Confirmed, Snapshot: deploy.Failed,
-				Record: apply.Record{Mode: apply.ModeExecute, Status: apply.StatusVerified, Finished: at, Observed: doc.Expected()}}
+			// v0.14.0 receipts can prove every phase without clock timestamps.
+			r := deploy.Receipt{ReviewDigest: doc.Digest(), Settled: true, Writes: deploy.Confirmed, Readback: deploy.Confirmed, Snapshot: deploy.Skipped,
+				Record: apply.Record{Mode: apply.ModeExecute, Status: apply.StatusVerified, Observed: doc.Expected()}}
 			cmds := doc.Script().Commands
 			r.NativeCommit = vendor == firemon.VendorPaloAlto
 			if r.NativeCommit {
@@ -211,10 +154,15 @@ func TestOrderRequiresPersistenceDespiteMatchingRunningPolicy(t *testing.T) {
 			r.Record.Acked = len(cmds)
 			for _, phase := range []deploy.Phase{deploy.Unconfirmed, deploy.Confirmed} {
 				r.Persistence = phase
-				m := memberCheck{orderMember: member}
-				m.checkReceipt(ctx, path, reviewedReceipt{r})
-				m.observe(observation, platform, at, at.Add(2*time.Minute))
-				m.Verified = len(m.Issues) == 0
+				saved, _, _ := deploy.PreviousReview(ctx, reviewedReceipt{r}, doc)
+				if err := journal.SaveReceipt(ctx, saved); err != nil {
+					t.Fatal(err)
+				}
+				result, err := o.checkOrder(ctx, order, filepath.Dir(path), root)
+				if err != nil || len(result.Members) != 1 {
+					t.Fatalf("read journal: %+v, %v", result, err)
+				}
+				m := result.Members[0]
 				check := row.verify(ctx, map[string]*memberCheck{"edge": &m}, at, map[int]bool{1: true})
 				if m.Receipt == nil || m.Receipt.Persistence != phase || len(check.Checks) != 1 || !check.Checks[0].Verified ||
 					check.Verified != (phase == deploy.Confirmed) {

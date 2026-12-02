@@ -20,7 +20,7 @@ func newCollectCmd(o *options) *cobra.Command {
 				return err
 			}
 			if o.json {
-				return o.writeReadResult(cmd, summarize(loaded.Config, loaded.Firewall))
+				return o.writeReadResult(cmd, summarize(loaded))
 			}
 			_, err = fmt.Fprintln(cmd.OutOrStdout(), o.evidence.Device, loaded.Firewall.Fingerprint())
 			return err

@@ -3,32 +3,39 @@ package cli
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
+	"maps"
 	"net/netip"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
 
+	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/term"
+
 	"github.com/gatework/firemon"
+
+	"github.com/gatework/firemon/adapter/filestore"
 	"github.com/gatework/firemon/deploy"
 	"github.com/gatework/firemon/design"
 	"github.com/gatework/firemon/internal/bootstrap"
+	"github.com/gatework/firemon/planfile"
 	"github.com/gatework/firemon/query"
 	"github.com/gatework/firemon/report"
-	"github.com/gatework/netops/term"
 )
 
 type memberCheck struct {
 	orderMember
-	Snapshot   string          `json:"snapshot,omitempty"`
-	Observed   string          `json:"observed,omitempty"`
-	ObservedAt time.Time       `json:"observed_at,omitzero"`
-	Receipt    *deploy.Receipt `json:"receipt,omitempty"`
-	Verified   bool            `json:"verified"`
-	Issues     []string        `json:"issues,omitempty"`
-	firewall   *firemon.Firewall
-	platform   bootstrap.Platform
+	Snapshot    string          `json:"snapshot,omitempty"`
+	Observed    string          `json:"observed,omitempty"`
+	ObservedAt  time.Time       `json:"observed_at,omitzero"`
+	Receipt     *deploy.Receipt `json:"receipt,omitempty"`
+	Verified    bool            `json:"verified"`
+	Issues      []string        `json:"issues,omitempty"`
+	observation filestore.Snapshot
 }
 
 type scopeCheck struct {
@@ -99,15 +106,27 @@ func (m *memberCheck) checkReceipt(ctx context.Context, path string, journal dep
 		m.Issues = append(m.Issues, "设备方案的目标、基线、摘要或预期配置与整单不符")
 		return
 	}
+	if src := doc.ObservationSource(); src != (planfile.Source{}) {
+		if m.Source != (planfile.Source{}) && m.Source != src {
+			m.Issues = append(m.Issues, "设备方案的采集环境、成员或视图与整单不符")
+			return
+		}
+		m.Source = src
+	}
+	if b, ok := doc.Source(); ok {
+		if m.Timezone != "" && (m.Timezone != b.Zone || !maps.EqualFunc(m.Services, b.Services, slices.Equal[[]firemon.ServiceEntry])) {
+			m.Issues = append(m.Issues, "整单的解析时区或预定义服务与已审阅的设备方案不符")
+			return
+		}
+		m.Timezone, m.Services = b.Zone, b.Services
+	}
 	if journal != nil {
 		rc, found, err := deploy.PreviousReview(ctx, journal, doc)
 		if found {
 			m.Receipt = &rc
 		}
-		// PreviousReview returns the standalone snapshot error after validating the physical receipt.
-		archiveOnly := err == deploy.ErrSnapshot && found && rc.Persistence == deploy.Confirmed && rc.Readback == deploy.Confirmed //nolint:errorlint // a joined execution failure still blocks the order
-		if err != nil && !archiveOnly {
-			m.Issues = append(m.Issues, "写入、回读或设备保存与提交证据尚未确认："+err.Error())
+		if issue := receiptIssue(rc, err); issue != "" {
+			m.Issues = append(m.Issues, issue)
 			return
 		}
 		if found {
@@ -117,10 +136,133 @@ func (m *memberCheck) checkReceipt(ctx context.Context, path string, journal dep
 	m.Issues = append(m.Issues, "没有本次设备方案的执行回执")
 }
 
+// A later member observation can supply a missing local readback file. The
+// original receipt remains authoritative for physical writes and persistence.
+func receiptIssue(rc deploy.Receipt, err error) string {
+	switch {
+	case err == nil:
+		return ""
+	case errors.Is(err, deploy.ErrReviewMismatch):
+		return "该成员的执行记录来自另一份审阅方案，请核对变更工单"
+	case errors.Is(err, deploy.ErrUnconfirmedExecution):
+		if rc.CandidateBatch {
+			return candidateProgress(rc)
+		}
+		return "设备执行未完整确认，请核对执行记录、运行配置及保存或提交结果"
+	case errors.Is(err, deploy.ErrSnapshot) && !errors.Is(err, deploy.ErrArchive) && !rc.ObservedAt.IsZero():
+		return ""
+	default:
+		return "执行证据待核验：" + err.Error()
+	}
+}
+
 func sameMemberHost(a, b string) bool {
 	left, e1 := netip.ParseAddr(a)
 	right, e2 := netip.ParseAddr(b)
 	return e1 == nil && e2 == nil && left.Unmap() == right.Unmap()
+}
+
+func (m *memberCheck) checkSnapshot(ctx context.Context, store *filestore.Store, snapshots []filestore.Snapshot, created, now time.Time) {
+	if store == nil {
+		m.Issues = append(m.Issues, "缺少成员快照，请采集该物理设备")
+		return
+	}
+	name, err := m.snapshotName(snapshots)
+	if err != nil {
+		m.Issues = append(m.Issues, err.Error())
+		return
+	}
+	m.Snapshot = name
+	s, err := store.Load(ctx, name)
+	if err != nil {
+		m.Issues = append(m.Issues, "快照无法用于复核："+err.Error())
+		return
+	}
+	m.checkObservation(s, snapshots, created, now)
+}
+
+func (m *memberCheck) checkObservation(s filestore.Snapshot, snapshots []filestore.Snapshot, created, now time.Time) {
+	if s.Vendor != m.Vendor || !sameMemberHost(s.Host, m.Device.Host) {
+		m.Issues = append(m.Issues, "快照厂商或管理地址与工单成员不符")
+		return
+	}
+	if !s.PendingSince.IsZero() {
+		m.Issues = append(m.Issues, "成员可能已被写入，请重新采集运行配置")
+		return
+	}
+	after := created
+	if rc := m.Receipt; rc != nil {
+		// Published receipts can omit both timestamps. The order time always
+		// bounds freshness; use every later timestamp the receipt actually records.
+		if rc.ObservedAt.After(after) {
+			after = rc.ObservedAt
+		}
+		if rc.Record.Finished.After(after) {
+			after = rc.Record.Finished
+		}
+	}
+	m.Observed, m.ObservedAt = s.Fingerprint, s.CollectedAt
+	if s.File != "" || s.CollectedAt.IsZero() || s.CollectedAt.Before(after) || s.CollectedAt.After(now) {
+		m.Issues = append(m.Issues, "需要工单导出及执行回读后的设备观测，请采集成员运行配置")
+		return
+	}
+	for _, other := range snapshots {
+		if other.Device == s.Device || !sameMemberHost(other.Host, s.Host) {
+			continue
+		}
+		// A pending write or a conflicting, newer observation at the same
+		// physical address invalidates an otherwise successful named readback.
+		if !other.PendingSince.IsZero() && !other.PendingSince.Before(s.CollectedAt) ||
+			other.File == "" && !other.CollectedAt.Before(s.CollectedAt) && (other.Vendor != s.Vendor || other.Fingerprint != s.Fingerprint) {
+			m.Issues = append(m.Issues, "同一管理地址的快照 "+other.Device+" 有更新或冲突的设备证据，请重新采集并核实")
+			return
+		}
+	}
+	m.observation = s
+	if s.Persistence != "" && s.Persistence != string(deploy.Confirmed) && s.Persistence != string(deploy.Skipped) {
+		m.Issues = append(m.Issues, "该成员最新观测的保存或提交状态仍待核实")
+	}
+	if evidence.Digest(s.Fingerprint) != m.Expected && !m.matchesVersionedReadback(s) {
+		m.Issues = append(m.Issues, "运行配置指纹与工单预期不符")
+	}
+}
+
+// A PAN-OS set-format plan may omit the version. Accept that normalization
+// only when the physical receipt pins the software version seen during apply.
+func (m *memberCheck) matchesVersionedReadback(s filestore.Snapshot) bool {
+	if s.Firewall == nil || m.Receipt == nil || m.Receipt.LiveVersion == "" || s.Vendor != firemon.VendorPaloAlto {
+		return false
+	}
+	cfg := s.Firewall.Config()
+	if cfg.Version != m.Receipt.LiveVersion {
+		return false
+	}
+	cfg.Version = ""
+	fw, err := firemon.Compile(cfg)
+	return err == nil && evidence.Digest(fw.Fingerprint()) == m.Expected
+}
+
+func (m *memberCheck) snapshotName(snapshots []filestore.Snapshot) (string, error) {
+	if m.Receipt != nil && m.Receipt.SnapshotName != "" {
+		return m.Receipt.SnapshotName, nil
+	}
+	if name := cmp.Or(m.Source.Snapshot, m.Device.Evidence.Snapshot); name != "" {
+		return name, nil
+	}
+	var name string
+	for _, s := range snapshots {
+		if m.Vendor != s.Vendor || !sameMemberHost(s.Host, m.Device.Host) {
+			continue
+		}
+		if name != "" {
+			return "", errors.New("同一管理地址对应多个快照，需核实本次成员回读")
+		}
+		name = s.Device
+	}
+	if name == "" {
+		return "", errors.New("未找到该物理成员的快照，请采集该设备")
+	}
+	return name, nil
 }
 
 func (m *memberCheck) checkAccess(ctx context.Context, in design.Intent, at time.Time) scopeCheck {
@@ -132,11 +274,17 @@ func (m *memberCheck) checkAccess(ctx context.Context, in design.Intent, at time
 		svc += " " + strings.Join(in.Applications, "、")
 	}
 	c := scopeCheck{Cluster: m.Cluster, Member: m.Device.Label(), Traffic: src + " → " + dst + " " + svc, NAT: in.NAT}
-	if m.firewall == nil {
+	s := m.observation
+	if s.Firewall == nil {
 		c.Reason = "缺少可复核的运行配置"
 		return c
 	}
-	planner := design.New(m.firewall, design.Options{Capabilities: m.platform.Capabilities, Now: func() time.Time { return at }})
+	p, err := bootstrap.Lookup(m.Vendor, s.Firewall.Location(), s.ServiceBook)
+	if err != nil {
+		c.Reason = err.Error()
+		return c
+	}
+	planner := design.New(s.Firewall, design.Options{Capabilities: p.Capabilities, Now: func() time.Time { return at }})
 	policy, natIssue, err := planner.ObserveAccess(ctx, in)
 	if err != nil {
 		c.Reason = zhReason(err.Error())
@@ -188,20 +336,20 @@ func (r orderCheck) print(cmd *cobra.Command) error {
 			p.f("  观测 %.16s　%s　%s\n", m.Observed, m.ObservedAt.Format(time.RFC3339), m.Snapshot)
 		}
 		if m.Receipt != nil {
-			p.f("  写入 %s　回读 %s　保存或提交 %s\n", text(deploymentPhaseText, m.Receipt.Writes, string(m.Receipt.Writes)), text(deploymentPhaseText, m.Receipt.Readback, string(m.Receipt.Readback)), text(deploymentPhaseText, m.Receipt.Persistence, string(m.Receipt.Persistence)))
+			p.f("  写入 %s　回读 %s　保存或提交 %s\n", deploymentPhase(m.Receipt.Writes), deploymentPhase(m.Receipt.Readback), deploymentPhase(m.Receipt.Persistence))
 		}
 		for _, s := range m.Issues {
-			p.f("  %s\n", term.SingleLine(s))
+			p.f("  %s\n", s)
 		}
 	}
 	for _, row := range r.Rows {
 		t := row.Ticket
-		p.f("\n%s　%s → %s　%s　%s\n", term.SingleLine(cmp.Or(t.ID, fmt.Sprintf("第 %d 行", t.Line))), term.SingleLine(t.Src), term.SingleLine(t.Dst), term.SingleLine(t.Service), label(row.Verified))
+		p.f("\n%s　%s → %s　%s　%s\n", cmp.Or(t.ID, fmt.Sprintf("第 %d 行", t.Line)), t.Src, t.Dst, t.Service, label(row.Verified))
 		if len(row.Premises) > 0 {
-			p.f("  审阅前提 %s\n", term.SingleLine(premisesShort(row.Premises)))
+			p.f("  审阅前提 %s\n", premisesShort(row.Premises))
 		}
 		if len(row.DependsOn) > 0 {
-			p.f("  前序工单 %s\n", term.SingleLine(strings.Join(row.DependsOn, "、")))
+			p.f("  前序工单 %s\n", strings.Join(row.DependsOn, "、"))
 		}
 		if len(row.PendingLines) > 0 {
 			p.f("  待核验的前序工单行 %v\n", row.PendingLines)
@@ -214,7 +362,7 @@ func (r orderCheck) print(cmd *cobra.Command) error {
 }
 
 func (c scopeCheck) print(p *printer) {
-	p.f("  %s　%s　%s\n", term.SingleLine(cmp.Or(c.Member, c.Cluster)), term.SingleLine(c.Traffic), term.SingleLine(c.Reason))
+	p.f("  %s　%s　%s\n", cmp.Or(c.Member, c.Cluster), c.Traffic, c.Reason)
 	if n := c.NAT; n != nil {
 		target := ""
 		if n.Address.IsValid() {
@@ -224,7 +372,7 @@ func (c scopeCheck) print(p *printer) {
 			target += " 端口 " + itoa(int(n.Port))
 		}
 		if n.Interface != "" {
-			target += " 出接口 " + term.SingleLine(n.Interface)
+			target += " 出接口 " + n.Interface
 		}
 		switch n.Mode {
 		case design.NATModeSource:
@@ -237,32 +385,46 @@ func (c scopeCheck) print(p *printer) {
 		}
 	}
 	if c.NATIssue != "" {
-		p.f("    %s\n", term.SingleLine(c.NATIssue))
+		p.f("    %s\n", c.NATIssue)
 	}
 	for _, path := range c.Paths {
 		printObservedPath(p, path)
 	}
 	if len(c.Premises) > 0 {
-		p.f("    运行配置判定前提 %s\n", term.SingleLine(premisesShort(c.Premises)))
+		p.f("    运行配置判定前提 %s\n", premisesShort(c.Premises))
 	}
 }
 
 func printObservedPath(p *printer, path report.ObservedPath) {
-	p.f("    %s → %s\n", term.SingleLine(path.From), term.SingleLine(path.To))
+
+	p.f("    %s", zonePair(path.From, path.To))
+	if path.VirtualRouter != "" {
+		p.f("　虚拟路由器 %s", path.VirtualRouter)
+	}
+	p.f("\n")
 	if path.AfterDNAT != nil {
-		p.f("      入站 %s\n      转换后 %s\n", path.Arrival, *path.AfterDNAT)
+		p.f("      入站  %s\n      转换后  %s\n", trafficText(path.Arrival.String()), trafficText(path.AfterDNAT.String()))
 	}
 	for _, n := range path.NAT {
 		if n.Uncertain {
-			p.f("      NAT 规则 %s 可能命中，转换待核实\n", term.SingleLine(n.Rule))
-		} else {
-			p.f("      %s %s　%s\n", text(natSideText, n.Side, n.Side.String()), term.SingleLine(n.Rule), term.SingleLine(n.Translated))
+			p.f("      NAT 规则 %s 可能命中，转换待核实\n", n.Rule)
+			continue
 		}
+		table := ""
+		if n.VirtualRouter != "" && n.VirtualRouter != path.VirtualRouter {
+			table = "　虚拟路由器 " + n.VirtualRouter
+		}
+		p.f("      %s %s（第 %d 条）　%s%s\n", text(natSideText, n.Side, n.Side.String()), n.Rule, n.Position, n.Translated, table)
 	}
 	for _, d := range path.Decisions {
 		if len(d.Possible) > 0 {
-			p.f("      可能命中策略 %s\n", term.SingleLine(strings.Join(d.Possible, "、")))
+			p.f("      %s　可能命中策略 %s；后续判定 %s　%s\n", outcomeMark(d.Outcome), strings.Join(d.Possible, "、"), decisionLabel(d), trafficText(d.Traffic))
+			continue
 		}
-		p.f("      %s　%s　%s\n", outcomeMark(d.Outcome), term.SingleLine(decisionLabel(d)), term.SingleLine(d.Traffic))
+		label := decisionLabel(d)
+		if d.Rule != "" {
+			label = outcomeMark(d.Outcome) + "　" + label
+		}
+		p.f("      %s　%s\n", label, trafficText(d.Traffic))
 	}
 }

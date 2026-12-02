@@ -29,10 +29,7 @@ func ObservedAccess(cluster string, res *query.Result) ([]ObservedPath, []Premis
 			}
 		}
 		for _, d := range p.Decisions {
-			decision := HopDecision{Outcome: d.Outcome}
-			if d.Rule != nil {
-				decision.Rule, decision.Name, decision.Position = d.Rule.ID(), d.Rule.Spec().Name, d.Rule.Position()+1
-			}
+			decision := hopDecision(p, d)
 			decision.Traffic = describe(d.Space, p)
 			for _, r := range d.Possible {
 				decision.Possible = append(decision.Possible, r.ID())

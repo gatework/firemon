@@ -65,9 +65,9 @@ func TestRun(t *testing.T) {
 		{"query allowed", []string{"search", "--vendor", "hillstone", fixtureDeviceConfig, hillstoneConf, "--timezone", "UTC",
 			"--src", "198.51.100.9", "--dst", "172.16.0.10", "--service", "tcp/443"}, cli.ExitOK, "结论：无需变更。当前配置已放通申请流量"},
 		{"query denied", []string{"search", "--vendor", "paloalto", fixtureDeviceConfig, paloaltoConf,
-			"--src", "192.0.2.7", "--dst", "10.0.0.9", "--service", "tcp/443"}, cli.ExitNotAllowed, "拒绝 策略 block-bad"},
+			"--src", "192.0.2.7", "--dst", "10.0.0.9", "--service", "tcp/443"}, cli.ExitNotAllowed, "命中拒绝策略 · block-bad（第 1 条）"},
 		{"vendor from the configuration", []string{"search", fixtureDeviceConfig, paloaltoConf,
-			"--src", "192.0.2.7", "--dst", "10.0.0.9", "--service", "tcp/443"}, cli.ExitNotAllowed, "拒绝 策略 block-bad"},
+			"--src", "192.0.2.7", "--dst", "10.0.0.9", "--service", "tcp/443"}, cli.ExitNotAllowed, "命中拒绝策略 · block-bad（第 1 条）"},
 		{"inconsistent return translation needs review", []string{"search", fixtureDeviceConfig, paloaltoConf,
 			"--src", "203.0.113.9", "--dst", "172.16.0.11", "--service", "tcp/443", "--nat", "static", "--nat-ip", "198.51.100.11"}, cli.ExitUndecided, "静态 NAT 映射的回程源地址转换与请求不符"},
 		{"same interface without zone evidence needs review", []string{"search", fixtureDeviceConfig, paloaltoConf,
@@ -79,7 +79,7 @@ func TestRun(t *testing.T) {
 		{"audit", []string{"audit", "--vendor", "hillstone", fixtureDeviceConfig, hillstoneConf}, cli.ExitOK, "未使用的地址对象"},
 		{"unknown vendor", []string{"parse", "--vendor", "acme", fixtureDeviceConfig, hillstoneConf}, cli.ExitUsage, ""},
 		{"vendor conflicts with backup", []string{"parse", "--vendor", "hillstone", fixtureDeviceConfig, paloaltoConf}, cli.ExitUsage, ""},
-		{"deploy rejects files", []string{"deploy", "--vendor", "hillstone", fixtureDeviceConfig, hillstoneConf,
+		{"change plan rejects unbound files", []string{"change", "plan", "--vendor", "hillstone", "--device-config", hillstoneConf,
 			"--src", "10.0.0.1", "--dst", "10.0.0.2", "--service", "tcp/22"}, cli.ExitUsage, ""},
 		{"missing traffic", []string{"search", "--vendor", "hillstone", fixtureDeviceConfig, hillstoneConf}, cli.ExitUsage, ""},
 	}
@@ -442,37 +442,44 @@ func TestRun_CheckBlockedDesignsBeforeTheDeny(t *testing.T) {
 // A fully matched request shows the rule that permits it and nothing to do.
 func TestRun_CheckFullMatch(t *testing.T) {
 	t.Parallel()
-	code, out, errOut := run(t, "", "search", "-v", "--vendor", "hillstone", fixtureDeviceConfig, hillstoneConf, "--timezone", "UTC",
+	env, id := importFirewallFiles(t, "edge", hillstoneConf)
+	code, out, errOut := runEnv(t, env, "", "search", "-v", "--snapshot", id, "--host", "192.0.2.1", "--timezone", "UTC",
 		"--src", "198.51.100.9", "--dst", "172.16.0.10", "--service", "tcp/443")
-	want := "结论：无需变更。当前配置已放通申请流量\n\n■ lab-fw1(192.0.2.1)：完全命中\n  配置依据：快照 <snapshot>，指纹 <hash>\n" +
+	want := "结论：无需变更。当前配置已放通申请流量\n\n■ lab-fw1(192.0.2.1)：完全命中\n  配置依据：快照 " + id + "，指纹 <hash>\n" +
 		`  ✓ 已放通  198.51.100.9 -> 172.16.0.10 tcp/443
       放通策略：策略 1 web-in（第 2 条）
 
+  引用对象
+    地址 web-servers = 172.16.0.10、172.16.0.20-172.16.0.29
+    服务 HTTP = tcp/80
+    服务 HTTPS = tcp/443
+    服务 TCP_8080 = tcp/8080
+    服务组 web = HTTP、HTTPS、TCP_8080
+
   命中放通策略
     ID：1  名称：web-in  顺序：第 2 条
-    动作：放通（已启用）
-    区域：untrust → dmz
-    源地址：Any（0.0.0.0/0、::/0）
-    目的地址：web-servers（172.16.0.10、172.16.0.20-172.16.0.29）
-    服务：web（HTTP（tcp/80）、HTTPS（tcp/443）、TCP_8080（tcp/8080））  应用：任意
-    时间：永久  日志：会话结束
+      动作：放通（已启用）
+      区域：untrust → dmz
+      源地址：Any（0.0.0.0/0、::/0）
+      目的地址：web-servers
+      服务：web  应用：任意
+      时间：永久  日志：会话结束
 
-  配置原文 · 策略 1 web-in
+    配置原文 · 策略 1 web-in
 
-rule id 1
-  action permit
-  log session-end
-  src-zone "untrust"
-  dst-zone "dmz"
-  src-addr "Any"
-  dst-addr "web-servers"
-  service "web"
-  name "web-in"
-exit
+      rule id 1
+        action permit
+        log session-end
+        src-zone "untrust"
+        dst-zone "dmz"
+        src-addr "Any"
+        dst-addr "web-servers"
+        service "web"
+        name "web-in"
+      exit
 
   处置：无需变更
 `
-	out = regexp.MustCompile(`快照 [0-9a-f]{64}，`).ReplaceAllString(out, "快照 <snapshot>，")
 	if code != cli.ExitOK || regexp.MustCompile(`指纹 [0-9a-f]{16}\n`).ReplaceAllString(out, "指纹 <hash>\n") != want {
 		t.Fatalf("code %d\n%s%s", code, out, errOut)
 	}
@@ -524,6 +531,23 @@ func TestRun_Block(t *testing.T) {
 	}
 	if code, _, _ := run(t, "", "block", fixtureDeviceConfig, paloaltoConf); code != cli.ExitUsage {
 		t.Errorf("block without an address: code %d", code)
+	}
+}
+
+func TestBlockAlreadyDeniedShowsOriginalRule(t *testing.T) {
+	t.Parallel()
+	const rule = "set rulebase security rules quarantine source 192.0.2.0/24\n" +
+		"set rulebase security rules quarantine action drop\n" +
+		"set rulebase security rules quarantine log-end yes"
+	path := filepath.Join(t.TempDir(), "edge.conf")
+	if err := os.WriteFile(path, []byte("set zone trust network layer3 ethernet1/1\n"+rule+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, out, diag := run(t, "", "block", fixtureDeviceConfig, path, "--src", "192.0.2.7", "--service", "443")
+	native := expectedNativeText(strings.Split(rule, "\n"), "    ")
+	if code != cli.ExitOK || strings.Count(out, native) != 1 || !strings.Contains(out, "命中拒绝策略") ||
+		strings.Contains(out, "引用对象") || strings.Contains(out, "变更命令") {
+		t.Fatalf("explicit deny from the snapshot: %d %s%s", code, out, diag)
 	}
 }
 
@@ -789,6 +813,9 @@ func TestOperatorFlagRouting(t *testing.T) {
 		{"parse", "--format", "markdown"},
 		{"parse", "--config", "unknown.conf", "--snapshot-name", "edge"},
 		{"parse", "--dump", "--format", "text"},
+		{"--offline", "collect", "--name", "unused"},
+		{"--offline", "hits", "show", "--name", "unused"},
+		{"settings", "validate", "--no-settings"},
 		{"health", "--format", "markdown", "--json"},
 	} {
 		code, out, diag := run(t, "", args...)

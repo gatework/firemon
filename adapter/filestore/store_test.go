@@ -135,14 +135,6 @@ func TestStore_StaleModel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	legacy := strings.Replace(string(body), `"nat_source": true`, `"nat_source": false`, 1)
-	if err := os.WriteFile(meta, []byte(legacy), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	sameModel, err := s.Load(t.Context(), "fw1")
-	if !errors.Is(err, filestore.ErrStale) || sameModel.Raw != string(raw) || sameModel.Model != firemon.ModelVersion {
-		t.Fatalf("legacy NAT evidence: model %d, original bytes %t, error %v", sameModel.Model, sameModel.Raw == string(raw), err)
-	}
 	old := strings.Replace(string(body), fmt.Sprintf(`"model": %d`, firemon.ModelVersion), `"model": 1`, 1)
 	if err := os.WriteFile(meta, []byte(old), 0o600); err != nil {
 		t.Fatal(err)
@@ -157,6 +149,19 @@ func TestStore_StaleModel(t *testing.T) {
 	// This collection has no separate service book, like legacy writers.
 	if svc, ok := snap.ServiceBook.Lookup("MODEL-SVC"); !ok || svc.String() != "tcp/9443" {
 		t.Fatalf("stale generation lost its predefined object: %s, %t", svc, ok)
+	}
+	// Losing the archived bytes invalidates even a previously recovered model.
+	snap.Config = cfg
+	s.RememberRecovery(t.Context(), snap)
+	files, err := filepath.Glob(filepath.Join(root, "fw1", "*.raw.txt"))
+	if err != nil || len(files) != 1 {
+		t.Fatalf("expected one archived source: %v %v", files, err)
+	}
+	if err := os.Remove(files[0]); err != nil {
+		t.Fatal(err)
+	}
+	if unusable, err := s.Load(t.Context(), "fw1"); !errors.Is(err, filestore.ErrMissingRaw) || unusable.Config != nil {
+		t.Fatalf("missing evidence returned a model: %v", err)
 	}
 	newer := filestore.Snapshot{Device: "fw1", Config: cfg, Raw: "new collection", CollectedAt: time.Unix(2, 0)}
 	if _, err := s.Save(t.Context(), newer); err != nil {

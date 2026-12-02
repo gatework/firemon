@@ -99,7 +99,7 @@ func ShowAttempt(ctx context.Context, root, id string) (r AttemptResult, err err
 }
 
 // Connection resolves credentials and guards only after the attempt is bound.
-type Connection func(bootstrap.Platform) (deploy.Opener, deploy.Guard, deploy.Refresh, error)
+type Connection func(bootstrap.Platform) (deploy.Opener, deploy.Guard, *deploy.Publication, error)
 
 // RunChange allocates an attempt for each apply and verification, including a failed connection.
 func RunChange(ctx context.Context, root string, p *StoredPlan, source string, confirm evidence.Digest, connect Connection, now func() time.Time) (r AttemptResult, resultErr error) {
@@ -235,7 +235,7 @@ func (h *attemptHistory) run(ctx context.Context, p *StoredPlan, confirm evidenc
 	if r.Source != "" {
 		return h.verify(ctx, open, guard, req, pending, now)
 	}
-	req.Confirm, req.Refresh = confirm, refresh
+	req.Confirm, req.Publication = confirm, refresh
 	d := deploy.New(open, deploy.Options{Guard: guard, Journal: h, Writer: deploy.WriterFunc(func(plan *design.Plan) (change.Script, error) {
 		s, err := platform.Render(plan)
 		return platform.DeploymentScript(s), err

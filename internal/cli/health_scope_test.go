@@ -114,7 +114,7 @@ func TestHealthOfflineSources(t *testing.T) {
 		t.Fatalf("cluster selection: exit %d, %s%s", code, out, diag)
 	}
 	for _, pr := range report.Priorities {
-		replay := healthFollowupArgs(t, pr.Next)
+		replay := followupArgs(t, pr.Next)
 		if !slices.Contains(replay, "-v") {
 			t.Fatalf("expected a read-only convergence report, got %v", replay)
 		}
@@ -149,6 +149,42 @@ func TestConflictingReviewSources(t *testing.T) {
 		code, out, diag := runEnv(t, env, "", tc.args...)
 		if code != cli.ExitUsage || out != "" || !strings.Contains(diag, tc.flag) {
 			t.Errorf("%v: exit %d, %q, %q", tc.args, code, out, diag)
+		}
+	}
+}
+
+func TestHealthShadowedRuleNeedsReview(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "shadow.conf")
+	var config strings.Builder
+	for _, rule := range []struct{ name, action string }{{"block", "deny"}, {"hidden", "allow"}} {
+		for _, field := range []string{"from any", "to any", "source any", "destination any", "application any", "service any", "log-end yes", "action " + rule.action} {
+			config.WriteString("set rulebase security rules " + rule.name + " " + field + "\n")
+		}
+	}
+	if err := os.WriteFile(path, []byte(config.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env, id := importFirewallFiles(t, "shadow", path)
+	code, out, diag := runEnv(t, env, "", "health", "--snapshot", id, "--json")
+	var report healthScopeReport
+	if code != cli.ExitOK || json.Unmarshal(resultJSON(t, "health", out), &report) != nil || len(report.Priorities) != 1 {
+		t.Fatalf("health: %d %s%s", code, out, diag)
+	}
+	next := followupArgs(t, report.Priorities[0].Next)
+	if slices.Contains(next, "plan") || slices.Contains(next, "--out") || !slices.Contains(next, "-v") {
+		t.Fatalf("expected a read-only policy review: %v", next)
+	}
+	code, out, diag = runEnv(t, env, "", next...)
+	for _, want := range []string{"需人工复核 1 项（被覆盖 1）", "策略 hidden", "被策略 block 覆盖"} {
+		if code != cli.ExitOK || !strings.Contains(out, want) {
+			t.Errorf("follow-up missing %q: %d %s%s", want, code, out, diag)
+		}
+	}
+	code, out, diag = run(t, "", "audit", fixtureDeviceConfig, hillstoneConf)
+	for _, want := range []string{"策略 7", "地址组 all-internal", "服务 DNS_EXT"} {
+		if code != cli.ExitOK || !strings.Contains(out, want) {
+			t.Errorf("audit missing %q: %d %s%s", want, code, out, diag)
 		}
 	}
 }
@@ -189,12 +225,12 @@ set rulebase security rules incomplete-address action deny
 			t.Fatalf("%s: exit %d, %s%s", source[0], code, out, diag)
 		}
 		next := report.Priorities[0].Next
-		replay := healthFollowupArgs(t, next)
+		replay := followupArgs(t, next)
 		want := []string{"parse", "--settings", settings, "--timezone", "UTC", "--predefined-service", book, "--environment", "lab", "--offline"}
 		if source[0] == "--snapshot" {
 			want = append(want, "--snapshot", id)
 		}
-		want = append(want, "--host", "192.0.2.5")
+		want = append(want, "--host", "192.0.2.5", "-v")
 		if diff := cmp.Diff(want, replay); diff != "" {
 			t.Errorf("follow-up arguments (-want +got):\n%s", diff)
 		}
@@ -212,8 +248,8 @@ set rulebase security rules incomplete-address action deny
 	}
 }
 
-// healthFollowupArgs captures arguments exactly as a shell passes them to firemon.
-func healthFollowupArgs(t *testing.T, next string) []string {
+// followupArgs captures arguments exactly as a shell passes them to firemon.
+func followupArgs(t *testing.T, next string) []string {
 	t.Helper()
 	script := "firemon() { printf '%s\\000' \"$@\"; }\n" + next
 	raw, err := exec.CommandContext(t.Context(), "sh", "-c", script).Output()

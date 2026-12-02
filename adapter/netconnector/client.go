@@ -40,7 +40,8 @@ const CommitCommand = "commit"
 // ParseFunc converts running-configuration text.
 type ParseFunc func(text string) (*firemon.Config, error)
 
-// ContextParser parses a running configuration within the device operation's deadline.
+// ContextParser parses within the device operation's deadline. Its vendor,
+// time zone and predefined service book are fixed for that operation.
 type ContextParser func(ctx context.Context, text string) (*firemon.Config, error)
 
 func (f ParseFunc) contextual() ContextParser {
@@ -181,7 +182,8 @@ func (c *Client) ReadHits(ctx context.Context, command func(virtualSystem string
 	}
 	var snap hits.Snapshot
 	err := c.with(ctx, func(ctx context.Context, s *connector.Session) error {
-		before, err := c.counterBaseline(ctx, s)
+		capture := &session{s: s, vendor: c.vendor, parse: c.parse}
+		before, err := capture.Read(ctx)
 		if err != nil {
 			return err
 		}
@@ -197,7 +199,7 @@ func (c *Client) ReadHits(ctx context.Context, command func(virtualSystem string
 		if err != nil {
 			return err
 		}
-		after, err := c.counterBaseline(ctx, s)
+		after, err := capture.Read(ctx)
 		if err != nil {
 			return err
 		}
@@ -281,25 +283,6 @@ func (c *Client) with(ctx context.Context, run func(context.Context, *connector.
 	return errors.Join(opErr, closeErr)
 }
 
-func (c *Client) counterBaseline(ctx context.Context, s configSource) (*firemon.Firewall, error) {
-	raw, err := readConfig(ctx, s, c.vendor)
-	if err != nil {
-		return nil, err
-	}
-	cfg, err := c.parse(ctx, raw)
-	if err != nil {
-		return nil, err
-	}
-	fw, err := firemon.Compile(cfg)
-	if err != nil {
-		return nil, err
-	}
-	if fw.Vendor() != c.vendor {
-		return nil, errors.New("netconnector: configuration vendor differs from counter target")
-	}
-	return fw, nil
-}
-
 // session adapts one connector session to apply.Session.
 type session struct {
 	s                                *connector.Session
@@ -308,12 +291,14 @@ type session struct {
 	roleCommand                      string
 	readRole                         func(string, string) firemon.HARole
 	raw                              string
-	config                           *firemon.Config
+	firewall                         *firemon.Firewall
+	observedAt                       time.Time
 	commitAttempted, commitConfirmed bool
 }
 
-// Read reads and parses the running configuration.
-func (s *session) Read(ctx context.Context) (*firemon.Config, error) {
+// Read observes the device on every call. Identical bytes on this session
+// share the immutable model while retaining the new observation time.
+func (s *session) Read(ctx context.Context) (*firemon.Firewall, error) {
 	if s.parse == nil {
 		return nil, errors.New("netconnector: configuration parser required")
 	}
@@ -321,11 +306,27 @@ func (s *session) Read(ctx context.Context) (*firemon.Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	cfg, err := s.parse(ctx, text)
-	if err == nil {
-		s.raw, s.config = text, cfg
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("netconnector: observing running configuration: %w", err)
 	}
-	return cfg, err
+	at := time.Now().UTC()
+	if s.firewall != nil && s.raw == text {
+		s.observedAt = at
+		return s.firewall, nil
+	}
+	cfg, err := s.parse(ctx, text)
+	if err != nil {
+		return nil, err
+	}
+	fw, err := firemon.Compile(cfg)
+	if err != nil {
+		return nil, err
+	}
+	if fw.Vendor() != s.vendor {
+		return nil, errors.New("netconnector: configuration vendor differs from the target")
+	}
+	s.raw, s.firewall, s.observedAt = text, fw, at
+	return fw, nil
 }
 
 // Write sends a running-configuration command. Candidate changes require the full batch.
@@ -396,4 +397,6 @@ func (s *session) CommitState() (bool, bool, bool) {
 }
 
 // Readback returns the last configuration read on this connection.
-func (s *session) Readback() (*firemon.Config, string) { return s.config, s.raw }
+func (s *session) Readback() (*firemon.Firewall, string, time.Time) {
+	return s.firewall, s.raw, s.observedAt
+}

@@ -141,7 +141,7 @@ func (o *options) printNATFirewall(cmd *cobra.Command, p *printer, f natFirewall
 	}
 	p.f("  已核查虚拟路由器 %s\n", strings.Join(f.Routers, "、"))
 	if verbose {
-		p.f("  配置依据：%s\n", configurationEvidence(f.Evaluated))
+		p.f("  配置依据：%s\n", configurationEvidence(f.Evaluated.Evidence))
 	}
 	for _, u := range f.Entries {
 		p.f("  %s\n", natUseText(u))

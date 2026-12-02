@@ -29,6 +29,18 @@ func (p *printer) f(format string, args ...any) {
 	}
 }
 
+// commandBlock nests native text under its caption, retaining vendor whitespace.
+func (p *printer) commandBlock(indent, title string, lines []string) {
+	p.f("\n%s%s\n\n", indent, title)
+	for _, line := range lines {
+		if line == "" {
+			p.f("\n")
+		} else {
+			p.f("%s  %s\n", indent, line)
+		}
+	}
+}
+
 // table writes rows under a tab-separated header, columns aligned by
 // display width so that Chinese text lines up.
 func (p *printer) table(header string, rows [][]string) {

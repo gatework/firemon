@@ -173,6 +173,7 @@ type ZoneConflict struct {
 	OtherBoundZone     string `json:"other_bound_zone,omitempty"`
 	OtherVirtualRouter string `json:"other_virtual_router,omitempty"`
 	UnknownZone        bool   `json:"unknown_zone,omitempty"`
+	UnselectedVR       bool   `json:"unselected_virtual_router,omitempty"`
 }
 
 // Path summarizes one path through a firewall.
@@ -265,10 +266,7 @@ func Build(notes []intake.Note, t inventory.Trace, fws map[string]*firemon.Firew
 			r.Premises = mergePremise(r.Premises, pr)
 		}
 		f.Plan = planFor(plans, c.Cluster)
-		if f.Plan != nil && f.Plan.Verified {
-			f.Planned = PlannedRules(fws[c.Cluster], f.Plan)
-			f.Risks = f.Plan.Risks(fws[c.Cluster])
-		}
+		f.preview(fws[c.Cluster])
 		f.Status = max(f.Status, natStatus(f.Plan))
 		f.Rules = details(fws[c.Cluster], decidingRules(f), decidedSpaces(c))
 		if fw := fws[c.Cluster]; fw != nil && f.Status != StatusFullMatch && f.Status != StatusUnset {
@@ -350,7 +348,7 @@ func firewallReport(c inventory.Crossing) Firewall {
 	}
 	for _, z := range c.ZoneConflicts {
 		f.ZoneConflicts = append(f.ZoneConflicts, ZoneConflict{Domain: z.Domain, Source: z.Source, Traffic: z.Space.String(),
-			VirtualRouter: z.VirtualRouter, BoundZone: z.BoundZone, RouteZone: z.RouteZone, Interface: z.Interface, OtherBoundZone: z.OtherBoundZone, OtherVirtualRouter: z.OtherVirtualRouter, UnknownZone: z.UnknownZone})
+			VirtualRouter: z.VirtualRouter, BoundZone: z.BoundZone, RouteZone: z.RouteZone, Interface: z.Interface, OtherBoundZone: z.OtherBoundZone, OtherVirtualRouter: z.OtherVirtualRouter, UnknownZone: z.UnknownZone, UnselectedVR: z.UnselectedVR})
 	}
 	if !c.Unrouted.IsEmpty() {
 		f.Unrouted = c.Unrouted.String()

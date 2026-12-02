@@ -1,6 +1,7 @@
 package design_test
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/gatework/firemon"
@@ -24,6 +25,10 @@ func TestPlan_Risks(t *testing.T) {
 		t.Fatalf("plan %s %s", p.Status, p.VerifyError)
 	}
 	risks := p.Risks(fw)
+	after, review, err := p.Preview(fw)
+	if err != nil || after.Fingerprint() != p.ExpectedFingerprint() || !slices.Equal(review, risks) {
+		t.Fatalf("preview differs from the reviewed configuration or risks: %v", err)
+	}
 	codes := map[design.RiskCode]design.RiskLevel{}
 	for _, r := range risks {
 		codes[r.Code] = r.Level

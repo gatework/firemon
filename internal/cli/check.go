@@ -54,7 +54,7 @@ func newCheckCmd(o *options) *cobra.Command {
 		Use:   "search (--src 源地址 --dst 目的地址 --service 服务 | --file 工单.csv)",
 		Short: "核查访问申请经过的防火墙、命中策略及所需变更",
 		Long: "按源、目的地址逐项核查申请的服务。根据安全区域保护的网段、路由和接口定位防火墙，逐台核对地址转换，并按设备上的策略顺序判定访问结果。透明或混合部署可在清单中绑定区域网段，也可指定已知的入、出区域。\n\n" +
-			"先看整单结论和每条流的判定，再按防火墙核对命中的放通或拒绝策略、拟修改策略的差异、新增策略的完整定义及插入位置。已验证方案按操作设备列出变更命令和回退命令。加 --no-design 仅查看命中依据及现有配置。\n" +
+			"默认列出各源目组合的判定，超过 64 对时按范围汇总，可用 --flow-page 指定页码逐对核对。每台设备列出命中策略的配置原文。需要变更时，可核对拟修改的字段、新增策略的插入位置，以及已验证方案的变更和回退命令。用 -v 查看引用对象和组成员，用 --no-design 只核查现状。\n" +
 			"退出码 0 表示无需变更，3 表示需要变更，4 表示路径、匹配条件或方案仍需核实，2 表示输入或参数错误，1 表示运行失败。",
 		Example: "  # 核查两个源地址访问同一目的的 TCP 端口（使用已配置的快照和设备清单）\n" +
 			"  firemon search --src 192.0.2.5,198.51.100.3 --dst 203.0.113.10 --service 8011\n" +
@@ -103,7 +103,8 @@ func newCheckCmd(o *options) *cobra.Command {
 	fl.StringVar(&f.at, "at", "", "仅核查指定时刻的访问状态及时间计划，时刻用 RFC 3339 表示")
 	fl.StringVar(&f.schedule, "schedule", "", "新建策略使用的已有时间计划")
 	fl.StringVar(&f.file, "file", "", "批量工单：CSV 文件，每行 工单号,源,目的,服务[,源区域,目的区域,有效期,描述]，首行可为表头；按行评估，后续工单以此前已验证的变更为基础")
-	fl.StringVar(&f.planOut, "plan-out", "", "按物理成员导出设备方案和整单 .order，供 firemon order verify 复核")
+	fl.IntVar(&f.flowPage, "flow-page", 0, "逐对核对源目组合的页码，从 1 开始，每页最多 64 对；工单结论和变更方案涵盖整个请求")
+	fl.StringVar(&f.planOut, "plan-out", "", "将已验证的变更按物理设备导出为可审阅的方案，同时生成供 order verify 复核整单的 .order 文件")
 	fl.StringVar(&f.until, "until", "", "限时开通：新建策略到该时刻失效，如 2026-12-31（当天 23:59 止）或 2026-12-31T18:00")
 	fl.BoolVar(&f.noLog, "no-log", false, "新建策略不开启日志（默认记录会话开始和结束）")
 	fl.StringVar(&f.name, "name", "", "新建策略名称，例如工单号（默认按日期和序号生成）")
@@ -113,8 +114,7 @@ func newCheckCmd(o *options) *cobra.Command {
 	fl.BoolVar(&f.strict, "strict", false, "按严格模式核查；对无法判定的匹配条件保留可能命中，不采用默认推断")
 	fl.StringSliceVar(&f.users, "user", nil, "访问流量的源用户、用户组或角色，多个值用逗号分隔（设备登录用户用 --ssh-user）")
 	fl.StringSliceVar(&f.urlCategories, "url-category", nil, "请求的 URL 分类，用于判定按 URL 分类匹配的策略")
-	fl.CountVarP(&f.verbosity, "verbose", "v", "-v 补充区域判定、NAT、前提及变更依据；-vv 展开完整路径和候选策略")
-	fl.IntVar(&f.flowPage, "flow-page", 0, "逐对核对源目组合的页码，从 1 开始，每页最多 64 对；工单结论和变更方案涵盖整个请求")
+	fl.CountVarP(&f.verbosity, "verbose", "v", "-v 展开引用对象、组成员和解析后的策略字段，补充配置来源、HA 成员及判定依据。-vv 再显示逐跳路径、NAT 和候选策略")
 	f.nat.register(fl)
 	return cmd
 }

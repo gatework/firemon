@@ -44,7 +44,17 @@ func newServicesCmd(o *options) *cobra.Command {
 				rows = append(rows, []string{name, strings.Join(exprs, ",")})
 			}
 			pr := &printer{w: cmd.OutOrStdout()}
-			pr.table("服务\t端口", rows)
+			pr.f("预定义服务表 · %s（%d 项）\n", p.Vendor, len(rows))
+			switch {
+			case o.fixedSet != nil:
+				pr.f("  来源：解析快照 %s 使用的服务表\n", o.fixedSet.ID)
+			case o.book != "":
+				pr.f("  来源：厂商内置定义，按 %s 补充或覆盖\n", o.book)
+			default:
+				pr.f("  来源：厂商内置定义\n")
+			}
+			pr.f("\n")
+			pr.table("服务名称\t协议及端口", rows)
 			return pr.err
 		},
 	}

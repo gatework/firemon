@@ -98,6 +98,13 @@ func TestOrderVerifyUsesOnlyLocalMemberEvidence(t *testing.T) {
 	verify(4, "配置缺少设备观测时间", "--snapshot", importSnapshot(t, env, legacy))
 	after := recordedBackup(t, env, d, body, at)
 	verify(0, "policy_verdict", "--snapshot", after)
+	if code, _, _ := runEnv(t, env, "", "order", "verify", result.WorkOrder, "--snapshot", after, "--predefined-service", book); code != 2 {
+		t.Fatalf("missing explicit service book: exit %d", code)
+	}
+	if err := os.WriteFile(book, []byte(`{"order-web":["tcp/443"]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	verify(0, "policy_verdict", "--snapshot", after, "--predefined-service", book, "--timezone", "Asia/Tokyo")
 	pending, err := store.Open(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -160,7 +167,7 @@ func TestOrderVerifyUsesOnlyLocalMemberEvidence(t *testing.T) {
 
 func TestDomainHelpPaths(t *testing.T) {
 	t.Parallel()
-	for _, args := range [][]string{{"deploy", "--help"}, {"order", "unknown", "--help"}, {"change", "unknown", "-h"}} {
+	for _, args := range [][]string{{"verify", "--order", "old.order"}, {"verify", "--help"}, {"deploy", "--help"}, {"order", "unknown", "--help"}, {"change", "unknown", "-h"}} {
 		if code, out, diag := run(t, "", args...); code != 2 || out != "" || diag == "" {
 			t.Fatalf("%v: %d, %q, %q", args, code, out, diag)
 		}

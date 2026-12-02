@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/netip"
 	"path/filepath"
 	"slices"
 	"time"
@@ -36,8 +35,7 @@ type workOrder struct {
 type orderMember struct {
 	Timezone string              `json:"timezone,omitempty"`
 	Services firemon.ServiceBook `json:"predefined_services,omitempty"`
-	MemberID string              `json:"member_id,omitempty"`
-	View     string              `json:"view,omitempty"`
+	Source   planfile.Source     `json:"source,omitzero"`
 	Cluster  string              `json:"cluster"`
 	Device   inventory.Device    `json:"device"`
 	Vendor   firemon.Vendor      `json:"vendor"`
@@ -96,15 +94,16 @@ func (o *options) exportOrder(cmd *cobra.Command, dir string, inv *inventory.Inv
 			return fmt.Errorf("%s 缺少已评估的物理成员", cluster)
 		}
 		member := orderMember{Cluster: cluster, Device: target.Devices[0], Vendor: target.Platform.Vendor, Timezone: target.Firewall.Location().String(), Services: target.Platform.ServiceOverrides, Expected: evidence.Digest(target.Firewall.Fingerprint())}
+		if id, ok := o.orderIdentity(member.Device.Host); ok {
+			member.Source = planfile.Source{Environment: out.Environment, Member: id.ID, View: id.Labels["view"]}
+		}
 		if path != "" {
 			doc, err := loadOrderPlan(cmd.Context(), path)
 			if err != nil {
 				return err
 			}
 			member.File, member.Digest, member.Expected = filepath.Base(path), doc.Digest(), doc.Expected()
-		}
-		if id, ok := o.orderIdentity(member.Device.Host); ok {
-			member.MemberID, member.View = id.ID, id.Labels["view"]
+			member.Source = doc.ObservationSource()
 		}
 		out.Members = append(out.Members, member)
 		delete(artifacts, cluster)
@@ -160,12 +159,15 @@ func readOrder(ctx context.Context, path string) (workOrder, error) {
 	if err = json.Unmarshal(data, &order); err != nil {
 		return order, err
 	}
-	if order.Model != firemon.ModelVersion || len(order.Members) == 0 || len(order.Rows) == 0 || order.Created.IsZero() {
-		return order, errors.New("工单不完整或解析版本已更新，请从当前配置重新审阅")
+	if order.Model != firemon.ModelVersion {
+		return order, fmt.Errorf("%w：工单模型 %d，当前 %d，请从当前配置重新审阅", planfile.ErrModelVersion, order.Model, firemon.ModelVersion)
+	}
+	if len(order.Members) == 0 || len(order.Rows) == 0 || order.Created.IsZero() {
+		return order, errors.New("工单不完整，请从当前配置重新审阅")
 	}
 	members := map[string]bool{}
 	for _, m := range order.Members {
-		if _, err := netip.ParseAddr(m.Device.Host); err != nil || !m.Device.Evaluated || members[m.Cluster] || !m.valid() {
+		if members[m.Cluster] || !m.valid() || order.Environment != "" && m.Source.Environment != "" && m.Source.Environment != order.Environment {
 			return order, errors.New("工单包含无效成员或设备方案引用")
 		}
 		members[m.Cluster] = true
@@ -192,6 +194,10 @@ func readOrder(ctx context.Context, path string) (workOrder, error) {
 
 func (m orderMember) valid() bool {
 	if m.Cluster == "" || !m.Expected.Valid() || !evidence.Digest(m.Device.Evidence.Fingerprint).Valid() || !m.Vendor.Valid() {
+		return false
+	}
+	s := m.Source
+	if (s.Environment == "") != (s.Member == "") || s.View != "" && s.Environment == "" || s.Environment != "" && s.Snapshot != "" {
 		return false
 	}
 	if m.File == "" {

@@ -184,6 +184,11 @@ func (o *options) reportCounterEvidence(cmd *cobra.Command, p bootstrap.Platform
 				fmt.Fprintf(cmd.ErrOrStderr(), "设备 %s 刷新失败（%s），使用 %s 的缓存计数\n", f.Device.Label(), f.Failure, output.RecordedAt)
 			}
 			if !o.json {
+				if readErr != nil {
+					if _, err := fmt.Fprintln(cmd.OutOrStdout(), "本次采集未获确认，以下计数仅供诊断。"); err != nil {
+						return errors.Join(readErr, err)
+					}
+				}
 				return errors.Join(readErr, printHits(o, cmd, snap, "", verbose))
 			}
 		}
@@ -224,7 +229,7 @@ func (o *options) collectHits(cmd *cobra.Command, baseline filestore.Snapshot) (
 	if err != nil {
 		return hits.Snapshot{}, err
 	}
-	client, err := o.device.client(p, o.deps.Getenv, o.deps.Environ)
+	client, err := o.deviceClient(p, o.effectiveZone(baseline.TimeZone))
 	if err != nil {
 		return hits.Snapshot{}, err
 	}
@@ -244,10 +249,6 @@ func (o *options) hitPlatform(baseline filestore.Snapshot) (bootstrap.Platform, 
 	if baseline.Vendor.Valid() && v != baseline.Vendor {
 		return bootstrap.Platform{}, &usageError{fmt.Errorf("--vendor %s 与已归档成员 %s 的厂商 %s 不符", v, baseline.Device, baseline.Vendor)}
 	}
-	tz := o.timezone
-	if o.timezoneDefault && baseline.TimeZone != "" {
-		tz = baseline.TimeZone
-	}
 	book := baseline.ServiceBook
 	if o.book != "" {
 		book, err = o.serviceBook()
@@ -255,7 +256,7 @@ func (o *options) hitPlatform(baseline filestore.Snapshot) (bootstrap.Platform, 
 			return bootstrap.Platform{}, err
 		}
 	}
-	return platformFor(v, tz, book)
+	return platformFor(v, o.effectiveZone(baseline.TimeZone), book)
 }
 
 func printHits(o *options, cmd *cobra.Command, snap hits.Snapshot, source string, verbose bool) error {
@@ -265,15 +266,19 @@ func printHits(o *options, cmd *cobra.Command, snap hits.Snapshot, source string
 			RecordedAt time.Time `json:"recorded_at,omitzero"`
 		}{{source, snap.Taken}})
 	}
-	seen := make(map[string]bool, len(snap.Counters))
+	records := make(map[string]int, len(snap.Counters))
+	var rules []string
+	for _, row := range snap.Counters {
+		if records[row.Rule] == 0 {
+			rules = append(rules, row.Rule)
+		}
+		records[row.Rule]++
+	}
 	index := snap.Indexed()
 	var positive, zero, ambiguous int
-	for _, row := range snap.Counters {
-		if seen[row.Rule] {
-			continue
-		}
-		seen[row.Rule] = true
-		counter, ok := index.Counter(row.Rule)
+	var rows [][]string
+	for _, id := range rules {
+		counter, ok := index.Counter(id)
 		switch {
 		case !ok:
 			ambiguous++
@@ -282,19 +287,25 @@ func printHits(o *options, cmd *cobra.Command, snap hits.Snapshot, source string
 		default:
 			positive++
 		}
+		if verbose {
+			n := strconv.FormatUint(counter.Hits, 10)
+			if !ok {
+				n = "不确定"
+			}
+			rows = append(rows, []string{id, n, itoa(records[id]), hitTime(counter.FirstHit), hitTime(counter.LastHit), hitTime(counter.Reset)})
+		}
 	}
 	p := &printer{w: cmd.OutOrStdout()}
-	p.f("物理成员 %s，%d 条策略，有命中 %d 条，计数为零 %d 条，计数不确定 %d 条\n", snap.Firewall, len(seen), positive, zero, ambiguous)
+	p.f("物理成员 %s，计数覆盖 %d 条策略，有命中 %d 条，计数为零 %d 条，计数不确定 %d 条\n", snap.Firewall, len(rules), positive, zero, ambiguous)
 	p.f("计数起点 %s，设备采集时间 %s\n", hitTime(snap.Since), hitTime(snap.Taken))
 	if !snap.ImportedAt.IsZero() {
 		p.f("本地导入时间 %s\n", hitTime(snap.ImportedAt))
 	}
 	if verbose {
-		rows := make([][]string, 0, len(snap.Counters))
-		for _, c := range snap.Counters {
-			rows = append(rows, []string{c.Rule, strconv.FormatUint(c.Hits, 10), hitTime(c.FirstHit), hitTime(c.LastHit), hitTime(c.Reset)})
+		if len(rules) < len(snap.Counters) {
+			p.f("同一策略有多条记录时取最大的正计数。重复零值无法确认，原始记录见 --json。\n")
 		}
-		p.table("策略\t命中次数\t首次命中\t最近命中\t计数复位", rows)
+		p.table("策略\t命中次数\t记录数\t首次命中\t最近命中\t计数复位", rows)
 	}
 	return p.err
 }

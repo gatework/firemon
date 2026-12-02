@@ -96,15 +96,8 @@ func Parse(src, dst, service string, opts Options) (Request, error) {
 	if req.Service.IsEmpty() {
 		errs = append(errs, ErrNoService)
 	}
-	if !req.Src.IsEmpty() && !req.Dst.IsEmpty() && len(req.DstDomains) == 0 && !sameFamily(req.Src, req.Dst) {
+	if !req.Src.IsEmpty() && !req.Dst.IsEmpty() && len(req.DstDomains) == 0 && !req.Src.SharesFamily(req.Dst) {
 		errs = append(errs, ErrFamilyMismatch)
 	}
 	return req, errors.Join(errs...)
-}
-
-// sameFamily reports whether some source and destination share an IP
-// family.
-func sameFamily(src, dst traffic.AddressSet) bool {
-	v4, v6 := traffic.AnyIPv4(), traffic.AnyIPv6()
-	return (src.Overlaps(v4) && dst.Overlaps(v4)) || (src.Overlaps(v6) && dst.Overlaps(v6))
 }

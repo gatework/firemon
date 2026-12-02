@@ -1,7 +1,6 @@
 package design
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -24,8 +23,8 @@ func (p *Planner) ObserveAccess(ctx context.Context, intent Intent) (policy *que
 	frozen := *p
 	frozen.now = func() time.Time { return at }
 	p = &frozen
-	if !intent.Until.IsZero() && !at.Before(intent.Until) {
-		return nil, "", errors.New("the approved access period has expired")
+	if why := p.normalizeExpiry(&intent, at); why != "" {
+		return nil, "", errors.New(why)
 	}
 	if intent.Schedule != "" && !hasSchedule(p.fw, intent.Schedule) {
 		return nil, "", fmt.Errorf("unknown schedule %q", intent.Schedule)
@@ -41,14 +40,18 @@ func (p *Planner) ObserveAccess(ctx context.Context, intent Intent) (policy *que
 	if len(intent.Applications)+len(intent.DstDomains)+len(intent.Users)+len(intent.URLCategories) != 0 {
 		return nil, "cannot prove NAT for this conditional request", nil
 	}
-	// The planner checks the existing translation first. A proposed mapping
-	// never establishes observed access, even when its offline proof succeeds.
-	out, _, packet := p.planNAT(window, at)
+	n, policy, out := p.observeNAT(window, at)
 	if out.Status != NATStatusSatisfied {
-		return nil, cmp.Or(out.Reason, "the observed NAT does not cover the requested translation"), ctx.Err()
+		natIssue = out.Reason
+		if out.Status == NATStatusUnset {
+			if conflict, taken := n.taken(); taken {
+				natIssue = conflict.Reason
+			} else {
+				natIssue = "the observed NAT mappings do not cover the requested translation"
+			}
+		}
 	}
-	policy, err = p.engine(p.fw, packet).Query(packet.Request(at))
-	return policy, "", errors.Join(err, ctx.Err())
+	return policy, natIssue, ctx.Err()
 }
 
 // verifyAccess checks on a final configuration that an access proof still

@@ -2,10 +2,15 @@ package inventory_test
 
 import (
 	"net/netip"
+	"slices"
 	"testing"
 	"time"
 
+	"github.com/gatework/firemon"
 	"github.com/gatework/firemon/inventory"
+	"github.com/gatework/firemon/query"
+	"github.com/gatework/firemon/report"
+	"github.com/gatework/firemon/traffic"
 )
 
 // A route toward another firewall of the inventory does not make the
@@ -21,6 +26,95 @@ func TestInventory_DerivedClaimsSkipRoutesToMembers(t *testing.T) {
 			t.Fatalf("edge owns 10.5.0.1 through its route to core: %v", names(tr))
 		}
 	}
+}
+
+func TestInventory_UnselectedRoutingContext(t *testing.T) {
+	t.Parallel()
+	// The branch has no data-plane networks in the vendor's default VR.
+	cfg := firewall(t, []link{{"clients", "inside", "192.0.2.1/24"}, {"wan", "outside", "203.0.113.1/30"},
+		{"management", "mgt", "10.10.10.1/24"}}, []route{{"0.0.0.0/0", "203.0.113.2"}},
+		firemon.SecurityRule{ID: "72", Action: firemon.ActionDeny}).Config()
+	cfg.VirtualRouters = append(cfg.VirtualRouters, firemon.VirtualRouter{Name: "branch-vr"})
+	for i := range cfg.Interfaces {
+		cfg.Interfaces[i].VirtualRouter = "branch-vr"
+		cfg.Interfaces[i].Management = cfg.Interfaces[i].Name == "management"
+	}
+	cfg.Routes[0].VirtualRouter = "branch-vr"
+	branch, err := firemon.Compile(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	edge := firewall(t, []link{{"web", "servers", "198.51.100.1/24"}, {"wan", "outside", "203.0.113.2/24"}, {"tenant", "tenant", "192.0.2.129/25"}},
+		[]route{{"0.0.0.0/0", "203.0.113.254"}, {"192.0.2.99/32", "203.0.113.1"}}, firemon.SecurityRule{ID: "web-in", Action: firemon.ActionPermit})
+	members := []inventory.Member{{Name: "branch", Firewall: branch}, {Name: "edge", Firewall: edge}}
+	for _, tc := range []struct {
+		name, src, dst, vr string
+		bind, source       bool
+		want               report.FlowStatus
+	}{
+		{"source needs a VR", "192.0.2.7", "198.51.100.80", "", false, true, report.FlowIndeterminate},
+		{"destination needs a VR", "198.51.100.80", "192.0.2.7", "", false, false, report.FlowIndeterminate},
+		{"neither end selected", "192.0.2.7", "100.64.0.9", "", false, true, report.FlowIndeterminate},
+		{"default owner already covers source", "192.0.2.200", "198.51.100.80", "", false, false, report.FlowAllowed},
+		{"physical handoff locates destination VR", "198.51.100.80", "192.0.2.99", "", false, false, report.FlowNeedChange},
+		{"selected source VR", "192.0.2.7", "198.51.100.80", "branch-vr", false, true, report.FlowNeedChange},
+		{"inventory binding", "192.0.2.7", "198.51.100.80", "", true, true, report.FlowNeedChange},
+		{"other VR management interface", "10.10.10.5", "198.51.100.80", "", false, false, report.FlowAllowed},
+		{"other VR default route", "100.64.0.9", "198.51.100.80", "", false, false, report.FlowAllowed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var opts inventory.Options
+			if tc.bind {
+				opts.Protections = []inventory.Protection{{Firewall: "branch", VirtualRouter: "branch-vr", Zone: "inside", Networks: []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")}}}
+			}
+			inv, err := inventory.New(members, opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := request(tc.src, tc.dst, "tcp/80")
+			req.VirtualRouter = tc.vr
+			tr, err := inv.Locate(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			flows := report.Flows(tr, nil, []traffic.AddressSet{req.Src}, []traffic.AddressSet{req.Dst}, req.Service)
+			if len(flows) != 1 || flows[0].Status != tc.want {
+				t.Fatalf("flows = %+v, want %v", flows, tc.want)
+			}
+			if tc.want == report.FlowIndeterminate {
+				i := slices.IndexFunc(tr.Crossings, func(c inventory.Crossing) bool { return c.Cluster == "branch" })
+				if tr.Verdict != query.VerdictIndeterminate || i < 0 || !tr.Excluded.Src.IsEmpty() || !tr.Excluded.Dst.IsEmpty() {
+					t.Fatalf("unexpected trace %+v", tr)
+				}
+				c := tr.Crossings[i]
+				if len(c.Crossed) != 0 || len(c.ZoneConflicts) != 1 || !c.ZoneConflicts[0].UnselectedVR ||
+					c.ZoneConflicts[0].Source != tc.source || c.ZoneConflicts[0].VirtualRouter != "branch-vr" {
+					t.Fatalf("unselected VR evaluated or missing evidence: %+v", c)
+				}
+			}
+		})
+	}
+	t.Run("only addresses without candidates are excluded", func(t *testing.T) {
+		t.Parallel()
+		inv, err := inventory.New(members, inventory.Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := request("192.0.2.7", "100.64.0.9", "tcp/80")
+		neighbor := traffic.NewAddressSet(netip.MustParsePrefix("100.64.0.10/32"))
+		sources := []traffic.AddressSet{req.Src, neighbor}
+		req.Src = req.Src.Union(neighbor)
+		tr, err := inv.Locate(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		flows := report.Flows(tr, nil, sources, []traffic.AddressSet{req.Dst}, req.Service)
+		if !tr.Excluded.Src.Equal(neighbor) || !tr.Excluded.Dst.Equal(req.Dst) || len(flows) != 2 ||
+			flows[0].Status != report.FlowIndeterminate || flows[1].Status != report.FlowUnlocated {
+			t.Fatalf("excluded %+v, flows %+v", tr.Excluded, flows)
+		}
+	})
 }
 
 // Zones named by the request locate the path: it crosses the firewall

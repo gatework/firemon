@@ -73,6 +73,11 @@ func reviewReason(rep report.Report, designed bool) string {
 }
 
 func firewallReview(f report.Firewall, designed bool) string {
+	for _, c := range f.ZoneConflicts {
+		if c.UnselectedVR {
+			return "非默认虚拟路由 " + c.VirtualRouter + " 有网段归属依据，请补充清单绑定或用 --virtual-router 指定已确认的虚拟路由"
+		}
+	}
 	switch {
 	case len(f.ZoneConflicts) > 0:
 		return reviewZoneConflict

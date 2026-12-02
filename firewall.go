@@ -8,6 +8,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gatework/firemon/traffic"
@@ -30,7 +31,7 @@ type Firewall struct {
 	nat         []*NATRule
 	statics     []*StaticMapping
 	pbr         []*PBRRule
-	refs        References
+	refs        func() References
 	issues      []Issue
 	fingerprint string
 	// appClasses are the application book grouped by standard ports, most
@@ -68,7 +69,7 @@ func Compile(cfg *Config) (*Firewall, error) {
 	fw.tables, issues = buildRoutingTables(cfg, fw.interfaces)
 	fw.issues = append(fw.issues, issues...)
 	fw.compilePolicyRoutes(res)
-	fw.refs = buildReferences(fw.cfg)
+	fw.refs = sync.OnceValue(func() References { return buildReferences(cfg) })
 	return fw, nil
 }
 

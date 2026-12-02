@@ -15,27 +15,29 @@ type CandidateSession interface {
 
 type readSession struct {
 	Session
-	unversioned bool
-	version     *string
-	readVersion bool
-	commit      func(context.Context) error
+	unversioned     bool
+	version         *string
+	readVersion     bool
+	commit          func(context.Context) error
+	raw, normalized *firemon.Firewall
 }
 
-func (s *readSession) Read(ctx context.Context) (*firemon.Config, error) {
-	cfg, err := s.Session.Read(ctx)
-	if err != nil || cfg == nil || cfg.Vendor != firemon.VendorPaloAlto {
-		return cfg, err
+func (s *readSession) Read(ctx context.Context) (*firemon.Firewall, error) {
+	fw, err := s.Session.Read(ctx)
+	s.raw, s.normalized = fw, fw
+	if err != nil || fw == nil || fw.Vendor() != firemon.VendorPaloAlto {
+		return fw, err
 	}
+	cfg := fw.Config()
 	if (s.readVersion || *s.version != "") && cfg.Version != *s.version {
 		return nil, ErrDrift
 	}
 	*s.version, s.readVersion = cfg.Version, true
-	if s.unversioned {
-		c := *cfg
-		c.Version = ""
-		return &c, nil
+	if s.unversioned && cfg.Version != "" {
+		cfg.Version = ""
+		s.normalized, err = firemon.Compile(cfg)
 	}
-	return cfg, nil
+	return s.normalized, err
 }
 
 func (s *readSession) Write(ctx context.Context, cmd change.Command) error {

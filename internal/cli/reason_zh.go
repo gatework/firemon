@@ -21,8 +21,17 @@ type reasonRule struct {
 // converge and migrate give; a reason of another form is printed as it is.
 // The first rule that matches a part wins.
 var reasonRules = []reasonRule{
+	{re: regexp.MustCompile(`^no path through the firewall$`), repl: "未找到经过该成员的路径"},
+	{re: regexp.MustCompile(`^NAT paths do not cover the whole request$`), repl: "当前路径或区域证据仅覆盖部分 NAT 请求"},
+	{re: regexp.MustCompile(`^NAT rules or paths cannot be evaluated completely$`), repl: "NAT 规则或路径存在无法求值的条件"},
+	{re: regexp.MustCompile(`^query: unknown virtual router "(.+)"$`), repl: "运行配置缺少虚拟路由器 $1"},
+	{re: regexp.MustCompile(`^the observed NAT mappings do not cover the requested translation$`), repl: "当前生效的映射未覆盖申请的地址和端口"},
+	{re: regexp.MustCompile(`^unknown schedule "(.+)"$`), repl: "运行配置缺少时间计划 $1"},
 	{re: regexp.MustCompile(`^the source (bidirectional NAT|NAT) spans multiple target routing tables$`), repl: "源 NAT 映射涉及目标设备的多个路由表"},
 	{re: regexp.MustCompile(`^NAT lists differ: a flow matching destination and source NAT rules is translated by both on StoneOS and by the first only on PAN-OS$`), repl: "源、目的 NAT 同时匹配时，StoneOS 分别执行两次转换，PAN-OS 只执行首条匹配规则"},
+	{re: regexp.MustCompile(`^cross-family NAT cannot be verified$`), repl: "当前模型只支持验证同一地址族的 NAT，请核对转换前后的 IPv4 或 IPv6 地址"},
+	{re: regexp.MustCompile(`^egress (.+) has multiple source NAT addresses (.+)$`), repl: "出接口 $1 有多个源 NAT 地址（$2）"},
+	{re: regexp.MustCompile(`^server (.+) has multiple public addresses \[(.+)\]$`), repl: "服务器 $1 有多个公网发布地址（$2）"},
 	{re: regexp.MustCompile(`^no public address given or in use for (.+)$`), repl: "服务器 $1 缺少可用公网地址"},
 	{re: regexp.MustCompile(`^(.+) is already published to (.+)$`), repl: "$1 已发布到 $2"},
 	{re: regexp.MustCompile(`^the outbound translation of the static mapping differs$`), repl: "静态 NAT 映射的回程源地址转换与请求不符"},

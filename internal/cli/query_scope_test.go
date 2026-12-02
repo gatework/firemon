@@ -462,7 +462,7 @@ exit
 		if !ok {
 			continue
 		}
-		args := healthFollowupArgs(t, strings.TrimSpace(next))
+		args := followupArgs(t, strings.TrimSpace(next))
 		code, body, msg := runEnv(t, env, "", args...)
 		if code != cli.ExitNotAllowed || !strings.Contains(body, "deny-client") || !strings.Contains(body, "web-in") {
 			t.Fatalf("wrong path for %s: exit %d\n%s%s", next, code, body, msg)

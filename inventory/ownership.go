@@ -67,6 +67,7 @@ type owned struct {
 	set               traffic.AddressSet
 	ownership         Ownership
 	networks          []string
+	unselected        []owned // candidate contexts only on an otherwise unowned remainder
 }
 
 // buildClaims turns declared protections into claims and, for clusters
@@ -156,6 +157,41 @@ func (inv *Inventory) owners(s traffic.AddressSet, vr string) (parts []owned, un
 		i = j
 	}
 	return parts, remaining, ambiguous
+}
+
+// unclaimed preserves evidence from other VRs only for addresses left after
+// all eligible claims. A candidate cannot establish a crossing by itself.
+func (inv *Inventory) unclaimed(remaining traffic.AddressSet, vr string) owned {
+	o := owned{set: remaining}
+	if vr != "" || remaining.IsEmpty() {
+		return o
+	}
+	for _, i := range inv.unselectedClaims {
+		c := inv.claims[i]
+		if hit := remaining.Intersect(c.set); !hit.IsEmpty() {
+			o.unselected = appendOwned(o.unselected, owned{cluster: c.cluster, vr: c.vr, zone: c.zone, set: hit, ownership: c.ownership})
+		}
+	}
+	return o
+}
+
+// unselectedClaimIndices avoids scanning the default VR for each external endpoint.
+func unselectedClaimIndices(claims []claim) []int {
+	var indices []int
+	for i, c := range claims {
+		if !c.unqualified {
+			indices = append(indices, i)
+		}
+	}
+	return indices
+}
+
+func (o owned) withoutCandidates() traffic.AddressSet {
+	rest := o.set
+	for _, c := range o.unselected {
+		rest = rest.Subtract(c.set)
+	}
+	return rest
 }
 
 // distinguishOwners isolates same-device VR conflicts from independently owned addresses.
