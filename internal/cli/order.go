@@ -364,34 +364,34 @@ func (s orderEvidence) boundObservation(ctx context.Context, o *options, m order
 
 // environmentObservation uses the acquisition marker's time and digest. Import time,
 // cached reads and fallback configuration cannot establish a physical observation.
-func (src orderEvidence) environmentObservation(ctx context.Context, o *options, env *environmentPublication, m orderMember) (filestore.Snapshot, error) {
-	s := filestore.Snapshot{Device: env.name() + "/" + env.member.ID, Environment: env.name(), Member: env.member.ID,
+func (s orderEvidence) environmentObservation(ctx context.Context, o *options, env *environmentPublication, m orderMember) (filestore.Snapshot, error) {
+	snapshot := filestore.Snapshot{Device: env.name() + "/" + env.member.ID, Environment: env.name(), Member: env.member.ID,
 		View: env.member.Labels["view"], Host: env.member.Mgmt.String(), Vendor: m.Vendor}
 	marker, err := env.read(ctx)
 	if err != nil || marker.At.IsZero() {
-		return s, err
+		return snapshot, err
 	}
 	if marker.Digest == "" {
-		s.PendingSince = marker.At
-		return s, env.pending()
+		snapshot.PendingSince = marker.At
+		return snapshot, env.pending()
 	}
 	a, err := archive.OpenExisting(filepath.Join(env.profile.CacheDir, "configurations"))
 	if err != nil {
-		return s, err
+		return snapshot, err
 	}
 	// A collector may have stored a newer physical read and stopped before
 	// publishing its marker. A known newer observation invalidates the old proof.
 	head, status, err := a.Status(ctx, env.key)
 	if err != nil {
-		return s, err
+		return snapshot, err
 	}
 	if head != nil && head.Checked.Equal(marker.At) && head.Version.Digest != marker.Digest {
-		return s, env.pending()
+		return snapshot, env.pending()
 	}
 	if status != nil && status.Receipt != nil && status.Receipt.Source == cache.SourceCollected {
 		for _, dim := range status.Receipt.Dimensions {
 			if dim.Dimension == "configuration" && dim.ObservedAt.After(marker.At) {
-				return s, env.pending()
+				return snapshot, env.pending()
 			}
 		}
 	}
@@ -399,14 +399,14 @@ func (src orderEvidence) environmentObservation(ctx context.Context, o *options,
 	// marker pins the exact observed bytes, including when a newer file differs.
 	raw, err := a.Get(ctx, config.Version{Digest: marker.Digest})
 	if err != nil {
-		return s, err
+		return snapshot, err
 	}
-	m.Device.Host = s.Host
-	parsed, err := src.parse(ctx, o, m, archive.Observation{Text: raw, RecordedAt: marker.At})
+	m.Device.Host = snapshot.Host
+	parsed, err := s.parse(ctx, o, m, archive.Observation{Text: raw, RecordedAt: marker.At})
 	if err != nil {
-		return s, err
+		return snapshot, err
 	}
-	s.CollectedAt, s.Persistence, s.WriteReview = marker.At, string(marker.Persistence), string(marker.Review)
-	s.Firewall, s.Fingerprint, s.ServiceBook = parsed.Firewall, parsed.Fingerprint, parsed.ServiceBook
-	return s, nil
+	snapshot.CollectedAt, snapshot.Persistence, snapshot.WriteReview = marker.At, string(marker.Persistence), string(marker.Review)
+	snapshot.Firewall, snapshot.Fingerprint, snapshot.ServiceBook = parsed.Firewall, parsed.Fingerprint, parsed.ServiceBook
+	return snapshot, nil
 }
