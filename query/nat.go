@@ -12,6 +12,7 @@ import (
 type natPiece struct {
 	original             traffic.Space
 	translated           traffic.Space
+	exempt               *firemon.NATRule // first pre-routing exemption for this piece
 	dstHit               *NATHit
 	srcHit               *NATHit
 	mapped               *firemon.StaticMapping // inbound static mapping, for narrowing
@@ -169,12 +170,20 @@ func (p *Path) checkDomainSourceNAT() {
 		}
 		p.pendingSource[i].Space = possible
 	}
-	for _, hit := range p.SourceNAT {
+	check := func(hit NATHit) {
 		for _, s := range hit.Space.Spaces() {
 			s.Dst = p.Translated.Dst
 			if !hit.Space.ContainsSpace(s) {
 				p.pendingSource = append(p.pendingSource, NATHit{Rule: hit.Rule, Static: hit.Static, Space: traffic.NewRegion(s)})
 			}
+		}
+	}
+	for _, h := range p.SourceNAT {
+		check(h)
+	}
+	for _, h := range p.Exemptions {
+		if h.Side == firemon.NATKindSource {
+			check(h)
 		}
 	}
 }
@@ -197,10 +206,11 @@ func (e *Engine) classify(en natEntry, s traffic.Space, in hop, table *firemon.R
 			return nil, nil, []traffic.Space{s}
 		}
 		inside, mapped := m.MatchBounds()
-		match = traffic.Space{Src: inside, Dst: traffic.AnyAddress(), Service: traffic.AnyService()}
+		sem := e.fw.Semantics()
+		match = traffic.Space{Src: sem.PolicyAddresses(inside), Dst: traffic.AnyAddress(), Service: traffic.AnyService()}
 		from = m.Spec().From
 		if en.inbound {
-			match.Src, match.Dst, from = traffic.AnyAddress(), mapped, m.Spec().Zones
+			match.Src, match.Dst, from = traffic.AnyAddress(), sem.PolicyAddresses(mapped), m.Spec().Zones
 		}
 		bound, undecidable = match, !m.Decidable()
 	}
@@ -306,6 +316,10 @@ func (e *Engine) applyEntry(en natEntry, s traffic.Space, pc natPiece) natPiece 
 	switch {
 	case en.rule != nil:
 		n := en.rule
+		if n.Exempts() {
+			out.exempt = n
+			return out
+		}
 		if t := n.Translation(firemon.NATKindDestination); t.Mode != firemon.TranslationModeUnset && t.Mode != firemon.TranslationModeNone {
 			d := n.Translated(firemon.NATKindDestination)
 			if !d.IsEmpty() {
@@ -324,11 +338,20 @@ func (e *Engine) applyEntry(en natEntry, s traffic.Space, pc natPiece) natPiece 
 			out.srcHit = &NATHit{Rule: n, Side: firemon.NATKindSource, Translated: n.Translated(firemon.NATKindSource), Position: n.Position(), Space: traffic.NewRegion(s)}
 		}
 	case en.inbound:
-		out.translated.Dst = en.static.ToReal(s.Dst)
+		translated := en.static.ToReal(s.Dst)
+		if translated.IsEmpty() {
+			// A zero-extended IPv4 selector matched a literal IPv6 mapping.
+			return out.withUncertain(en)
+		}
+		out.translated.Dst = translated
 		out.mapped = en.static
 		out.dstHit = &NATHit{Static: en.static, Side: firemon.NATKindDestination, Translated: out.translated.Dst, Position: en.static.Position(), Space: traffic.NewRegion(s)}
 	default:
-		out.srcHit = &NATHit{Static: en.static, Side: firemon.NATKindSource, Translated: en.static.ToMapped(s.Src), Position: en.static.Position(), Space: traffic.NewRegion(s)}
+		translated := en.static.ToMapped(s.Src)
+		if translated.IsEmpty() {
+			return out.withUncertain(en)
+		}
+		out.srcHit = &NATHit{Static: en.static, Side: firemon.NATKindSource, Translated: translated, Position: en.static.Position(), Space: traffic.NewRegion(s)}
 	}
 	return out
 }
@@ -409,11 +432,17 @@ func (e *Engine) sourceNATRule(p *Path, n *firemon.NATRule, remaining traffic.Re
 	if hit.IsEmpty() {
 		return remaining
 	}
-	if !n.Exempts() {
+	if n.Exempts() {
+		p.Exemptions = append(p.Exemptions, exemptHit(n, hit))
+	} else {
 		e.recordSourceNAT(p, NATHit{Rule: n, Side: firemon.NATKindSource, Position: n.Position(), Space: hit,
 			Translated: n.Translated(firemon.NATKindSource)}, hit.Bounds().Src, out.iface)
 	}
 	return remaining.Subtract(n.Match())
+}
+
+func exemptHit(n *firemon.NATRule, space traffic.Region) NATHit {
+	return NATHit{Rule: n, Side: n.Spec().TableSide(), Position: n.Position(), Space: space}
 }
 
 // recordSourceNAT resolves the egress address for this packet family before

@@ -164,6 +164,7 @@ func (p *Path) sourceParts(stage firemon.AddressStage) iter.Seq[Path] {
 					n := path.sourcePart(hit, stage)
 					n.NATUncertain = append(slices.Clip(path.NATUncertain), NATRef{Rule: h.Rule, Static: h.Static})
 					n.SourceNAT = nil
+					n.Exemptions = slices.DeleteFunc(n.Exemptions, func(h NATHit) bool { return h.Side == firemon.NATKindSource })
 					if !yield(n) {
 						return
 					}
@@ -196,6 +197,18 @@ func (p *Path) sourcePart(part traffic.Space, stage firemon.AddressStage) Path {
 		hit := *path.DestinationNAT
 		hit.Space, hit.Translated = traffic.NewRegion(path.Original), part.Dst
 		path.DestinationNAT = &hit
+	}
+	exemptions := path.Exemptions
+	path.Exemptions = nil
+	for _, h := range exemptions {
+		matched := part
+		if h.Side == firemon.NATKindDestination {
+			matched = path.Original
+		}
+		h.Space = h.Space.Intersect(matched)
+		if !h.Space.IsEmpty() {
+			path.Exemptions = append(path.Exemptions, h)
+		}
 	}
 	hits := path.SourceNAT
 	path.SourceNAT = nil

@@ -409,14 +409,11 @@ func (o *options) runChange(cmd *cobra.Command, p *workflow.StoredPlan, root, so
 		if err != nil {
 			return nil, guard, nil, err
 		}
-		if source != "" {
-			return client.OpenTarget(p.Target), guard, nil, nil
-		}
 		publisher := *o
 		if p.Environment != "" {
 			publisher.read.Environment = p.Environment
 		}
-		publication, closeFn, err := publisher.preparePublication(cmd.Context(), filepath.Join(root, "observations"), platform, p.Document)
+		publication, closeFn, err := publisher.preparePublication(cmd.Context(), filepath.Join(root, "observations"), platform, p.Document, source != "")
 		if err != nil {
 			return nil, guard, nil, err
 		}

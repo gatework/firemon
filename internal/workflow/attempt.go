@@ -215,10 +215,11 @@ func (h *attemptHistory) run(ctx context.Context, p *StoredPlan, confirm evidenc
 	if err != nil {
 		return err
 	}
+	req.Publication = refresh
 	if r.Source != "" {
 		return h.verify(ctx, open, guard, req, pending, now)
 	}
-	req.Confirm, req.Publication = confirm, refresh
+	req.Confirm = confirm
 	d := deploy.New(open, deploy.Options{Guard: guard, Journal: h, Writer: deploy.WriterFunc(func(plan *design.Plan) (change.Script, error) {
 		s, err := platform.Render(plan)
 		return platform.DeploymentScript(s), err

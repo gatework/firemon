@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/evidence"
 
 	"github.com/gatework/firemon"
 	"github.com/gatework/firemon/adapter/filestore"
@@ -22,7 +23,7 @@ import (
 
 // preparePublication resolves local destinations before the device can be
 // modified. The device lease and the observation lock cover all physical writes.
-func (o *options) preparePublication(ctx context.Context, storeRoot string, platform bootstrap.Platform, review deploy.Review) (*deploy.Publication, func() error, error) {
+func (o *options) preparePublication(ctx context.Context, storeRoot string, platform bootstrap.Platform, review deploy.Review, verifying bool) (*deploy.Publication, func() error, error) {
 	target, err := netconnector.Target(platform.Vendor, o.device.host)
 	if err != nil {
 		return nil, nil, err
@@ -39,13 +40,18 @@ func (o *options) preparePublication(ctx context.Context, storeRoot string, plat
 	if doc, ok := review.(*planfile.Document); ok && doc != nil {
 		name = doc.ObservationSource().Snapshot
 	}
-	name, prior, err := o.publicationMember(name, target, platform.Vendor, snaps)
-	if err != nil {
-		return nil, nil, &usageError{err}
-	}
 	env, err := o.publicationEnvironment(ctx, target, platform.Vendor, review)
 	if err != nil {
 		return nil, nil, err
+	}
+	if env != nil {
+		env.verifying = verifying
+		// The same management IP may be reused in independent environments or views.
+		name = "env-" + string(evidence.DigestString(env.name()+"\x00"+env.key))
+	}
+	name, prior, err := o.publicationMember(name, target, platform.Vendor, snaps)
+	if err != nil {
+		return nil, nil, &usageError{err}
 	}
 	s := &snapshotPublication{
 		store: store, prior: prior, environment: env,
@@ -53,6 +59,8 @@ func (o *options) preparePublication(ctx context.Context, storeRoot string, plat
 	}
 	pub := &deploy.Publication{Name: name, Begin: s.begin, Snapshot: s.publish}
 	if env != nil {
+		s.member.Environment, s.member.Member, s.member.View = env.name(), env.member.ID, env.member.Labels["view"]
+		s.member.WriteReview = string(env.review)
 		pub.Environment = env.name()
 		pub.Archive = func(ctx context.Context, _ *firemon.Firewall, raw string, at time.Time, persistence deploy.Phase) error {
 			return env.publish(ctx, raw, at, persistence)

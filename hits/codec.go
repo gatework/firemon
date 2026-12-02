@@ -7,10 +7,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/netip"
 	"strconv"
 	"strings"
 	"time"
 	"unicode"
+
+	"github.com/gatework/netops/cache"
+	"github.com/gatework/netops/device"
 )
 
 // ErrFormat reports counters that cannot be read.
@@ -62,22 +66,13 @@ func Decode(r io.Reader, taken, since time.Time) (Snapshot, error) {
 		var doc struct {
 			Schema    string          `json:"schema"`
 			Result    json.RawMessage `json:"result"`
-			Freshness struct {
-				Failure string
-				Receipt struct{ Failure string }
-			}
+			Freshness json.RawMessage `json:"freshness"`
 		}
 		if err := decodeObject(body, &doc); err != nil {
 			return Snapshot{}, fmt.Errorf("%w: %w", ErrFormat, err)
 		}
 		wrapped := doc.Schema != "" || doc.Result != nil
 		if wrapped {
-			if doc.Schema != "firemon.hits.v1" || len(doc.Result) == 0 {
-				return Snapshot{}, fmt.Errorf("%w: expected firemon.hits.v1 result", ErrFormat)
-			}
-			if doc.Freshness.Failure != "" || doc.Freshness.Receipt.Failure != "" {
-				return Snapshot{}, fmt.Errorf("%w: counter receipt reports a failure", ErrFormat)
-			}
 			body = doc.Result
 		}
 		type snapshotFields Snapshot
@@ -95,12 +90,79 @@ func Decode(r io.Reader, taken, since time.Time) (Snapshot, error) {
 		if s.Counters == nil {
 			return Snapshot{}, fmt.Errorf("%w: counters must be an array", ErrFormat)
 		}
-		if wrapped && s.Taken.IsZero() && s.ImportedAt.IsZero() {
-			return Snapshot{}, fmt.Errorf("%w: missing observation or import time", ErrFormat)
+		if wrapped {
+			if err := s.checkReceipt(doc.Schema, doc.Freshness); err != nil {
+				return Snapshot{}, fmt.Errorf("%w: %w", ErrFormat, err)
+			}
 		}
 		return s, nil
 	}
 	return decodeCSV(text, taken, since)
+}
+
+// Each export represents one physical member. Never merge a failed online
+// refresh or another member's receipt into evidence for an unused rule.
+func (s Snapshot) checkReceipt(schema string, raw json.RawMessage) error {
+	if s.Taken.IsZero() && s.ImportedAt.IsZero() {
+		return errors.New("missing observation or import time")
+	}
+	var source string
+	switch schema {
+	case "firemon.hits.collect.v1":
+		source = "collected"
+	case "firemon.hits.import.v1":
+		source = "file"
+	case "firemon.hits.show.v1":
+		source = "stored"
+	default:
+		return errors.New("unexpected counter result schema")
+	}
+	var rows []struct {
+		cache.Freshness
+		Source     string    `json:"source"`
+		RecordedAt time.Time `json:"recorded_at"`
+	}
+	if err := json.Unmarshal(raw, &rows); err != nil || len(rows) != 1 || s.Firewall == "" {
+		return errors.New("expected one member and its counter receipt")
+	}
+	f := rows[0]
+	if f.Failure != "" {
+		return errors.New("counter acquisition failed")
+	}
+	if f.Receipt == nil && f.Attempt == nil && f.Device.ID == "" {
+		if f.Source != source || !f.RecordedAt.Equal(s.Taken) {
+			return errors.New("counter source or observation time differs from the export")
+		}
+		return nil
+	}
+	if source != "collected" || f.Receipt == nil || !s.matchesDevice(f.Device) || s.Taken.IsZero() {
+		return errors.New("counter observation does not match the collection member")
+	}
+	for _, receipt := range []*cache.Receipt{f.Attempt, f.Receipt} {
+		if receipt != nil && !s.confirmedReceipt(receipt) {
+			return errors.New("failed, incomplete or mismatched counter receipt")
+		}
+	}
+	return nil
+}
+
+func (s Snapshot) matchesDevice(d device.Device) bool {
+	addr, err := netip.ParseAddr(s.Host)
+	return err == nil && d.Mgmt.Unmap() == addr.Unmap() && d.ID == s.Firewall &&
+		(d.Platform == "" || d.Platform == s.Vendor.PlatformKey())
+}
+
+func (s Snapshot) confirmedReceipt(r *cache.Receipt) bool {
+	if r.Failure != "" || r.CloseFailure != "" || r.StorageFailure != "" || !s.matchesDevice(r.Device) ||
+		r.Source != cache.SourceCollected && r.Source != cache.SourceReused && r.Source != cache.SourceStored || len(r.Dimensions) != 1 {
+		return false
+	}
+	dim := r.Dimensions[0]
+	if dim.Dimension != "policy_hits" || dim.Source != r.Source || !dim.Status.Complete() || !dim.ObservedAt.Equal(s.Taken) || len(dim.Commands) != 1 {
+		return false
+	}
+	cmd := dim.Commands[0]
+	return cmd.Command != "" && cmd.Source == dim.Source && cmd.Failure == "" && cmd.ObservedAt.Equal(s.Taken)
 }
 
 // decodeObject rejects duplicate fields before the standard decoder can

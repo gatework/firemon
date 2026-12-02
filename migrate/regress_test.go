@@ -767,3 +767,134 @@ func TestTranslateContextCancelsTargetReadback(t *testing.T) {
 		}
 	}
 }
+
+func TestStaticMigrationPreservesPrimaryAndEqualCostExits(t *testing.T) {
+	t.Parallel()
+	// The original implicit distance is 10 on PAN-OS and 1 on StoneOS.
+	// The explicit alternative at 5 must remain on the same side of it.
+	const pan = `set zone east network layer3 ethernet1/1
+set zone west network layer3 ethernet1/2
+set network interface ethernet ethernet1/1 layer3 ip 192.0.2.1/24
+set network interface ethernet ethernet1/2 layer3 ip 198.51.100.1/24
+set network virtual-router default interface [ ethernet1/1 ethernet1/2 ]
+set network virtual-router default routing-table ip static-route a destination 203.0.113.0/24
+set network virtual-router default routing-table ip static-route a interface ethernet1/1
+set network virtual-router default routing-table ip static-route b destination 203.0.113.0/24
+set network virtual-router default routing-table ip static-route b interface ethernet1/2
+set network virtual-router default routing-table ip static-route b admin-dist 5`
+	const stone = `zone "east"
+exit
+zone "west"
+exit
+interface ethernet0/1
+ zone "east"
+ ip address 192.0.2.1/24
+exit
+interface ethernet0/2
+ zone "west"
+ ip address 198.51.100.1/24
+exit
+ip vrouter "trust-vr"
+ ip route 203.0.113.0/24 "ethernet0/1"
+ ip route 203.0.113.0/24 "ethernet0/2" distance 5
+exit`
+	for _, c := range []struct {
+		source, target firemon.Vendor
+		native, a, b   string
+		zones          []string
+	}{
+		{firemon.VendorPaloAlto, firemon.VendorHillstone, pan, "ethernet1/", "ethernet0/", []string{"west"}},
+		{firemon.VendorHillstone, firemon.VendorPaloAlto, stone, "ethernet0/", "ethernet1/", []string{"east"}},
+		{firemon.VendorHillstone, firemon.VendorPaloAlto, strings.ReplaceAll(stone, "distance 5", "distance 1"), "ethernet0/", "ethernet1/", []string{"east", "west"}},
+	} {
+		m := migrate.Mapping{Interfaces: map[string]string{c.a + "1": c.b + "1", c.a + "2": c.b + "2"}}
+		result, src, back := translate(t, c.source, c.target, c.native, m)
+		for _, f := range []*firemon.Firewall{src, back} {
+			dst, err := traffic.ParseAddressSet("203.0.113.0/24")
+			if err != nil {
+				t.Fatal(err)
+			}
+			exits, lost := f.Forward(f.Config().Semantics.DefaultVirtualRouter, dst)
+			var zones []string
+			for _, e := range exits {
+				zones = append(zones, e.Zone)
+			}
+			slices.Sort(zones)
+			if !lost.IsEmpty() || !slices.Equal(zones, c.zones) {
+				t.Fatalf("%s exits %v, lost %v; want %v", f.Vendor(), zones, lost, c.zones)
+			}
+		}
+		if result.NeedsReview() || len(back.Config().Routes) != 2 {
+			t.Fatalf("migration lost routes: %+v / %s", back.Config().Routes, result.ReadbackIssue)
+		}
+		for _, it := range result.Items {
+			if it.Kind == migrate.ItemKindRoute && it.Fidelity != migrate.FidelityExact {
+				t.Fatalf("route: %+v", it)
+			}
+		}
+	}
+	// An extra more-specific route leaves all requested native records intact
+	// but changes forwarding for only half the reviewed prefix.
+	in, err := platform(t, firemon.VendorPaloAlto).Parse(pan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target, err := platform(t, firemon.VendorHillstone).MigrationTarget()
+	if err != nil {
+		t.Fatal(err)
+	}
+	render := target.Render
+	target.Render = func(plan *design.Plan) (design.Script, error) {
+		s, err := render(plan)
+		s.Commands = append(s.Commands, `ip vrouter "trust-vr"`, ` ip route 203.0.113.128/25 "ethernet0/1"`, "exit")
+		return s, err
+	}
+	result, err := migrate.Translate(in, migrate.Mapping{Interfaces: map[string]string{"ethernet1/1": "ethernet0/1", "ethernet1/2": "ethernet0/2"}}, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	row := item(result, migrate.ItemKindRoute, "default 203.0.113.0/24")
+	if !result.NeedsReview() || row.Fidelity != migrate.FidelityApproximate || !strings.Contains(row.Reason, "forwarding") {
+		t.Fatalf("unexpected readback accepted: %+v", row)
+	}
+}
+
+func TestIPv6PolicySelectorsAcrossVendors(t *testing.T) {
+	t.Parallel()
+	const stone = `address "six"
+  ip ::/0
+exit
+rule id 9
+  action permit
+  src-addr "six"
+  dst-addr "Any"
+  service "Any"
+exit
+`
+	res, _, back := translate(t, firemon.VendorHillstone, firemon.VendorPaloAlto, stone, migrate.Mapping{})
+	report := item(res, migrate.ItemKindRule, "9")
+	if report.Fidelity != migrate.FidelityUntranslatable || len(report.Target) != 1 {
+		t.Fatalf("widened IPv6-only permit: %+v", report)
+	}
+	rule, _ := back.Rule(report.Target[0])
+	if !rule.Spec().Disabled {
+		t.Fatal("IPv6-only permit would also enable IPv4 on target")
+	}
+
+	const pan = `set address span ip-netmask ::c000:200/120
+set address-group nested static [ span ]
+set rulebase security rules projected source nested
+set rulebase security rules projected destination any
+set rulebase security rules projected action deny
+`
+	res, original, back := translate(t, firemon.VendorPaloAlto, firemon.VendorHillstone, pan, migrate.Mapping{})
+	report = item(res, migrate.ItemKindRule, "projected")
+	if report.Fidelity != migrate.FidelityExact || len(report.Target) != 1 {
+		t.Fatalf("literal target can express both address families: %+v", report)
+	}
+	before, _ := original.Rule("projected")
+	rule, _ = back.Rule(report.Target[0])
+	if !before.Match().Src.Equal(rule.Match().Src) || rule.Spec().Disabled {
+		t.Fatalf("projection changed: %s -> %s", before.Match().Src, rule.Match().Src)
+	}
+}

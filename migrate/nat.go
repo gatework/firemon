@@ -268,8 +268,13 @@ func (tr *translator) staticNAT(m firemon.StaticNAT, source, unsupported string)
 		res.untranslatable(unsupported)
 		m.Disabled = true
 	}
-	realRef := tr.operands(&res, []firemon.AddressRef{m.Real}, false, nil, "real", m.ID)
-	mappedRef := tr.operands(&res, []firemon.AddressRef{m.Mapped}, false, nil, "mapped", m.ID)
+	inside, mapped := []firemon.AddressRef{m.Real}, []firemon.AddressRef{m.Mapped}
+	if !tr.familyDifference(inside).IsEmpty() || !tr.familyDifference(mapped).IsEmpty() {
+		res.untranslatable("the bidirectional mapping has different IPv4 selector scope on the target")
+		m.Disabled = true
+	}
+	realRef := tr.addressOperands(&res, inside)
+	mappedRef := tr.addressOperands(&res, mapped)
 	if len(realRef) != 1 || len(mappedRef) != 1 {
 		tr.natItem(source, wasDisabled, FidelityUntranslatable, "the mapping's addresses cannot be translated")
 		return
@@ -301,7 +306,7 @@ func (tr *translator) translation(res *ruleResult, t firemon.Translation) firemo
 	case firemon.TranslationModeInterface:
 		out.Interface = tr.iface(t.Interface)
 	case firemon.TranslationModeAddress:
-		out.Addresses = tr.single(tr.operands(res, t.Addresses, false, nil, "translated address", ""), "nat-translated")
+		out.Addresses = tr.single(tr.addressOperands(res, t.Addresses), "nat-translated")
 	case firemon.TranslationModeUnset, firemon.TranslationModeNone:
 	}
 	return out

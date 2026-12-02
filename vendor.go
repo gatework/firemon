@@ -158,6 +158,13 @@ type Semantics struct {
 	// PortServicesOnly reports that service objects carry only TCP, UDP or
 	// SCTP ports; other protocols need application matching (PAN-OS).
 	PortServicesOnly bool `json:"port_services_only,omitempty"`
+	// IPv4InIPv6Selectors also matches IPv4 packets against their zero-extended
+	// addresses in IPv6 policy selectors. Routes and translation pools keep their family.
+	IPv4InIPv6Selectors bool `json:"ipv4_in_ipv6_selectors,omitempty"`
+	// KnownUser and UnknownUser name the policy selectors for the presence
+	// or absence of an IP-to-user mapping. Empty values mean literal names only.
+	KnownUser   string `json:"known_user,omitempty"`
+	UnknownUser string `json:"unknown_user,omitempty"`
 	// NumericRuleIDs reports that rule IDs are device-assigned numbers
 	// (Hillstone) rather than rule names (PAN-OS).
 	NumericRuleIDs bool `json:"numeric_rule_ids,omitempty"`

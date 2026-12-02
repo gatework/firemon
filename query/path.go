@@ -105,6 +105,9 @@ func (e *Engine) path(in, out hop, pc natPiece) Path {
 		Original: original, Policy: policy, Translated: translated, NATUncertain: slices.Clone(pc.uncertain),
 		NATSkipped: slices.Clone(pc.skipped),
 	}
+	if pc.exempt != nil {
+		p.Exemptions = []NATHit{exemptHit(pc.exempt, traffic.NewRegion(original))}
+	}
 	if pc.dstHit != nil {
 		hit := *pc.dstHit
 		hit.Space, hit.Translated = traffic.NewRegion(original), translated.Dst

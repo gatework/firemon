@@ -206,7 +206,7 @@ make fuzz                                   # fuzz the algebra and both parsers
 FIREMON_CORPUS=/path/to/backups make corpus # parse and prove on private configurations, aggregate output only
 ```
 
-Set `FIREMON_BIN` on `make build` or `make corpus` to build and exercise a candidate at another path, for example `make corpus FIREMON_BIN=bin/firemon-candidate` with `FIREMON_CORPUS` set.
+Set `FIREMON_BIN` on `make build` to choose the build destination. With `FIREMON_CORPUS` set, `make corpus FIREMON_BIN=bin/firemon-candidate` tests that exact executable and checks its digest after replay. Omitting `FIREMON_BIN` builds a temporary CLI for the run.
 
 Test layers: unit and golden tests use synthetic fixtures under `testdata/`; the corpus tests run only when `FIREMON_CORPUS` is set; nothing in the test suite connects to a device. `internal/oracle` decides single packets by reading the rules top down, independently of the query engine, and `make corpus` proves the core algorithms on every configuration with it: the engine's first-match decisions on the boundary packets of every rule, designs that permit exactly the request and read back as predicted, cleanups that keep every decision and roll back exactly, and migrations that decide like the source.
 

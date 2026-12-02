@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
 	"path/filepath"
 	"slices"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"github.com/gatework/netops/store/disk"
 
 	"github.com/gatework/firemon"
+	"github.com/gatework/firemon/adapter/netconnector"
 	"github.com/gatework/firemon/design"
 	"github.com/gatework/firemon/internal/bootstrap"
 	"github.com/gatework/firemon/inventory"
@@ -32,13 +34,15 @@ type workOrder struct {
 }
 
 type orderMember struct {
-	Cluster  string           `json:"cluster"`
-	Device   inventory.Device `json:"device"`
-	Source   planfile.Source  `json:"source,omitzero"`
-	Vendor   firemon.Vendor   `json:"vendor"`
-	Expected evidence.Digest  `json:"expected"`
-	File     string           `json:"plan_file,omitempty"`
-	Digest   evidence.Digest  `json:"plan_digest,omitempty"`
+	Cluster  string              `json:"cluster"`
+	Device   inventory.Device    `json:"device"`
+	Zone     string              `json:"timezone,omitempty"`
+	Services firemon.ServiceBook `json:"service_overrides,omitempty"`
+	Source   planfile.Source     `json:"source,omitzero"`
+	Vendor   firemon.Vendor      `json:"vendor"`
+	Expected evidence.Digest     `json:"expected"`
+	File     string              `json:"plan_file,omitempty"`
+	Digest   evidence.Digest     `json:"plan_digest,omitempty"`
 }
 
 type orderRow struct {
@@ -65,46 +69,37 @@ func loadOrderPlan(ctx context.Context, path string) (*planfile.Document, error)
 
 func (o *options) exportOrder(cmd *cobra.Command, dir string, inv *inventory.Inventory, platforms map[string]bootstrap.Platform, results []ticketResult) error {
 	out := workOrder{Model: firemon.ModelVersion, Created: o.deps.Now().UTC()}
-	members := map[string]orderMember{}
+	artifacts := make(map[string]string)
 	for _, res := range results {
 		row := orderRow{Ticket: res.Ticket, DependsOn: res.DependsOn, DependencyLines: res.dependencyLines, Inside: res.Report.Inside, Premises: res.Report.Premises}
 		for _, fw := range res.Report.Firewalls {
-			row.Hops = append(row.Hops, orderHop{fw.Cluster, fw.Plan.ReviewedIntents()})
-			if fw.Artifact == "" || members[fw.Cluster].File != "" {
-				continue
+			intents := fw.Plan.ReviewedIntents()
+			if len(intents) == 0 {
+				return nil // A query without a reviewed hop cannot be replayed as an approval.
 			}
-			t := reviewTarget(inv, platforms, fw.Cluster)
-			doc, err := loadOrderPlan(cmd.Context(), fw.Artifact)
-			if err != nil {
-				return err
+			row.Hops = append(row.Hops, orderHop{fw.Cluster, intents})
+			if fw.Artifact != "" {
+				artifacts[fw.Cluster] = fw.Artifact
 			}
-			members[fw.Cluster] = orderMember{Cluster: fw.Cluster, Device: t.Devices[0], Vendor: t.Platform.Vendor, Source: doc.ObservationSource(), Expected: doc.Expected(), File: filepath.Base(fw.Artifact), Digest: doc.Digest()}
-
+		}
+		clusters := row.clusters()
+		if len(clusters) == 0 {
+			return nil
+		}
+		for _, name := range clusters {
+			if _, ok := artifacts[name]; !ok {
+				artifacts[name] = ""
+			}
 		}
 		out.Rows = append(out.Rows, row)
 	}
-	if len(members) == 0 {
-		return nil
-	}
-	for _, row := range out.Rows {
-		for _, cluster := range row.clusters() {
-			if _, ok := members[cluster]; ok {
-				continue
+	for _, name := range inv.Clusters() {
+		if path, ok := artifacts[name]; ok {
+			member, err := o.orderMember(cmd, reviewTarget(inv, platforms, name), path)
+			if err != nil {
+				return err
 			}
-			t := reviewTarget(inv, platforms, cluster)
-			m := orderMember{Cluster: cluster, Device: t.Devices[0], Vendor: t.Platform.Vendor, Expected: evidence.Digest(t.Firewall.Fingerprint())}
-			for _, e := range o.fleetEvidence {
-				if e.Device == m.Device.Name {
-					m.Source = planfile.Source{Environment: e.Environment, Member: e.Device, View: e.View}
-					break
-				}
-			}
-			members[cluster] = m
-		}
-	}
-	for _, c := range inv.Clusters() {
-		if m, ok := members[c]; ok {
-			out.Members = append(out.Members, m)
+			out.Members = append(out.Members, member)
 		}
 	}
 	// The filename is the content address; renaming or altering it invalidates the review.
@@ -113,6 +108,9 @@ func (o *options) exportOrder(cmd *cobra.Command, dir string, inv *inventory.Inv
 		return err
 	}
 	body = append(body, '\n')
+	if err := disk.PrepareDir(dir); err != nil {
+		return err
+	}
 	path := filepath.Join(dir, string(evidence.DigestOf(body))+".order")
 	if _, err = disk.WriteFile(cmd.Context(), path, body); err != nil {
 		return err
@@ -122,6 +120,30 @@ func (o *options) exportOrder(cmd *cobra.Command, dir string, inv *inventory.Inv
 	}
 	cmd.PrintErrln("整单复核文件", path)
 	return nil
+}
+
+func (o *options) orderMember(cmd *cobra.Command, t fleetCluster, artifact string) (orderMember, error) {
+	member := orderMember{Cluster: t.Name, Device: t.Devices[0], Vendor: t.Platform.Vendor, Zone: t.Firewall.Location().String(), Services: t.Platform.ServiceOverrides, Expected: evidence.Digest(t.Firewall.Fingerprint())}
+	if artifact != "" {
+		doc, err := loadOrderPlan(cmd.Context(), artifact)
+		if err != nil {
+			return member, err
+		}
+		member.Source, member.Expected, member.File, member.Digest = doc.ObservationSource(), doc.Expected(), filepath.Base(artifact), doc.Digest()
+		return member, nil
+	}
+	target, err := netconnector.Target(member.Vendor, member.Device.Host)
+	if err != nil {
+		return member, &usageError{fmt.Errorf("%s 缺少可复核的物理成员地址：%w", member.Device.Name, err)}
+	}
+	if o.profile != nil || o.fixedSet != nil {
+		binding, err := o.reviewBinding(cmd, target)
+		if err != nil {
+			return member, err
+		}
+		member.Source = planfile.Source{Environment: binding.Environment, Member: binding.Target.ID, View: binding.Target.Labels["view"]}
+	}
+	return member, nil
 }
 
 func (row orderRow) clusters() []string {
@@ -154,7 +176,7 @@ func readOrder(ctx context.Context, path string) (workOrder, error) {
 	}
 	members := map[string]bool{}
 	for _, m := range order.Members {
-		if m.Cluster == "" || members[m.Cluster] || !m.Expected.Valid() || !evidence.Digest(m.Device.Evidence.Fingerprint).Valid() || !m.Vendor.Valid() ||
+		if _, err := netip.ParseAddr(m.Device.Host); err != nil || m.Cluster == "" || members[m.Cluster] || !m.Expected.Valid() || !evidence.Digest(m.Device.Evidence.Fingerprint).Valid() || !m.Vendor.Valid() ||
 			(m.File != "" && (!filepath.IsLocal(m.File) || filepath.Base(m.File) != m.File || !m.Digest.Valid())) || (m.File == "" && (m.Digest != "" || string(m.Expected) != m.Device.Evidence.Fingerprint)) {
 			return order, errors.New("工单包含无效成员或设备方案引用")
 		}

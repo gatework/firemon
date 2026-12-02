@@ -58,7 +58,7 @@ func RunContext(ctx context.Context, fw *firemon.Firewall, opts Options) (Report
 		if !sure[i] || rule.Match().IsEmpty() {
 			continue
 		}
-		f, complete := shadowing(ctx, rule, rules[:i], sure[:i], budget)
+		f, complete := shadowing(ctx, rule, rules[:i], sure[:i], budget, at)
 		if !complete {
 			r.Incomplete = append(r.Incomplete, rule.ID())
 		}
@@ -114,13 +114,12 @@ func ruleFindings(r *firemon.Rule, at time.Time) []Finding {
 // shadowing finds the earlier rules covering r on every zone pair r applies
 // to. It returns nil when part of r remains reachable.
 // sure tells which earlier rules are certain.
-func shadowing(ctx context.Context, r *firemon.Rule, earlier []*firemon.Rule, sure []bool, budget int) (*Finding, bool) {
+func shadowing(ctx context.Context, r *firemon.Rule, earlier []*firemon.Rule, sure []bool, budget int, at time.Time) (*Finding, bool) {
 	if !projectionsCovered(ctx, r, earlier, sure) {
 		return nil, true // some packet of r no earlier rule can match
 	}
 	remaining := traffic.NewRegion(r.Match())
-	var by []string
-	opposite := false
+	f := Finding{Kind: KindRedundant, Rule: r.ID()}
 	for i, e := range earlier {
 		if ctx.Err() != nil {
 			return nil, false
@@ -128,24 +127,108 @@ func shadowing(ctx context.Context, r *firemon.Rule, earlier []*firemon.Rule, su
 		if remaining.IsEmpty() {
 			break
 		}
-		if !sure[i] || !covers(e, r) || !remaining.Overlaps(e.Match()) {
+		if !sure[i] || !covers(e, r) {
+			if possibleOpposite(e, r, remaining, at) {
+				f.By = append(f.By, e.ID())
+				f.Kind, f.Detail = KindShadowed, possibleShadow
+			}
 			continue
 		}
-		by = append(by, e.ID())
-		opposite = opposite || e.Action() != r.Action()
+		if !remaining.Overlaps(e.Match()) {
+			continue
+		}
+		f.By = append(f.By, e.ID())
+		if e.Action() != r.Action() {
+			f.Kind = KindShadowed
+		}
 		remaining = remaining.Subtract(e.Match())
 		if remaining.Len() > budget {
-			return coveredAnyOrder(ctx, r, earlier, sure, budget)
+			// Reordering can prove total coverage, but only device order
+			// can rule out an earlier, opposite first match.
+			proof, complete := coveredAnyOrder(ctx, r, earlier, sure, budget)
+			if len(proof) == 0 {
+				return nil, complete
+			}
+			attributeProof(&f, r, earlier[i+1:], proof, remaining, at)
+			return &f, true
 		}
 	}
 	if !remaining.IsEmpty() {
 		return nil, true
 	}
-	kind := KindRedundant
-	if opposite {
-		kind = KindShadowed
+	return &f, true
+}
+
+// attributeProof retains the ordered witnesses and possible opposite actions
+// up to the rule where the fallback established complete coverage.
+func attributeProof(f *Finding, r *firemon.Rule, later, proof []*firemon.Rule, remaining traffic.Region, at time.Time) {
+	last := proof[len(proof)-1].Position()
+	witnesses := make(map[*firemon.Rule]bool, len(proof))
+	for _, e := range proof {
+		witnesses[e] = true
 	}
-	return &Finding{Kind: kind, Rule: r.ID(), By: by}, true
+	for _, e := range later {
+		if e.Position() > last {
+			return
+		}
+		if witnesses[e] || possibleOpposite(e, r, remaining, at) {
+			f.By = append(f.By, e.ID())
+			if e.Action() != r.Action() {
+				f.Kind, f.Detail = KindShadowed, possibleShadow
+			}
+		}
+	}
+}
+
+const possibleShadow = "an earlier opposite action may decide part of the covered traffic"
+
+// Even a rule that cannot prove coverage of the entire scope may intercept
+// some applications or zone pairs before the rules which prove coverage.
+func possibleOpposite(e, r *firemon.Rule, remaining traffic.Region, at time.Time) bool {
+	if e.Action() == r.Action() || e.Ignored() || e.ExpiredAt(at) || !remaining.Overlaps(e.Bound()) ||
+		!e.OverlapsApplications(r) || e.Scope() != firemon.ZoneScopeAny && r.Scope() != firemon.ZoneScopeAny && e.Scope() != r.Scope() {
+		return false
+	}
+	from, to := e.Zones()
+	rFrom, rTo := r.Zones()
+	sources, ok := commonZones(from, rFrom)
+	if !ok {
+		return false
+	}
+	destinations, ok := commonZones(to, rTo)
+	if !ok {
+		return false
+	}
+	scope := cmp.Or(e.Scope(), r.Scope())
+	if scope == firemon.ZoneScopeIntra {
+		return zonesOverlap(sources, destinations)
+	}
+	if scope == firemon.ZoneScopeInter && len(sources) == 1 && len(destinations) == 1 {
+		return sources[0] != destinations[0]
+	}
+	return true
+}
+
+// commonZones returns the intersection. An empty list with ok=true means
+// both operands are unrestricted. ok=false means their explicit lists are disjoint.
+func commonZones(a, b []string) ([]string, bool) {
+	if len(a) == 0 {
+		return b, true
+	}
+	if len(b) == 0 {
+		return a, true
+	}
+	var common []string
+	for _, z := range a {
+		if slices.Contains(b, z) && !slices.Contains(common, z) {
+			common = append(common, z)
+		}
+	}
+	return common, len(common) > 0
+}
+
+func zonesOverlap(a, b []string) bool {
+	return len(a) == 0 || len(b) == 0 || slices.ContainsFunc(a, func(z string) bool { return slices.Contains(b, z) })
 }
 
 // projectionsCovered is a cheap, exact test that r is not covered: the
@@ -240,14 +323,9 @@ func anyFamily(src, dst traffic.AddressSet) bool {
 	return false
 }
 
-// coveredAnyOrder decides coverage when subtracting the earlier rules in
-// device order splits r into too many pieces: whether r is covered does
-// not depend on the order, so the rules covering most go first and the
-// pieces stay few. Which rule decides each packet does: when the covering
-// rules all share r's action, r is redundant; when one has the opposite
-// action it may decide part of r, and r is reported shadowed, the reading
-// that asks a person to look. Either way r never takes effect.
-func coveredAnyOrder(ctx context.Context, r *firemon.Rule, earlier []*firemon.Rule, sure []bool, budget int) (*Finding, bool) {
+// coveredAnyOrder proves coverage even when the device-order subtraction
+// fragments past the budget. Its witnesses are returned in device order.
+func coveredAnyOrder(ctx context.Context, r *firemon.Rule, earlier []*firemon.Rule, sure []bool, budget int) ([]*firemon.Rule, bool) {
 	m := r.Match()
 	type candidate struct {
 		rule   *firemon.Rule
@@ -260,7 +338,7 @@ func coveredAnyOrder(ctx context.Context, r *firemon.Rule, earlier []*firemon.Ru
 		}
 		if sure[i] && covers(e, r) && e.Match().Overlaps(m) {
 			if e.Match().ContainsSpace(m) {
-				return coverFinding(r, []*firemon.Rule{e}), true
+				return []*firemon.Rule{e}, true
 			}
 			cands = append(cands, candidate{rule: e, volume: volume(e.Match().Intersect(m))})
 		}
@@ -291,20 +369,7 @@ func coveredAnyOrder(ctx context.Context, r *firemon.Rule, earlier []*firemon.Ru
 		return nil, true
 	}
 	slices.SortFunc(used, func(a, b *firemon.Rule) int { return cmp.Compare(a.Position(), b.Position()) })
-	return coverFinding(r, used), true
-}
-
-// coverFinding reports r covered by rules.
-func coverFinding(r *firemon.Rule, by []*firemon.Rule) *Finding {
-	kind := KindRedundant
-	ids := make([]string, len(by))
-	for i, e := range by {
-		ids[i] = e.ID()
-		if e.Action() != r.Action() {
-			kind = KindShadowed
-		}
-	}
-	return &Finding{Kind: kind, Rule: r.ID(), By: ids}
+	return used, true
 }
 
 // volume estimates how much traffic a space holds, for ordering.
