@@ -3,35 +3,69 @@ package cli
 import (
 	"errors"
 	"fmt"
+	"path/filepath"
 
 	"github.com/spf13/cobra"
+
+	"github.com/gatework/netops/batch"
+	"github.com/gatework/netops/device"
 )
 
 func newCollectCmd(o *options) *cobra.Command {
 	cmd := &cobra.Command{
-		Use: "collect", Short: "联机读取所选防火墙的配置并更新环境缓存", Args: usageArgs(cobra.NoArgs),
+		Use: "collect", Short: "通过 SSH 采集防火墙当前运行配置", Args: usageArgs(cobra.NoArgs),
+		Long: "每次都登录所选防火墙，读取并保存运行配置，供 search 核查策略。\n" +
+			"有设备环境时，采集清单中支持的防火墙。独立使用时，从 swtele.yml 的 inventory 匹配 Firemon 拓扑中登记的成员。\n" +
+			"用 --select 限定设备，-p 指定同时登录的设备数。采集结束后显示本次快照目录。采集云策略表时用 --cloud-target。\n\n" +
+			"配置环境示例（mgmt 为管理地址，platform 可填 palo_alto 或 hillstone）\n" +
+			"~/.gatework/environments/lab.yml\n  inventory: lab-devices.yml\n" +
+			"~/.gatework/environments/lab-devices.yml\n  devices:\n    - {id: edge-a, mgmt: 192.0.2.10, platform: palo_alto}",
+		Example: "  firemon collect\n  firemon collect -p 2\n  firemon collect --select 192.0.2.10",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if o.cloudInput() {
 				return o.cloudCollect(cmd)
 			}
-			if cmd.Flags().Changed("snapshot-out") {
-				return &usageError{errors.New("--snapshot-out 需要选择云策略表")}
-			}
-			if o.profile == nil || o.fixedSet != nil || o.read.Offline {
-				return &usageError{errors.New("collect 需要设备环境和联机读取")}
-			}
-			o.forceCollect = true
-			loaded, _, err := o.loadEnvironment(cmd.Context())
-			if err != nil {
-				return err
-			}
-			if o.json {
-				return o.writeReadResult(cmd, summarize(loaded))
-			}
-			_, err = fmt.Fprintln(cmd.OutOrStdout(), o.evidence.Device, loaded.Firewall.Fingerprint())
-			return err
+			return o.collectFirewalls(cmd)
 		},
 	}
+	cmd.Flags().IntVarP(&o.collectParallel, "parallel", "p", batch.DefaultWorkers, "最多同时登录的设备数")
+	cmd.Flags().StringVarP(&o.collectDir, "output", "o", "", "快照根目录（默认使用环境中 firemon 的 snapshots 目录）")
 	o.read.Bind(cmd)
 	return cmd
+}
+
+// Per-device failures have already been reported with their device and cause.
+var errCollectIncomplete = errors.New("部分设备未完成采集")
+
+func (o *options) collectFirewalls(cmd *cobra.Command) error {
+	configs, targets, err := o.openFirewallFleet(cmd.Context(), o.topologyProfile != nil || cmd.Flags().Changed("topology"))
+	if err != nil {
+		return err
+	}
+	devices := make([]device.Device, len(targets))
+	for i, t := range targets {
+		devices[i] = t.device
+	}
+	return o.collectBatch(cmd, configs, devices)
+}
+
+// validateCollectEnvironment checks physical collection before credentials or the cache are opened.
+func (o *options) validateCollectEnvironment(cmd *cobra.Command, configDir string) error {
+	profile := o.fleetProfile()
+	switch {
+	case cmd.Flags().Changed("snapshot-out"):
+		return &usageError{errors.New("--snapshot-out 需要选择云策略表")}
+	case o.read.Offline:
+		return &usageError{errors.New("采集设备配置需要联机读取，请移除 --offline。已有配置备份可用 firemon cache import 导入")}
+	case o.collectParallel < 1 || o.collectParallel > batch.MaxWorkers:
+		return &usageError{fmt.Errorf("--parallel 需要在 1 至 %d 之间", batch.MaxWorkers)}
+	case o.collectDir == "":
+		return &usageError{errors.New("--output 需要快照根目录")}
+	case profile == nil:
+		path := filepath.Join(configDir, "environments", "lab.yml")
+		return &usageError{fmt.Errorf("未找到采集目标。请为 Firemon 拓扑关联 swtele.yml 中的 inventory，或在环境文件 %s 设置 inventory 后重新运行 firemon collect", path)}
+	case profile.Inventory == "":
+		return &usageError{fmt.Errorf("设备环境 %s 缺少 inventory，请填写设备清单文件路径", profile.Path)}
+	}
+	return nil
 }

@@ -4,6 +4,10 @@ All notable changes are documented here, following [Keep a Changelog](https://ke
 
 ## [Unreleased]
 
+## v0.19.0（2026-12-03）
+
+- 支持按环境批量采集防火墙快照、查看匹配请求以及导出已验证的策略变更。
+
 ## v0.18.1（2026-12-03）
 
 - 单台防火墙健康报告中的复核命令保留管理地址、设备筛选和排除条件。使用环境采集结果时，复核从该环境离线读取；使用固定快照时，复核沿用原快照 ID。

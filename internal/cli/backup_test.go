@@ -95,10 +95,10 @@ func TestMatchBackupMembers(t *testing.T) {
 		{name: "gateway", index: 2},
 		{name: "new-alias", host: "192.0.2.4", index: 3},
 		{name: "::ffff:192.0.2.4", index: 3},
-		{name: "branch", wantErr: "多份同名备份"},
+		{name: "branch", wantErr: "多条同名记录"},
 		{name: "branch-192.0.2.1", host: "192.0.2.2", wantErr: "名称地址与 host"},
-		{name: "border", host: "192.0.2.2", wantErr: "同名备份"},
-		{name: "edge", host: "fe80::1%en-2", wantErr: "同名备份"},
+		{name: "border", host: "192.0.2.2", wantErr: "同名记录"},
+		{name: "edge", host: "fe80::1%en-2", wantErr: "同名记录"},
 		{name: "border", host: "not-an-address", wantErr: "无法核对"},
 	} {
 		t.Run(tc.name+"/"+tc.host, func(t *testing.T) {
@@ -121,7 +121,7 @@ func TestMatchBackupMembers(t *testing.T) {
 		t.Errorf("duplicate registration error = %v", err)
 	}
 	duplicate := backupMember{name: "other-::ffff:192.0.2.1", host: "::ffff:192.0.2.1"}
-	if _, err := matchBackupMembers(append(members, duplicate), nil); err == nil || !strings.Contains(err.Error(), "多份备份") {
+	if _, err := matchBackupMembers(append(members, duplicate), nil); err == nil || !strings.Contains(err.Error(), "多条设备记录") {
 		t.Errorf("duplicate backup error = %v", err)
 	}
 }

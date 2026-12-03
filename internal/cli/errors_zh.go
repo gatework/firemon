@@ -10,6 +10,8 @@ import (
 
 	"github.com/gatework/firemon/intake"
 	"github.com/gatework/firemon/internal/bootstrap"
+	"github.com/gatework/netops/config"
+	"github.com/gatework/netops/term"
 )
 
 // vendor parses a vendor flag with a Chinese error that says what to set.
@@ -54,6 +56,9 @@ var cobraErrors = []struct {
 // localizeError writes an error for the operator: cobra's argument errors
 // and file errors in Chinese, everything else as it is.
 func localizeError(err error) string {
+	if read, ok := errors.AsType[*evidenceReadError](err); ok && errors.Is(err, config.ErrNotArchived) {
+		return fmt.Sprintf("尚未采集设备 %s 的配置，请先运行 firemon collect", term.SingleLine(read.freshness.Device))
+	}
 	switch {
 	case errors.Is(err, bootstrap.ErrMultipleVirtualSystems):
 		return "配置包含多个虚拟系统，请分别提供各虚拟系统的配置再核对策略"

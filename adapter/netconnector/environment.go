@@ -2,6 +2,7 @@ package netconnector
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/netip"
 
@@ -43,12 +44,12 @@ func (f FirewallFilter) Select(inv *device.Inventory, sel device.Selector) (devi
 		}
 		v, _ := FirewallVendor(d.Platform)
 		if found.Mgmt.IsValid() {
-			return found, selectedVendor, fmt.Errorf("匹配多台防火墙，请用 --select 或 --host 选择一台")
+			return found, selectedVendor, fmt.Errorf("匹配多台防火墙，请按设备 ID 选择一台，例如 --select id=%s", found.ID)
 		}
 		found, selectedVendor = d, v
 	}
 	if !found.Mgmt.IsValid() {
-		return found, selectedVendor, fmt.Errorf("环境内没有匹配的防火墙")
+		return found, selectedVendor, errors.New("设备清单中没有匹配的防火墙，请核对选择条件和设备平台")
 	}
 	return found, selectedVendor, nil
 }

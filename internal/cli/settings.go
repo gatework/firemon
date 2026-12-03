@@ -18,6 +18,7 @@ import (
 	"github.com/gatework/netops/cli/cachecmd"
 
 	"github.com/gatework/firemon/adapter/yamlfile"
+	"github.com/gatework/firemon/internal/bootstrap"
 )
 
 // Environment variables that set defaults for the shared flags.
@@ -60,6 +61,7 @@ func (o *options) resolveDefaults(cmd *cobra.Command) error {
 	if o.toolDir == "" {
 		return &usageError{errors.New("无法解析 Firemon 的环境数据目录，请检查环境名和数据根目录")}
 	}
+	o.applySearchReadDefault(cmd)
 	if local, err := o.localCloudDefaults(cmd, path, settings, getenv); local || err != nil {
 		return err
 	}
@@ -85,20 +87,30 @@ func (o *options) resolveDefaults(cmd *cobra.Command) error {
 	pinned := o.file != "" || o.fixedSet != nil || localSnapshotInput(cmd)
 	fleetQuery := cmd.Name() == "search" || cmd.Name() == "nat" || cmd.Name() == "usage"
 
-	if err := o.resolveEnvironment(cmd, layout, settings.Environment, pinned); err != nil {
+	if err := o.resolveEnvironment(cmd, layout, settings, pinned); err != nil {
 		return err
 	}
-	localFleet := fleetQuery && !o.single() && (o.fixedSet != nil || o.profile == nil)
+	localFleet := fleetQuery && !o.single() && (o.fixedSet != nil || o.fleetProfile() == nil)
 	if resolve, _ := cmd.Flags().GetBool("resolve"); resolve && (pinned || o.read.Offline || localFleet) {
 		return &usageError{fmt.Errorf("--resolve 与离线或固定输入冲突")}
 	}
-	if (!o.noSettings || envFile != "") && !o.read.Offline && !pinned && !localFleet && o.profile == nil {
+	if (!o.noSettings || envFile != "") && !o.read.Offline && !pinned && !localFleet && o.fleetProfile() == nil {
 		if err := o.overlayCredentials(cmd.Context(), cmp.Or(path, layout.ConfigPath()), envFile, getenv); err != nil {
 			return &usageError{err}
 		}
 		getenv = o.deps.Getenv
 	}
 	return o.applyFileDefaults(cmd, path, settings, getenv)
+}
+
+func (o *options) applyCollectDefaults(cmd *cobra.Command, settings yamlfile.Settings, home string) {
+	if !cmd.Flags().Changed("parallel") && settings.Parallel > 0 {
+		o.collectParallel = settings.Parallel
+	}
+	if !cmd.Flags().Changed("output") {
+		root := nbootstrap.ResolvePath(settings.Snapshots, filepath.Dir(o.settings), home)
+		o.collectDir = cmp.Or(root, filepath.Join(o.toolDir, "snapshots"))
+	}
 }
 
 // The settings snapshot is the planning baseline. Order verification needs an
@@ -168,7 +180,7 @@ func (o *options) applyFileDefaults(cmd *cobra.Command, path string, settings ya
 	return nil
 }
 
-func (o *options) resolveEnvironment(cmd *cobra.Command, layout nbootstrap.Env, configured string, pinned bool) error {
+func (o *options) resolveEnvironment(cmd *cobra.Command, layout nbootstrap.Env, settings yamlfile.Settings, pinned bool) error {
 	if cmd.Flags().Lookup("environment") == nil {
 		return nil
 	}
@@ -178,31 +190,77 @@ func (o *options) resolveEnvironment(cmd *cobra.Command, layout nbootstrap.Env, 
 	}
 	namedHits := cmd.Parent() != nil && cmd.Parent().Name() == "hits" && cmd.Flags().Changed("name")
 	if !namedHits && !pinned && !list && (!o.noSettings || o.read.Environment != "") {
-		var err error
-		o.profile, err = layout.ReadEnvironment(cmd.Context(), o.read.Environment, configured)
-		if err != nil {
-			return &usageError{err}
+		if err := o.readProfile(cmd, layout, settings); err != nil {
+			return err
 		}
 	}
-	if o.profile != nil {
+	if profile := o.fleetProfile(); profile != nil {
 		override, _ := cmd.Flags().GetString("env-file")
-		o.profile.EnvFile = cmp.Or(override, o.profile.EnvFile)
+		profile.EnvFile = cmp.Or(override, profile.EnvFile)
 	}
-	if (len(o.read.Select) > 0 || len(o.read.Exclude) > 0) && o.profile == nil && o.fixedSet == nil {
-		return &usageError{fmt.Errorf("--select/--exclude 需要设备环境或固定快照")}
-	}
-	o.forceCollect = cmd.CommandPath() == "firemon collect" && !list && !pinned
 	if o.read.Live && o.read.Offline {
 		return &usageError{fmt.Errorf("--live 与 --offline 冲突")}
 	}
-	localFleet := (cmd.Name() == "search" || cmd.Name() == "nat") && o.profile == nil && o.device.host == ""
+	if cmd.CommandPath() == "firemon collect" {
+		o.applyCollectDefaults(cmd, settings, layout.Home)
+		return o.validateCollectEnvironment(cmd, layout.ConfigDir())
+	}
+	if (len(o.read.Select) > 0 || len(o.read.Exclude) > 0) && o.fleetProfile() == nil && o.fixedSet == nil {
+		if !o.canSearchArchive(cmd) {
+			return &usageError{fmt.Errorf("--select/--exclude 需要设备环境或固定快照")}
+		}
+		if _, _, err := o.firewallSelection(); err != nil {
+			return err
+		}
+	}
+	localFleet := (cmd.Name() == "search" || cmd.Name() == "nat") && o.fleetProfile() == nil && o.device.host == ""
 	if o.read.Live && localFleet {
 		return &usageError{fmt.Errorf("--live 需要设备环境或在线设备")}
 	}
-	if o.read.Offline && !pinned && !localFleet && (o.profile == nil && cmd.Name() != "hits" || o.forceCollect) {
+	if o.read.Offline && !pinned && !localFleet && o.fleetProfile() == nil && cmd.Name() != "hits" {
 		return &usageError{fmt.Errorf("--offline 需要固定输入或环境查询")}
 	}
 	return nil
+}
+
+func (o *options) readProfile(cmd *cobra.Command, layout nbootstrap.Env, settings yamlfile.Settings) error {
+	var err error
+	o.profile, err = layout.ReadEnvironment(cmd.Context(), o.read.Environment, settings.Environment)
+	if err != nil {
+		return &usageError{err}
+	}
+	if o.profile != nil || o.noSettings || o.single() || (cmd.CommandPath() != "firemon collect" && cmd.CommandPath() != "firemon search") {
+		return nil
+	}
+	if err := o.applyFileDefaults(cmd, o.settings, settings, o.deps.Getenv); err != nil {
+		return err
+	}
+	return o.discoverFleetEnvironment(cmd, layout)
+}
+
+func (o *options) discoverFleetEnvironment(cmd *cobra.Command, layout nbootstrap.Env) error {
+	if o.inventoryFile != "" {
+		p, err := bootstrap.TopologyEnvironment(cmd.Context(), layout)
+		if err != nil {
+			return &usageError{err}
+		}
+		if p.Inventory != "" {
+			o.topologyProfile = &p
+			return nil
+		}
+	}
+	profile, err := bootstrap.SoleDeviceEnvironment(cmd.Context(), layout)
+	if err != nil {
+		return &usageError{err}
+	}
+	if profile != nil {
+		o.profile, o.environmentName, o.toolDir = profile, profile.Name, layout.ToolDir(profile.Name)
+	}
+	return nil
+}
+
+func (o *options) fleetProfile() *nbootstrap.Environment {
+	return cmp.Or(o.profile, o.topologyProfile)
 }
 
 // overlayCredentials makes o.deps.Getenv fall back to the .env file beside
@@ -231,7 +289,7 @@ func (d *Deps) layout() nbootstrap.Env {
 		if environ == nil {
 			environ = map[string]string{}
 		}
-		for _, key := range []string{envConfig, "GATEWORK_ENVIRONMENT", "GATEWORK_CONFIG_HOME", "GATEWORK_DATA_HOME", "GATEWORK_LEASES_DIR"} {
+		for _, key := range []string{envConfig, "GATEWORK_ENVIRONMENT", "GATEWORK_CONFIG_HOME", "GATEWORK_DATA_HOME", "GATEWORK_LEASES_DIR", "GATEWORK_COLLECTIONS_DIR"} {
 			if value := d.Getenv(key); value != "" {
 				environ[key] = value
 			}

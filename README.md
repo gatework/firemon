@@ -21,8 +21,8 @@ For a multi-device access request, `search --plan-out DIR` exports verified phys
 The everyday question is source, destination and service:
 
 ```sh
-export FIREMON_INVENTORY=~/firemon/firemon.yaml   # or set it once in the settings file
-firemon search --src 192.0.2.5 --dst 198.51.100.25 --service 9600 --name REQ-1001
+firemon collect                                  # refresh the firewall configurations
+firemon search --src 192.0.2.5 --dst 198.51.100.25 --service 22
 firemon search --no-design --src 192.0.2.5,192.0.2.8 --dst 198.51.100.25 --service 22
 firemon search --src "192.0.2.0 255.255.255.0，198.51.100.5-9" --dst "203.0.113.80、api.example.com" --service "443, udp 53, app:ssh"
 firemon nat --ip 10.0.5.20          # NAT both ways: how an internal address goes out and is published, or what a public one maps to
@@ -66,7 +66,9 @@ Export a single request or CSV batch with `search --plan-out DIR`. A partial phy
 
 Set the tool defaults with `--settings FILE`. Firemon otherwise reads `$FIREMON_CONFIG`, `./firemon.yml`, or `~/.gatework/firemon.yml`. Paths in settings resolve relative to the settings file. Use `--environment lab` to choose an inventory and shared cache. The environment can also be selected by `GATEWORK_ENVIRONMENT` or the settings field `environment`. The optional Firemon topology supplies HA roles and security-zone ownership. Direct SSH credentials can be read from an explicit `--env-file` or the adjacent private dotenv file.
 
-Import a backup directory with `firemon cache import DIR --environment lab`. Use its snapshot ID for repeatable analysis, or use `--offline` for the most recent cached configuration. Use `--live` for an explicit refresh. Query JSON places the report in `result` and includes the device evidence in `freshness` where available. `firemon cache status` shows the environment's current coverage.
+Run `firemon collect` to read the current running configurations, then use `firemon search --src 192.0.2.5 --dst 198.51.100.25 --service 22`. Port `22` means TCP/22. An ordinary search reads the most recent saved configuration for each device, including after its refresh interval expires. Use `--live` to reconnect during a query. Collection and search use the configured environment or `default.yml`, and can match Firemon's standalone topology to swtele's inventory. With none of these configured they use the sole named inventory environment. If several are available, set `environment` once in `firemon.yml`. When only a topology and a local NetOps configuration backup are available, search verifies the backup's SHA-256 receipts and identifies its batch in the output.
+
+Import a backup directory with `firemon cache import DIR --environment lab`. Use its snapshot ID to repeat an analysis against the same configurations. Query JSON places the report in `result` and includes the device evidence in `freshness` where available. `firemon cache status` shows the environment's current coverage.
 
 ```yaml
 # ~/.gatework/firemon.yml
@@ -95,7 +97,7 @@ firewalls:
 The environment inventory supplies each physical member's stable ID, platform and management address. The optional topology file uses the same member IDs to assign HA clusters, roles and protected networks. `hits import` and `hits collect` record physical-member counters separately.
 
 ```sh
-firemon search --src 192.0.2.5 --dst 198.51.100.25 --service 22 --environment lab --offline
+firemon search --src 192.0.2.5 --dst 198.51.100.25 --service 22
 ```
 
 Both `zones` and `protected` entries accept `virtual_router`. For example, `{zone: trust, virtual_router: tenant-a, protected: true, networks: [192.0.2.0/24]}` binds that prefix to one routing table. An entry without `virtual_router` belongs to the device default. Use `search --virtual-router tenant-a` to select the source context when prefixes overlap. The older `protected:`/`protected_zone:` keys still read as protected zones. A transparent (layer-2) firewall needs the far side bound too. If the path is unresolved, `search` requests confirmation and exits 4. The JSON field `needs_review` gives that decision alongside the traffic `status`, including in each batch report. A confirmed same-zone or same-side path can settle without a policy change.
@@ -104,14 +106,43 @@ Both `zones` and `protected` entries accept `virtual_router`. For example, `{zon
 
 `health` reports physical members, evaluated targets and rules on the evaluated members. Its follow-up commands reuse the selected source, settings and service definitions. Use `--cluster` to select part of a fleet.
 
-For one environment member use `--select id=edge-a`. To query an exported running configuration directly, pass `--device-config FILE` to `search`, `nat`, `usage`, `parse`, `audit`, `health`, `block`, `converge`, `migrate` or `predefined-service`. Any filename works. Use `firemon snapshot list` and `firemon snapshot show ID` to inspect imported evidence.
+### Collect running configurations
 
 ```sh
-firemon collect --environment lab --select id=edge-a
+firemon collect                         # all selected physical firewalls
+firemon collect -p 2                    # at most two simultaneous SSH sessions
+firemon collect --select 192.0.2.10     # one management address
+```
+
+Each run reads the current configurations over SSH with up to eight simultaneous logins by default. Progress shows completed, successful, failed and active devices. The final line gives the batch directory containing the collected configurations and their SHA-256 receipts. Use `-o DIR` to choose a snapshot root, or set `parallel` and `snapshots` in `firemon.yml` for later runs.
+
+A failed read returns a nonzero exit status even when an older configuration is available. The next search can use each successful observation immediately.
+
+With a Firemon topology and a standalone `swtele.yml`, Firemon uses the device inventory named by swtele's `inventory` setting. It collects only the physical members listed in the topology, including HA peers. It matches stable device IDs, hostnames or management addresses, including the `name-IP` form. Credentials come from the process environment or the private `~/.gatework/.env` file (mode `0600`). Set `NC_DEVICE_USERNAME` and `NC_DEVICE_PASSWORD`, or their platform-specific equivalents. The default SSH policy verifies the host key against `~/.ssh/known_hosts`.
+
+To select a separate environment, use `--environment lab`, set `environment: lab` in `firemon.yml`, or export `GATEWORK_ENVIRONMENT=lab`. Firemon also recognizes `~/.gatework/environments/default.yml`. Collection includes all supported firewalls in that environment. Use `--topology FILE` to collect only registered members, or narrow the selection with `--select` and `--exclude`.
+
+```yaml
+# ~/.gatework/environments/lab.yml
+inventory: lab-devices.yml
+```
+
+```yaml
+# ~/.gatework/environments/lab-devices.yml
+devices:
+  - {id: edge-a, mgmt: 192.0.2.10, platform: palo_alto}
+  - {id: edge-b, mgmt: 192.0.2.11, platform: hillstone}
+```
+
+### Query device configurations
+
+To query an exported running configuration directly, pass `--device-config FILE` to `search`, `nat`, `usage`, `parse`, `audit`, `health`, `block`, `converge`, `migrate` or `predefined-service`. Any filename works. Use `firemon snapshot list` and `firemon snapshot show ID` to inspect imported evidence.
+
+```sh
 firemon snapshot list --environment lab
 
-# One firewall from its configuration file: verdict, deciding rules, verified change (default includes change and rollback, -v explains evidence, -vv expands paths)
-firemon search --environment lab --select id=pa1 --offline --src 10.1.0.0/24 --dst 192.0.2.10 --service tcp/443 --name REQ-1001
+# Query the last collected configuration of one firewall and name the access request
+firemon search --select id=pa1 --src 10.1.0.0/24 --dst 192.0.2.10 --service tcp/443 --name REQ-1001
 
 # Objects, diagnostics and rules that cannot be evaluated offline
 firemon parse --device-config fw1.txt
@@ -130,11 +161,11 @@ firemon audit --environment lab --select id=fw1 --offline
 
 # Transparent (layer-2) HA clusters: bind the protected zone and the far side (see firemon.yaml
 # above); the selected member's configuration supplies the review and plan.
-firemon search --environment lab --topology firemon.yaml --src 192.0.2.5 --dst 198.51.100.25 --service tcp/9600
+firemon search --topology firemon.yaml --src 192.0.2.5 --dst 198.51.100.25 --service tcp/9600
 
 # Publish a server port (DNAT) with its security rule; NAT rules match in order, so the
 # new rule goes before the rule that would otherwise match first (snat and static work alike)
-firemon search --environment lab --select id=fw1 --offline --src any --dst 10.0.5.20 --service tcp/443 \
+firemon search --select id=fw1 --src any --dst 10.0.5.20 --service tcp/443 \
   --nat dnat --nat-ip 198.51.100.50 --nat-port 8443 --name REQ-1002
 
 # Policy convergence: unused objects, ineffective, broad and mergeable rules. The plan subcommand generates

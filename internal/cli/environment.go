@@ -63,6 +63,9 @@ type readEvidence struct {
 
 	Device           string       `json:"device"`
 	Environment      string       `json:"environment,omitempty"`
+	BackupBatch      string       `json:"backup_batch,omitempty"`
+	SnapshotDir      string       `json:"snapshot_dir,omitempty"`
+	BatchGeneratedAt time.Time    `json:"batch_generated_at,omitzero"`
 	View             string       `json:"view,omitempty"`
 	Persistence      string       `json:"persistence,omitempty"`
 	Source           cache.Source `json:"source"`
@@ -103,9 +106,6 @@ func (o *options) loadDevice(ctx context.Context, configs configurationReader, f
 		return empty, p, err
 	}
 	mode := o.read.Mode()
-	if o.forceCollect {
-		mode = cache.ModeLive
-	}
 	publication := newEnvironmentPublication(o.profile, found)
 	if err := publication.beforeRead(ctx, mode); err != nil {
 		return empty, p, &evidenceReadError{err, &readEvidence{Device: found.ID, Environment: o.profile.Name,
@@ -195,7 +195,7 @@ func (o *options) writeReadResult(cmd *cobra.Command, v any) error {
 // evidenceReadError retains acquisition evidence even when there is no query result.
 type evidenceReadError struct {
 	cause     error
-	freshness any
+	freshness *readEvidence
 }
 
 func (e *evidenceReadError) Error() string { return e.cause.Error() }

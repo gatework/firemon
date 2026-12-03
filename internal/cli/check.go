@@ -58,12 +58,13 @@ func newCheckCmd(o *options) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "search (--src 源地址 --dst 目的地址 --service 服务 | --file 工单.csv)",
 		Short: "核查访问申请经过的防火墙、命中策略及所需变更",
-		Long: "按源、目的地址逐项核查申请的服务。根据安全区域保护的网段、路由和接口定位防火墙，逐台核对地址转换，并按设备上的策略顺序判定访问结果。透明或混合部署可在清单中绑定区域网段，也可指定已知的入、出区域。\n\n" +
+		Long: "默认使用最近采集的配置，输入源地址、目的地址和服务即可查询。用 firemon collect 更新配置，加 --live 可在本次查询时重新采集。\n\n" +
+			"根据安全区域保护的网段、路由和接口定位防火墙，逐台核对地址转换，并按设备上的策略顺序判定访问结果。透明或混合部署可在清单中绑定区域网段，也可指定已知的入、出区域。\n\n" +
 			"默认按设备列出命中的放通和拒绝策略，每条原文前标明实际命中的申请源、目的和服务。随后列出拟新增或修改的策略、风险及变更、回退命令。工单中还有待确认流量时，已独立验证的物理设备变更仍可导出，待确认范围单列。\n" +
 			"只想知道策略通不通，用 --no-design 逐项查看源、目的和服务的当前判定。超过 64 对时按范围汇总，用 --flow-page 指定页码。加 -v 可展开区域、对象和策略字段，加 -vv 可追踪逐跳路径与 NAT。\n" +
 			"退出码 0 表示无需变更，3 表示需要变更，4 表示路径、匹配条件或方案仍需核实，2 表示输入或参数错误，1 表示运行失败。",
-		Example: "  # 核查两个源地址访问同一目的的 TCP 端口（使用已配置的快照和设备清单）\n" +
-			"  firemon search --src 192.0.2.5,198.51.100.3 --dst 203.0.113.10 --service 8011\n" +
+		Example: "  # 用最近采集的配置核查 TCP/22\n" +
+			"  firemon search --src 192.0.2.5 --dst 198.51.100.25 --service 22\n" +
 			"  # 业务查询，逐项核对当前策略是否放通\n" +
 			"  firemon search --no-design --src 192.0.2.5,192.0.2.8 --dst 198.51.100.25 --service 22\n" +
 			"  # 按 CSV 顺序评估工单，审阅每台设备合并后的命令并导出方案\n" +
@@ -100,6 +101,15 @@ func newCheckCmd(o *options) *cobra.Command {
 	fl.CountVarP(&f.verbosity, "verbose", "v", "-v 展开引用对象、组成员和解析后的策略字段，补充配置来源、HA 成员及判定依据。-vv 再显示逐跳路径、NAT 和候选策略")
 	f.nat.register(fl)
 	return cmd
+}
+
+// Ordinary fleet searches use collected evidence; explicit online operations keep their read mode.
+func (o *options) applySearchReadDefault(cmd *cobra.Command) {
+	if cmd.Name() != "search" || o.read.Live || o.device.host != "" || cmd.Flags().Changed("offline") {
+		return
+	}
+	resolve, _ := cmd.Flags().GetBool("resolve")
+	o.read.Offline = !resolve
 }
 
 func (f *checkFlags) validateSearch(cmd *cobra.Command) error {
@@ -327,6 +337,15 @@ func attachScripts(rep *report.Report, platforms map[string]bootstrap.Platform) 
 // single reports an explicitly addressed device or local configuration.
 func (o *options) single() bool {
 	return o.file != "" || o.device.host != ""
+}
+
+// Only a physical fleet search can infer an offline archive as its source.
+// runSearch dispatches explicit and discovered cloud targets before checkFleet.
+func (o *options) canSearchArchive(cmd *cobra.Command) bool {
+	return cmd.CommandPath() == "firemon search" && !o.cloudInput() && !o.single() &&
+		!o.noSettings && !o.read.Live && o.fleetProfile() == nil && o.fixedSet == nil &&
+		o.read.Environment == "" && o.snapshotID == "" &&
+		!cmd.Flags().Changed("environment") && !cmd.Flags().Changed("snapshot")
 }
 
 // checkFleet builds the inventory for one addressed firewall or the selected fleet.

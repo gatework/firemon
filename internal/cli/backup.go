@@ -20,8 +20,6 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/gatework/firemon/adapter/netconnector"
-
 	"github.com/gatework/firemon/adapter/yamlfile"
 	"github.com/gatework/firemon/internal/bootstrap"
 	"github.com/gatework/firemon/internal/workflow"
@@ -156,39 +154,42 @@ func (o *options) firewallMembers(cmd *cobra.Command) ([]backupMember, error) {
 		}
 		return out, nil
 	}
-	if o.profile == nil {
+	if o.fleetProfile() == nil {
+		if o.canSearchArchive(cmd) {
+			o.read.Offline = true
+			members, err := o.archivedFirewallMembers(cmd)
+			if err != nil || members != nil {
+				return members, err
+			}
+		}
+		if cmd.CommandPath() == "firemon search" {
+			return nil, &usageError{errors.New("还没有可查询的防火墙配置，请先运行 firemon collect")}
+		}
 		return nil, &usageError{errors.New("请用 --environment 指定环境，或用 --snapshot 选择已导入的配置")}
 	}
-	env := o.deps.layout()
-	configs, err := netconnector.OpenConfigurations(cmd.Context(), env, *o.profile)
+	configs, targets, err := o.openFirewallFleet(cmd.Context(), o.topologyProfile != nil)
 	if err != nil {
 		return nil, err
 	}
-	sel, filter, err := o.firewallSelection()
-	if err != nil {
-		return nil, err
-	}
-	var out []backupMember
-	for _, d := range configs.Inventory.Select(sel) {
-		if !filter.Match(d) {
-			continue
-		}
+	out := make([]backupMember, 0, len(targets))
+	for _, target := range targets {
 		reader := *o
-		loaded, p, err := reader.loadDevice(cmd.Context(), configs, d)
+		reader.profile = o.fleetProfile()
+		loaded, p, err := reader.loadDevice(cmd.Context(), configs, target.device)
 		if err != nil {
 			return nil, err
 		}
 		o.fleetEvidence = append(o.fleetEvidence, *reader.evidence)
 		o.readErr = errors.Join(o.readErr, reader.readErr)
-		out = append(out, backupMember{name: d.ID, host: d.Mgmt.String(), loaded: loaded, platform: p, ha: loaded.Config.HAEnabled})
-	}
-	if len(out) == 0 {
-		return nil, &usageError{errors.New("所选环境中没有匹配的防火墙")}
+		out = append(out, backupMember{name: target.name, host: target.device.Mgmt.String(), loaded: loaded, platform: p, ha: loaded.Config.HAEnabled})
 	}
 	return out, nil
 }
 
 func (o *options) topologyEntries() ([]yamlfile.Firewall, error) {
+	if o.topology != nil {
+		return o.topology.Firewalls, nil
+	}
 	if o.inventoryFile == "" {
 		return nil, nil
 	}
@@ -196,6 +197,7 @@ func (o *options) topologyEntries() ([]yamlfile.Firewall, error) {
 	if err != nil {
 		return nil, inventoryError(err, o.inventoryFile)
 	}
+	o.topology = f
 	return f.Firewalls, nil
 }
 
@@ -222,30 +224,43 @@ func (o *options) backupTopology(members []backupMember) (map[string]yamlfile.Fi
 	return topology, zones, err
 }
 
-// matchBackupMembers matches the physical management address in the backup
-// filename first. Names without an address must identify exactly one member.
+// matchBackupMembers includes the hostname found inside the configuration.
 func matchBackupMembers(members []backupMember, entries []yamlfile.Firewall) (map[int]yamlfile.Firewall, error) {
+	identities := make([]memberIdentity, 0, len(members))
+	for _, m := range members {
+		identity := memberIdentity{name: m.name, host: m.host}
+		if m.loaded.Config != nil {
+			identity.hostname = m.loaded.Config.Hostname
+		}
+		identities = append(identities, identity)
+	}
+	return matchTopologyMembers(identities, entries)
+}
+
+type memberIdentity struct{ name, host, hostname string }
+
+func matchTopologyMembers(members []memberIdentity, entries []yamlfile.Firewall) (map[int]yamlfile.Firewall, error) {
 	byAddr := make(map[netip.Addr]int, len(members))
 	byName := make(map[string][]int, len(members))
 	for i, m := range members {
 		addr, err := netip.ParseAddr(m.host)
 		if err != nil {
-			return nil, fmt.Errorf("备份 %s 的管理 IP 无效：%w", m.name, err)
+			return nil, fmt.Errorf("设备 %s 的管理 IP 无效：%w", m.name, err)
 		}
 		addr = addr.Unmap()
 		if prev, ok := byAddr[addr]; ok {
-			return nil, fmt.Errorf("管理 IP %s 对应多份备份 %s、%s，请保留唯一的设备配置", addr, members[prev].name, m.name)
+			return nil, fmt.Errorf("管理 IP %s 对应多条设备记录 %s、%s，请核对管理地址", addr, members[prev].name, m.name)
 		}
 		byAddr[addr] = i
 		short := strings.TrimSuffix(m.name, "-"+m.host)
 		byName[short] = append(byName[short], i)
-		if cfg := m.loaded.Config; cfg != nil && cfg.Hostname != "" && cfg.Hostname != short {
-			byName[cfg.Hostname] = append(byName[cfg.Hostname], i)
+		if m.hostname != "" && m.hostname != short {
+			byName[m.hostname] = append(byName[m.hostname], i)
 		}
 	}
 	matched := make(map[int]yamlfile.Firewall, len(entries))
 	for _, fw := range entries {
-		i, found, err := resolveBackupMember(fw, members, byAddr, byName)
+		i, found, err := resolveTopologyMember(fw, members, byAddr, byName)
 		if err != nil {
 			return nil, err
 		}
@@ -253,14 +268,14 @@ func matchBackupMembers(members []backupMember, entries []yamlfile.Firewall) (ma
 			continue
 		}
 		if prev, ok := matched[i]; ok {
-			return nil, fmt.Errorf("设备清单中的 %s 和 %s 重复登记同一份备份 %s", prev.Name, fw.Name, members[i].name)
+			return nil, fmt.Errorf("拓扑中的 %s 和 %s 重复登记同一台设备 %s", prev.Name, fw.Name, members[i].name)
 		}
 		matched[i] = fw
 	}
 	return matched, nil
 }
 
-func resolveBackupMember(fw yamlfile.Firewall, members []backupMember, byAddr map[netip.Addr]int, byName map[string][]int) (int, bool, error) {
+func resolveTopologyMember(fw yamlfile.Firewall, members []memberIdentity, byAddr map[netip.Addr]int, byName map[string][]int) (int, bool, error) {
 	name := strings.TrimSuffix(fw.Name, ".txt")
 	suffix := backupAddress(name + ".txt")
 	short := name
@@ -276,7 +291,7 @@ func resolveBackupMember(fw yamlfile.Firewall, members []backupMember, byAddr ma
 			if len(candidates) == 0 && !namedAddr.IsValid() {
 				return 0, false, nil // An unrelated entry may use a DNS name.
 			}
-			return 0, false, fmt.Errorf("清单设备 %s 的 host %q 无法核对备份管理 IP：%w", fw.Name, fw.Host, err)
+			return 0, false, fmt.Errorf("清单设备 %s 的 host %q 无法核对管理 IP：%w", fw.Name, fw.Host, err)
 		}
 		if addr.IsValid() && addr != host.Unmap() {
 			return 0, false, fmt.Errorf("清单设备 %s 的名称地址与 host %s 冲突", fw.Name, fw.Host)
@@ -286,7 +301,7 @@ func resolveBackupMember(fw yamlfile.Firewall, members []backupMember, byAddr ma
 	if addr.IsValid() {
 		i, ok := byAddr[addr]
 		if len(candidates) > 0 && (!ok || !slices.Contains(candidates, i)) {
-			return 0, false, fmt.Errorf("清单设备 %s 的管理 IP %s 与同名备份冲突，请核对 %s", fw.Name, addr, members[candidates[0]].name)
+			return 0, false, fmt.Errorf("清单设备 %s 的管理 IP %s 与同名记录冲突，请核对 %s", fw.Name, addr, members[candidates[0]].name)
 		}
 		return i, ok, nil
 	}
@@ -296,7 +311,7 @@ func resolveBackupMember(fw yamlfile.Firewall, members []backupMember, byAddr ma
 	case 1:
 		return candidates[0], true, nil
 	default:
-		return 0, false, fmt.Errorf("清单设备 %s 对应多份同名备份（%s、%s），请用 host 指定管理 IP", fw.Name, members[candidates[0]].host, members[candidates[1]].host)
+		return 0, false, fmt.Errorf("清单设备 %s 对应多条同名记录（%s、%s），请用 host 指定管理 IP", fw.Name, members[candidates[0]].host, members[candidates[1]].host)
 	}
 }
 

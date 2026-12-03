@@ -5,7 +5,8 @@ Firemon 的工作单元是一笔访问需求、一台物理设备和该设备的
 ## 设备管理
 
 - 在环境清单中登记物理成员的稳定 ID、平台和管理地址。在拓扑文件中记录 HA 集群、活动成员及受保护网段。查询报告标出本次评估的物理成员。
-- `collect --environment lab --select id=edge` 在线读取配置并更新缓存。`cache import DIR --environment lab` 导入已有备份，输出固定快照 ID 与逐设备结果。
+- `firemon collect` 联机采集当前配置。需要限制并发时用 `-p 2`，只采一台可加 `--select id=edge`。完成后单独一行显示快照目录。
+- `firemon search --src 192.0.2.5 --dst 198.51.100.25 --service 22` 用最近采集的配置核查 TCP/22。单环境自动选择。多环境可在 `firemon.yml` 设置一次 `environment`。已有备份也可用 `cache import DIR --environment lab` 导入。
 - 单份导出的运行配置可直接用于离线查询。旧命令 `search --config FILE`、`nat --config FILE`、`usage --config FILE` 改用同一业务命令的 `--device-config FILE`，文件名可以自定。`parse`、`audit`、`health`、`block`、`converge`、`migrate` 和 `predefined-service` 也支持这个入口。自动识别、时区提取与解析读取同一份内容，显式厂商与文件不符时返回用法错误。
 - `nat --ip` 按查询地址一侧的端口反查。可用 `--src`、`--dst` 限定转换前的连接，`--virtual-router` 指定设备上的原生表，`--verbose` 查看配置依据、规则原文和未能核实的条件。生成的 `search` 命令沿用同一配置来源，继续检查访问策略的首匹配。
 - `search --flow-page N` 按输入的源、目的顺序逐对展示，每页最多 64 对，从 1 开始。超出末页时明细为空，整单结论、所需变更和退出码仍覆盖整个请求。

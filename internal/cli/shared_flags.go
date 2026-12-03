@@ -53,7 +53,7 @@ func (o *options) bindSources(c *cobra.Command, bind func(*cobra.Command, ...str
 		bind(c, "snapshot", "timezone", "predefined-service")
 	}
 	switch c.CommandPath() {
-	case "firemon search", "firemon block", "firemon converge", "firemon nat", "firemon health", "firemon usage", "firemon zones suggest":
+	case "firemon collect", "firemon search", "firemon block", "firemon converge", "firemon nat", "firemon health", "firemon usage", "firemon zones suggest":
 		bind(c, "topology")
 	case "firemon hits collect":
 		o.read.Bind(c)

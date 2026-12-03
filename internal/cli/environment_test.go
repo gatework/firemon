@@ -46,6 +46,44 @@ func TestFixedReadModes(t *testing.T) {
 	}
 }
 
+func TestCollectEnvironmentDiagnostics(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	profiles := filepath.Join(root, "environments")
+	if err := os.Mkdir(profiles, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	settings := filepath.Join(root, "firemon.yml")
+	if err := os.WriteFile(settings, []byte("topology: topology.yml\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	empty := filepath.Join(profiles, "empty.yml")
+	if err := os.WriteFile(empty, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env := map[string]string{"HOME": root, "GATEWORK_CONFIG_HOME": root, "FIREMON_CONFIG": settings}
+	for _, tc := range []struct {
+		args []string
+		want []string
+	}{
+		{nil, []string{profiles, "inventory", "firemon collect"}},
+		{[]string{"--select", "id=edge", "--env-file", filepath.Join(root, "missing.env")}, []string{profiles, "inventory"}},
+		{[]string{"--environment", "empty"}, []string{empty, "inventory"}},
+		{[]string{"--offline"}, []string{"--offline", "firemon cache import"}},
+		{[]string{"--snapshot-out", "observation.json"}, []string{"--snapshot-out", "云策略表"}},
+	} {
+		code, out, diag := runEnv(t, env, "", append([]string{"collect"}, tc.args...)...)
+		if code != cli.ExitUsage || out != "" {
+			t.Fatalf("collect %v: exit %d, stdout %q, stderr %q", tc.args, code, out, diag)
+		}
+		for _, fragment := range tc.want {
+			if !strings.Contains(diag, fragment) {
+				t.Errorf("collect %v: missing %q in %q", tc.args, fragment, diag)
+			}
+		}
+	}
+}
+
 func TestCacheStatusSelection(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
@@ -126,6 +164,7 @@ func TestEnvironmentEvidence(t *testing.T) {
 	}
 	seen := time.Now().UTC()
 	checkEvidence(t, []string{"search", "--offline", "--src", "198.51.100.9", "--dst", "172.16.0.10", "--service", "tcp/443"}, 0, cache.SourceStored, false)
+	checkDefaultSearch(t, dir, dev.ID)
 	checkEvidence(t, []string{"parse", "--offline"}, 0, cache.SourceStored, false)
 	checkNATFollowup(t, dev)
 	checkEvidence(t, []string{"nat", "--ip", "192.0.2.1"}, 0, cache.SourceFallback, true)
@@ -159,6 +198,37 @@ func TestEnvironmentEvidence(t *testing.T) {
 
 // Reopen the actual command printed for a published port. A cached NAT
 // investigation must keep its member and archive even without SSH credentials.
+func checkDefaultSearch(t *testing.T, dir, deviceID string) {
+	t.Helper()
+	// The ordinary query selects the sole environment and uses its last observation even past the TTL.
+	args := []string{"search", "--src", "198.51.100.9", "--dst", "172.16.0.10", "--service", "443", "--json"}
+	verifyDefault := func(env map[string]string) {
+		t.Helper()
+		code, out, diag := runEnv(t, env, "", args...)
+		var doc struct {
+			Freshness []struct{ Device, Environment, Source string }
+		}
+		if code != cli.ExitOK || json.Unmarshal([]byte(out), &doc) != nil || len(doc.Freshness) != 1 ||
+			doc.Freshness[0].Device != deviceID || doc.Freshness[0].Environment != "lab" || doc.Freshness[0].Source != string(cache.SourceStored) {
+			t.Fatalf("ordinary policy search: exit %d, evidence %+v, stderr %s", code, doc.Freshness, diag)
+		}
+	}
+	verifyDefault(nil)
+	if err := os.WriteFile(filepath.Join(dir, "east.yml"), []byte("inventory: devices.yml\nenv_file: missing.env\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if code, out, diag := run(t, "", args...); code != cli.ExitUsage || out != "" || !strings.Contains(diag, "east") || !strings.Contains(diag, "lab") || !strings.Contains(diag, "firemon.yml") {
+		t.Fatalf("ambiguous environment: %d %s %s", code, out, diag)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "default.yml"), []byte("inventory: devices.yml\nenv_file: missing.env\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if code, out, diag := run(t, "", args...); code != cli.ExitError || !strings.Contains(out, `"default"`) || !strings.Contains(diag, "firemon collect") {
+		t.Fatalf("empty default environment: %d %s %s", code, out, diag)
+	}
+	verifyDefault(map[string]string{"GATEWORK_ENVIRONMENT": "lab"})
+}
+
 func checkNATFollowup(t *testing.T, dev device.Device) {
 	t.Helper()
 	rc, out, diag := run(t, "", "nat", "--environment", "lab", "--offline", "--select", "id="+dev.ID, "--ip", "172.16.0.10", "--service", "tcp/8080", "--src", "203.0.113.1")

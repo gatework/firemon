@@ -88,6 +88,8 @@ func Run(ctx context.Context, args []string, deps Deps) int {
 	switch {
 	case err == nil:
 		return code
+	case errors.Is(err, errCollectIncomplete):
+		return ExitError
 	case code != term.ExitInterrupted && errors.Is(err, errNotAllowed):
 		return ExitNotAllowed
 	case code != term.ExitInterrupted && errors.Is(err, errUndecided):
@@ -136,6 +138,8 @@ type options struct {
 	cloudSnapshot    string
 	environmentName  string
 	toolDir          string
+	collectParallel  int
+	collectDir       string
 	hitsDirectory    string
 	format           string
 	timezoneExplicit bool
@@ -144,16 +148,17 @@ type options struct {
 	read             ncli.ReadOptions
 	readErr          error
 	profile          *nbootstrap.Environment
-	evidence         *readEvidence
-	forceCollect     bool
-	settings         string
-	noSettings       bool
-	deps             *Deps
-	vendor           string
-	file             string
-	snapshotID       string
-	store            string
-	book             string
+	// topologyProfile supplies read-only device access when the topology uses swtele's inventory.
+	topologyProfile *nbootstrap.Environment
+	evidence        *readEvidence
+	settings        string
+	noSettings      bool
+	deps            *Deps
+	vendor          string
+	file            string
+	snapshotID      string
+	store           string
+	book            string
 	// inventoryFile holds the operator inventory.
 	inventoryFile string
 	timezone      string
@@ -177,7 +182,7 @@ func (o *options) root(ctx context.Context) *cobra.Command {
 		SilenceErrors: true,
 	}
 	root.Version = ncli.Version()
-	root.Example = "  firemon search --environment lab --select role=edge --offline --src 192.0.2.1 --dst 198.51.100.2 --service tcp/443\n  firemon snapshot list --environment lab"
+	root.Example = "  firemon collect\n  firemon search --src 192.0.2.5 --dst 198.51.100.25 --service 22"
 	root.SetVersionTemplate("firemon {{.Version}}\n")
 	f := root.PersistentFlags()
 	f.StringVar(&o.settings, "settings", "", "工具运行设置 YAML 文件")
@@ -186,12 +191,7 @@ func (o *options) root(ctx context.Context) *cobra.Command {
 	f.StringVar(&o.read.Environment, "environment", "", "设备环境")
 	f.BoolVar(&o.json, "json", false, "输出 JSON")
 
-	root.SetFlagErrorFunc(func(cmd *cobra.Command, err error) error {
-		if cmd.Parent() == root && cmd.Name() == "collect" && err.Error() == "unknown flag: --offline" {
-			return &usageError{errors.New("collect 需要在线读取设备。已有备份请用 firemon cache import，查看已存快照请用 firemon snapshot list")}
-		}
-		return &usageError{err}
-	})
+	root.SetFlagErrorFunc(func(_ *cobra.Command, err error) error { return &usageError{err} })
 	//nolint:contextcheck // cobra hands the command context to resolveDefaults through cmd.Context()
 	root.PersistentPreRunE = func(cmd *cobra.Command, _ []string) error {
 		if cmd == root || cmd.Name() == "help" || cmd.Name() == "completion" || cmd.Parent() != nil && (cmd.Parent().Name() == "settings" || cmd.Parent().Name() == "completion") {
