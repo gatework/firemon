@@ -31,13 +31,13 @@ func TestSearchRuleReview(t *testing.T) {
 			[]string{`dst-addr "web-servers"`, `service "web"`},
 			[]string{"地址 web-servers = 172.16.0.10、172.16.0.20-172.16.0.29", "服务组 web = HTTP、HTTPS、TCP_8080", "服务 TCP_8080 = tcp/8080", "ID：1  名称：web-in  顺序：第 2 条", "应用：任意", "时间：永久", "日志：会话结束"}},
 		{"explicit deny and new policy", []string{fixtureDeviceConfig, paloaltoConf, "--src", "192.0.2.7", "--dst", "10.0.0.9", "--service", "tcp/443", "--name", "REQ-9"}, cli.ExitNotAllowed,
-			[]string{"新增策略 REQ-9", "set rulebase security rules block-bad source 192.0.2.0/24", "新策略排在拒绝策略 block-bad 之前"},
+			[]string{"新增策略 REQ-9", "新策略排在拒绝策略 block-bad 之前", "set rulebase security rules block-bad source 192.0.2.0/24"},
 			[]string{"ID：block-bad  名称：block-bad  顺序：第 1 条", "服务 service-https = tcp/443", "日志：会话开始+会话结束"}},
 		{"existing policy extension", []string{fixtureDeviceConfig, hillstoneConf, "--file", batch}, cli.ExitNotAllowed,
 			[]string{"修改策略 11 A", "新增源地址成员：Host_10.0.0.6"},
 			[]string{"新增地址 Host_10.0.0.6 = 10.0.0.6", "修改后策略定义"}},
 		{"uncertain rule", []string{fixtureDeviceConfig, hillstoneConf, "--src", "10.0.0.5", "--dst", "203.0.113.208", "--service", "tcp/443", "--no-design", "--strict"}, cli.ExitUndecided,
-			[]string{"可能命中，需确认", "  unknown-keyword 42\n"}, []string{"ID：9  名称：未命名"}},
+			nil, []string{"可能命中，需确认", "  unknown-keyword 42\n", "ID：9  名称：未命名"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -146,7 +146,7 @@ func TestReviewNestedGroupsAndInsertionAnchor(t *testing.T) {
 	for _, flags := range [][]string{nil, {"-v"}} {
 		code, out, diag = run(t, "", slices.Concat(args, flags)...)
 		expanded := strings.Contains(out, "group-11（循环引用，无法完整解析）")
-		if code != cli.ExitUndecided || !strings.Contains(out, "需确认") || !strings.Contains(out, `dst-addr "group-11"`) || expanded != (len(flags) > 0) {
+		if code != cli.ExitUndecided || !strings.Contains(out, "需确认") || strings.Contains(out, `dst-addr "group-11"`) != (len(flags) > 0) || expanded != (len(flags) > 0) {
 			t.Fatalf("uncertain cycle %v: %d %s%s", flags, code, out, diag)
 		}
 	}
@@ -173,9 +173,21 @@ exit
 		t.Fatal(err)
 	}
 	for _, src := range []string{"10.0.0.6", "10.0.0.5,10.0.0.6"} {
+		args := []string{"search", fixtureDeviceConfig, path, "--src", src, "--dst", "203.0.113.208", "--service", "tcp/80", "--timezone", "UTC"}
+		code, raw, diag := run(t, "", append(args, "--json")...)
+		var ticket struct {
+			Firewalls []struct {
+				Scripts []struct{ Commands, Rollback []string }
+			}
+		}
+		if err := json.Unmarshal(resultJSON(t, "search", raw), &ticket); err != nil || code != cli.ExitNotAllowed || len(ticket.Firewalls) != 1 || len(ticket.Firewalls[0].Scripts) != 1 {
+			t.Fatalf("extension script for %s: %v, exit %d, %s", src, err, code, diag)
+		}
+		script := ticket.Firewalls[0].Scripts[0]
 		for _, flags := range [][]string{nil, {"-v"}, {"--format", "markdown"}, {"--format", "markdown", "-v"}} {
-			args := []string{"search", fixtureDeviceConfig, path, "--src", src, "--dst", "203.0.113.208", "--service", "tcp/80", "--timezone", "UTC"}
 			code, out, diag := run(t, "", append(args, flags...)...)
+			assertSearchCommandBlock(t, out, "变更命令：", script.Commands, slices.Contains(flags, "markdown"))
+			assertSearchCommandBlock(t, out, "回退命令：", script.Rollback, slices.Contains(flags, "markdown"))
 			pad := "    "
 			if slices.Contains(flags, "markdown") {
 				pad = ""
@@ -194,10 +206,122 @@ exit
 				}
 			}
 			want := expectedNativeText(strings.Split(strings.TrimSuffix(original, "\n"), "\n"), pad)
+			if src == "10.0.0.6" && strings.Contains(out, "本次命中流量") {
+				t.Errorf("%v: the modification baseline did not match any requested packet", flags)
+			}
 			beforeFields := strings.Contains(out, "修改前源地址：10.0.0.5")
 			if code != cli.ExitNotAllowed || strings.Count(out, want) != 1 || beforeFields != slices.Contains(flags, "-v") ||
 				!strings.Contains(out, "新增源地址成员：") || !strings.Contains(out, `  no src-addr "Host_10.0.0.6"`) {
 				t.Fatalf("extension %s %v: %d %s%s", src, flags, code, out, diag)
+			}
+		}
+	}
+}
+
+// assertSearchCommandBlock removes only the display margin. It compares the
+// remaining bytes, including native indentation and empty lines, with the script.
+func assertSearchCommandBlock(t *testing.T, body, title string, raw []string, markdown bool) {
+	t.Helper()
+	_, section, found := strings.Cut(body, title)
+	_, content, separated := strings.Cut(section, "\n\n")
+	if !found || !separated || len(raw) == 0 {
+		t.Fatalf("missing %s in %s", title, body)
+	}
+	if markdown {
+		var fenced bool
+		content, fenced = strings.CutPrefix(content, "```text\n")
+		if !fenced {
+			t.Fatalf("%s is not a literal Markdown block", title)
+		}
+	}
+	for i, want := range raw {
+		line, rest, ok := strings.Cut(content, "\n")
+		if !ok {
+			t.Fatalf("truncated %s at line %d", title, i+1)
+		}
+		if !markdown && want != "" {
+			line, ok = strings.CutPrefix(line, "    ")
+			if !ok {
+				t.Fatalf("%s line %d lacks four-space display margin: %q", title, i+1, line)
+			}
+		}
+		if line != want {
+			t.Fatalf("%s line %d: got %q, want %q", title, i+1, line, want)
+		}
+		content = rest
+	}
+	if markdown && !strings.HasPrefix(content, "```\n") {
+		t.Fatalf("unterminated %s block", title)
+	}
+}
+
+// The request includes eight combinations. Only one combination hits each of
+// the first two rules. The broader rule selectors must not appear as the ticket scope.
+func TestSearchShowsRequestedTupleBesideEachRule(t *testing.T) {
+	t.Parallel()
+	base, err := os.ReadFile(paloaltoConf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	network, _, found := strings.Cut(string(base), "set rulebase security rules block-bad from untrust")
+	if !found {
+		t.Fatal("missing fixture rule boundary")
+	}
+	rules := []struct{ name, action, source, destination, service string }{
+		{"first", "allow", "10.0.0.0/28", "172.16.0.16/28", "service-http"},
+		{"second", "deny", "10.0.0.16/28", "172.16.0.48/28", "service-https"},
+		{"remainder", "allow", "any", "any", "any"},
+	}
+	var config strings.Builder
+	config.WriteString(network)
+	for _, r := range rules {
+		for _, field := range []string{"from trust", "to dmz", "application any", "source " + r.source, "destination " + r.destination, "service " + r.service, "action " + r.action} {
+			fmt.Fprintf(&config, "set rulebase security rules %s %s\n", r.name, field)
+		}
+	}
+	path := filepath.Join(t.TempDir(), "rules.conf")
+	if err := os.WriteFile(path, []byte(config.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"search", fixtureDeviceConfig, path, "--src", "10.0.0.5,10.0.0.19", "--dst", "172.16.0.20,172.16.0.60", "--service", "tcp/80,tcp/443", "--timezone", "UTC"}
+	for _, format := range []string{"text", "markdown"} {
+		for _, page := range [][]string{nil, {"--flow-page", "2"}} {
+			code, body, diag := run(t, "", slices.Concat(args, []string{"--format", format}, page)...)
+			if code != cli.ExitNotAllowed || diag != "" {
+				t.Fatalf("%s %v: %d %s%s", format, page, code, body, diag)
+			}
+			if strings.Contains(body, "访问判定") || (len(page) > 0 && !strings.Contains(body, "第 2 页为空")) {
+				t.Errorf("%s %v: unexpected flow table or page\n%s", format, page, body)
+			}
+			for _, match := range []struct{ heading, firstLine, tuple string }{
+				{"命中放通策略 · first", "set rulebase security rules first from trust", "10.0.0.5 → 172.16.0.20 tcp/80"},
+				{"命中拒绝策略 · second", "set rulebase security rules second from trust", "10.0.0.19 → 172.16.0.60 tcp/443"},
+			} {
+				_, afterHeading, head := strings.Cut(body, match.heading)
+				context, _, raw := strings.Cut(afterHeading, match.firstLine)
+				_, caption, labelled := strings.Cut(context, "本次命中流量")
+				_, actual, _ := strings.Cut(caption, "\n")
+				if !head || !raw || !labelled || !strings.Contains(actual, match.tuple) ||
+					strings.Count(actual, " → ") != 1 || strings.Contains(actual, "/28") {
+					t.Errorf("%s %v: %s must precede its native block with only %s; got %q", format, page, match.heading, match.tuple, context)
+				}
+			}
+			_, remainder, _ := strings.Cut(body, "命中放通策略 · remainder")
+			remainder, _, _ = strings.Cut(remainder, "set rulebase security rules remainder from trust")
+			for _, row := range []string{"10.0.0.5 → 172.16.0.20 tcp/443", "10.0.0.19 → 172.16.0.60 tcp/80"} {
+				if !strings.Contains(remainder, row) {
+					t.Errorf("%s %v: missing residual match %q in %s", format, page, row, remainder)
+				}
+			}
+
+		}
+		code, business, diag := run(t, "", slices.Concat(args, []string{"--no-design", "--format", format})...)
+		if code != cli.ExitNotAllowed || diag != "" || !strings.Contains(business, "访问判定") {
+			t.Fatalf("%s: business result %d %s%s", format, code, business, diag)
+		}
+		for _, hidden := range []string{"本次命中流量", "配置原文", "命中放通策略", "命中拒绝策略", "set rulebase", "变更命令"} {
+			if strings.Contains(business, hidden) {
+				t.Errorf("%s: business result includes %q\n%s", format, hidden, business)
 			}
 		}
 	}

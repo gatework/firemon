@@ -308,6 +308,12 @@ func Query(s Snapshot, i Intent) (Decision, error) {
 // QueryWith uses the caller's compiled model bound to this snapshot's fingerprint.
 // The callback is skipped if the requested assets are outside protection.
 func QueryWith(s Snapshot, i Intent, compile func() (*firemon.Firewall, error)) (Decision, error) {
+	return QueryWithMatchTraffic(s, i, compile, nil)
+}
+
+// QueryWithMatchTraffic also reports the exact traffic decided by each
+// matched rule, excluding traffic already decided by earlier rules.
+func QueryWithMatchTraffic(s Snapshot, i Intent, compile func() (*firemon.Firewall, error), observe func(string, traffic.Region)) (Decision, error) {
 	if err := s.Target.Validate(); err != nil {
 		return Decision{}, err
 	}
@@ -341,13 +347,17 @@ func QueryWith(s Snapshot, i Intent, compile func() (*firemon.Firewall, error)) 
 			d.Reason = fmt.Sprintf("策略 %s 含未能判定的条件：%s", r.ID(), reasons[0].Reason)
 			return d, nil
 		}
+		match := r.Match()
+		if observe != nil {
+			observe(r.ID(), rem.Intersect(match))
+		}
 		d.Matches = append(d.Matches, r.ID())
 		if r.Action() == firemon.ActionPermit {
 			allow = true
 		} else {
 			deny = true
 		}
-		rem = rem.Subtract(r.Match())
+		rem = rem.Subtract(match)
 		if rem.Len() > 4096 {
 			d.Reason = "请求拆分超出可验证上限"
 			return d, nil
@@ -361,7 +371,11 @@ func QueryWith(s Snapshot, i Intent, compile func() (*firemon.Firewall, error)) 
 		allow = true
 		d.Reason = "无显式规则匹配的流量按云防火墙缺省动作放通"
 	}
-	if s.Target.Boundary != "internet" {
+	return cloudPolicyVerdict(d, s.Target, allow, deny), nil
+}
+
+func cloudPolicyVerdict(d Decision, target Target, allow, deny bool) Decision {
+	if target.Boundary != "internet" {
 		if d.Reason != "" {
 			d.Reason += "。"
 		}
@@ -375,5 +389,5 @@ func QueryWith(s Snapshot, i Intent, compile func() (*firemon.Firewall, error)) 
 	default:
 		d.Verdict = "allowed"
 	}
-	return d, nil
+	return d
 }

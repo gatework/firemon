@@ -24,26 +24,61 @@ func printDeviceWorkflow(p *printer, f report.Firewall, v reportView) {
 			out.f("  %s\n", zoneConflictText(conflict))
 		}
 	})
-	printExistingRules(p, f, v)
-	p.f("\n")
+	if !v.access || v.detail {
+		printExistingRules(p, f, v)
+	}
+	if v.access {
+		return
+	}
+	if v.detail || f.Plan.Ready() {
+		p.f("\n")
+	}
 	deviceProse(p, v.markdown, func(out *printer) {
+		if v.partial {
+			for _, scope := range f.ChangeScopes {
+				out.f("  已验证范围：%s\n", accessScopeText(scope))
+			}
+			if len(f.ChangeScopes) == 0 && f.Plan.Ready() {
+				out.f("  此设备的方案尚未取得完整路径依据。\n")
+				return
+			}
+		}
 		if v.detail {
 			printAction(out, f, v)
-		} else {
+		} else if f.Plan.Ready() {
 			briefChange(out, f, v)
 		}
 	})
-	if !f.Plan.Ready() {
-		return
+	if !v.suppressScripts {
+		printDeviceScripts(p, f, v)
 	}
-	if v.needsReview {
-		deviceProse(p, v.markdown, func(out *printer) { out.f("  整单仍需复核，暂不提供执行和回退命令。\n") })
-		return
-	}
+}
+
+// printDeviceScripts nests each vendor script under its device and direction.
+func printDeviceScripts(p *printer, f report.Firewall, v reportView) {
 	label := firewallLabel(f)
+	if len(f.Scripts) > 0 && len(f.ScriptTicketLines) > 0 {
+		rows := make([]string, len(f.ScriptTicketLines))
+		for i, line := range f.ScriptTicketLines {
+			rows[i] = itoa(line)
+		}
+		title := label + "（CSV 第 " + strings.Join(rows, "、") + " 行）"
+		if v.markdown {
+			p.f("\n### %s\n", mdText(title))
+		} else {
+			p.f("\n■ %s\n", title)
+		}
+	}
 	for _, script := range f.Scripts {
-		v.nativeBlock(p, "  ", "变更命令："+label+"（配置模式，按序执行）", script.Commands)
-		v.nativeBlock(p, "  ", "回退命令："+label+"（变更已完整执行后，按序执行）", script.Rollback)
+		for _, block := range []struct {
+			title string
+			lines []string
+		}{
+			{"变更命令：" + label + "（配置模式，按序执行）", script.Commands},
+			{"回退命令：" + label + "（变更已完整执行后，按序执行）", script.Rollback},
+		} {
+			v.nativeBlock(p, "  ", block.title, block.lines)
+		}
 	}
 	if len(f.Scripts) > 0 {
 		deviceProse(p, v.markdown, func(out *printer) {
@@ -70,12 +105,53 @@ func deviceProse(p *printer, markdown bool, write func(*printer)) {
 }
 
 func (v reportView) nativeBlock(p *printer, indent, title string, lines []string) {
-	if len(lines) > 0 {
+	if len(lines) != 0 {
+		v.nativeHeading(p, indent, title)
+		v.nativeLines(p, indent, lines)
+	}
+}
+
+func (v reportView) nativeHeading(p *printer, indent, title string) {
+	if v.markdown {
+		p.f("\n**%s**\n", mdText(title))
+	} else {
+		p.f("\n%s%s\n", indent, title)
+	}
+}
+
+func (v reportView) nativeLines(p *printer, indent string, lines []string) {
+	p.f("\n")
+	if v.markdown {
+		mdCode(p, strings.Join(lines, "\n"))
+	} else {
+		p.commandLines(indent+"  ", lines)
+	}
+}
+
+// matchedRequests places the client-side tuples next to the rule that decided them.
+func (v reportView) matchedRequests(p *printer, indent string, requests []report.AccessScope) {
+	if len(requests) == 0 {
+		return
+	}
+	const caption = "本次命中流量（源 → 目的，协议/端口）"
+	if v.markdown {
+		p.f("\n%s\n\n", caption)
+	} else {
+		p.f("%s  %s\n", indent, caption)
+	}
+	const briefLimit = 64
+	visible := len(requests)
+	if !v.detail {
+		visible = min(visible, briefLimit)
+	}
+	for _, req := range requests[:visible] {
 		if v.markdown {
-			p.f("\n**%s**\n\n", mdText(title))
-			mdCode(p, strings.Join(lines, "\n"))
+			p.f("- %s\n", mdText(accessScopeText(req)))
 		} else {
-			p.commandBlock(indent, title, lines)
+			p.f("%s    %s\n", indent, accessScopeText(req))
 		}
+	}
+	if visible < len(requests) {
+		p.f("%s  共 %d 个命中范围，已列出前 %d 个。用 -v 或 --json 查看全部。\n", indent, len(requests), visible)
 	}
 }

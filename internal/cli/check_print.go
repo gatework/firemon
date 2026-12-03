@@ -18,27 +18,27 @@ import (
 
 // reportView is what printing the check report needs besides the report.
 type reportView struct {
-	objects     *ruleObjectSet
-	dependsOn   []string
-	markdown    bool
-	needsReview bool
-	// detail (-v) prints the reasoning: rule details, premises in full,
-	// risks and candidates; verbose (-vv) adds paths, NAT and objects and
-	// lifts the list bounds. Neither prints the brief answer.
+	objects         *ruleObjectSet
+	dependsOn       []string
+	markdown        bool
+	access          bool // current-policy view
+	suppressScripts bool // batch prints commands in device order
+	partial         bool // display the qualified scopes of a ticket requiring review
+	// detail (-v) adds policy evidence and referenced objects.
+	// verbose (-vv) adds hop-by-hop decisions, NAT paths and candidates.
 	detail  bool
 	verbose bool
 	single  bool // one explicitly addressed firewall
 	flows   bool // the flow table lists the deciding rules
 }
 
-// printReport writes what an operator acts on: per firewall the verdict,
-// the existing rules that decide the request, and what to do. -v adds the
-// paths, NAT, input notes, inferences and candidates.
+// printReport writes detailed evidence for the physical search views.
 func printReport(w io.Writer, result searchReport, v reportView) error {
 	rep := result.displayedReport()
 	p := &printer{w: w}
-	v.flows = flowTable(rep)
-	p.f("结论：%s%s\n", result.conclusion(v.dependsOn...), result.flowSummary())
+	v.flows = flowTable(rep) || v.access || v.verbose && len(rep.Flows) > 0
+	p.f("结论：%s\n", v.summary(result))
+	v.partial = result.NeedsReview
 	for _, line := range publicationLines(rep.Flows) {
 		p.f("%s\n", line)
 	}
@@ -53,7 +53,7 @@ func printReport(w io.Writer, result searchReport, v reportView) error {
 	if msg := excludedText(rep.Excluded); msg != "" {
 		p.f("%s\n", cut(msg, v.verbose))
 	}
-	if !flowTable(rep) { // the flow table lists them otherwise
+	if !v.verbose && (rep.FlowMatrix == nil || rep.FlowMatrix.Page == 0) {
 		for _, in := range rep.Inside {
 			p.f("不经过防火墙：%s（两端都在 %s 的 %s 一侧）\n", in.Traffic, in.Cluster, in.Zone)
 		}
@@ -67,8 +67,15 @@ func printReport(w io.Writer, result searchReport, v reportView) error {
 	for _, a := range rep.Ambiguous {
 		p.f("%s\n", cut("归属不唯一（多个防火墙同等声明，均已检查）："+a, v.verbose))
 	}
-	printZonePairs(p, rep)
-	printFlowTable(p, rep, v.verbose || rep.FlowMatrix != nil && rep.FlowMatrix.Page > 0)
+	if !v.access {
+		printPendingScopes(p, rep)
+	}
+	if v.verbose {
+		printZonePairs(p, rep)
+		printFlowTable(p, rep)
+	} else if v.flows {
+		printAccessRows(p, rep, false)
+	}
 	for _, f := range rep.Firewalls {
 		printFirewall(p, f, v)
 	}
@@ -110,7 +117,11 @@ func printFirewall(p *printer, f report.Firewall, v reportView) {
 	if v.flows {
 		verdict = flowVerdict(f)
 	}
-	p.f("\n■ %s：%s\n", firewallLabel(f), verdict)
+	if v.markdown {
+		p.f("\n### %s\n\n%s  \n", mdText(firewallLabel(f)), mdText(verdict))
+	} else {
+		p.f("\n■ %s：%s\n", firewallLabel(f), verdict)
+	}
 	printDeviceWorkflow(p, f, v)
 }
 
@@ -331,10 +342,12 @@ func printAction(p *printer, f report.Firewall, v reportView) {
 		return
 	}
 	if plan == nil {
-		if f.Status == report.StatusIndeterminate {
+		if v.partial {
+			p.f("  处置：请先核实待确认范围。\n")
+		} else if f.Status == report.StatusIndeterminate {
 			p.f("  处置：先确认上述策略是否命中\n")
 		} else {
-			p.f("  处置：%s（去掉 --no-design 可生成变更方案）\n", text(statusText, f.Status, f.Status.String()))
+			p.f("  处置：缺少已验证的变更方案\n")
 		}
 		return
 	}
@@ -497,8 +510,10 @@ func printCurrentRule(p *printer, role string, r report.RuleDetail, v reportView
 		})
 		title, indent = "配置原文 · "+hitLabel(r.Rule, r.Name), "    "
 	}
+	v.nativeHeading(p, indent, title)
+	v.matchedRequests(p, indent, r.MatchedRequests)
 	if len(r.ConfigLines) > 0 {
-		v.nativeBlock(p, indent, title, r.ConfigLines)
+		v.nativeLines(p, indent, r.ConfigLines)
 		return
 	}
 	deviceProse(p, v.markdown, func(out *printer) {
@@ -507,7 +522,6 @@ func printCurrentRule(p *printer, role string, r report.RuleDetail, v reportView
 			msg = "按前置工单模拟，现场快照中无此版本的策略原文"
 		}
 		if !v.detail {
-			out.f("\n  %s\n", title)
 			msg += "，可用 -v 查看解析字段"
 		}
 		out.f("    %s。\n", msg)

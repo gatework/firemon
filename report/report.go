@@ -60,15 +60,21 @@ func (s Status) MarshalText() ([]byte, error) { return []byte(s.String()), nil }
 // sit in the same zone of the firewalls they reach: no rule is involved.
 // Ends no firewall claims are not settled: the inventory may miss them.
 func (r Report) Settled() bool {
-	return r.Status == StatusUnset && len(r.Inside) > 0 && r.Excluded.Src == "" && r.Excluded.Dst == "" &&
+	return r.Status == StatusUnset && (len(r.Inside) > 0 || r.SameEndpoint()) && r.Excluded.Src == "" && r.Excluded.Dst == "" &&
 		len(r.ZonesNeeded) == 0 && len(r.Ambiguous) == 0 && len(r.UnlocatedDomains) == 0
+}
+
+// SameEndpoint reports a ticket with one host as both ends and no network flow.
+func (r Report) SameEndpoint() bool {
+	return len(r.Flows) == 1 && r.Flows[0].InputIssue == "same_endpoint"
 }
 
 // Report is the answer to one request.
 type Report struct {
-	Notes     []intake.Note `json:"notes,omitempty"`
-	Excluded  Excluded      `json:"excluded"`
-	Ambiguous []string      `json:"ambiguous,omitempty"`
+	PendingScopes []AccessScope `json:"pending_scopes,omitempty"`
+	Notes         []intake.Note `json:"notes,omitempty"`
+	Excluded      Excluded      `json:"excluded"`
+	Ambiguous     []string      `json:"ambiguous,omitempty"`
 	// ZonesNeeded lists firewalls with layer-2 zones the request did not
 	// name zones for.
 	ZonesNeeded      []string              `json:"zones_needed,omitempty"`
@@ -98,9 +104,10 @@ type Excluded struct {
 
 // Firewall is the result on one cluster.
 type Firewall struct {
-	Cluster  string   `json:"cluster"`
-	Firewall string   `json:"firewall"`
-	Members  []string `json:"members"`
+	ChangeScopes []AccessScope `json:"change_scopes,omitempty"`
+	Cluster      string        `json:"cluster"`
+	Firewall     string        `json:"firewall"`
+	Members      []string      `json:"members"`
 	// Devices name the members, the evaluated one first.
 	Devices   []inventory.Device  `json:"devices,omitempty"`
 	Ownership inventory.Ownership `json:"ownership"`
@@ -144,10 +151,11 @@ type Firewall struct {
 	Planned []PlannedRule `json:"planned,omitempty"`
 	// Risks grade what the plan opens and the denies it bypasses.
 	Risks []design.Risk `json:"risks,omitempty"`
-	// Scripts are the commands and rollback of the verified plans, one per
-	// part of the request crossing the firewall; filled by the caller,
-	// which knows the vendor.
+	// Scripts contains the verified change and rollback for this physical member.
 	Scripts []design.Script `json:"scripts,omitempty"`
+	// ScriptTicketLines identifies the CSV rows whose changes form the single
+	// batch script. It is attached to the first contributing row for the member.
+	ScriptTicketLines []int `json:"script_ticket_lines,omitempty"`
 }
 
 // Basis is one end of the request a firewall owns.

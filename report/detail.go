@@ -15,6 +15,8 @@ import (
 // with the device line by line.
 type RuleDetail struct {
 	Rule string `json:"rule"`
+	// MatchedRequests are the client packets this rule decided in a search.
+	MatchedRequests []AccessScope `json:"matched_requests,omitempty"`
 	// ConfigLines are the rule statements recorded in the configuration snapshot.
 	ConfigLines []string `json:"configuration_lines,omitempty"`
 	Name        string   `json:"name,omitempty"`

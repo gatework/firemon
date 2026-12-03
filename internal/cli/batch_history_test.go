@@ -16,7 +16,8 @@ func TestBatchNATDependenciesUsePhysicalTable(t *testing.T) {
 		return design.AddNAT{Rule: firemon.DynamicNAT{ID: "1", VirtualRouter: vr, TranslatedDestination: firemon.Translation{Mode: firemon.TranslationModeAddress}}}
 	}
 	record := func(line int, c design.Change) {
-		h.record(report.Report{Firewalls: []report.Firewall{{Cluster: "edge", Plan: &design.Plan{Changes: []design.Change{c}}}}}, ticket{Line: line})
+		p := &design.Plan{Kind: design.PlanKindAccess, Status: design.StatusChange, Verified: true, Changes: []design.Change{c}}
+		h.record(report.Report{Firewalls: []report.Firewall{{Cluster: "edge", Plan: p}}}, ticket{Line: line})
 	}
 	record(5, dnat("blue"))
 	record(6, dnat("red"))

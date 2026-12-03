@@ -11,7 +11,7 @@
 | 运维问题 | 使用入口 | 可靠的交付结果 |
 | --- | --- | --- |
 | 这个公网端口发布给谁？反过来，这个后端被哪些地址发布？ | `nat --ip 198.51.100.80 --service tcp/80` 或 `nat --ip 172.16.0.10 --service tcp/8080` | 映射记录、两侧地址和服务、设备、适用条件及遮蔽情况。一台服务器可能有多个公网入口。 |
-| 指定客户端经此入口能否访问？ | `search --src 203.0.113.1 --dst 198.51.100.80 --service tcp/80 --no-design` | 客户端视角的判定、每台设备的区域和首条决定策略。用 `-vv` 核对 NAT 顺序、策略检查的报文和下一跳。映射存在仍可能被 ACL 拒绝。 |
+| 指定客户端经此入口能否访问？ | `search --src 203.0.113.1 --dst 198.51.100.80 --service tcp/80 --no-design` | 每行显示客户端访问的源、目的、服务和判定。用 `-v` 查看设备、区域和首条决定策略，用 `-vv` 核对 NAT 顺序、策略检查的报文和下一跳。映射存在仍可能被 ACL 拒绝。 |
 | 申请在新公网端口 9000 发布这台服务器，需要动哪里？ | `search --src 203.0.113.1 --dst 172.16.0.10 --service tcp/8080 --nat dnat --nat-ip 198.51.100.82 --nat-port 9000` | 先核对公网发布，再核对厂商实际检查的访问流量。后端 ACL 已满足时可只增加 NAT。验证通过后交付目标、正向命令和回退命令，证据不足时要求补充输入。 |
 
 使用 `cache import DIR --environment lab` 导入备份集，再给查询加 `--environment lab --offline`。复核历史证据时可用 `--snapshot ID` 指定当时的配置。两厂商的配置样例见 `vendors/hillstone/testdata/basic.conf` 和 `vendors/paloalto/testdata/basic.conf`。

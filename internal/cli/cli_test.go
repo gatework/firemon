@@ -116,9 +116,9 @@ func TestRun(t *testing.T) {
 		{"query allowed", []string{"search", "--vendor", "hillstone", fixtureDeviceConfig, hillstoneConf, "--timezone", "UTC",
 			"--src", "198.51.100.9", "--dst", "172.16.0.10", "--service", "tcp/443"}, cli.ExitOK, "结论：无需变更。当前配置已放通申请流量"},
 		{"query denied", []string{"search", "--vendor", "paloalto", fixtureDeviceConfig, paloaltoConf,
-			"--src", "192.0.2.7", "--dst", "10.0.0.9", "--service", "tcp/443"}, cli.ExitNotAllowed, "命中拒绝策略 · block-bad（第 1 条）"},
+			"--src", "192.0.2.7", "--dst", "10.0.0.9", "--service", "tcp/443"}, cli.ExitNotAllowed, "置于策略 block-bad 之前"},
 		{"vendor from the configuration", []string{"search", fixtureDeviceConfig, paloaltoConf,
-			"--src", "192.0.2.7", "--dst", "10.0.0.9", "--service", "tcp/443"}, cli.ExitNotAllowed, "命中拒绝策略 · block-bad（第 1 条）"},
+			"--src", "192.0.2.7", "--dst", "10.0.0.9", "--service", "tcp/443"}, cli.ExitNotAllowed, "置于策略 block-bad 之前"},
 		{"inconsistent return translation needs review", []string{"search", fixtureDeviceConfig, paloaltoConf,
 			"--src", "203.0.113.9", "--dst", "172.16.0.11", "--service", "tcp/443", "--nat", "static", "--nat-ip", "198.51.100.11"}, cli.ExitUndecided, "静态 NAT 映射的回程源地址转换与请求不符"},
 		{"same interface without zone evidence needs review", []string{"search", fixtureDeviceConfig, paloaltoConf,
@@ -172,15 +172,20 @@ func TestRun_MixedAddressAndDomain(t *testing.T) {
 	code, out, stderr := run(t, "", "search", fixtureDeviceConfig, paloaltoConf, "--host", "192.0.2.88", "--timezone", "UTC", "--json",
 		"--src", "10.0.7.1", "--dst", "172.16.0.40,"+domain, "--service", "app:ssh", "--plan-out", dir)
 	var got struct {
-		Status string
-		Flows  []struct{ Dst, Status string }
-		Gaps   []struct{ Domain, Application string } `json:"unlocated_domains"`
+		Status    string
+		Firewalls []struct {
+			Artifact     string
+			ChangeScopes []struct{ Dst string } `json:"change_scopes"`
+		}
+		Flows []struct{ Dst, Status string }
+		Gaps  []struct{ Domain, Application string } `json:"unlocated_domains"`
 	}
 	if err := json.Unmarshal(resultJSON(t, "search", out), &got); err != nil {
 		t.Fatalf("report: %v, exit %d, %s", err, code, stderr)
 	}
 	files, err := os.ReadDir(dir)
-	if err != nil || len(files) != 0 || code != cli.ExitUndecided || got.Status != "indeterminate" ||
+	if err != nil || len(files) != 1 || len(got.Firewalls) != 1 || filepath.Base(got.Firewalls[0].Artifact) != files[0].Name() ||
+		len(got.Firewalls[0].ChangeScopes) != 1 || got.Firewalls[0].ChangeScopes[0].Dst != "172.16.0.40" || code != cli.ExitUndecided || got.Status != "indeterminate" ||
 		len(got.Gaps) != 1 || got.Gaps[0].Domain != domain || got.Gaps[0].Application != "ssh" ||
 		len(got.Flows) != 2 || got.Flows[0].Dst != "172.16.0.40" || got.Flows[1].Dst != domain || got.Flows[1].Status != "unlocated" {
 		t.Fatalf("mixed request: report %+v, exit %d, files %v, err %v", got, code, files, err)
@@ -243,7 +248,7 @@ func TestRun_Locate(t *testing.T) {
 	t.Parallel()
 	env, id := importFirewallFiles(t, "hs1", hillstoneConf, "pa1", paloaltoConf)
 	code, out, errOut := runEnv(t, env, "", "search", "-v", "--snapshot", id, "--src", "10.0.0.5", "--dst", "172.16.0.40", "--service", "tcp/8443", "--name", "req")
-	if code != cli.ExitNotAllowed || !strings.Contains(out, "目标设备 pa1") {
+	if code != cli.ExitUndecided || !strings.Contains(out, "归属不唯一") || !strings.Contains(out, "pa1") || strings.Contains(out, "目标设备 pa1") {
 		t.Fatalf("locate: %d\n%s%s", code, out, errOut)
 	}
 }
@@ -383,12 +388,23 @@ func TestRun_Check(t *testing.T) {
 	if code != cli.ExitUndecided || !strings.HasPrefix(out, "结论：需确认") {
 		t.Fatalf("one source is outside inventory coverage: code %d\n%s%s", code, out, errOut)
 	}
-	if files, err := os.ReadDir(artifacts); err != nil || len(files) != 0 {
-		t.Fatalf("incomplete request exported %v: %v", files, err)
+	if files, err := os.ReadDir(artifacts); err != nil || len(files) != 1 {
+		t.Fatalf("expected only the qualified slice to be exported, got %v: %v", files, err)
 	}
 	for _, want := range []string{"结论：", "■ pa1(192.0.2.1)：", "受保护网段未覆盖：源 172.31.0.9", "地址+掩码已转换为网段", "目标设备 pa1"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("missing %q (code %d)\n%s%s", want, code, out, errOut)
+		}
+	}
+	for _, format := range []string{"text", "markdown"} {
+		code, brief, diag := runEnv(t, env, "", "search", "--snapshot", id, "--topology", inv,
+			"--src", "10.0.5.0/24,172.31.0.9", "--dst", "203.0.113.208", "--service", "udp/53", "--format", format)
+		review := strings.Index(brief, "172.31.0.9 → 203.0.113.208 udp/53")
+		qualified := strings.Index(brief, "已验证范围：10.0.5.0/24 → 203.0.113.208 udp/53")
+		commands := strings.Index(brief, "变更命令：pa1")
+		if code != cli.ExitUndecided || review < 0 || qualified <= review || commands <= qualified ||
+			!strings.Contains(brief[review:qualified], "归属待核实") || strings.Contains(brief, "访问判定") {
+			t.Fatalf("%s: review and executable scopes: %d %s%s", format, code, brief, diag)
 		}
 	}
 	code, out, _ = runEnv(t, env, "", "search", "--json", "--snapshot", id, "--topology", inv, "--src", "10.0.5.1", "--dst", "203.0.113.208", "--service", "udp 53")
@@ -517,6 +533,8 @@ func TestRun_CheckFullMatch(t *testing.T) {
       时间：永久  日志：会话结束
 
     配置原文 · 策略 1 web-in
+      本次命中流量（源 → 目的，协议/端口）
+        198.51.100.9 → 172.16.0.10 tcp/443
 
       rule id 1
         action permit

@@ -52,8 +52,8 @@ func (o *options) bindCloudCommands(root *cobra.Command) {
 		}
 	}
 	search, _, _ := root.Find([]string{"search"})
-	search.Long += "\n\n阿里云查询使用 --cloud-target 选择拓扑中的策略表，或用 --cloud-snapshot 核对固定观测。默认显示命中策略及拟议变更、回退的 .fw 脚本。需要启用明确的放通规则时加 --require-explicit。"
-	search.Example += "\n  firemon search --cloud-snapshot internet-in.json --src 192.0.2.45 --dst 203.0.113.80 --service tcp/443"
+	search.Long += "\n\n阿里云查询使用 --cloud-target 选择拓扑中的策略表，或用 --cloud-snapshot 核对固定观测。默认显示处置结论、命中策略原文和已验证的 .fw 变更及回退脚本。用 --no-design 或 --at 查看逐对判定，用 -v 展开引用对象，-vv 补充云端 API 观测证据。需要显式放通规则时加 --require-explicit。"
+	search.Example += "\n  firemon search --no-design --cloud-snapshot internet-in.json --src 192.0.2.45 --dst 203.0.113.80 --service tcp/443"
 	search.Flags().Bool("require-explicit", false, "阿里云边界默认放通时仍要求显式策略")
 	collect, _, _ := root.Find([]string{"collect"})
 	collect.Example += "\n  firemon collect --topology fleet.yaml --cloud-target internet-in --snapshot-out internet-in.json"

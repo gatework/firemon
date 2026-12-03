@@ -464,6 +464,10 @@ exit
 		}
 		args := followupArgs(t, strings.TrimSpace(next))
 		code, body, msg := runEnv(t, env, "", args...)
+		if code != cli.ExitNotAllowed || !strings.Contains(body, "拒绝") || strings.Contains(body, "deny-client") {
+			t.Fatalf("wrong business verdict for %s: exit %d\n%s%s", next, code, body, msg)
+		}
+		code, body, msg = runEnv(t, env, "", append(args, "-vv")...)
 		if code != cli.ExitNotAllowed || !strings.Contains(body, "deny-client") || !strings.Contains(body, "web-in") {
 			t.Fatalf("wrong path for %s: exit %d\n%s%s", next, code, body, msg)
 		}

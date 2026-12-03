@@ -131,7 +131,7 @@ func (o *options) batch(cmd *cobra.Command, f checkFlags, format string, inv *in
 		} else {
 			res.Report = &a.rep
 			res.DependsOn, res.dependencyLines = history.dependencies(a)
-			if !a.rep.NeedsReview {
+			if len(a.plans) > 0 {
 				history.record(a.rep.Report, t)
 				inv, err = inv.Applied(a.plans)
 				if err != nil {
@@ -145,56 +145,95 @@ func (o *options) batch(cmd *cobra.Command, f checkFlags, format string, inv *in
 		return err
 	}
 	exit := batchExit(results)
-	if f.planOut != "" && (exit == nil || errors.Is(exit, errNotAllowed)) {
-		if err := o.exportBatch(cmd, f.planOut, baseline, platforms, results); err != nil {
+	if f.plan {
+		dir := f.planOut
+		if _, invalid := errors.AsType[*usageError](exit); invalid {
+			dir = ""
+		}
+		if err := o.prepareBatch(cmd, dir, baseline, platforms, results); err != nil {
 			return err
 		}
 	}
-	if err := o.writeBatch(cmd, format, results, reportView{detail: f.verbosity >= 1, verbose: f.verbosity >= 2, single: o.single()}); err != nil {
+	if err := o.writeBatch(cmd, format, results, f.view(o.single())); err != nil {
 		return err
 	}
 	return exit
 }
 
-// exportBatch binds all tickets on a physical device to its original baseline.
-func (o *options) exportBatch(cmd *cobra.Command, dir string, inv *inventory.Inventory, platforms map[string]bootstrap.Platform, results []ticketResult) error {
+// prepareBatch replays the verified rows against the original member baseline.
+// The same combined script serves the terminal, JSON and the portable approval.
+func (o *options) prepareBatch(cmd *cobra.Command, dir string, inv *inventory.Inventory, platforms map[string]bootstrap.Platform, results []ticketResult) error {
+	members := batchMembers(results)
 	for _, cluster := range inv.Clusters() {
 		if err := cmd.Context().Err(); err != nil {
 			return err
 		}
-		var plans []*design.Plan
-		var intents []design.Intent
-		var reports []*report.Firewall
-		for _, ticket := range results {
-			for i := range ticket.Report.Firewalls {
-				r := &ticket.Report.Firewalls[i]
-				if r.Cluster != cluster || r.Plan == nil {
-					continue
-				}
-				plans = append(plans, r.Plan)
-				reports = append(reports, r)
-				for _, step := range r.Plan.Steps() {
-					intents = append(intents, step.Intent)
-				}
-			}
-		}
-		combined := design.Merge(plans...)
-		if combined == nil || len(combined.Changes) == 0 {
+		m := members[cluster]
+		if m == nil || len(m.changed) == 0 {
 			continue
 		}
 		target := reviewTarget(inv, platforms, cluster)
-		if err := design.VerifyPartsContext(cmd.Context(), target.Firewall, combined, intents, o.deps.Now()); err != nil {
-			return err
+		combined := design.Merge(m.plans...)
+		if err := design.VerifyPartsContext(cmd.Context(), target.Firewall, combined, m.intents, o.deps.Now()); err != nil {
+			return fmt.Errorf("复核 %s 的批量方案：%w", cluster, err)
+		}
+		script, err := target.Platform.Render(combined)
+		if err != nil {
+			return fmt.Errorf("%s 生成批量变更命令：%w", cluster, err)
 		}
 		path, err := o.exportPlan(cmd, dir, target, combined)
 		if err != nil {
 			return err
 		}
-		for _, r := range reports {
+		for _, r := range m.changed {
 			r.Artifact = path
 		}
+		m.changed[0].Scripts = []design.Script{script}
+		m.changed[0].ScriptTicketLines = m.lines
+	}
+	if dir == "" {
+		return nil
 	}
 	return o.exportOrder(cmd, dir, inv, platforms, results)
+}
+
+type memberBatch struct {
+	plans   []*design.Plan
+	intents []design.Intent
+	changed []*report.Firewall
+	lines   []int
+}
+
+// Unchanged but verified rows also contribute proofs for the final configuration.
+func batchMembers(results []ticketResult) map[string]*memberBatch {
+	members := make(map[string]*memberBatch)
+	for _, row := range results {
+		if row.Report == nil {
+			continue
+		}
+		for i := range row.Report.Firewalls {
+			r := &row.Report.Firewalls[i]
+			r.Scripts = nil
+			p := r.Plan
+			if !usablePlan(p) {
+				continue
+			}
+			m := members[r.Cluster]
+			if m == nil {
+				m = &memberBatch{}
+				members[r.Cluster] = m
+			}
+			m.plans = append(m.plans, p)
+			for _, step := range p.Steps() {
+				m.intents = append(m.intents, step.Intent)
+			}
+			if p.Ready() {
+				m.changed = append(m.changed, r)
+				m.lines = append(m.lines, row.Ticket.Line)
+			}
+		}
+	}
+	return members
 }
 
 func firstOf(a, b string) string {
@@ -235,26 +274,8 @@ func (o *options) writeBatch(cmd *cobra.Command, format string, results []ticket
 		return o.writeReadResult(cmd, results)
 	}
 	p := &printer{w: cmd.OutOrStdout()}
-	md := format == formatMarkdown
-	if md {
-		p.f("## 批量工单汇总（%d 单）\n\n| 工单 | 请求 | 结论 | 变更 |\n|---|---|---|---|\n", len(results))
-	} else {
-		p.f("批量工单汇总（%d 单）：\n", len(results))
-	}
-	for _, r := range results {
-		t := r.Ticket
-		request := t.Src + " → " + t.Dst + " " + t.Service
-		verdict, change := "工单输入无效："+r.Error, "-"
-		if r.Report != nil {
-			verdict = r.Report.conclusion(r.DependsOn...) + r.Report.flowSummary()
-			change = changeSummary(*r.Report)
-		}
-		if md {
-			p.f("| %s | %s | %s | %s |\n", mdCell(t.ID), mdCell(request), mdCell(verdict), mdCell(change))
-		} else {
-			p.f("  %-16s %s\n      %s；%s\n", t.ID, request, verdict, change)
-		}
-	}
+	base.markdown = format == formatMarkdown
+	printBatchSummary(p, results, base)
 	if p.err != nil {
 		return p.err
 	}
@@ -264,7 +285,8 @@ func (o *options) writeBatch(cmd *cobra.Command, format string, results []ticket
 		}
 		view := base
 		view.dependsOn = r.DependsOn
-		if md {
+		view.suppressScripts = true
+		if base.markdown {
 			p.f("\n---\n\n# 工单 %s\n\n", r.Ticket.ID)
 		} else {
 			p.f("\n==================== 工单 %s（第 %d 行） ====================\n", r.Ticket.ID, r.Ticket.Line)
@@ -276,7 +298,64 @@ func (o *options) writeBatch(cmd *cobra.Command, format string, results []ticket
 			return err
 		}
 	}
-	return nil
+	printBatchScripts(p, results, base)
+	return p.err
+}
+
+func printBatchSummary(p *printer, results []ticketResult, base reportView) {
+	if base.markdown && base.access {
+		p.f("## 批量访问查询（%d 单）\n\n| 工单 | 请求 | 当前策略结论 |\n|---|---|---|\n", len(results))
+	} else if base.markdown {
+		p.f("## 批量工单汇总（%d 单）\n\n| 工单 | 请求 | 结论 | 变更 |\n|---|---|---|---|\n", len(results))
+	} else {
+		p.f("批量工单汇总（%d 单）：\n", len(results))
+	}
+	for _, r := range results {
+		t := r.Ticket
+		request := t.Src + " → " + t.Dst + " " + t.Service
+		verdict := "工单输入无效：" + r.Error
+		fields := []string{t.ID, request}
+		if r.Report != nil {
+			view := base
+			view.dependsOn = r.DependsOn
+			verdict = view.summary(*r.Report)
+		}
+		fields = append(fields, verdict)
+		if !base.access {
+			change := "-"
+			if r.Report != nil {
+				change = changeSummary(*r.Report)
+			}
+			fields = append(fields, change)
+		}
+		if base.markdown {
+			mdRow(p, fields)
+		} else {
+			p.f("  %-16s %s\n      %s\n", t.ID, request, strings.Join(fields[2:], "  "))
+		}
+	}
+}
+
+func printBatchScripts(p *printer, results []ticketResult, base reportView) {
+	scriptsStarted := false
+	for _, row := range results {
+		if row.Report == nil {
+			continue
+		}
+		for _, fw := range row.Report.Firewalls {
+			if len(fw.Scripts) > 0 {
+				if !scriptsStarted {
+					if base.markdown {
+						p.f("\n---\n\n# 按设备合并的命令\n")
+					} else {
+						p.f("\n按设备合并的命令\n")
+					}
+					scriptsStarted = true
+				}
+				printDeviceScripts(p, fw, base)
+			}
+		}
+	}
 }
 
 // changeSummary says what a report's plans change, device by device.

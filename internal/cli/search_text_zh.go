@@ -46,6 +46,9 @@ func (r searchReport) verdict() string {
 	case "review_required":
 		return "需确认。" + r.ReviewReason
 	case "no_change":
+		if r.SameEndpoint() {
+			return "无需策略。"
+		}
 		if r.Settled() {
 			return "无需策略。源和目的位于已确认的同一区域一侧"
 		}
@@ -58,4 +61,55 @@ func (r searchReport) verdict() string {
 	default:
 		return "需要变更。此次仅核查现状"
 	}
+}
+
+// summary always describes the whole ticket, including when only one page is displayed.
+func (v reportView) summary(r searchReport) string {
+	if !v.access {
+		return r.conclusion(v.dependsOn...) + r.flowSummary()
+	}
+	var decision string
+	switch {
+	case r.NeedsReview:
+		decision = "需确认。当前配置依据不足"
+		if v.detail {
+			decision = "需确认。" + r.ReviewReason
+		}
+	case r.SameEndpoint():
+		decision = "无需策略。"
+	case r.Settled():
+		decision = "无需策略。源和目的位于已确认的同一区域一侧"
+	case r.Status == report.StatusFullMatch:
+		decision = "当前配置已放通申请流量"
+	case len(r.Flows) == 1:
+		decision = "当前策略判定为" + currentFlow(r.Flows[0])
+	default:
+		decision = "当前策略未全部放通申请流量"
+	}
+	if !r.EvaluatedAt.IsZero() {
+		decision += "（核查时刻 " + r.EvaluatedAt.Format(time.RFC3339) + "）"
+	}
+	if len(v.dependsOn) != 0 {
+		decision = fmt.Sprintf(ticketAfterChanges, strings.Join(v.dependsOn, "、"), decision)
+	}
+	if m := r.FlowMatrix; m != nil && (m.Page > 0 || m.Aggregated) {
+		return decision + r.flowSummary()
+	}
+	if len(r.Flows) < 2 {
+		return decision
+	}
+	counts := make(map[string]int)
+	var order []string
+	for _, flow := range r.Flows {
+		outcome := currentFlow(flow)
+		if counts[outcome] == 0 {
+			order = append(order, outcome)
+		}
+		counts[outcome]++
+	}
+	var parts []string
+	for _, outcome := range order {
+		parts = append(parts, itoa(counts[outcome])+" 条"+outcome)
+	}
+	return decision + "（" + strings.Join(parts, "，") + "）"
 }

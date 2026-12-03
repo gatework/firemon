@@ -11,10 +11,15 @@ import (
 // conclusion, premises, a table of the flows, and per firewall the rules
 // to add or modify, the risks, the commands and their rollback.
 func printMarkdown(w io.Writer, result searchReport, v reportView) error {
+	v.markdown = true
+	if !v.detail {
+		return printBrief(w, result, v)
+	}
+	v.partial = result.NeedsReview
 	rep := result.displayedReport()
 	p := &printer{w: w}
 	labels := deviceLabels(rep)
-	p.f("**结论**：%s%s\n", mdText(result.conclusion(v.dependsOn...)), result.flowSummary())
+	p.f("**结论**：%s\n", mdText(v.summary(result)))
 	for _, line := range publicationLines(rep.Flows) {
 		p.f("\n%s\n", mdText(line))
 	}
@@ -28,27 +33,22 @@ func printMarkdown(w io.Writer, result searchReport, v reportView) error {
 		p.f("\n%s\n", mdText(domainGapText(gap)))
 	}
 	if len(rep.Premises) > 0 {
-		if v.detail {
-			p.f("\n**前提**\n\n")
-			for _, pr := range rep.Premises {
-				p.f("- %s\n", mdText(cut(premiseText(pr, labels, v.verbose), v.verbose)))
-			}
-		} else {
-			p.f("\n**前提**：%s\n", mdText(premisesShort(rep.Premises)))
+		p.f("\n**前提**\n\n")
+		for _, pr := range rep.Premises {
+			p.f("- %s\n", mdText(cut(premiseText(pr, labels, v.verbose), v.verbose)))
 		}
 	}
-	mdFlows(p, rep, v.detail)
-	v.markdown, v.flows = true, true
+	if !v.access {
+		deviceProse(p, true, func(out *printer) { printPendingScopes(out, rep) })
+	}
+	v.flows = flowTable(rep) || v.access || v.verbose && len(rep.Flows) > 0
+	if v.verbose {
+		mdFlows(p, rep)
+	} else if v.flows {
+		printAccessRows(p, rep, true)
+	}
 	for _, f := range rep.Firewalls {
-		p.f("\n### %s\n\n", mdText(firewallLabel(f)))
-		verdict := briefFirewallVerdict(f)
-		if v.detail {
-			verdict = firewallVerdict(f)
-		}
-		if verdict != "" {
-			p.f("%s  \n", mdText(verdict))
-		}
-		printDeviceWorkflow(p, f, v)
+		printFirewall(p, f, v)
 	}
 	input := rep.Notes
 	if !v.verbose {
@@ -75,7 +75,7 @@ func mdText(s string) string {
 
 // mdFlows writes the flows as a table, a row per firewall each crosses,
 // in the columns of the brief answer.
-func mdFlows(p *printer, rep report.Report, detail bool) {
+func mdFlows(p *printer, rep report.Report) {
 	if len(rep.Flows) == 0 {
 		return
 	}
@@ -94,7 +94,7 @@ func mdFlows(p *printer, rep report.Report, detail bool) {
 		row, result := first, currentFlow(f)
 		for _, h := range hops {
 			for _, path := range hopZoneRows(h) {
-				rule := mdDecision(f, path, detail, len(hops) == 1)
+				rule := mdDecision(f, path)
 				mdRow(p, append(row, path.Device.Label(), zonePair(path.From, path.To), rule, result))
 				row, result = []string{"", "", "", ""}, ""
 			}
@@ -102,11 +102,8 @@ func mdFlows(p *printer, rep report.Report, detail bool) {
 	}
 }
 
-func mdDecision(f report.Flow, h report.Hop, detail, single bool) string {
+func mdDecision(f report.Flow, h report.Hop) string {
 	rule := hopDecisions(h)
-	if !detail {
-		rule = briefHopDecision(f, h, single)
-	}
 	if pub := f.Publication; pub != nil {
 		label := "当前公网路径 ACL"
 		if len(pub.BackendHops) > 0 {

@@ -4,61 +4,101 @@ import (
 	"io"
 	"strings"
 
-	"github.com/gatework/netops/term"
-
-	"github.com/gatework/firemon/design"
 	"github.com/gatework/firemon/query"
 	"github.com/gatework/firemon/report"
 )
 
-// printBrief shows the current path decisions before any proposed change.
+// printBrief renders the operator's change ticket or the business access check.
 func printBrief(w io.Writer, result searchReport, v reportView) error {
 	rep := result.displayedReport()
 	p := &printer{w: w}
-	p.f("结论：%s%s\n", result.conclusion(v.dependsOn...), result.flowSummary())
-	for _, line := range publicationLines(rep.Flows) {
-		p.f("%s\n", line)
+	if v.markdown {
+		p.f("**结论**：%s\n\n", mdText(v.summary(result)))
+	} else {
+		p.f("结论：%s\n", v.summary(result))
 	}
-	if len(rep.Premises) > 0 {
-		p.f("前提：%s（-v 查看说明）\n", premisesShort(rep.Premises))
-	}
-	briefWarnings(p, rep, v)
-	if len(rep.Flows) > 0 {
-		p.f("\n访问判定\n")
-	}
-	for i, f := range rep.Flows {
-		if i > 0 {
-			p.f("\n")
+	deviceProse(p, v.markdown, func(out *printer) {
+		if len(rep.Premises) > 0 {
+			out.f("前提：%s（-v 查看说明）\n", premisesShort(rep.Premises))
 		}
-		p.f("  %s → %s %s  %s\n", anyAddrText(f.Src), anyAddrText(f.Dst), flowServiceText(f), currentFlow(f))
-		if f.Inside != nil {
-			p.f("  %s，区域 %s 同侧\n", f.Inside.Cluster, f.Inside.Zone)
+		if notes := warningNotes(rep.Notes); len(notes) > 0 {
+			printNotes(out, notes)
 		}
-		hops := f.PolicyHops()
-		for _, h := range hops {
-			for _, row := range hopZoneRows(h) {
-				printBriefHop(p, f, row, len(hops) == 1)
+		if !v.access {
+			for _, line := range publicationLines(result.Flows) {
+				out.f("%s\n", line)
 			}
+			printPendingScopes(out, rep)
 		}
+	})
+	if v.access || rep.SameEndpoint() || rep.FlowMatrix != nil && rep.FlowMatrix.Page > 0 {
+		printAccessRows(p, rep, v.markdown)
 	}
+	if v.access {
+		return p.err
+	}
+	v.partial = result.NeedsReview
 	for _, f := range rep.Firewalls {
-		p.f("\n■ %s", firewallLabel(f))
-		if verdict := briefFirewallVerdict(f); verdict != "" {
-			p.f("：%s", verdict)
+		label := firewallLabel(f) + "：" + firewallVerdict(f)
+		if v.markdown {
+			p.f("\n### %s\n\n", mdText(label))
+		} else {
+			p.f("\n■ %s\n", label)
 		}
-		p.f("\n")
 		printDeviceWorkflow(p, f, v)
 	}
 	return p.err
 }
 
-func printBriefHop(p *printer, f report.Flow, h report.Hop, single bool) {
-	path := strings.TrimSpace(h.Device.Label() + "  " + zonePair(h.From, h.To))
-	decision := briefHopDecision(f, h, single)
-	if term.Width(path)+term.Width(decision)+6 > 72 {
-		p.f("    %s\n      %s\n", path, decision)
+func printPendingScopes(p *printer, rep report.Report) {
+	if len(rep.PendingScopes) == 0 {
+		return
+	}
+	p.f("\n待确认范围\n")
+	for _, scope := range rep.PendingScopes {
+		p.f("  %s  %s\n", accessScopeText(scope), scope.Reason)
+	}
+}
+
+func accessScopeText(s report.AccessScope) string {
+	f := report.Flow{Service: s.Service, Applications: s.Applications, ExplicitApplications: len(s.Applications) > 0}
+	dst := anyAddrText(s.Dst)
+	if s.Domain != "" && s.Domain != s.Dst {
+		dst = s.Domain + "（" + dst + "）"
+	}
+	parts := []string{anyAddrText(s.Src) + " → " + dst + " " + flowServiceText(f)}
+	if s.ExcludeSameEndpoint {
+		parts = append(parts, "不含源和目的为同一主机的组合")
+	}
+	for _, field := range []struct{ label, value string }{
+		{"区域", zonePair(s.FromZone, s.ToZone)}, {"虚拟路由", s.VirtualRouter},
+		{"入接口", s.IngressInterface}, {"用户", strings.Join(s.Users, "、")},
+		{"URL 分类", strings.Join(s.URLCategories, "、")},
+	} {
+		if field.value != "" {
+			parts = append(parts, field.label+" "+field.value)
+		}
+	}
+	return strings.Join(parts, "  ")
+}
+
+// printAccessRows keeps the original endpoint items together, one decision per row.
+func printAccessRows(p *printer, rep report.Report, markdown bool) {
+	if len(rep.Flows) == 0 {
+		return
+	}
+	if markdown {
+		p.f("\n**访问判定**\n\n| # | 源 | 目的 | 服务 | 当前策略判定 |\n|---|---|---|---|---|\n")
 	} else {
-		p.f("    %s  %s\n", path, decision)
+		p.f("\n访问判定\n")
+	}
+	for i, f := range rep.Flows {
+		src, dst, service := anyAddrText(f.Src), anyAddrText(f.Dst), flowServiceText(f)
+		if markdown {
+			mdRow(p, []string{itoa(flowNumber(rep, i)), src, dst, service, currentFlow(f)})
+		} else {
+			p.f("  %d. %s → %s %s  %s\n", flowNumber(rep, i), src, dst, service, currentFlow(f))
+		}
 	}
 }
 
@@ -84,54 +124,15 @@ func hopZoneRows(h report.Hop) []report.Hop {
 	return rows
 }
 
-// Explicit permit and deny rules carry their own verdict beside the scope.
-func briefFirewallVerdict(f report.Firewall) string {
-	explicit := len(f.Rules) > 0 && (f.Status == report.StatusFullMatch || f.Status == report.StatusBlocked)
-	if explicit && !undecided(f) && (f.Plan == nil || f.Plan.NAT == nil) {
-		return ""
-	}
-	return firewallVerdict(f)
-}
-
-// briefWarnings are the lines that change how the answer reads.
-func briefWarnings(p *printer, rep report.Report, v reportView) {
-	if warn := warningNotes(rep.Notes); len(warn) > 0 {
-		printNotes(p, warn)
-	}
-	for _, name := range rep.ZonesNeeded {
-		p.f("提示：%s\n", zonesHint(name, rep, v.single))
-	}
-	for _, gap := range rep.UnlocatedDomains {
-		p.f("%s\n", domainGapText(gap))
-	}
-	if msg := excludedText(rep.Excluded); msg != "" {
-		p.f("%s\n", cut(msg, false))
-	}
-}
-
 func briefChange(p *printer, f report.Firewall, v reportView) {
 	if f.Plan != nil && f.Plan.NAT != nil {
 		p.f("  NAT 设计：%s\n", natOutcomeText(f.Plan.NAT))
-	}
-	if !f.Plan.Ready() {
-		if why := firewallReview(f, f.Plan != nil); why != "" {
-			p.f("  处置：需确认。%s\n", why)
-		} else if f.Status == report.StatusFullMatch {
-			p.f("  处置：无需变更\n")
-		} else if f.Plan == nil {
-			p.f("  处置：仅核查现状；需要方案时去掉 --no-design。\n")
-		}
-		return
 	}
 	p.f("  拟议变更：%s\n", actionSummary(f.Plan))
 	for i, pr := range f.Planned {
 		v.printPlannedRule(p, i+1, pr)
 	}
-	for _, r := range f.Risks {
-		if r.Level >= design.RiskHigh || r.Code == design.RiskBypassDeny {
-			p.f("\n  风险：%s\n", cut(riskText(r), false))
-		}
-	}
+	printRisks(p, f.Risks)
 	if f.Artifact != "" {
 		p.f("  方案文件 %s\n", f.Artifact)
 	}
@@ -143,10 +144,6 @@ func premisesShort(premises []report.Premise) string {
 	seen := map[string]bool{}
 	for _, pr := range premises {
 		for _, kind := range pr.Kinds {
-			if seen[kind] {
-				continue
-			}
-			seen[kind] = true
 			part := kind
 			switch kind {
 			case report.PremiseApplication:
@@ -165,7 +162,10 @@ func premisesShort(premises []report.Premise) string {
 			case report.PremiseSchedule:
 				part = "按时间计划在查询时刻不生效判定"
 			}
-			parts = append(parts, part)
+			if !seen[part] {
+				seen[part] = true
+				parts = append(parts, part)
+			}
 		}
 	}
 	return strings.Join(parts, "；")
@@ -192,19 +192,6 @@ func zonePair(from, to string) string {
 		return ""
 	}
 	return orDash(from) + " → " + orDash(to)
-}
-
-// The flow already states the outcome when a single rule settles the whole path.
-func briefHopDecision(f report.Flow, h report.Hop, single bool) string {
-	if single && f.Publication == nil && len(h.Decisions) == 1 {
-		d := h.Decisions[0]
-		allowed := d.Outcome == query.OutcomePermit && f.Status == report.FlowAllowed
-		denied := d.Outcome == query.OutcomeDeny && f.Status == report.FlowNeedChange
-		if (allowed || denied) && d.Rule != "" && d.Rule != "(default)" {
-			return "策略 " + d.Rule
-		}
-	}
-	return hopDecisions(h)
 }
 
 // hopDecisions keeps each deciding rule next to its own outcome.
@@ -253,12 +240,15 @@ func currentFlow(f report.Flow) string {
 	}
 	switch {
 	case permit && (deny || fallback):
-		if len(hops) == 1 {
+		if len(hops) == 1 || f.PartiallyAllowed() {
 			return "部分放通、部分拒绝"
 		}
-		return "沿途有设备拒绝"
+		if deny {
+			return "沿途有明确拒绝"
+		}
+		return "沿途有默认拒绝"
 	case deny:
-		return "已拒绝"
+		return "明确拒绝"
 	case fallback:
 		return "默认拒绝"
 	default:

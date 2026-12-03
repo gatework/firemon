@@ -72,6 +72,9 @@ func (o *options) exportOrder(cmd *cobra.Command, dir string, inv *inventory.Inv
 	out := workOrder{Environment: o.orderEnvironment(), Model: firemon.ModelVersion, Created: o.deps.Now().UTC()}
 	artifacts := make(map[string]string)
 	for _, res := range results {
+		if res.Report == nil || res.Report.NeedsReview {
+			return nil
+		}
 		row := orderRow{Ticket: res.Ticket, DependsOn: res.DependsOn, DependencyLines: res.dependencyLines, Inside: res.Report.Inside, Premises: res.Report.Premises}
 		for _, fw := range res.Report.Firewalls {
 			intents := fw.Plan.ReviewedIntents()

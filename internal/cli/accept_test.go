@@ -98,14 +98,14 @@ func TestAccept_Matrix(t *testing.T) {
 		// Verdicts and the exit code contract.
 		{"full match", []string{"search", "--src", "203.0.113.9", "--dst", "172.16.0.10", "--service", "tcp/80"}, cli.ExitOK, "结论：无需变更。当前配置已放通申请流量", ""},
 		{"deny needs a rule before it", []string{"search", "-v", "--src", "203.0.113.9", "--dst", "10.0.0.5", "--service", "tcp/80"}, cli.ExitNotAllowed, "新策略排在拒绝策略 3 之前", ""},
-		{"range source, default deny", []string{"search", "--src", "10.0.0.5-10.0.0.9", "--dst", "203.0.113.208", "--service", "tcp/80"}, cli.ExitNotAllowed, "默认拒绝", ""},
+		{"range source, default deny", []string{"search", "--no-design", "--src", "10.0.0.5-10.0.0.9", "--dst", "203.0.113.208", "--service", "tcp/80"}, cli.ExitNotAllowed, "默认拒绝", ""},
 		{"undecided without design", []string{"search", "--src", "10.0.0.5", "--dst", "203.0.113.208", "--service", "tcp/443", "--no-design"}, cli.ExitUndecided, "需确认", ""},
 		{"undecided settled by a plan", []string{"search", "-v", "--src", "10.0.0.5", "--dst", "203.0.113.208", "--service", "tcp/443"}, cli.ExitNotAllowed, "由已验证的方案确保放通", "结论：需确认"},
-		{"time-bound hit", []string{"search", "--src", "10.0.0.5", "--dst", "203.0.113.208", "--service", "tcp/22", "--at", "2026-11-20T10:00:00+08:00", "--timezone", "Asia/Shanghai"}, cli.ExitOK, "expire-time 12/31/2026 23:59:59", "拟议变更"},
+		{"time-bound hit", []string{"search", "-v", "--src", "10.0.0.5", "--dst", "203.0.113.208", "--service", "tcp/22", "--at", "2026-11-20T10:00:00+08:00", "--timezone", "Asia/Shanghai"}, cli.ExitOK, "expire-time 12/31/2026 23:59:59", "拟议变更"},
 		{"NAT translates to the packet family", []string{"search", "-v", "--src", "10.0.0.5", "--dst", "203.0.113.208", "--service", "tcp/443"}, cli.ExitNotAllowed, "源 NAT 1", "2001:db8:1::2"},
 		{"protocol number reads as ip/N", []string{"search", "--src", "10.0.0.5", "--dst", "172.16.0.10", "--service", "proto/47", "--no-design"}, cli.ExitNotAllowed, "172.16.0.10 ip/47", ""},
 		// ADR 0017: flows, full planned rules, premises and input hints.
-		{"each source is a flow", []string{"search", "--src", "10.0.0.5,10.0.0.6", "--dst", "203.0.113.208", "--service", "tcp/80"}, cli.ExitNotAllowed, "10.0.0.6 → 203.0.113.208 tcp/80", ""},
+		{"each source is a flow", []string{"search", "--no-design", "--src", "10.0.0.5,10.0.0.6", "--dst", "203.0.113.208", "--service", "tcp/80"}, cli.ExitNotAllowed, "10.0.0.6 → 203.0.113.208 tcp/80", ""},
 		{"a new rule is written in full", []string{"search", "-v", "--src", "203.0.113.9", "--dst", "10.0.0.5", "--service", "tcp/80"}, cli.ExitNotAllowed, "区域：untrust → trust", ""},
 		{"an unknown criterion stays undecided in strict and default readings", []string{"search", "--strict", "--src", "10.0.0.5", "--dst", "203.0.113.208", "--service", "tcp/443", "--no-design"}, cli.ExitUndecided, "需确认", ""},
 		{"a network address as host is flagged", []string{"search", "--src", "10.0.0.0", "--dst", "203.0.113.208", "--service", "tcp/80", "--no-design"}, cli.ExitNotAllowed, "若指网段请写掩码", ""},
@@ -243,7 +243,8 @@ func TestAccept_PathEvidence(t *testing.T) {
 				continue
 			}
 			first, _, _ := strings.Cut(out, "\n")
-			if !strings.Contains(first, "："+tc.verdict) || !strings.Contains(out, tc.clue) || (code == cli.ExitUndecided && strings.Contains(out, "无需策略")) {
+			detail := slices.Contains(format, "-v") || slices.Contains(format, "-vv")
+			if !strings.Contains(first, "："+tc.verdict) || (detail && !strings.Contains(out, tc.clue)) || (!detail && strings.Contains(out, "trust")) || (code == cli.ExitUndecided && strings.Contains(out, "无需策略")) {
 				t.Errorf("%v %v: %s", tc.source, format, out)
 			}
 		}
@@ -275,30 +276,75 @@ func TestAccept_BatchPathEvidence(t *testing.T) {
 	}
 }
 
-// A later ticket is designed on verified earlier tickets. An earlier ticket
-// whose path is incomplete has no deployable plan for it to depend on.
+// A partial first row can supply a verified change to the next row. The
+// approval covers the device changes, while the original order stays open.
 func TestAccept_BatchPartialPlan(t *testing.T) {
 	t.Parallel()
 	env, id, inv := fleet(t)
 	path := filepath.Join(t.TempDir(), "tickets.csv")
-	const rows = "T1,\"10.0.5.1,172.31.0.9\",203.0.113.208,udp/53\nT2,10.0.5.1,203.0.113.208,udp/53\n"
+	const rows = `T1,"10.0.5.1,172.31.0.9",203.0.113.208,udp/53
+T2,10.0.5.1,203.0.113.208,udp/53
+T3,10.0.5.2,203.0.113.208,udp/53
+`
 	if err := os.WriteFile(path, []byte(rows), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	code, out, stderr := runEnv(t, env, "", "search", "--json", "--file", path, "--snapshot", id, "--topology", inv)
+	dir := t.TempDir()
+	args := []string{"search", "--file", path, "--snapshot", id, "--topology", inv}
+	code, out, stderr := runEnv(t, env, "", slices.Concat(args, []string{"--json", "--plan-out", dir})...)
 	var got []struct {
-		Report struct {
+		DependsOn []string `json:"depends_on"`
+		Report    struct {
 			NeedsReview bool `json:"needs_review"`
 			Status      string
-			Firewalls   []struct{ Scripts []json.RawMessage }
+			WorkOrder   string `json:"work_order"`
+			Firewalls   []struct {
+				Artifact          string
+				Scripts           []struct{ Commands, Rollback []string }
+				ScriptTicketLines []int `json:"script_ticket_lines"`
+			}
 		}
 	}
-	if err := json.Unmarshal(resultJSON(t, "search", out), &got); err != nil || code != cli.ExitUndecided || len(got) != 2 {
+	if err := json.Unmarshal(resultJSON(t, "search", out), &got); err != nil || code != cli.ExitUndecided || len(got) != 3 {
 		t.Fatalf("batch: exit %d, %v %s", code, err, stderr)
 	}
-	for i, r := range got {
-		if r.Report.NeedsReview != (i == 0) || r.Report.Status != "need-new" || len(r.Report.Firewalls) != 1 || (len(r.Report.Firewalls[0].Scripts) > 0) != (i == 1) {
-			t.Errorf("ticket %d: status %s, needs_review %v or missing verified script", i+1, r.Report.Status, r.Report.NeedsReview)
+	for i, row := range got {
+		if row.Report.NeedsReview != (i == 0) || len(row.Report.Firewalls) != 1 || row.Report.WorkOrder != "" {
+			t.Fatalf("row %d: unexpected scope or work order: %+v", i+1, row.Report)
+		}
+	}
+	if got[1].Report.Status != "full-match" || !slices.Equal(got[1].DependsOn, []string{"T1"}) {
+		t.Fatalf("second row did not use verified T1 access: %+v", got[1])
+	}
+	fw := got[0].Report.Firewalls[0]
+	if fw.Artifact == "" || !slices.Equal(fw.ScriptTicketLines, []int{1, 3}) || len(fw.Scripts) != 1 ||
+		len(got[1].Report.Firewalls[0].Scripts)+len(got[2].Report.Firewalls[0].Scripts) != 0 {
+		t.Fatalf("expected a single device script for rows 1 and 3: %+v", fw)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 1 || entries[0].Name() != filepath.Base(fw.Artifact) || filepath.Ext(fw.Artifact) != ".json" {
+		t.Fatalf("partial batch export: %v, %v", entries, err)
+	}
+	code, shown, diag := runEnv(t, env, "", "change", "--show", fw.Artifact)
+	if code != cli.ExitOK {
+		t.Fatalf("reading partial approval: exit %d: %s", code, diag)
+	}
+	for _, format := range []string{"text", "markdown"} {
+		code, text, diag := runEnv(t, env, "", slices.Concat(args, []string{"--format", format})...)
+		if code != cli.ExitUndecided {
+			t.Fatalf("%s: exit %d: %s", format, code, diag)
+		}
+		for _, lines := range [][]string{fw.Scripts[0].Commands, fw.Scripts[0].Rollback} {
+			pad := ""
+			if format == "text" {
+				pad = "    "
+			}
+			block := expectedNativeText(lines, pad)
+			raw := strings.Join(lines, "\n")
+			if len(lines) == 0 || strings.Count(text, "\n"+block) != 1 || !strings.Contains(shown, "\n"+raw+"\n") ||
+				strings.Contains(raw, "172.31.0.9") {
+				t.Fatalf("%s: merged command block differs from the reviewed device scope", format)
+			}
 		}
 	}
 }
@@ -373,7 +419,7 @@ func TestAccept_NewPublication(t *testing.T) {
 		if code != cli.ExitNotAllowed {
 			t.Fatalf("%v: exit %d %s", opts, code, stderr)
 		}
-		for _, want := range []string{"198.51.100.82 tcp/9000", "待新增 NAT", "172.16.0.10 tcp/8080", "web-in"} {
+		for _, want := range []string{"198.51.100.82 tcp/9000", "待新增 NAT", "172.16.0.10 tcp/8080"} {
 			if !strings.Contains(out, want) {
 				t.Errorf("%v missing %q: %s", opts, want, out)
 			}
@@ -446,10 +492,16 @@ func TestAccept_FlowAcrossZonePairs(t *testing.T) {
 		{paloaltoConf, "10.0.0.15", "172.16.0.0/23", "trust → untrust", "trust → dmz"},
 	} {
 		args := []string{"search", fixtureDeviceConfig, tc.config, "--src", tc.src, "--dst", tc.dst, "--service", "80", "--no-design"}
-		for _, flags := range [][]string{nil, {"-v"}, {"--format", "markdown"}} {
+		for _, flags := range [][]string{nil, {"-vv"}, {"--format", "markdown"}, {"--format", "markdown", "-vv"}} {
 			code, out, diag := run(t, "", append(args, flags...)...)
 			if code != cli.ExitNotAllowed || diag != "" {
 				t.Fatalf("%s %v: exit %d, %s", tc.config, flags, code, diag)
+			}
+			if !slices.Contains(flags, "-vv") {
+				if !strings.Contains(out, "部分放通、部分拒绝") || strings.Contains(out, tc.permit) || strings.Contains(out, tc.denied) {
+					t.Errorf("business decision for %s %v: %s", tc.config, flags, out)
+				}
+				continue
 			}
 			for _, want := range []struct{ pair, action string }{{tc.permit, "放通"}, {tc.denied, "默认拒绝"}} {
 				if !regexp.MustCompile(regexp.QuoteMeta(want.pair) + "[^\\n]*" + want.action).MatchString(out) {
@@ -465,15 +517,27 @@ func TestAccept_EqualNetworksKeepFlow(t *testing.T) {
 	t.Parallel()
 	code, out, diag := run(t, "", "search", fixtureDeviceConfig, hillstoneConf, "--src", "10.0.0.0/7", "--dst", "10.0.0.0/7", "--service", "80", "--no-design", "--json")
 	var r struct {
-		Flows []struct {
+		Pending []struct{ Src, Dst, Service, Reason string } `json:"pending_scopes"`
+		Flows   []struct {
 			Hops []struct {
 				From, To  string
 				Decisions []struct{ From, To, Outcome string }
 			}
 		}
 	}
-	if err := json.Unmarshal(resultJSON(t, "search", out), &r); err != nil || code != cli.ExitNotAllowed || len(r.Flows) != 1 || len(r.Flows[0].Hops) != 1 {
+	if err := json.Unmarshal(resultJSON(t, "search", out), &r); err != nil || code != cli.ExitUndecided || len(r.Flows) != 1 || len(r.Flows[0].Hops) != 1 {
 		t.Fatalf("wanted one flow through one member, exit %d, %v, %s", code, err, diag)
+	}
+	// Cross-zone packets have policy evidence. A raw firewall file alone does
+	// not prove how the two same-side network pairs are forwarded.
+	pending := map[string]bool{}
+	for _, scope := range r.Pending {
+		if scope.Src == scope.Dst && scope.Service == "tcp/80" && scope.Reason != "" {
+			pending[scope.Src] = true
+		}
+	}
+	if len(r.Pending) != 2 || !pending["10.0.0.0/8"] || !pending["11.0.0.0/8"] {
+		t.Fatalf("missing same-side coverage gaps: %+v", r.Pending)
 	}
 	h := r.Flows[0].Hops[0]
 	outcomes := map[[3]string]bool{}

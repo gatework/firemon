@@ -78,12 +78,12 @@ func (h batchHistory) permitOrigins(c inventory.Crossing, needed map[int]ticket)
 
 func (h batchHistory) record(rep report.Report, t ticket) {
 	for _, fw := range rep.Firewalls {
+		if !fw.Plan.Ready() {
+			continue
+		}
 		for _, pr := range fw.Planned {
 			key := batchRule{fw.Cluster, pr.Rule.Rule}
 			h.rules[key] = append(h.rules[key], priorRule{t, pr})
-		}
-		if fw.Plan == nil {
-			continue
 		}
 		for _, c := range fw.Plan.Changes {
 			switch n := c.(type) {

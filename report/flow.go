@@ -72,8 +72,9 @@ type Flow struct {
 	Publication *Publication `json:"publication,omitempty"`
 	// Inside names the firewall and zone both ends sit behind when the flow
 	// crosses no firewall.
-	Inside *Inside       `json:"inside,omitempty"`
-	space  traffic.Space // the flow as asked
+	Inside        *Inside       `json:"inside,omitempty"`
+	space         traffic.Space // the flow as asked
+	partialPermit bool          // a common permitted subset was proved on all hops
 }
 
 // Hop is one firewall on a flow's way and what decides the flow there.
@@ -92,7 +93,8 @@ type Hop struct {
 	Via []Via `json:"via,omitempty"`
 	// space is the flow as this firewall sees it (translated by NAT
 	// upstream).
-	space traffic.Region
+	space            traffic.Region
+	policyTranslated bool // policy decisions use a different coordinate system than device ingress
 }
 
 // Via is the NAT hand-off a hop receives the flow through.
@@ -138,6 +140,7 @@ type FlowMatrix struct {
 // Paging does not change device counts, plan proofs or the ticket verdict.
 func (r Report) WithFlowMatrix(t inventory.Trace, fws map[string]*firemon.Firewall, srcs, dsts []traffic.AddressSet, service traffic.ServiceSet, page int) Report {
 	r = r.WithFlows(Flows(t, fws, srcs, dsts, service))
+	attachMatchedRequests(r.Firewalls, t, r.Flows)
 	m := &FlowMatrix{Sources: len(srcs), Destinations: len(dsts) + len(t.Domains), PageSize: maxFlows, Page: page, SummaryItems: len(r.Flows)}
 	m.Pairs = m.Sources * m.Destinations
 	m.Aggregated = m.Pairs > maxFlows
@@ -168,7 +171,7 @@ func (r Report) WithFlowMatrix(t inventory.Trace, fws map[string]*firemon.Firewa
 			}
 		}
 		f, ok := flowOf(t, fws, src, dst, service, domain)
-		if !ok {
+		if !ok && f.InputIssue != "same_endpoint" {
 			f.Status = FlowUnlocated
 		}
 		m.Items = append(m.Items, publishedFlow(f, plans))
@@ -191,7 +194,7 @@ func Flows(t inventory.Trace, fws map[string]*firemon.Firewall, srcs, dsts []tra
 	var out []Flow
 	for _, s := range srcs {
 		for _, d := range dsts {
-			if f, ok := flowOf(t, fws, s, d, service, ""); ok {
+			if f, ok := flowOf(t, fws, s, d, service, ""); ok || len(srcs) == 1 && len(dsts) == 1 && len(t.Domains) == 0 && f.InputIssue == "same_endpoint" {
 				out = append(out, f)
 			}
 		}
@@ -217,7 +220,7 @@ func flowOf(t inventory.Trace, fws map[string]*firemon.Firewall, src, dst traffi
 	_, singleHost := src.Single()
 	switch {
 	case domain == "" && singleHost && src.Equal(dst):
-		f.InputIssue = "same_endpoint"
+		f.InputIssue, f.Status = "same_endpoint", FlowNoFirewall
 		return f, false
 	case !src.SharesFamily(dst):
 		f.Status, f.InputIssue = FlowUnlocated, "address_family_mismatch"
@@ -258,7 +261,6 @@ func flowOf(t inventory.Trace, fws map[string]*firemon.Firewall, src, dst traffi
 	for _, h := range hops {
 		f.Hops = append(f.Hops, h.hop)
 	}
-	f.Applications = foldApps(f.Applications)
 	switch {
 	case missing && !unknown && len(f.Hops) == 0:
 		f.Status = FlowUnlocated
@@ -278,7 +280,62 @@ func flowOf(t inventory.Trace, fws map[string]*firemon.Firewall, src, dst traffi
 		}
 		f.Status = FlowUnlocated
 	}
+	finishFlowPolicy(&f)
 	return f, true
+}
+
+// finishFlowPolicy uses exact decision spaces before formatting them for the report.
+func finishFlowPolicy(f *Flow) {
+	f.Applications = foldApps(f.Applications)
+	if f.Status == FlowNeedChange && len(f.Hops) > 1 {
+		f.partialPermit = commonPermit(f.space, f.Hops)
+	}
+	for i := range f.Hops {
+		f.Hops[i].finishDecisions()
+	}
+}
+
+// PartiallyAllowed reports a denied multihop flow with a proven permitted subset.
+func (f Flow) PartiallyAllowed() bool {
+	return f.Status == FlowNeedChange && f.partialPermit
+}
+
+// commonPermit compares packet sets only where policy and client coordinates agree.
+// If their intersection cannot be established, keep the observed denials without
+// claiming that any part of the request passed every firewall.
+func commonPermit(space traffic.Space, hops []Hop) bool {
+	const maxPieces = 128
+	common := traffic.NewRegion(space)
+	for _, h := range hops {
+		if h.policyTranslated || len(h.Via) != 0 {
+			return false
+		}
+		var permitted traffic.Region
+		for _, d := range h.Decisions {
+			for _, part := range d.spaces {
+				if d.Outcome == query.OutcomePermit {
+					permitted = permitted.Add(part)
+				} else {
+					common = common.Subtract(part)
+				}
+				if common.IsEmpty() || common.Len() > maxPieces || permitted.Len() > maxPieces {
+					return false
+				}
+			}
+		}
+		var next traffic.Region
+		for _, part := range common.Spaces() {
+			next = next.Union(permitted.Intersect(part))
+			if next.Len() > maxPieces {
+				return false
+			}
+		}
+		if next.IsEmpty() {
+			return false
+		}
+		common = next
+	}
+	return !common.IsEmpty()
 }
 
 // arrival keeps the chain that maps the requested packets to one member's
@@ -406,9 +463,9 @@ func hopOf(c inventory.Crossing, fw *firemon.Firewall, parts []arrival, f *Flow)
 			continue
 		}
 		found = true
+		h.policyTranslated = h.policyTranslated || !p.Original.Equal(p.Policy)
 		h.addPath(fw, p, hits, f)
 	}
-	h.finishDecisions()
 	return h, found
 }
 

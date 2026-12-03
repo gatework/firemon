@@ -39,11 +39,15 @@ func (p *printer) f(format string, args ...any) {
 // commandBlock nests native text under its caption, retaining vendor whitespace.
 func (p *printer) commandBlock(indent, title string, lines []string) {
 	p.f("\n%s%s\n\n", indent, title)
+	p.commandLines(indent+"  ", lines)
+}
+
+func (p *printer) commandLines(indent string, lines []string) {
 	for _, line := range lines {
 		if line == "" {
 			p.f("\n")
 		} else {
-			p.f("%s  %s\n", indent, line)
+			p.f("%s%s\n", indent, line)
 		}
 	}
 }

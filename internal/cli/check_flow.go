@@ -16,11 +16,11 @@ import (
 
 // flowStatusText names a flow's answer.
 var flowStatusText = map[report.FlowStatus]string{
-	report.FlowAllowed:       "✓ 已放通",
-	report.FlowNoFirewall:    "— 无需策略（不经过防火墙）",
-	report.FlowNeedChange:    "✗ 需新增或修改策略",
-	report.FlowIndeterminate: "? 需确认",
-	report.FlowUnlocated:     "? 需确认（未定位到防火墙）",
+	report.FlowAllowed:       "已放通",
+	report.FlowNoFirewall:    "同侧，无需策略",
+	report.FlowNeedChange:    "未放通",
+	report.FlowIndeterminate: "需确认",
+	report.FlowUnlocated:     "需确认（未定位到防火墙）",
 }
 
 // publicationLines names the client-facing request and its real server once.
@@ -72,9 +72,6 @@ func flowSummary(flows []report.Flow) string {
 // Display bounds of the default output; -v lifts them, --json holds all.
 const (
 	maxPremiseApps = 5
-	maxFlowApps    = 3
-	maxHopRules    = 3
-	maxListedFlows = 20
 	maxPremises    = 10
 	maxLineText    = 300 // a free-text line longer than this is cut
 )
@@ -169,28 +166,16 @@ func capped(items []string, n int, unit string) string {
 
 // printFlowTable lists each flow and, firewall by firewall in the order it
 // crosses them, the rules deciding it with what they match.
-func printFlowTable(p *printer, rep report.Report, verbose bool) {
-	if !flowTable(rep) {
+func printFlowTable(p *printer, rep report.Report) {
+	if len(rep.Flows) == 0 {
 		return
 	}
 	p.f("\n流量明细：\n")
-	flows := rep.Flows
-	if len(flows) > maxListedFlows && !verbose {
-		// Many flows: the ones needing action, the rest counted.
-		flows = slices.DeleteFunc(slices.Clone(flows), func(f report.Flow) bool {
-			return f.Status == report.FlowAllowed || f.Status == report.FlowNoFirewall
-		})
-		p.f("  共 %d 条流，以下只列需变更或需确认的 %d 条（-vv 查看全部）\n", len(rep.Flows), len(flows))
-	}
 	marks := []string{"①", "②", "③", "④", "⑤", "⑥", "⑦", "⑧", "⑨"}
-	for i, f := range flows {
+	for i, f := range rep.Flows {
 		apps := ""
 		if len(f.Applications) > 0 {
-			n := maxFlowApps
-			if verbose {
-				n = len(f.Applications)
-			}
-			apps = "（" + capped(f.Applications, n, "个应用") + "）"
+			apps = "（" + strings.Join(f.Applications, "、") + "）"
 		}
 		p.f("  流 %d  %s → %s  %s%s  %s\n", flowNumber(rep, i), anyAddrText(f.Src), anyAddrText(f.Dst), trafficText(f.Service), apps, currentFlow(f))
 		if f.Inside != nil {
@@ -204,14 +189,14 @@ func printFlowTable(p *printer, rep report.Report, verbose bool) {
 			if j < len(marks) {
 				mark = marks[j]
 			}
-			printHop(p, rep, mark, h, verbose)
+			printHop(p, rep, mark, h)
 		}
 	}
 }
 
 // printHop writes one firewall on a flow's way: how the flow reaches it,
 // and the rules deciding it there with what they match.
-func printHop(p *printer, rep report.Report, mark string, h report.Hop, verbose bool) {
+func printHop(p *printer, rep report.Report, mark string, h report.Hop) {
 	p.f("      %s %s", mark, h.Device.Label())
 	if pair := zonePair(h.From, h.To); pair != "" {
 		p.f("  %s", pair)
@@ -220,23 +205,17 @@ func printHop(p *printer, rep report.Report, mark string, h report.Hop, verbose 
 	for _, via := range h.Via {
 		p.f("         经 %s 的 NAT 转换后到达：%s\n", cmp.Or(deviceLabels(rep)[via.Cluster], via.Cluster), trafficText(via.Translated))
 	}
-	ds := h.Decisions
-	if len(ds) > maxHopRules && !verbose {
-		ds = ds[:maxHopRules]
-	}
-	for _, d := range ds {
+	for _, d := range h.Decisions {
 		pair := zonePair(d.From, d.To)
 		if pair != "" {
 			pair += "  "
 		}
 		p.f("         %s%s  %s\n", pair, outcomeMark(d.Outcome), decisionLabel(d))
 		if pair != "" && d.Traffic != "" {
-			p.f("            适用流量：%s\n", trafficText(cut(d.Traffic, verbose)))
+			p.f("            适用流量：%s\n", trafficText(d.Traffic))
 		}
 	}
-	if rest := len(h.Decisions) - len(ds); rest > 0 {
-		p.f("         另有 %d 条策略决定其中部分流量（-vv 查看）\n", rest)
-	}
+
 }
 
 // anyAddrText writes the whole address space, as reports print it, as 任意.
@@ -297,8 +276,11 @@ func flowNumber(rep report.Report, index int) int {
 // flowTable reports whether the report lists its flows: several flows, or
 // one through several firewalls or zone pairs on the same firewall.
 func flowTable(rep report.Report) bool {
+	if rep.SameEndpoint() {
+		return true
+	}
 	if m := rep.FlowMatrix; m != nil && m.Page > 0 {
-		return len(rep.Flows) > 0
+		return true // an empty selected page still suppresses unpaged device rows
 	}
 	if len(rep.Flows) != 1 {
 		return len(rep.Flows) > 1
@@ -416,6 +398,9 @@ func (v reportView) printPlannedRule(p *printer, n int, pr report.PlannedRule) {
 				p.f("  ID %s", r.Rule)
 			}
 			p.f("  %s\n", actionName(r.Action))
+			if r.Description != "" {
+				p.f("      描述：%s\n", r.Description)
+			}
 			return
 		}
 		p.f("\n")

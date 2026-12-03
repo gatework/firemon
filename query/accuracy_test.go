@@ -65,6 +65,26 @@ func TestSourceNATForOnlyOneService(t *testing.T) {
 	}
 }
 
+func TestOriginalPartRestoresDNATDestinationAndPort(t *testing.T) {
+	t.Parallel()
+	cfg := lab(firemon.AddressStageTranslated, permit("web", "", "", "", ""))
+	cfg.DynamicNATs = []firemon.DynamicNAT{
+		{ID: "publish", Destination: []firemon.AddressRef{inline("198.51.100.8/32")}, Services: []string{"http"},
+			TranslatedDestination: firemon.Translation{Mode: firemon.TranslationModeAddress, Addresses: []firemon.AddressRef{inline("172.16.0.5/32")}, Port: 8443}},
+	}
+	original := req(t, "10.0.0.4-10.0.0.5", "198.51.100.8", "tcp/80<-3010")
+	res := queryOne(t, cfg, original)
+	if len(res.Paths) != 1 {
+		t.Fatalf("expected one path, got %v", res)
+	}
+	path := res.Paths[0]
+	seen := req(t, "10.0.0.5", "172.16.0.5", "tcp/8443<-3010").Space()
+	want := req(t, "10.0.0.5", "198.51.100.8", "tcp/80<-3010").Space()
+	if got := path.OriginalPart(seen); !got.Equal(want) {
+		t.Fatalf("original traffic %s, want %s", got, want)
+	}
+}
+
 func TestH1_InterleavedEqualCostRoutes(t *testing.T) {
 	t.Parallel()
 	cfg := lab(firemon.AddressStageOriginal, permit("1", "", "", "", "", ""))

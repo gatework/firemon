@@ -19,11 +19,21 @@ type Translation struct {
 // PolicyPart projects original packets onto the addresses and services
 // the device's security rules inspect on this path.
 func (p *Path) PolicyPart(s traffic.Space) traffic.Space {
+	return p.policyTranslation().Forward(s)
+}
+
+// OriginalPart returns the original packets that could reach the given
+// policy space. A non-static mapping may return overlapping preimages.
+func (p *Path) OriginalPart(s traffic.Space) traffic.Space {
+	return p.policyTranslation().Before(s)
+}
+
+func (p *Path) policyTranslation() Translation {
 	t := Translation{Original: p.Original, Translated: p.Policy}
 	if p.DestinationNAT != nil && !p.Policy.Dst.Equal(p.Original.Dst) {
 		t.target = p.DestinationNAT.Static
 	}
-	return t.Forward(s)
+	return t
 }
 
 // Forward maps only the requested part of this translation. Pool addresses

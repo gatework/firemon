@@ -18,6 +18,8 @@ import (
 type Part struct {
 	Src, Dst   traffic.AddressSet
 	DstDomains []string
+	// Applications limits a combined design to the named applications independently proved for this part.
+	Applications []string
 	// Service is the service of the part when an earlier firewall's NAT
 	// changed it; empty means the request's.
 	Service                traffic.ServiceSet
@@ -43,6 +45,9 @@ func (p Part) withSpace(s traffic.Space) Part {
 
 func (p Part) request(r query.Request) query.Request {
 	r.Src, r.Dst, r.DstDomains = p.Src, p.Dst, p.DstDomains
+	if len(p.Applications) > 0 {
+		r.Applications = p.Applications
+	}
 	r.VirtualRouter = cmp.Or(p.VirtualRouter, r.VirtualRouter)
 	r.IngressInterface = cmp.Or(p.IngressInterface, r.IngressInterface)
 	r.FromZone, r.ToZone = cmp.Or(p.FromZone, r.FromZone), cmp.Or(p.ToZone, r.ToZone)
@@ -201,7 +206,7 @@ func (inv *Inventory) Locate(req query.Request) (Trace, error) {
 			return Trace{}, err
 		}
 		t.Inside = append(t.Inside, c.Inside...)
-		if len(c.Paths) == 0 && !c.Incomplete && len(c.ZoneConflicts) == 0 {
+		if len(c.Paths) == 0 && !c.Incomplete && len(c.ZoneConflicts) == 0 && c.Unrouted.IsEmpty() {
 			t.recordZones(c, req.Strict)
 			continue
 		}
@@ -391,6 +396,9 @@ func (inv *Inventory) assign(req query.Request, t *Trace) (map[string]*assignmen
 					add(only[0], OwnershipZones, zp)
 					continue
 				}
+				if _, single := p.Src.Single(); single && dp.domain == "" && p.Src.Equal(p.Dst) {
+					continue
+				}
 				t.Excluded.Src, t.Excluded.Dst = t.Excluded.Src.Union(p.Src), t.Excluded.Dst.Union(p.Dst)
 				inv.bridgesMayCarry(t, p, req.Service)
 				continue
@@ -528,7 +536,10 @@ func (c *Crossing) evaluatePart(m *member, p Part, req query.Request) error {
 	if err != nil {
 		return err
 	}
-	if p.IngressInterface != "" && !res.Unrouted.IsEmpty() {
+	// A directly located owner with no egress is just as decisive as a
+	// downstream arrival without a route. Dropping that owner can leave
+	// another firewall appearing to prove the whole path on its own.
+	if !res.Unrouted.IsEmpty() && (p.IngressInterface != "" || !res.ZonesNeeded) {
 		c.Unrouted = c.Unrouted.Union(res.Unrouted)
 		if len(res.Paths) == 0 && !res.Incomplete && !res.Unplaced {
 			c.Dropped = append(c.Dropped, p.withSpace(p.zoneGap(c.Cluster, r.Service).Traffic))
@@ -619,6 +630,9 @@ func (inv *Inventory) planCluster(ctx context.Context, m *member, parts []Part, 
 	var intents []design.Intent
 	for i, p := range parts {
 		part := intent
+		if len(p.Applications) > 0 {
+			part.Applications = p.Applications
+		}
 		part.Src, part.Dst, part.DstDomains = p.Src, p.Dst, p.DstDomains
 		if len(part.DstDomains) > 0 {
 			// The DNS answer used for routing does not authorize an IP rule.

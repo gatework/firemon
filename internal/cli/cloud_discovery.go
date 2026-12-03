@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/netip"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -13,6 +14,14 @@ import (
 	"github.com/gatework/firemon/traffic"
 	cloud "github.com/gatework/firemon/vendors/aliyuncloudfw"
 )
+
+type cloudSearchReview struct {
+	Verdict     string      `json:"verdict"`
+	Disposition string      `json:"disposition"`
+	Reasons     []string    `json:"reasons,omitempty"`
+	Flows       *cloudFlows `json:"flow_matrix,omitempty"`
+	EvaluatedAt time.Time   `json:"evaluated_at,omitzero"`
+}
 
 // discoverCloudSearch selects a policy scope from observed assets. A matching
 // ACL rule alone supplies no evidence that a packet traverses that firewall.
@@ -32,54 +41,87 @@ func (o *options) discoverCloudSearch(cmd *cobra.Command, f checkFlags) (bool, e
 		return false, nil
 	}
 	if f.file != "" {
-		return true, o.discoveryReview(cmd, []string{"批量申请可能跨越不同云策略表，需要逐单核对经过的网络边界。"})
+		return true, o.discoveryReview(cmd, f, nil, []string{"批量申请可能跨越不同云策略表，需要逐单核对经过的网络边界。"})
 	}
 	req, err := intake.Parse(f.src, f.dst, f.service, intake.Options{})
 	if err != nil {
 		return true, &usageError{err}
 	}
 	if len(req.Applications)+len(req.DstDomains) > 0 {
-		return true, o.discoveryReview(cmd, []string{"自动定位云边界需要具体地址和协议端口。"})
+		return true, o.discoveryReview(cmd, f, &req, []string{"自动定位云边界需要具体地址和协议端口。"})
 	}
-	selected, reasons := o.cloudCandidates(cmd, inv.CloudTargets, req)
+	if cloudSameEndpoint(req) {
+		return true, o.printSameCloudEndpoint(cmd, f, req)
+	}
+	revealTargets := o.json || !f.noDesign || f.verbosity > 0
+	selected, reasons := o.cloudCandidates(cmd, inv.CloudTargets, req, revealTargets)
 	if len(reasons) > 0 {
-		return true, o.discoveryReview(cmd, reasons)
+		return true, o.discoveryReview(cmd, f, &req, reasons)
 	}
 	if len(selected) > 1 {
 		names := make([]string, 0, len(selected))
 		for _, s := range selected {
 			names = append(names, s.Target.ID)
 		}
-		return true, o.discoveryReview(cmd, []string{"多张策略表覆盖请求，需核对先后顺序与转换后的流量：" + strings.Join(names, "、")})
+		reason := "多张策略表覆盖请求，需核对先后顺序与转换后的流量"
+		if revealTargets {
+			reason += "：" + strings.Join(names, "、")
+		}
+		return true, o.discoveryReview(cmd, f, &req, []string{reason})
 	}
 	if len(selected) == 0 {
-		return true, o.discoveryReview(cmd, []string{"已登记云策略表的观测未能定位整条请求，请核对云端资产、流量方向及经过的设备。"})
+		return true, o.discoveryReview(cmd, f, &req, []string{"已登记云策略表的观测未能定位整条请求，请核对云端资产、流量方向及经过的设备。"})
 	}
 	if o.file == "" && (len(inv.Firewalls) > 0 || o.profile != nil || o.fixedSet != nil || o.device.host != "") {
-		return true, o.discoveryReview(cmd, []string{"云策略表 " + selected[0].Target.ID + " 覆盖请求，但拓扑还包含物理设备。请核对路径，并通过 --device-config 指定实际经过的设备配置。"})
+		reason := "请求还可能经过物理设备，需复核跨边界路径。"
+		if revealTargets {
+			reason = "云策略表 " + selected[0].Target.ID + " 覆盖请求，但拓扑还包含物理设备。请核对路径，并通过 --device-config 指定实际经过的设备配置。"
+		}
+		return true, o.discoveryReview(cmd, f, &req, []string{reason})
 	}
 	o.discoveredCloud = &selected[0]
 	defer func() { o.discoveredCloud = nil }()
 	if o.file != "" {
 		return true, o.hybridSearch(cmd, f)
 	}
-	return true, o.cloudAccess(cmd)
+	return true, o.cloudSearch(cmd, f)
 }
 
-func (o *options) discoveryReview(cmd *cobra.Command, reasons []string) error {
+func (o *options) discoveryReview(cmd *cobra.Command, f checkFlags, req *intake.Request, reasons []string) error {
+	r := cloudSearchReview{Verdict: "indeterminate", Disposition: "review_required", Reasons: reasons, EvaluatedAt: f.evaluatedAt}
+	if req != nil {
+		var err error
+		r.Flows, err = assessCloudFlows(*req, f.flowPage, r.Verdict, unprovenCloudFlow)
+		if err != nil {
+			return err
+		}
+	}
 	if o.json {
-		if err := writeJSON(cmd, map[string]any{"verdict": "indeterminate", "reasons": reasons}); err != nil {
+		if err := writeJSON(cmd, r); err != nil {
 			return err
 		}
 	} else {
-		if _, err := fmt.Fprintf(cmd.OutOrStdout(), "访问路径需确认\n  %s\n", strings.Join(reasons, "\n  ")); err != nil {
-			return err
+		p := &printer{w: cmd.OutOrStdout()}
+		o.cloudHeading(p, "结论", "访问路径需确认")
+		o.printCloudTime(p, r.EvaluatedAt)
+		if req != nil {
+			view := reportView{access: f.noDesign, detail: f.verbosity > 0, markdown: o.format == formatMarkdown}
+			if !view.access && !view.detail && f.flowPage == 0 {
+				o.cloudHeading(p, "待确认范围", cloudRequestScope(*req, r.Verdict).scope())
+			}
+			r.Flows.print(p, view)
+		}
+		for _, reason := range reasons {
+			o.cloudHeading(p, "待复核", reason)
+		}
+		if p.err != nil {
+			return p.err
 		}
 	}
 	return errUndecided
 }
 
-func (o *options) cloudCandidates(cmd *cobra.Command, targets []cloud.Target, req intake.Request) ([]cloud.Snapshot, []string) {
+func (o *options) cloudCandidates(cmd *cobra.Command, targets []cloud.Target, req intake.Request, revealTargets bool) ([]cloud.Snapshot, []string) {
 	var selected []cloud.Snapshot
 	var reasons []string
 	for _, t := range targets {
@@ -92,12 +134,19 @@ func (o *options) cloudCandidates(cmd *cobra.Command, targets []cloud.Target, re
 		}
 		s, err := o.discoveryRead(cmd, t)
 		if err != nil {
-			reasons = append(reasons, fmt.Sprintf("%s 的策略表观测不可用：%v", t.ID, err))
+			reason := "云策略表观测不可用。"
+			if revealTargets {
+				reason = fmt.Sprintf("%s 的策略表观测不可用：%v", t.ID, err)
+			}
+			reasons = append(reasons, reason)
 			continue
 		}
 		match, reason := cloudOwnsRequest(s, req)
 		if reason != "" {
-			reasons = append(reasons, t.ID+"："+reason)
+			if revealTargets {
+				reason = t.ID + "：" + reason
+			}
+			reasons = append(reasons, reason)
 			continue
 		}
 		if match {

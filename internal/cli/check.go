@@ -34,6 +34,7 @@ type checkFlags struct {
 	verbosity, flowPage   int
 	noDesign              bool
 	vr, at, schedule      string
+	evaluatedAt           time.Time
 	noLog                 bool
 	strict                bool
 	users, urlCategories  []string
@@ -41,11 +42,15 @@ type checkFlags struct {
 	file, format, planOut string
 }
 
-func (f checkFlags) queryOnlyFlag() string {
+func (f *checkFlags) queryOnlyFlag() string {
 	if f.at != "" {
 		return "--at"
 	}
 	return "--no-design"
+}
+
+func (f *checkFlags) view(single bool) reportView {
+	return reportView{access: !f.plan, detail: f.verbosity >= 1, verbose: f.verbosity >= 2, single: single}
 }
 
 func newCheckCmd(o *options) *cobra.Command {
@@ -54,14 +59,15 @@ func newCheckCmd(o *options) *cobra.Command {
 		Use:   "search (--src 源地址 --dst 目的地址 --service 服务 | --file 工单.csv)",
 		Short: "核查访问申请经过的防火墙、命中策略及所需变更",
 		Long: "按源、目的地址逐项核查申请的服务。根据安全区域保护的网段、路由和接口定位防火墙，逐台核对地址转换，并按设备上的策略顺序判定访问结果。透明或混合部署可在清单中绑定区域网段，也可指定已知的入、出区域。\n\n" +
-			"默认列出各源目组合的判定，超过 64 对时按范围汇总，可用 --flow-page 指定页码逐对核对。每台设备列出命中策略的配置原文。需要变更时，可核对拟修改的字段、新增策略的插入位置，以及已验证方案的变更和回退命令。用 -v 查看引用对象和组成员，用 --no-design 只核查现状。\n" +
+			"默认按设备列出命中的放通和拒绝策略，每条原文前标明实际命中的申请源、目的和服务。随后列出拟新增或修改的策略、风险及变更、回退命令。工单中还有待确认流量时，已独立验证的物理设备变更仍可导出，待确认范围单列。\n" +
+			"只想知道策略通不通，用 --no-design 逐项查看源、目的和服务的当前判定。超过 64 对时按范围汇总，用 --flow-page 指定页码。加 -v 可展开区域、对象和策略字段，加 -vv 可追踪逐跳路径与 NAT。\n" +
 			"退出码 0 表示无需变更，3 表示需要变更，4 表示路径、匹配条件或方案仍需核实，2 表示输入或参数错误，1 表示运行失败。",
 		Example: "  # 核查两个源地址访问同一目的的 TCP 端口（使用已配置的快照和设备清单）\n" +
 			"  firemon search --src 192.0.2.5,198.51.100.3 --dst 203.0.113.10 --service 8011\n" +
-			"  # 使用配置备份核对透明防火墙的区域间访问\n" +
-			"  firemon search --environment lab --select id=edge-a --offline --from-zone trust --to-zone dmz --src 10.0.0.5 --dst 172.16.0.10 --service tcp/443 --no-design -v\n" +
-			"  # 按 CSV 顺序评估工单，输出带现有策略和变更、回退命令的 Markdown 工单\n" +
-			"  firemon search --file tickets.csv --format markdown",
+			"  # 业务查询，逐项核对当前策略是否放通\n" +
+			"  firemon search --no-design --src 192.0.2.5,192.0.2.8 --dst 198.51.100.25 --service 22\n" +
+			"  # 按 CSV 顺序评估工单，审阅每台设备合并后的命令并导出方案\n" +
+			"  firemon search --file tickets.csv --format markdown --plan-out ./plans",
 		Args: func(_ *cobra.Command, args []string) error {
 			if len(args) > 0 {
 				return &usageError{fmt.Errorf("不接受位置参数 %q：请用 --src 源地址 --dst 目的地址 --service 服务", args)}
@@ -81,12 +87,12 @@ func newCheckCmd(o *options) *cobra.Command {
 	fl.StringVar(&f.schedule, "schedule", "", "新建策略使用的已有时间计划")
 	fl.StringVar(&f.file, "file", "", "批量工单：CSV 文件，每行 工单号,源,目的,服务[,源区域,目的区域,有效期,描述]，首行可为表头；按行评估，后续工单以此前已验证的变更为基础")
 	fl.IntVar(&f.flowPage, "flow-page", 0, "逐对核对源目组合的页码，从 1 开始，每页最多 64 对；工单结论和变更方案涵盖整个请求")
-	fl.StringVar(&f.planOut, "plan-out", "", "审批输出目录。物理设备导出 .order 及成员方案，云策略变更导出 .cloudplan、.fw 和回退脚本")
+	fl.StringVar(&f.planOut, "plan-out", "", "导出已验证的物理设备方案 JSON，整单可判定时另附 .order。云策略变更导出 .cloudplan、.fw 和回退脚本")
 	fl.StringVar(&f.until, "until", "", "限时开通：新建策略到该时刻失效，如 2026-12-31（当天 23:59 止）或 2026-12-31T18:00")
 	fl.BoolVar(&f.noLog, "no-log", false, "新建策略不开启日志（默认记录会话开始和结束）")
 	fl.StringVar(&f.name, "name", "", "新建策略名称，例如工单号（默认按日期和序号生成）")
 	fl.StringVar(&f.description, "description", "", "新建策略描述（默认由策略名生成）")
-	fl.BoolVar(&f.noDesign, "no-design", false, "仅核查当前配置是否放通申请流量")
+	fl.BoolVar(&f.noDesign, "no-design", false, "业务查询，逐项显示源、目的、服务和当前策略的通断结论")
 	fl.BoolVar(&f.resolve, "resolve", false, "在线查询时解析域名，与采用 IP 的策略比对；仅支持在线设备或环境查询")
 	fl.BoolVar(&f.strict, "strict", false, "按严格模式核查；对无法判定的匹配条件保留可能命中，不采用默认推断")
 	fl.StringSliceVar(&f.users, "user", nil, "源用户、所属组或角色，多个值用逗号分隔；PAN-OS 可用 known-user、unknown 或 pre-logon 表明身份状态（设备登录用 --ssh-user）")
@@ -96,20 +102,7 @@ func newCheckCmd(o *options) *cobra.Command {
 	return cmd
 }
 
-func (o *options) runSearch(cmd *cobra.Command, f checkFlags) error {
-
-	if o.cloudInput() && o.file != "" {
-		return o.hybridSearch(cmd, f)
-	}
-	if o.cloudInput() {
-		return o.cloudAccess(cmd)
-	}
-	if ok, err := o.discoverCloudSearch(cmd, f); ok || err != nil {
-		return err
-	}
-	if cmd.Flags().Changed("require-explicit") {
-		return &usageError{errors.New("--require-explicit 需要选择阿里云策略表")}
-	}
+func (f *checkFlags) validateSearch(cmd *cobra.Command) error {
 	if cmd.Flags().Changed("flow-page") && f.flowPage < 1 {
 		return &usageError{errors.New("--flow-page 从 1 开始，请指定正整数页码")}
 	}
@@ -123,13 +116,39 @@ func (o *options) runSearch(cmd *cobra.Command, f checkFlags) error {
 			}
 		}
 	}
-	f.plan = !f.noDesign && f.at == ""
+	if cmd.Flags().Changed("at") {
+		at, err := time.Parse(time.RFC3339, f.at)
+		if err != nil {
+			return &usageError{fmt.Errorf("--at %q 不是 RFC 3339 时刻，例如 2026-11-18T09:00:00+08:00", f.at)}
+		}
+		f.evaluatedAt, f.noDesign = at, true
+	}
+	f.plan = !f.noDesign
 	if !f.plan {
 		for _, flag := range []string{"plan-out", "name", "description", "no-log", "schedule", "until", "nat", "nat-ip", "nat-port", "egress"} {
 			if cmd.Flags().Changed(flag) {
 				return &usageError{fmt.Errorf("--%s 用于设计变更，%s 仅核查现有配置，请选择一种操作", flag, f.queryOnlyFlag())}
 			}
 		}
+	}
+	return nil
+}
+
+func (o *options) runSearch(cmd *cobra.Command, f checkFlags) error {
+	if err := f.validateSearch(cmd); err != nil {
+		return err
+	}
+	if o.cloudInput() && o.file != "" {
+		return o.hybridSearch(cmd, f)
+	}
+	if o.cloudInput() {
+		return o.cloudSearch(cmd, f)
+	}
+	if ok, err := o.discoverCloudSearch(cmd, f); ok || err != nil {
+		return err
+	}
+	if cmd.Flags().Changed("require-explicit") {
+		return &usageError{errors.New("--require-explicit 需要选择阿里云策略表")}
 	}
 	return o.check(cmd, f)
 }
@@ -148,9 +167,12 @@ func (o *options) check(cmd *cobra.Command, f checkFlags) error {
 	if err != nil {
 		return err
 	}
-	if f.planOut != "" && !a.rep.NeedsReview {
+	if f.planOut != "" {
 		for i := range a.rep.Firewalls {
 			r := &a.rep.Firewalls[i]
+			if len(r.Scripts) == 0 {
+				continue
+			}
 			r.Artifact, err = o.exportPlan(cmd, f.planOut, reviewTarget(inv, platforms, r.Cluster), r.Plan)
 			if err != nil {
 				return err
@@ -161,8 +183,7 @@ func (o *options) check(cmd *cobra.Command, f checkFlags) error {
 			return err
 		}
 	}
-	view := reportView{detail: f.verbosity >= 1, verbose: f.verbosity >= 2, single: o.single()}
-	if err := o.writeReport(cmd, f.format, a.rep, view); err != nil {
+	if err := o.writeReport(cmd, f.format, a.rep, f.view(o.single())); err != nil {
 		return err
 	}
 	return a.rep.exit()
@@ -197,18 +218,15 @@ func (o *options) answer(cmd *cobra.Command, f checkFlags, inv *inventory.Invent
 	scope.FromZone, scope.ToZone, scope.VirtualRouter = f.fromZone, f.toZone, f.vr
 	scope.Users, scope.URLCategories = f.users, f.urlCategories
 	req := query.ForScope(scope)
-	req.Strict = f.strict
-	if f.at != "" {
-		if req.At, err = time.Parse(time.RFC3339, f.at); err != nil {
-			return answer{}, &usageError{fmt.Errorf("--at %q 不是 RFC 3339 时刻，例如 2026-11-18T09:00:00+08:00", f.at)}
-		}
-	}
+	req.Strict, req.At = f.strict, f.evaluatedAt
 	if f.resolve && len(in.DstDomains) > 0 {
 		req.Resolved = dns.Resolver{}.Resolve(cmd.Context(), in.DstDomains)
 	}
 	var tr inventory.Trace
 	located := req
-	if nat == nil {
+	_, oneHost := req.Src.Single()
+	self := nat == nil && oneHost && req.Src.Equal(req.Dst) && len(req.DstDomains) == 0
+	if nat == nil && !self {
 		tr, err = inv.Locate(req)
 		if err != nil {
 			return answer{}, err
@@ -219,8 +237,8 @@ func (o *options) answer(cmd *cobra.Command, f checkFlags, inv *inventory.Invent
 		return answer{}, err
 	}
 	var plans []inventory.ClusterPlan
-	if f.plan {
-		intent := design.ForScope(scope)
+	intent := design.ForScope(scope)
+	if f.plan && !self {
 		intent.Schedule, intent.Until, intent.Strict = f.schedule, until, f.strict
 		intent.Name, intent.Description, intent.NAT = f.name, f.description, nat
 		intent.NoLog, intent.LogSetting = f.noLog, o.logSetting
@@ -239,16 +257,23 @@ func (o *options) answer(cmd *cobra.Command, f checkFlags, inv *inventory.Invent
 			return answer{}, err
 		}
 	}
-	rep := report.Build(in.Notes, tr, fws, plans)
+	delivery, err := physicalDelivery(cmd.Context(), inv, located, tr, in, intent, plans, f.plan)
+	if err != nil {
+		return answer{}, err
+	}
+	return assembledAnswer(in, tr, fws, plans, delivery, f, located, platforms)
+}
+
+func assembledAnswer(in intake.Request, tr inventory.Trace, fws map[string]*firemon.Firewall, plans []inventory.ClusterPlan, delivery scopeDelivery, f checkFlags, located query.Request, platforms map[string]bootstrap.Platform) (answer, error) {
+	rep := report.Build(in.Notes, tr, fws, withPlanDiagnostics(delivery.plans, plans))
 	rep = withLocatedFlows(rep, tr, fws, in, located, f.flowPage)
 	result := newSearchReport(rep, f.plan)
-	if !result.NeedsReview {
-		if err := attachScripts(&result.Report, platforms); err != nil {
-			return answer{}, err
-		}
+	applyScopeDisposition(&result, delivery)
+	if err := attachScripts(&result.Report, platforms); err != nil {
+		return answer{}, err
 	}
-	result.EvaluatedAt = req.At
-	return answer{rep: result, plans: plans, trace: tr}, nil
+	result.EvaluatedAt = located.At
+	return answer{rep: result, plans: delivery.plans, trace: tr}, nil
 }
 
 // withLocatedFlows keeps individual address items for the requested server, or
@@ -270,7 +295,6 @@ const (
 
 // writeReport writes one report in the chosen format.
 func (o *options) writeReport(cmd *cobra.Command, format string, rep searchReport, view reportView) error {
-	view.needsReview = rep.NeedsReview
 	switch format {
 	case formatJSON:
 		return o.writeReadResult(cmd, rep)

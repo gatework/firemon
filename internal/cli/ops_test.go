@@ -33,9 +33,9 @@ func TestSearch_Operations(t *testing.T) {
 			cli.ExitNotAllowed, []string{"expire-time 12/31/2026 23:59:00", "时间：有效期 至 2026-12-31"}, ""},
 		{"an end in the past is refused", []string{"search", "--src", "10.0.0.5", "--dst", "203.0.113.208", "--service", "tcp/80", "--until", "2026-01-01"}, cli.ExitUsage, []string{"已经过去"}, ""},
 		{"markdown for a ticket", []string{"search", "--format", "markdown", "--src", "10.0.0.5,10.0.0.6", "--dst", "203.0.113.208", "--service", "tcp/80"},
-			cli.ExitNotAllowed, []string{"**结论**", "| # | 源 | 目的 |", "拟议变更", "回退命令："}, ""},
+			cli.ExitNotAllowed, []string{"**结论**", "拟议变更", "回退命令："}, "| # | 源 | 目的 |"},
 		{"batch tickets: summary, then each on the one before", []string{"search", "-v", "--file", batch},
-			cli.ExitNotAllowed, []string{"批量工单汇总（2 单）", "新增策略 T-1", "修改策略 11 T-1", "工单 T-1 执行后：需要变更"}, ""},
+			cli.ExitNotAllowed, []string{"批量工单汇总（2 单）", "新增策略 T-1", "修改策略 11 T-1", "工单 T-1 执行后：需要变更", "lab-fw1(192.0.2.1)（CSV 第 2、3 行）"}, ""},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
@@ -224,7 +224,11 @@ func TestSearch_MixedSourceOutputLevels(t *testing.T) {
 			if code != cli.ExitNotAllowed {
 				t.Fatalf("%s %v: exit %d: %s", format, detail, code, diag)
 			}
-			for _, value := range []string{"结论", "203.0.113.9", "192.0.2.7", "web-in", "block-bad", "REQ-MIXED"} {
+			values := []string{"结论", "192.0.2.7", "block-bad", "web-in", "REQ-MIXED"}
+			if len(detail) > 0 {
+				values = append(values, "203.0.113.9")
+			}
+			for _, value := range values {
 				if !strings.Contains(out, value) {
 					t.Fatalf("%s %v missing %q: %s", format, detail, value, out)
 				}
@@ -244,7 +248,7 @@ func TestSearch_MixedSourceOutputLevels(t *testing.T) {
 				}
 			}
 			if len(detail) == 0 {
-				for _, unwanted := range []string{"引用对象", "源 192.0.2.0/24 → 目的 任意", "源 Host_192.0.2.7 → 目的 public-web", "配置原文 · 策略"} {
+				for _, unwanted := range []string{"引用对象", "源 192.0.2.0/24 → 目的 任意", "源 Host_192.0.2.7 → 目的 public-web"} {
 					if strings.Contains(textOut, unwanted) {
 						t.Errorf("%s: default duplicated native evidence with %q", format, unwanted)
 					}
@@ -287,17 +291,21 @@ func TestSearch_MixedSourceOutputLevels(t *testing.T) {
 					t.Fatalf("%s %v: section missing, duplicated, out of order, or changed: %s\n%s", format, detail, section.title, out)
 				}
 				before, after := out[:at], out[at+len(block):]
-				if format == "text" {
-					header, separated := strings.CutSuffix(before, "\n\n")
-					title := header[strings.LastIndexByte(header, '\n')+1:]
-					if !separated || !strings.HasPrefix(title, section.pad+section.title) || !strings.HasPrefix(after, "\n") {
-						t.Fatalf("%v: missing or misplaced caption or margin for %s", detail, section.title)
-					}
-				} else {
-					header, fenced := strings.CutSuffix(before, "\n\n```text\n")
-					title := header[strings.LastIndexByte(header, '\n')+1:]
-					if !fenced || !strings.HasPrefix(title, "**"+section.title) || !strings.HasPrefix(after, "```\n") {
-						t.Fatalf("%v: missing Markdown caption or fence for %s", detail, section.title)
+				title := "\n" + section.pad + section.title
+				endOfCaption, endOfBlock := "\n\n", "\n"
+				if format == "markdown" {
+					title = "\n**" + section.title
+					endOfCaption, endOfBlock = "\n\n```text\n", "```\n"
+				}
+				if !strings.Contains(before[lastBlock+1:], title) || !strings.HasSuffix(before, endOfCaption) || !strings.HasPrefix(after, endOfBlock) {
+					t.Fatalf("%s %v: missing or misplaced caption or margin for %s", format, detail, section.title)
+				}
+				if i < len(device.Rules) {
+					source := map[string]string{"block-bad": "192.0.2.7", "web-in": "203.0.113.9"}[device.Rules[i].ID]
+					_, match, _ := strings.Cut(before[lastBlock+1:], title)
+					want := source + " → 198.51.100.80 tcp/80"
+					if !strings.Contains(match, want) || strings.Contains(match, "172.16.0.10 tcp/8080") {
+						t.Fatalf("%s %v: expected client packet %q next to %s, got %s", format, detail, want, device.Rules[i].ID, match)
 					}
 				}
 				lastBlock = at
@@ -459,6 +467,41 @@ func TestSettingsValidateTimezone(t *testing.T) {
 	for _, args := range [][]string{{"settings", "validate", path}, {"parse", "--settings", path, fixtureDeviceConfig, hillstoneConf}} {
 		if code, out, _ := run(t, "", args...); code != cli.ExitUsage || out != "" {
 			t.Errorf("%v: exit %d %s", args, code, out)
+		}
+	}
+}
+
+func TestSearchAccessAndChangeViews(t *testing.T) {
+	t.Parallel()
+	args := []string{"search", fixtureDeviceConfig, paloaltoConf, "--src", "203.0.113.9,192.0.2.7", "--dst", "198.51.100.80", "--service", "80"}
+	for _, format := range []string{"text", "markdown"} {
+		for _, access := range []bool{false, true} {
+			flags := []string{"--format", format}
+			if access {
+				flags = append(flags, "--no-design")
+			}
+			code, out, diag := run(t, "", slices.Concat(args, flags)...)
+			if code != cli.ExitNotAllowed || diag != "" {
+				t.Fatalf("%s access=%t: %d %s", format, access, code, diag)
+			}
+			for _, device := range []string{"lab-pa1", "block-bad", "变更命令：", "回退命令："} {
+				if strings.Contains(out, device) == access {
+					t.Errorf("%s access=%t: wrong visibility of %q\n%s", format, access, device, out)
+				}
+			}
+			if !strings.Contains(out, "203.0.113.9") {
+				t.Errorf("%s access=%t: missing requested source", format, access)
+			}
+			for _, flow := range []string{"明确拒绝", "访问判定"} {
+				if strings.Contains(out, flow) != access {
+					t.Errorf("%s access=%t: wrong visibility of %q\n%s", format, access, flow, out)
+				}
+			}
+			for _, original := range []string{"set rulebase security rules block-bad source ", "set rulebase security rules web-in action allow"} {
+				if strings.Contains(out, original) == access {
+					t.Errorf("%s access=%t: wrong visibility of original %q\n%s", format, access, original, out)
+				}
+			}
 		}
 	}
 }

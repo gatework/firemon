@@ -4,12 +4,14 @@ Firemon 将一个阿里云策略表作为一台虚拟防火墙。表的身份包
 
 ## 核对命中、拟议变更和回退
 
-下面的样例可以在仓库根目录离线运行。Office 地址簿中的客户端访问已开启防护的公网地址时，第一条策略拒绝 HTTPS。命令会打印命中策略的 UUID、拟插入的位置、变更脚本及回退脚本，返回 3。加 `-v` 会在策略前展开引用对象，加 `-vv` 可核对观测时间、配置指纹和官方 API 返回的策略字段。
+下面的样例可以在仓库根目录离线运行。Office 地址簿中的客户端访问已开启防护的公网地址时，第一条策略拒绝 HTTPS。命令显示处置结论、命中策略原文、拟插入的位置和已验证的变更及回退脚本，返回 3。每条命中策略旁列出首次由该策略判定的请求源、目的及服务。终端为脚本统一增加缩进，Markdown 在代码块中保留脚本原样。加 `-v` 查看引用对象，加 `-vv` 可核对观测时间、配置指纹和官方 API 返回的策略字段。
 
 ```sh
 bin/firemon search --cloud-snapshot testdata/cloudfw/internet-in.json \
   --src 192.0.2.45 --dst 203.0.113.80 --service 443 --plan-out ./plans
 ```
+
+用 `--no-design` 逐对核对原始源、目的和服务的当前策略结果。超过 64 对按范围汇总，可用 `--flow-page 1` 查看第一页。用 `--at 2026-11-30T10:00:00+08:00` 指定核查时刻时仅查询策略，云端时间条件缺少可判定证据时保留待核实。历史配置按指定的观测文件或快照选择。
 
 `.fw` 是 Firemon 解释的云策略脚本。观察到的策略以云端 UUID 标识，新建策略以本次变更中的名称引用。运维人员可以在下发前读懂插入位置。下发时 Firemon 从新增操作的官方回执中取得 UUID，回退时按这份回执定位策略。脚本中的 `target` 固定策略表。CLI 通过官方 Go SDK 调用 OpenAPI。[Cloud Firewall SDK v12](https://pkg.go.dev/github.com/alibabacloud-go/cloudfw-20171207/v12/client)
 
@@ -61,4 +63,4 @@ firemon hits collect --cloud-snapshot prod-in.json -v
 firemon nat --cloud-snapshot testdata/cloudfw/nat.json --ip 10.0.0.80 --service tcp/8443
 ```
 
-NAT 边界 ACL 属于云防火墙。公网与内部地址、端口之间的实际转换来自区域 VPC NAT 网关的 SNAT 表和 DNAT 表，Firemon 对这两张映射表提供只读查询。混合路径可同时指定 `--device-config` 与 `--cloud-snapshot`，把已定位的物理出口流量交给受保护的互联网入站边界。出口、转换范围或跨边界顺序有歧义时，结果保留待核实。共享地址转换涉及的云端放通范围需要独立审阅。
+NAT 边界 ACL 属于云防火墙。公网与内部地址、端口之间的实际转换来自区域 VPC NAT 网关的 SNAT 表和 DNAT 表，Firemon 对这两张映射表提供只读查询。混合路径可同时指定 `--device-config` 与 `--cloud-snapshot`，把已定位的物理出口流量交给受保护的互联网入站边界。`--no-design` 按原始申请显示两段防火墙的综合判定。证据足以关联上游放通和地址转换时，云端命中流量显示转换前的原始请求。上游策略或转换结果待核实时，报告标明云端策略匹配范围和待核对原因。共享地址转换涉及的云端放通范围需要独立审阅。混合路径暂不导出审批包。
