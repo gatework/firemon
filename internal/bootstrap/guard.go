@@ -1,9 +1,12 @@
 package bootstrap
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"time"
+
+	"github.com/gatework/netops/operator"
 
 	"github.com/gatework/netops/authz"
 	nbootstrap "github.com/gatework/netops/bootstrap"
@@ -29,7 +32,7 @@ func Guard(ctx context.Context, getenv func(string) string, authzPath string, tt
 	if err != nil {
 		return deploy.Guard{}, fmt.Errorf("bootstrap: leases: %w", err)
 	}
-	actor := getenv("USER")
+	actor := cmp.Or(operator.ManagedActor(ctx), getenv("USER"))
 	g := deploy.Guard{Leases: lease.NewManager(st, nil), Holder: lease.Holder{Tool: "firemon", Actor: actor}, LeaseTTL: ttl}
 	if authzPath == "" {
 		return g, nil

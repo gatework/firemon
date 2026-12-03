@@ -356,7 +356,7 @@ func TestRun_ServiceBook(t *testing.T) {
 		slices.Concat([]string{"block", "--dst", "172.16.0.10", "--service", "service-https", "--json"}, base),
 	} {
 		code, out, diag := call(args...)
-		if code != cli.ExitUsage || out != "" || !strings.Contains(diag, "service-https") || !strings.Contains(diag, "不同定义") {
+		if code != cli.ExitUsage || !invalidMachineInput(out, diag) || strings.Contains(out+diag, "service-https") {
 			t.Fatalf("conflicting device books: %d %s%s", code, out, diag)
 		}
 	}
@@ -370,11 +370,14 @@ func TestRun_ServiceBook(t *testing.T) {
 	}
 	code, out, diag = call(slices.Concat([]string{"search", "--file", csv, "--json", "--no-design"}, base)...)
 	var tickets []struct {
+		Ticket struct {
+			ID string `json:"ticket"`
+		}
 		Report *struct{ Status string }
 		Error  string
 	}
 	if code != cli.ExitUsage || json.Unmarshal(resultJSON(t, "search", out), &tickets) != nil || len(tickets) != 2 || tickets[0].Error == "" ||
-		tickets[1].Report == nil || tickets[1].Report.Status != "full-match" || !strings.Contains(diag, "工单 bad") {
+		tickets[1].Report == nil || tickets[1].Report.Status != "full-match" || tickets[0].Ticket.ID != "bad" || strings.Contains(diag, "service-https") || !strings.HasSuffix(strings.TrimSpace(diag), "invalid_arguments") {
 		t.Fatalf("batch with one conflicting name: %d %s%s", code, out, diag)
 	}
 }
@@ -712,7 +715,7 @@ func TestSearchBackupDirectory(t *testing.T) {
 	}
 	for _, cmd := range []string{"health", "converge"} {
 		code, out, diag := runEnv(t, env, "", cmd, "--snapshot", id, "--cluster", "LAB,absent", "--json")
-		if code != cli.ExitUsage || out != "" || !strings.Contains(diag, "absent") {
+		if code != cli.ExitUsage || !invalidMachineInput(out, diag) || strings.Contains(out, "absent") {
 			t.Fatalf("%s accepted a partial cluster selection: %d %s %s", cmd, code, out, diag)
 		}
 	}
@@ -888,8 +891,22 @@ func TestOperatorFlagRouting(t *testing.T) {
 		{"health", "--format", "markdown", "--json"},
 	} {
 		code, out, diag := run(t, "", args...)
+		if slices.Contains(args, "--json") {
+			if code != cli.ExitUsage || !invalidMachineInput(out, diag) {
+				t.Errorf("invalid machine options %v: %s%s", args, out, diag)
+			}
+			continue
+		}
 		if code != cli.ExitUsage || out != "" || strings.Contains(diag, "找不到文件") {
 			t.Errorf("expected rejection before reading input %v: %d %s%s", args, code, out, diag)
 		}
 	}
+}
+
+func invalidMachineInput(out, diag string) bool {
+	var doc struct {
+		Result json.RawMessage
+		Issues []struct{ Code string }
+	}
+	return json.Unmarshal([]byte(out), &doc) == nil && string(doc.Result) == "null" && len(doc.Issues) == 1 && doc.Issues[0].Code == "invalid_arguments" && strings.HasSuffix(strings.TrimSpace(diag), "invalid_arguments")
 }

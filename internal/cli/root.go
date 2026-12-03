@@ -88,6 +88,7 @@ func Run(ctx context.Context, args []string, deps Deps) (exitCode int) {
 			err = errors.Join(err, writeResult(cmd, nil, []any{read.freshness}))
 		}
 	}
+	ncli.ConfigureFailure(output, cmd, args, err)
 	code := ncli.ExitCode(err)
 	switch {
 	case err == nil:
@@ -103,10 +104,10 @@ func Run(ctx context.Context, args []string, deps Deps) (exitCode int) {
 		if !strings.HasPrefix(msg, "firemon") {
 			msg = "firemon: " + msg
 		}
-		fmt.Fprintln(deps.Stderr, msg)
 		if code == term.ExitError && (errors.Is(err, bootstrap.ErrMultipleVirtualSystems) || errors.Is(err, bootstrap.ErrChangeVirtualSystem) || errors.Is(err, filestore.ErrPending)) {
-			return ExitUndecided
+			code = ExitUndecided
 		}
+		fmt.Fprintln(deps.Stderr, output.Diagnostic(code, msg))
 		return code
 	}
 }

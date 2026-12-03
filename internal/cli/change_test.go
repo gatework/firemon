@@ -84,7 +84,7 @@ func TestChangeCLIRequiresReviewedPlanAndOriginalAttempt(t *testing.T) {
 			t.Fatalf("%v exit %d", args, code)
 		}
 	}
-	if code, out, diag = runChange("--apply", ref, "--confirm", ref); code == 0 || !strings.Contains(diag, ".env") {
+	if code, out, diag = runChange("--apply", ref, "--confirm", ref); code == 0 || strings.TrimSpace(diag) != "invalid_config" {
 		t.Fatal("invalid credential file allowed", out, diag)
 	}
 	resultJSON(t, "change.apply", out)

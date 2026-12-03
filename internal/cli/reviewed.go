@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"path/filepath"
 	"strings"
 
@@ -200,7 +201,11 @@ func (o *options) proposedChange(cmd *cobra.Command, in intentFlags, loaded work
 	}
 	in.logSetting = o.logSetting
 	opts := intakeOptions(map[string]bootstrap.Platform{loaded.Host: platform}, map[string]*firemon.Firewall{loaded.Host: loaded.Firewall})
-	intent, err := in.intent(&printer{w: cmd.ErrOrStderr()}, opts)
+	notes := cmd.ErrOrStderr()
+	if o.json {
+		notes = io.Discard
+	}
+	intent, err := in.intent(&printer{w: notes}, opts)
 	if err != nil {
 		return nil, err
 	}

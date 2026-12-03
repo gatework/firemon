@@ -4,6 +4,10 @@ All notable changes are documented here, following [Keep a Changelog](https://ke
 
 ## [Unreleased]
 
+## v0.22.0（2026-12-04）
+
+- 修正操作目录中原生命令不接受的参数。文件交接、导出和机器态错误复用共享契约，保留防火墙操作的工件大小和数量边界。
+
 ## v0.21.0（2026-12-03）
 
 - MCP 操作支持绑定环境、输入工件和控制器目标。策略核查、方案设计及复核分别声明权限，设备变更返回人工执行命令。

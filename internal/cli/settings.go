@@ -297,7 +297,17 @@ func (o *options) overlayCredentials(ctx context.Context, settingsPath, envFile 
 		return err
 	}
 	o.deps.Environ = file
-	o.deps.Getenv = func(name string) string { return cmp.Or(getenv(name), file[name]) }
+	if _, pinned := nbootstrap.PinnedCredentials(ctx); pinned {
+		// Preserve deployment layout and select all connection credentials from the pinned file.
+		for _, key := range []string{"HOME", "GATEWORK_ENVIRONMENT", "GATEWORK_CONFIG_HOME", "GATEWORK_DATA_HOME", "GATEWORK_LEASES_DIR", "GATEWORK_COLLECTIONS_DIR", envConfig} {
+			if v := getenv(key); v != "" {
+				file[key] = v
+			}
+		}
+		o.deps.Getenv = func(name string) string { return file[name] }
+	} else {
+		o.deps.Getenv = func(name string) string { return cmp.Or(getenv(name), file[name]) }
+	}
 	return nil
 }
 

@@ -217,14 +217,17 @@ func checkDefaultSearch(t *testing.T, dir, deviceID string) {
 	if err := os.WriteFile(filepath.Join(dir, "east.yml"), []byte("inventory: devices.yml\nenv_file: missing.env\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if code, out, diag := run(t, "", args...); code != cli.ExitUsage || out != "" || !strings.Contains(diag, "east") || !strings.Contains(diag, "lab") || !strings.Contains(diag, "firemon.yml") {
+	if code, out, diag := run(t, "", args...); code != cli.ExitUsage || !invalidMachineInput(out, diag) || strings.Contains(out, "firemon.yml") {
 		t.Fatalf("ambiguous environment: %d %s %s", code, out, diag)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "default.yml"), []byte("inventory: devices.yml\nenv_file: missing.env\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if code, out, diag := run(t, "", args...); code != cli.ExitError || !strings.Contains(out, `"default"`) || !strings.Contains(diag, "firemon collect") {
+	if code, out, diag := run(t, "", args...); code != cli.ExitError || !strings.Contains(out, `"default"`) || !strings.Contains(out, `"unavailable"`) {
 		t.Fatalf("empty default environment: %d %s %s", code, out, diag)
+	}
+	if code, _, diag := run(t, "", args[:len(args)-1]...); code != cli.ExitError || !strings.Contains(diag, "firemon collect") {
+		t.Fatalf("empty environment recovery: %d %s", code, diag)
 	}
 	verifyDefault(map[string]string{"GATEWORK_ENVIRONMENT": "lab"})
 }

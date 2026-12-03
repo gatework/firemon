@@ -219,7 +219,7 @@ func (o *options) answer(cmd *cobra.Command, f checkFlags, inv *inventory.Invent
 	}
 	in, err := intake.Parse(f.src, f.dst, f.service, inputs)
 	if err != nil {
-		if f.file == "" || f.format == formatJSON {
+		if f.file == "" && f.format != formatJSON {
 			p := &printer{w: cmd.ErrOrStderr()}
 			printNotes(p, in.Notes)
 		}
@@ -419,13 +419,6 @@ func intakeOptions(platforms map[string]bootstrap.Platform, fws map[string]*fire
 	return intake.Options{ServiceBooks: books, IsApplication: func(name string) bool {
 		return applications()[strings.ToLower(name)]
 	}}
-}
-
-func inputPrinter(cmd *cobra.Command, jsonOutput bool) *printer {
-	if jsonOutput {
-		return &printer{w: cmd.ErrOrStderr()}
-	}
-	return &printer{w: cmd.OutOrStdout()}
 }
 
 func printNotes(p *printer, notes []intake.Note) {

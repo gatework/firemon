@@ -138,7 +138,7 @@ func TestHealthOfflineSources(t *testing.T) {
 		}
 	}
 	code, out, diag = runEnv(t, env, "", append(fleet, "--cluster", `"LaB, ""WeSt"""`)...)
-	if code != cli.ExitUsage || out != "" || !strings.Contains(diag, "--cluster") {
+	if code != cli.ExitUsage || !invalidMachineInput(out, diag) {
 		t.Fatalf("ambiguous cluster: exit %d, %s%s", code, out, diag)
 	}
 }
