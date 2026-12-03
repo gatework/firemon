@@ -157,7 +157,11 @@ func (o *options) environmentHits(cmd *cobra.Command, verbose bool) error {
 		return err
 	}
 	env := o.deps.layout()
-	output, f, readErr := netconnector.ReadCounterOutput(ctx, env, *o.profile, inv, d, o.read.Mode(), command)
+	mode := o.read.Mode()
+	if !o.read.Live && !o.read.Offline {
+		mode = cache.ModeAuto
+	} // This command explicitly collects counters.
+	output, f, readErr := netconnector.ReadCounterOutput(ctx, env, *o.profile, inv, d, mode, command)
 	return o.reportCounterEvidence(cmd, p, output, f, readErr, verbose)
 }
 

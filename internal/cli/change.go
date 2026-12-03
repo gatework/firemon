@@ -104,12 +104,12 @@ func (o *options) changeCredentials(cmd *cobra.Command, p *workflow.StoredPlan) 
 }
 
 type changeFlags struct {
-	plan                           bool
-	show, apply, verify            string
-	root, planFile, confirm, authz string
-	verbosity                      int
-	leaseTTL                       time.Duration
-	intent                         intentFlags
+	plan                     bool
+	show, apply, verify      string
+	planFile, confirm, authz string
+	verbosity                int
+	leaseTTL                 time.Duration
+	intent                   intentFlags
 }
 
 func newChangeCmd(o *options) *cobra.Command {
@@ -119,7 +119,10 @@ func newChangeCmd(o *options) *cobra.Command {
 		Example: "  firemon change --plan --snapshot SNAPSHOT --select id=edge --src 192.0.2.1 --dst 198.51.100.2 --service tcp/443\n  firemon change --show REF\n  firemon change --apply PLAN_ID --confirm DIGEST\n  firemon change --verify ATTEMPT",
 		Args:    f.validate,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			root := cmp.Or(f.root, filepath.Join(o.toolDir, "deploy"))
+			if err := o.findJournal(cmd, cmp.Or(f.show, f.apply, f.verify, stringFlag(cmd, "rollback-of"))); err != nil {
+				return err
+			}
+			root := o.changeJournal(cmd)
 			switch changeAction(cmd) {
 			case "plan":
 				if o.cloudInput() || cloudArtifactCommand(cmd) {
@@ -150,7 +153,7 @@ func newChangeCmd(o *options) *cobra.Command {
 	flags.StringVar(&f.show, "show", "", "离线审阅方案摘要、审批文件或执行记录 REF")
 	flags.StringVar(&f.apply, "apply", "", "执行指定摘要的方案，须用 --confirm 确认完整方案摘要")
 	flags.StringVar(&f.verify, "verify", "", "按原下发执行 ID 回读复核；旧版云回执可使用原方案摘要")
-	flags.StringVar(&f.root, "journal", "", "计划与执行记录的私有目录")
+	flags.String("journal", "", "计划与执行记录的私有目录")
 	flags.StringVar(&f.planFile, "plan-file", "", "规划或执行时核对已导出的单设备 JSON 审批文件")
 	flags.StringVar(&f.confirm, "confirm", "", "确认已审阅的完整方案摘要")
 	flags.StringVar(&f.authz, "authz", "", "设备授权策略文件")
@@ -360,6 +363,9 @@ func (o *options) approvedPlan(cmd *cobra.Command, root, ref, path, confirm stri
 	if err := workflow.StorePlan(cmd.Context(), root, portable, b, nil); err != nil {
 		return nil, err
 	}
+	if err := o.indexChange(cmd, b.Environment, root, ref, "", ""); err != nil {
+		return nil, err
+	}
 	return workflow.LoadPlan(cmd.Context(), root, ref)
 }
 
@@ -443,6 +449,9 @@ func (o *options) issuePlan(cmd *cobra.Command, in intentFlags, root, path strin
 		}
 	}
 	if err := workflow.StorePlan(cmd.Context(), root, doc, b, loaded.Config); err != nil {
+		return err
+	}
+	if err := o.indexChange(cmd, b.Environment, root, string(doc.Digest()), "", ""); err != nil {
 		return err
 	}
 	if !o.json {
@@ -531,6 +540,9 @@ func (o *options) runChange(cmd *cobra.Command, p *workflow.StoredPlan, root, so
 		return client.OpenTarget(p.Target), guard, publication, nil
 	}
 	r, err := workflow.RunChange(cmd.Context(), root, p, source, confirm, connect, o.deps.Now)
+	if r.ID != "" {
+		err = errors.Join(err, o.indexChange(cmd, p.Environment, root, r.Plan, r.ID, r.Status))
+	}
 	if closePublication != nil {
 		err = errors.Join(err, closePublication())
 	}

@@ -128,12 +128,19 @@ func runConfigFixture(t *testing.T, settings map[string]string, stdin string, ar
 func resultJSON(t *testing.T, command, output string) json.RawMessage {
 	t.Helper()
 	var doc struct {
-		Schema    string
-		Generated time.Time
-		Result    json.RawMessage
+		Schema      string
+		Generated   time.Time
+		Result      json.RawMessage
+		Status      string
+		Evidence    json.RawMessage
+		Issues      []json.RawMessage
+		NextActions []json.RawMessage `json:"next_actions"`
 	}
 	if err := json.Unmarshal([]byte(output), &doc); err != nil || doc.Schema != "firemon."+command+".v1" || doc.Generated.IsZero() || len(doc.Result) == 0 {
 		t.Fatalf("invalid %s document: %v: %s", command, err, output)
+	}
+	if doc.Status == "" || doc.Status == "unreported" || doc.Evidence == nil || doc.Issues == nil || doc.NextActions == nil {
+		t.Fatalf("incomplete operation outcome: %s", output)
 	}
 	return doc.Result
 }

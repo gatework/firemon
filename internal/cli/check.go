@@ -103,13 +103,18 @@ func newCheckCmd(o *options) *cobra.Command {
 	return cmd
 }
 
-// Ordinary fleet searches use collected evidence; explicit online operations keep their read mode.
+// Read commands consume archived evidence until an operator requests a network read.
 func (o *options) applySearchReadDefault(cmd *cobra.Command) {
-	if cmd.Name() != "search" || o.read.Live || o.device.host != "" || cmd.Flags().Changed("offline") {
+	if o.read.Live || cmd.Flags().Changed("offline") {
 		return
 	}
-	resolve, _ := cmd.Flags().GetBool("resolve")
-	o.read.Offline = !resolve
+	switch cmd.CommandPath() {
+	case "firemon change":
+		o.read.Offline = changeAction(cmd) == "plan"
+	case "firemon search", "firemon block", "firemon parse", "firemon health", "firemon zones suggest", "firemon nat", "firemon usage", "firemon audit", "firemon converge", "firemon converge plan":
+		resolve, _ := cmd.Flags().GetBool("resolve")
+		o.read.Offline = !resolve
+	}
 }
 
 func (f *checkFlags) validateSearch(cmd *cobra.Command) error {

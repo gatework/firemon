@@ -23,11 +23,11 @@ func (o *options) cloudPlan(cmd *cobra.Command) error {
 		return err
 	}
 	ctx := cmd.Context()
-	root := o.cloudJournal(cmd)
 	path, edit, undo := stringFlag(cmd, "plan-file"), stringFlag(cmd, "script"), stringFlag(cmd, "rollback-of")
 	if (path != "" || undo != "") && cloudScopeFlags(cmd) {
 		return &usageError{errors.New("原方案已固定申请范围，不能另传流量或描述参数")}
 	}
+	root := o.changeJournal(cmd)
 	var order workflow.CloudOrder
 	var err error
 	switch {
@@ -59,6 +59,9 @@ func (o *options) cloudPlan(cmd *cobra.Command) error {
 	if err != nil {
 		return err
 	}
+	if err := o.indexChange(cmd, "", o.changeJournal(cmd), order.Digest, "", ""); err != nil {
+		return err
+	}
 	return o.printCloudOrder(cmd, order)
 }
 
@@ -67,11 +70,19 @@ func (o *options) importCloud(cmd *cobra.Command, path string) (workflow.CloudOr
 	if err := readCloudJSON(cmd.Context(), path, &order); err != nil {
 		return order, &usageError{err}
 	}
-	return workflow.ImportCloud(cmd.Context(), o.cloudJournal(cmd), order)
+	return o.saveImportedCloud(cmd, order)
+}
+
+func (o *options) saveImportedCloud(cmd *cobra.Command, order workflow.CloudOrder) (workflow.CloudOrder, error) {
+	order, err := workflow.ImportCloud(cmd.Context(), o.changeJournal(cmd), order)
+	if err == nil {
+		err = o.indexChange(cmd, "", o.changeJournal(cmd), order.Digest, "", "")
+	}
+	return order, err
 }
 
 func (o *options) showCloud(cmd *cobra.Command, ref string) (bool, error) {
-	root := o.cloudJournal(cmd)
+	root := o.changeJournal(cmd)
 	if isAttemptID(ref) {
 		r, found, err := workflow.ShowCloudAttempt(cmd.Context(), root, ref)
 		if err != nil || !found {
@@ -114,7 +125,7 @@ func (o *options) printCloudOrder(cmd *cobra.Command, order workflow.CloudOrder)
 }
 
 func (o *options) cloudExecutionPlan(cmd *cobra.Command, ref string, verify bool) (workflow.CloudOrder, bool, error) {
-	ctx, root := cmd.Context(), o.cloudJournal(cmd)
+	ctx, root := cmd.Context(), o.changeJournal(cmd)
 	digest := ref
 	var found bool
 	var err error
@@ -146,7 +157,7 @@ func (o *options) cloudExecutionPlan(cmd *cobra.Command, ref string, verify bool
 			return workflow.CloudOrder{}, true, &usageError{errors.New("云审批文件与指定摘要不同")}
 		}
 		if !found {
-			order, err := workflow.ImportCloud(ctx, root, approved)
+			order, err := o.saveImportedCloud(cmd, approved)
 			return order, true, err
 		}
 	}
@@ -165,7 +176,7 @@ func (o *options) runCloudChange(cmd *cobra.Command, ref string, verify bool) (b
 	} else if order.Original != "" {
 		action = "rollback"
 	}
-	r, runErr := workflow.RunCloudWithClient(cmd.Context(), o.cloudJournal(cmd), ref, action, confirm, func() (workflow.CloudAPI, error) {
+	r, runErr := workflow.RunCloudWithClient(cmd.Context(), o.changeJournal(cmd), ref, action, confirm, func() (workflow.CloudAPI, error) {
 		return o.openCloud(order.Baseline.Target.Region)
 	})
 	if runErr != nil && r.ID == "" {
@@ -175,6 +186,9 @@ func (o *options) runCloudChange(cmd *cobra.Command, ref string, verify bool) (b
 		if err := o.cacheCloudReadback(cmd, r, order.Baseline.Target); err != nil {
 			runErr = fmt.Errorf("云端已回读，本地解析失败：%w", err)
 		}
+	}
+	if r.ID != "" {
+		runErr = errors.Join(runErr, o.indexChange(cmd, "", o.changeJournal(cmd), r.Digest, r.ID, r.Status))
 	}
 	if err := o.printCloudResult(cmd, r); err != nil {
 		return true, errors.Join(runErr, err)
@@ -215,7 +229,7 @@ func (o *options) verifyCloudOrder(cmd *cobra.Command, path string) error {
 	if err != nil {
 		return err
 	}
-	r, err := workflow.CloudHistory(cmd.Context(), o.cloudJournal(cmd), order.Digest, "verify")
+	r, err := workflow.CloudHistory(cmd.Context(), o.changeJournal(cmd), order.Digest, "verify")
 	if err != nil {
 		if !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, store.ErrNotFound) {
 			return err
@@ -239,7 +253,7 @@ func (o *options) readCloudOrder(cmd *cobra.Command, path string) (workflow.Clou
 	if err := readCloudJSON(cmd.Context(), path, &p); err != nil {
 		return p, &usageError{err}
 	}
-	return workflow.VerifyCloudOrder(cmd.Context(), o.cloudJournal(cmd), p)
+	return workflow.VerifyCloudOrder(cmd.Context(), o.changeJournal(cmd), p)
 }
 
 func cloudScopeFlags(cmd *cobra.Command) bool {
@@ -283,8 +297,11 @@ func (o *options) issueCloudPlan(cmd *cobra.Command) error {
 	if len(script.Operations) == 0 {
 		return o.printCloudAccess(cmd, report)
 	}
-	order, err := workflow.SealCloud(cmd.Context(), o.cloudJournal(cmd), s, i, script)
+	order, err := workflow.SealCloud(cmd.Context(), o.changeJournal(cmd), s, i, script)
 	if err != nil {
+		return err
+	}
+	if err := o.indexChange(cmd, "", o.changeJournal(cmd), order.Digest, "", ""); err != nil {
 		return err
 	}
 	return o.printCloudOrder(cmd, order)

@@ -44,7 +44,7 @@ func (o *options) cloudCache(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
-	root, ctx := o.cloudJournal(cmd), cmd.Context()
+	root, ctx := o.changeJournal(cmd), cmd.Context()
 	switch cmd.Name() {
 	case "import":
 		return o.importCloudSnapshot(cmd, t, args[0])
@@ -78,7 +78,7 @@ func (o *options) cloudCache(cmd *cobra.Command, args []string) error {
 }
 
 func (o *options) importCloudSnapshot(cmd *cobra.Command, t cloud.Target, path string) error {
-	root, ctx := o.cloudJournal(cmd), cmd.Context()
+	root, ctx := o.changeJournal(cmd), cmd.Context()
 	var s cloud.Snapshot
 	if err := readCloudJSON(cmd.Context(), path, &s); err != nil {
 		return &usageError{err}

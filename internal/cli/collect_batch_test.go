@@ -21,6 +21,7 @@ import (
 	"github.com/gatework/netops/failure"
 	"github.com/gatework/netops/store/archive"
 	"github.com/gatework/netops/store/backup"
+	"github.com/gatework/netops/store/environment"
 )
 
 type collectReadFunc func(context.Context, device.Device, cache.Mode) (archive.Observation, error)
@@ -37,7 +38,7 @@ func collectionFixture(ctx context.Context, t *testing.T, out, diag *bytes.Buffe
 	cmd.SetErr(diag)
 	o := &options{collectDir: t.TempDir(), collectParallel: 2, timezone: "UTC",
 		profile: &bootstrap.Environment{Name: "lab", CacheDir: t.TempDir()},
-		deps:    &Deps{Stdout: out, Stderr: diag, Now: time.Now}}
+		deps:    &Deps{Environ: map[string]string{"GATEWORK_DATA_HOME": t.TempDir()}, Stdout: out, Stderr: diag, Now: time.Now}}
 	devices := make([]device.Device, 4)
 	for i := range devices {
 		host := netip.AddrFrom4([4]byte{192, 0, 2, byte(i + 1)})
@@ -137,6 +138,7 @@ func TestCollectBatchInterruptedIncludesUnstartedTargets(t *testing.T) {
 	}
 	var doc struct {
 		Result struct {
+			ID              string `json:"collection_id"`
 			Failed, Skipped int
 			Path            string
 		}
@@ -144,6 +146,12 @@ func TestCollectBatchInterruptedIncludesUnstartedTargets(t *testing.T) {
 	}
 	if err := json.Unmarshal(out.Bytes(), &doc); err != nil || doc.Result.Failed != 1 || doc.Result.Skipped != 3 || len(doc.Freshness) != len(devices) {
 		t.Fatalf("unexpected JSON: %s (%v)", out.String(), err)
+	}
+	for _, d := range devices {
+		m, readErr := environment.LoadMember(t.Context(), filepath.Join(o.deps.layout().DataRoot(), "lab.sqlite"), doc.Result.ID, cache.DeviceKey(d, ""))
+		if readErr != nil || !m.Capture.Empty() || m.Receipt.Failure == "" {
+			t.Fatalf("missing cancelled device receipt %s in collection %q: %v; publication: %v", d.ID, doc.Result.ID, readErr, err)
+		}
 	}
 	dir, err := backup.Open(t.Context(), doc.Result.Path)
 	if err != nil || len(dir.Records()) != len(devices) {

@@ -56,10 +56,8 @@ func (o *options) resolveDefaults(cmd *cobra.Command) error {
 	if err != nil {
 		return &usageError{err}
 	}
-	o.environmentName = cmp.Or(o.read.Environment, layout.Environ["GATEWORK_ENVIRONMENT"], settings.Environment)
-	o.toolDir = layout.ToolDir(o.environmentName)
-	if o.toolDir == "" {
-		return &usageError{errors.New("无法解析 Firemon 的环境数据目录，请检查环境名和数据根目录")}
+	if err := o.selectStorage(cmd, layout, settings.Environment); err != nil {
+		return err
 	}
 	o.applySearchReadDefault(cmd)
 	if local, err := o.localCloudDefaults(cmd, path, settings, getenv); local || err != nil {
@@ -101,6 +99,21 @@ func (o *options) resolveDefaults(cmd *cobra.Command) error {
 		getenv = o.deps.Getenv
 	}
 	return o.applyFileDefaults(cmd, path, settings, getenv)
+}
+
+func (o *options) selectStorage(cmd *cobra.Command, layout nbootstrap.Env, configured string) error {
+	name, selection, _, err := layout.SuiteProfile(cmd.Context(), o.read.Environment, configured)
+	if err != nil {
+		return &usageError{err}
+	}
+	if selection != "default" {
+		o.environmentName = name
+	}
+	o.toolDir = layout.ToolDir(name)
+	if o.toolDir == "" {
+		return &usageError{errors.New("无法解析 Firemon 的环境数据目录，请检查环境名和数据根目录")}
+	}
+	return nil
 }
 
 func (o *options) applyCollectDefaults(cmd *cobra.Command, settings yamlfile.Settings, home string) {

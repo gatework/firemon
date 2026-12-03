@@ -2,6 +2,7 @@
 # Direction: cmd -> internal/cli -> internal/bootstrap -> internal/workflow
 #            -> deploy/design/query -> firemon -> traffic; vendors and adapter point inward.
 declared:
+  - ./operator
   - .
   - ./traffic
   - ./query

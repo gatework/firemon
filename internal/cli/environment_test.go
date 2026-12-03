@@ -167,7 +167,7 @@ func TestEnvironmentEvidence(t *testing.T) {
 	checkDefaultSearch(t, dir, dev.ID)
 	checkEvidence(t, []string{"parse", "--offline"}, 0, cache.SourceStored, false)
 	checkNATFollowup(t, dev)
-	checkEvidence(t, []string{"nat", "--ip", "192.0.2.1"}, 0, cache.SourceFallback, true)
+	checkEvidence(t, []string{"nat", "--ip", "192.0.2.1"}, 0, cache.SourceStored, false)
 	checkEvidence(t, []string{"parse", "--live"}, cli.ExitError, cache.SourceUnavailable, true)
 	checkEvidence(t, []string{"hits", "collect", "--offline"}, cli.ExitError, cache.SourceUnavailable, true)
 	checkEvidence(t, []string{"hits", "collect"}, cli.ExitError, cache.SourceUnavailable, true)

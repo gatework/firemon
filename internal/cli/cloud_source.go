@@ -34,8 +34,8 @@ func cloudArtifactCommand(cmd *cobra.Command) bool {
 	return (cmd.CommandPath() == "firemon order verify" && strings.HasSuffix(cmd.Flags().Arg(0), ".cloudplan")) || strings.HasSuffix(stringFlag(cmd, "plan-file"), ".cloudplan") || cmd.Flags().Changed("rollback-of") || cmd.Flags().Changed("script")
 }
 
-func (o *options) cloudJournal(cmd *cobra.Command) string {
-	return cmp.Or(stringFlag(cmd, "journal"), filepath.Join(o.toolDir, "deploy"))
+func (o *options) changeJournal(cmd *cobra.Command) string {
+	return cmp.Or(stringFlag(cmd, "journal"), o.indexedJournal, filepath.Join(o.toolDir, "deploy"))
 }
 
 func (o *options) bindCloudCommands(root *cobra.Command) {
@@ -160,13 +160,13 @@ func (o *options) cloudRead(cmd *cobra.Command) (cloud.Snapshot, error) {
 		if o.read.Live {
 			return s, &usageError{errors.New("固定云观测与 --live 冲突")}
 		}
-		return workflow.LoadFixedCloudSnapshot(ctx, o.cloudJournal(cmd), t, o.snapshotID)
+		return workflow.LoadFixedCloudSnapshot(ctx, o.changeJournal(cmd), t, o.snapshotID)
 	}
 	if o.read.Offline {
 		if cmd.CommandPath() == "firemon collect" {
 			return s, &usageError{errors.New("collect 需要在线读取云端配置")}
 		}
-		return workflow.LoadCloudSnapshot(ctx, o.cloudJournal(cmd), t)
+		return workflow.LoadCloudSnapshot(ctx, o.changeJournal(cmd), t)
 	}
 	api, err := o.openCloud(t.Region)
 	if err != nil {
@@ -179,7 +179,7 @@ func (o *options) cloudRead(cmd *cobra.Command) (cloud.Snapshot, error) {
 	if s.Target != t {
 		return s, errors.New("云端回执与请求的策略表身份不一致")
 	}
-	_, err = workflow.StoreCloudSnapshot(ctx, o.cloudJournal(cmd), s)
+	_, err = workflow.StoreCloudSnapshot(ctx, o.changeJournal(cmd), s)
 	return s, err
 }
 

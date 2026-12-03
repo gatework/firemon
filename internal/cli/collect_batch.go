@@ -16,6 +16,7 @@ import (
 	"github.com/gatework/netops/failure"
 	"github.com/gatework/netops/store"
 	"github.com/gatework/netops/store/backup"
+	"github.com/gatework/netops/store/environment"
 	"github.com/gatework/netops/term"
 )
 
@@ -30,7 +31,8 @@ type collectedMember struct {
 // Each worker owns its CLI options and its diagnostics until batch.Run returns.
 func (o *options) collectBatch(cmd *cobra.Command, configs configurationReader, devices []device.Device) error {
 	ctx := cmd.Context()
-	st, err := store.NewBatch(o.collectDir, o.deps.Now())
+	started := o.deps.Now()
+	st, err := store.NewBatch(o.collectDir, started)
 	if err != nil {
 		return err
 	}
@@ -60,8 +62,12 @@ func (o *options) collectBatch(cmd *cobra.Command, configs configurationReader, 
 	if err := backup.Finish(persist, st, report.files); err != nil {
 		return errors.Join(runErr, progress.Err(), fmt.Errorf("保存快照清单 %s：%w", term.SingleLine(st.Root()), err))
 	}
+	layout := o.deps.layout()
+	if root := layout.DataRoot(); root != "" {
+		report.ID, err = environment.PublishBackup(persist, root, layout.EnvironmentName(o.fleetProfile()), "firemon", st.Root(), started, o.deps.Now())
+	}
 	outputErr := report.print(cmd, o.json)
-	if err := errors.Join(runErr, outputErr, progress.Err()); err != nil {
+	if err := errors.Join(err, runErr, outputErr, progress.Err()); err != nil {
 		return err
 	}
 	if rep.Failed() {
@@ -107,6 +113,7 @@ func (o *options) collectMember(ctx context.Context, configs configurationReader
 // The single-device JSON result retains the ordinary configuration summary.
 type collectionReport struct {
 	*summary
+	ID        string `json:"collection_id,omitempty"`
 	Path      string `json:"path"`
 	Collected int    `json:"collected"`
 	Failed    int    `json:"failed"`

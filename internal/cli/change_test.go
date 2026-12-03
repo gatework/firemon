@@ -57,6 +57,9 @@ func TestChangeCLIRequiresReviewedPlanAndOriginalAttempt(t *testing.T) {
 		t.Fatal(code, out, diag)
 	}
 	resultJSON(t, "change.show", out)
+	if code, out, diag = runEnv(t, env, "", "change", "--show", ref, "--environment", "lab", "--json"); code != 0 || !strings.Contains(out, ref) {
+		t.Fatal("lookup in selected environment", code, out, diag)
+	}
 	// A portable copy of a bound approval must not enter another environment's
 	// journal, even when the selection came from the process rather than a flag.
 	stored, err := workflow.LoadPlan(t.Context(), root, ref)

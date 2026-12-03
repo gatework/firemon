@@ -64,7 +64,10 @@ var (
 )
 
 // Run executes the command line and returns the process exit code.
-func Run(ctx context.Context, args []string, deps Deps) int {
+func Run(ctx context.Context, args []string, deps Deps) (exitCode int) {
+	output := term.NewCommandOutput(deps.Stdout)
+	defer output.Finish(&exitCode)
+	deps.Stdout = output
 	o := &options{deps: &deps}
 	root := o.root(ctx)
 	ncli.Configure(root)
@@ -132,6 +135,7 @@ func (e *usageError) Is(target error) bool { return target == ncli.ErrUsage }
 
 // options are the flags shared by every command.
 type options struct {
+	indexedJournal   string
 	topology         *yamlfile.File
 	discoveredCloud  *cloud.Snapshot
 	cloudTarget      string

@@ -52,7 +52,7 @@ firemon change --apply 回退摘要 --confirm 回退摘要
 
 ## 观测、查询与审计
 
-在线使用 `--topology FILE --cloud-target ID` 选择策略表，SDK 使用官方凭据链。一次身份核验覆盖同一账户下的 Cloud Firewall 与 VPC 资源。默认重新读取 API，`--offline` 读取最近的完整观测，`--snapshot ID` 固定到某次观测。指定自定义 `--journal DIR` 时，采集、变更和随后读取缓存的命令使用同一目录。观测 ID 区分采集时刻与计数，策略配置指纹只随配置和防护证据变化。
+在线使用 `--topology FILE --cloud-target ID` 选择策略表，SDK 使用官方凭据链。一次身份核验覆盖同一账户下的 Cloud Firewall 与 VPC 资源。日常查询读取最近的完整观测。用 `collect` 或显式 `--live` 刷新 API 资料，用 `--snapshot ID` 固定到某次观测。显式 `--journal DIR` 指定该次采集或变更的日志目录。新版本创建的计划及执行回执会在环境库登记所属模块，可在同一环境中按摘要或执行 ID 查看。观测 ID 区分采集时刻与计数，策略配置指纹只随配置和防护证据变化。
 
 ```sh
 firemon collect --topology fleet.yaml --cloud-target prod-in --snapshot-out prod-in.json

@@ -1,16 +1,20 @@
 package cli_test
 
 import (
+	"database/sql"
 	"encoding/json"
+
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/gatework/netops/store/environment"
 )
 
 func TestCloudOperatorLifecycle(t *testing.T) {
-	env := map[string]string{"GATEWORK_DATA_HOME": t.TempDir(), "HOME": t.TempDir()}
+	env := map[string]string{"GATEWORK_DATA_HOME": t.TempDir(), "HOME": t.TempDir(), "GATEWORK_ENVIRONMENT": "branch-lab"}
 	run := func(want int, args ...string) string {
 		t.Helper()
 		code, out, stderr := runEnv(t, env, "", args...)
@@ -72,10 +76,28 @@ func TestCloudOperatorLifecycle(t *testing.T) {
 	if err = os.WriteFile(revised, []byte(strings.Replace(string(edit), "Firemon ACL", "OPS-183 HTTPS", 1)), 0600); err != nil {
 		t.Fatal(err)
 	}
-	edited := run(0, "change", "--plan", "--plan-file", files[0], "--script", revised, "--offline", "--json")
+	edited := run(0, "change", "--plan", "--journal", t.TempDir(), "--plan-file", files[0], "--script", revised, "--offline", "--json")
 	var plan struct{ Result struct{ Digest string } }
 	if err = json.Unmarshal([]byte(edited), &plan); err != nil || plan.Result.Digest == "" || plan.Result.Digest == filepath.Base(base) {
 		t.Fatalf("edited digest %v: %s", err, edited)
+	}
+	shown := run(0, "change", "--show", plan.Result.Digest, "--json")
+	if !strings.Contains(shown, plan.Result.Digest) {
+		t.Fatalf("external journal reference: %s", shown)
+	}
+	dbPath, err := environment.Path(env["GATEWORK_DATA_HOME"], "branch-lab")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := environment.Read(t.Context(), dbPath, func(db *sql.DB) error {
+		var module string
+		err := db.QueryRowContext(t.Context(), "SELECT module FROM v1_plans WHERE plan_id=?", plan.Result.Digest).Scan(&module)
+		if err == nil && module != "firemon" {
+			t.Fatalf("plan owner: %q", module)
+		}
+		return err
+	}); err != nil {
+		t.Fatal(err)
 	}
 	if err = os.WriteFile(revised, []byte(strings.Replace(string(edit), "192.0.2.45/32", "192.0.2.0/24", 1)), 0600); err != nil {
 		t.Fatal(err)

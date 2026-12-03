@@ -245,8 +245,11 @@ func (o *options) renderCloudChange(cmd *cobra.Command, s cloud.Snapshot, r *clo
 	if out == "" {
 		return nil
 	}
-	order, err := workflow.SealCloud(cmd.Context(), o.cloudJournal(cmd), s, r.Intent, change)
+	order, err := workflow.SealCloud(cmd.Context(), o.changeJournal(cmd), s, r.Intent, change)
 	if err != nil {
+		return err
+	}
+	if err := o.indexChange(cmd, "", o.changeJournal(cmd), order.Digest, "", ""); err != nil {
 		return err
 	}
 	if err := disk.PrepareDir(out); err != nil {

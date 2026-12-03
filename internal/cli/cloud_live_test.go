@@ -3,6 +3,7 @@ package cli_test
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -11,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/gatework/netops/store/environment"
 
 	"github.com/gatework/firemon/adapter/aliyun"
 	"github.com/gatework/firemon/internal/cli"
@@ -106,7 +109,7 @@ func TestCloudLiveChangeRefreshesOfflineCLI(t *testing.T) {
 	}
 	selected := []string{"--topology", fixtures + "topology.yaml", "--cloud-target", api.table.Target.ID}
 	run(cli.ExitOK, append([]string{"collect"}, selected...)...)
-	query := append([]string{"search", "--offline", "--src", "192.0.2.45", "--dst", "203.0.113.80", "--service", "443"}, selected...)
+	query := append([]string{"search", "--src", "192.0.2.45", "--dst", "203.0.113.80", "--service", "443"}, selected...)
 	search := func(want int, extra ...string) (cloud.Decision, string) {
 		t.Helper()
 		reads := api.reads
@@ -150,6 +153,20 @@ func TestCloudLiveChangeRefreshesOfflineCLI(t *testing.T) {
 	allowed, _ := search(cli.ExitOK, "--no-design")
 	if allowed.Default || allowed.Verdict != "allowed" || !slices.Equal(allowed.Matches, []string{liveCloudRuleID}) {
 		t.Fatalf("post-apply query: %+v", allowed)
+	}
+	dbPath, err := environment.Path(env["GATEWORK_DATA_HOME"], "default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = environment.Read(t.Context(), dbPath, func(db *sql.DB) error {
+		var id, state, owner string
+		err := db.QueryRowContext(t.Context(), "SELECT a.plan_id,a.status,p.module FROM v1_attempts a JOIN v1_plans p ON p.plan_id=a.plan_id WHERE a.attempt_id=?", r.ID).Scan(&id, &state, &owner)
+		if err == nil && (id != order.Digest || state != r.Status || owner != "firemon") {
+			t.Fatalf("indexed cloud receipt: %s %s %s", id, state, owner)
+		}
+		return err
+	}); err != nil {
+		t.Fatal(err)
 	}
 	applied := r.ID
 	shown := receipt(cli.ExitOK, "change", "--show", applied)

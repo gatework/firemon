@@ -159,10 +159,10 @@ func (o *options) cloudCandidates(cmd *cobra.Command, targets []cloud.Target, re
 func (o *options) discoveryRead(cmd *cobra.Command, t cloud.Target) (cloud.Snapshot, error) {
 	ctx := cmd.Context()
 	if o.snapshotID != "" {
-		return workflow.LoadFixedCloudSnapshot(ctx, o.cloudJournal(cmd), t, o.snapshotID)
+		return workflow.LoadFixedCloudSnapshot(ctx, o.changeJournal(cmd), t, o.snapshotID)
 	}
 	if o.read.Offline || o.file != "" {
-		return workflow.LoadCloudSnapshot(ctx, o.cloudJournal(cmd), t)
+		return workflow.LoadCloudSnapshot(ctx, o.changeJournal(cmd), t)
 	}
 	o.cloudTarget = t.ID
 	defer func() { o.cloudTarget = "" }()
