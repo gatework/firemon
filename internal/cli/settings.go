@@ -297,6 +297,7 @@ func (o *options) overlayCredentials(ctx context.Context, settingsPath, envFile 
 func (d *Deps) layout() nbootstrap.Env {
 	home, _ := os.UserHomeDir()
 	environ := maps.Clone(d.Environ)
+	home = cmp.Or(environ["HOME"], home)
 	if d.Getenv != nil {
 		home = cmp.Or(d.Getenv("HOME"), home)
 		if environ == nil {

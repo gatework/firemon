@@ -1,6 +1,12 @@
 package cli
 
 import (
+	"database/sql"
+	"errors"
+	"io/fs"
+
+	"github.com/gatework/netops/store/environment"
+
 	"os"
 	"path/filepath"
 	"testing"
@@ -13,6 +19,47 @@ import (
 )
 
 // TestLayout uses HOME, so it does not run in parallel.
+func TestInjectedHomeOwnsChangeIndex(t *testing.T) {
+	ambient, injected, fromGetenv := t.TempDir(), t.TempDir(), t.TempDir()
+	t.Setenv("HOME", ambient)
+	for _, tc := range []struct {
+		name    string
+		environ map[string]string
+		getenv  func(string) string
+		want    string
+	}{
+		{"environ", map[string]string{"HOME": injected}, nil, injected},
+		{"getenv", map[string]string{"HOME": injected}, func(k string) string {
+			if k == "HOME" {
+				return fromGetenv
+			}
+			return ""
+		}, fromGetenv},
+		{"process", nil, nil, ambient},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			deps := &Deps{Environ: tc.environ, Getenv: tc.getenv}
+			o := &options{deps: deps}
+			cmd := &cobra.Command{}
+			cmd.SetContext(t.Context())
+			journal := filepath.Join(deps.layout().ToolDir("lab"), "deploy")
+			if err := o.indexChange(cmd, "lab", journal, tc.name, "", ""); err != nil {
+				t.Fatal(err)
+			}
+			for _, home := range []string{ambient, injected, fromGetenv} {
+				path := filepath.Join(home, ".local", "share", "gatework", "lab.sqlite")
+				err := environment.Read(t.Context(), path, func(db *sql.DB) error {
+					var plan string
+					return db.QueryRowContext(t.Context(), "SELECT plan_id FROM v1_plans WHERE plan_id=?", tc.name).Scan(&plan)
+				})
+				if home == tc.want && err != nil || home != tc.want && !errors.Is(err, sql.ErrNoRows) && !errors.Is(err, fs.ErrNotExist) {
+					t.Fatalf("index in %s: %v", home, err)
+				}
+			}
+		})
+	}
+}
+
 func TestLayout(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)

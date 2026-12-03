@@ -4,6 +4,10 @@ All notable changes are documented here, following [Keep a Changelog](https://ke
 
 ## [Unreleased]
 
+## v0.20.1（2026-12-03）
+
+- 指定独立运行环境时，计划与执行索引使用该环境传入的 HOME。显式目录和 Getenv 的优先级保持一致。
+
 ## v0.20.0（2026-12-03）
 
 - 批量采集将成功、失败和中断回执写入环境数据库。计划及执行记录可按 ID 查找所属模块。
