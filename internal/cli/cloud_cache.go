@@ -29,6 +29,9 @@ func (o *options) bindCloudCache(root *cobra.Command) {
 		run := cmd.RunE
 		cmd.RunE = func(cmd *cobra.Command, args []string) error {
 			if o.cloudTarget == "" {
+				if o.deps.operatorEnvironment != "" && cmd.Parent().Name() == "snapshot" {
+					return o.physicalSnapshotView(cmd, args, run)
+				}
 				return run(cmd, args)
 			}
 			return o.cloudCache(cmd, args)

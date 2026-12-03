@@ -4,6 +4,10 @@ All notable changes are documented here, following [Keep a Changelog](https://ke
 
 ## [Unreleased]
 
+## v0.21.0（2026-12-03）
+
+- MCP 操作支持绑定环境、输入工件和控制器目标。策略核查、方案设计及复核分别声明权限，设备变更返回人工执行命令。
+
 ## v0.20.1（2026-12-03）
 
 - 指定独立运行环境时，计划与执行索引使用该环境传入的 HOME。显式目录和 Getenv 的优先级保持一致。

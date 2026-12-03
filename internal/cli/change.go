@@ -74,6 +74,9 @@ func (o *options) changeSource(cmd *cobra.Command) (workflow.Loaded, bootstrap.P
 }
 
 func (o *options) changeCredentials(cmd *cobra.Command, p *workflow.StoredPlan) error {
+	if o.deps.operatorEnvironment != "" && p.Environment != o.deps.operatorEnvironment {
+		return &usageError{errors.New("设备回读要求方案绑定当前服务环境的清单成员")}
+	}
 	getenv := o.deps.Getenv
 	layout := o.deps.layout()
 	envFile, _ := cmd.Flags().GetString("env-file")

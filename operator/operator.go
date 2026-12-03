@@ -3,50 +3,259 @@ package operator
 
 import (
 	"context"
+	"io"
+	"maps"
+	"slices"
 	"strings"
+
+	"github.com/spf13/cobra"
 
 	domain "github.com/gatework/firemon/internal/cli"
 	op "github.com/gatework/netops/operator"
 )
 
-// Operations returns the executable tasks and human-operated routes.
-func Operations() []op.Operation {
-	ops := op.Catalog(domain.OperatorCommands(), domain.RunOperation, []op.Route{
-		{Path: "zones.suggest", Effect: "read", Flags: "src dst snapshot"},
-		{Path: "converge", Effect: "read", Flags: "snapshot cloud-target"},
-		{Path: "converge.plan", Effect: "plan", Flags: "finding snapshot"},
-		{Path: "hits.collect", Effect: "collect", Flags: "cloud-target"},
-		{Path: "cache.status", Effect: "read"},
-		{Path: "search", Effect: "read", Flags: "src dst service snapshot cloud-target require-explicit", Required: "src dst service", Fixed: []string{"--no-design"}},
-		{Path: "nat", Effect: "read", Flags: "ip service virtual-router snapshot cloud-target"},
-		{Path: "usage", Effect: "read", Flags: "addr include-any snapshot"},
-		{Path: "audit", Effect: "read", Flags: "snapshot cloud-target"},
-		{Path: "health", Effect: "read", Flags: "fail-on snapshot"},
-		{Path: "hits.show", Effect: "read", Flags: "name"},
-		{Path: "predefined-service", Effect: "read"},
-		{Path: "collect", Effect: "collect", Flags: "parallel cloud-target"},
-		{Path: "change", Effect: "plan", Action: "plan", Flags: "src dst service snapshot cloud-target require-explicit", Required: "src dst service"},
-		{Path: "settings.show", Effect: "read"},
-		{Path: "settings.validate", Effect: "read"},
-		{Path: "snapshot.list", Effect: "read"},
-		{Path: "snapshot.show", Effect: "read", Operands: "target"},
-		{Path: "change", Effect: "read", Action: "show"},
-		{Path: "change", Effect: "operator_cli", Action: "apply"},
-		{Path: "change", Effect: "verify", Action: "verify"},
-	})
-	for _, route := range []struct{ id, desc, options string }{
-		{"cloud_review", "人工重放已审批云方案的编辑脚本，校验申请范围并生成新摘要。", "--plan --plan-file APPROVED.cloudplan --script REVISED.fw --offline"},
-		{"cloud_rollback", "根据已执行的云变更摘要生成回退方案。", "--plan --rollback-of PLAN_DIGEST --offline"},
-	} {
-		path := append([]string{"firemon", "change"}, strings.Fields(route.options)...)
-		item := op.Operation{ID: "firemon.change." + route.id, Description: route.desc, Usage: strings.Join(path, " "), Effect: "operator_cli", Route: path, InputSchema: map[string]any{"type": "object", "properties": map[string]any{}, "additionalProperties": false}, OutputSchema: op.ResultSchema()}
-		item.Invoke = func(ctx context.Context, _ map[string]any) (map[string]any, error) {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			return op.Handoff(item), nil
+// Operations exposes Firemon using the caller-selected suite environment.
+func Operations() []op.Operation { return catalog(scope{}) }
+
+// OperationsForEnvironment binds the HTTP catalog to one environment and its
+// shared artifact directory. An empty environment selects standalone default.
+func OperationsForEnvironment(environment, artifactRoot string) []op.Operation {
+	return catalog(scope{environment: environment, artifacts: artifactRoot, bound: true})
+}
+
+type task struct {
+	path, action, effect, flags, files, required, description string
+	fixed                                                     []string
+}
+
+func tasks() []task {
+	const selectors = "vendor snapshot timezone cloud-target "
+	const sources = "device-config predefined-service cloud-snapshot topology"
+	const query = "src dst service from-zone to-zone virtual-router strict at user url-category flow-page require-explicit "
+	const design = "description egress name nat nat-ip nat-port no-log schedule until "
+	return []task{
+		{path: "search", effect: "read", flags: selectors + query, files: sources + " file", fixed: []string{"--no-design"}, description: "离线核查访问、规则和路径。提供源、目的、服务，或 CSV 工单 file。"},
+		{path: "search", action: "plan", effect: "plan", flags: selectors + query + design, files: sources + " file", fixed: []string{"--offline"}, description: "设计单条访问或批量 CSV 工单，可导出已验证的变更及整单文件。"},
+		{path: "search", action: "live", effect: "collect", flags: "src dst service from-zone to-zone virtual-router strict user url-category cloud-target require-explicit resolve", fixed: []string{"--live", "--no-design"}, required: "src dst service", description: "在所选环境中在线核查访问，支持实时解析域名。"},
+		{path: "parse", effect: "read", flags: selectors + "dump", files: sources},
+		{path: "zones.suggest", effect: "read", flags: selectors, files: sources},
+		{path: "converge", effect: "read", flags: selectors + "cluster min-window", files: sources + " hits hits-dir"},
+		{path: "converge.plan", effect: "plan", flags: selectors + "finding cluster min-window", files: sources + " hits hits-dir", fixed: []string{"--offline"}},
+		{path: "hits.collect", effect: "collect", flags: selectors, files: "predefined-service"},
+		{path: "hits.collect", action: "cached", effect: "read", flags: selectors, files: "predefined-service cloud-snapshot", description: "查看所选环境已归档的策略计数。"},
+		{path: "cache.status", effect: "read", flags: "vendor"},
+		{path: "cache.import", effect: "collect", flags: "cloud-target vendor", files: "file topology", required: "file"},
+		{path: "cache.import", action: "preview", effect: "read", flags: "cloud-target vendor", files: "file topology", required: "file", fixed: []string{"--dry-run"}, description: "预览所选清单的备份或云观测导入结果。"},
+		{path: "nat", effect: "read", flags: selectors + "ip src dst service virtual-router", files: sources},
+		{path: "usage", effect: "read", flags: selectors + "addr include-any", files: sources},
+		{path: "audit", effect: "read", flags: selectors, files: sources},
+		{path: "health", effect: "read", flags: selectors + "fail-on cluster", files: sources},
+		{path: "hits.show", effect: "read", flags: "name", files: "hits-dir", required: "name"},
+		{path: "hits.import", effect: "collect", flags: selectors + "name", files: "file predefined-service", required: "file name"},
+		{path: "predefined-service", effect: "read", flags: selectors, files: sources},
+		{path: "collect", effect: "collect", flags: "parallel cloud-target vendor timezone", files: "predefined-service"},
+		{path: "block", effect: "plan", flags: selectors + "src dst service description name no-log", files: sources, fixed: []string{"--offline"}},
+		{path: "migrate", effect: "plan", flags: selectors + "to", files: sources + " mapping", required: "to", fixed: []string{"--offline"}},
+		{path: "migrate", action: "template", effect: "plan", flags: selectors + "to", files: sources, required: "to", fixed: []string{"--offline"}, description: "从源配置生成目标厂商迁移映射模板。"},
+		{path: "order.verify", effect: "read", flags: "timezone snapshot", files: "file predefined-service", required: "file"},
+		{path: "change", action: "plan", effect: "plan", flags: selectors + "src dst service from-zone to-zone virtual-router require-explicit " + design, files: "plan-file cloud-snapshot predefined-service", fixed: []string{"--offline"}},
+		{path: "change", action: "show", effect: "read"},
+		{path: "change", action: "show_file", effect: "read", files: "file", required: "file", description: "离线审阅已导出的单设备审批文件或云方案。"},
+		{path: "change", action: "apply", effect: "operator_cli", description: "由运维人员核对计划摘要并执行已审批的设备或云变更。"},
+		{path: "change", action: "verify", effect: "verify", description: "用原执行回执回读复核所选环境的设备或云目标。"},
+		{path: "change", action: "cloud_review", effect: "plan", files: "plan-file reviewed-script", required: "plan-file reviewed-script", fixed: []string{"--plan", "--offline"}, description: "按原云方案约束离线复核已编辑脚本并生成新摘要。"},
+		{path: "change", action: "cloud_rollback", effect: "plan", flags: "rollback-of", required: "rollback-of", fixed: []string{"--plan", "--offline"}, description: "依据已执行的云方案摘要编制回退方案。"},
+		{path: "settings.show", effect: "read"},
+		{path: "settings.validate", effect: "read", files: "file"},
+		{path: "settings.import", effect: "operator_cli", description: "通过 CLI 安装或替换用户默认设置。"},
+		{path: "settings.import", action: "preview", effect: "read", files: "file", required: "file", fixed: []string{"--dry-run"}, description: "预览将工件中的设置安装为默认设置。"},
+		{path: "snapshot.list", effect: "read", flags: "cloud-target vendor", files: "topology"},
+		{path: "snapshot.show", effect: "read", flags: "cloud-target vendor", files: "topology"},
+	}
+}
+
+type scope struct {
+	environment, artifacts string
+	bound                  bool
+}
+
+type invocationKey struct{}
+
+func catalog(s scope) []op.Operation {
+	root := domain.OperatorCommands()
+	var routes []op.Route
+	definitions := map[string]task{}
+	for _, t := range tasks() {
+		route := op.Route{Path: t.path, Action: t.action, Effect: t.effect, Flags: t.flags, Fixed: t.fixed}
+		if t.path == "snapshot.show" {
+			route.Operands = "target"
 		}
-		ops = append(ops, item)
+		if t.action == "cloud_rollback" {
+			route.Required = "rollback-of"
+		}
+		if t.action == "live" {
+			route.Required = t.required
+		}
+		if t.path == "migrate" {
+			route.Required = "to"
+		}
+		routes = append(routes, route)
+		id := "firemon." + t.path
+		if t.action != "" {
+			id += "." + t.action
+		}
+		definitions[id] = t
+	}
+	ops := op.Catalog(root, func(ctx context.Context, args []string, out, errOut io.Writer) int {
+		call, ok := ctx.Value(invocationKey{}).(*invocation)
+		if !ok {
+			return domain.ExitUsage
+		}
+		return call.run(ctx, args, out, errOut)
+	}, routes)
+	for i := range ops {
+		t, ok := definitions[ops[i].ID]
+		if !ok {
+			continue
+		}
+		cmd, _, _ := root.Find(strings.Split(t.path, "."))
+		configure(&ops[i], t, cmd, s)
 	}
 	return ops
+}
+
+func configure(item *op.Operation, t task, cmd *cobra.Command, s scope) {
+	if t.description != "" {
+		item.Description = t.description
+	}
+	fields, _ := item.InputSchema["properties"].(map[string]any)
+	if t.effect == "operator_cli" {
+		handoff(item, t, fields)
+		return
+	}
+	if s.bound {
+		delete(fields, "environment")
+	}
+	fileFlags := declare(item, t, cmd, fields)
+	invoke := item.Invoke
+	id := item.ID
+	item.Invoke = func(ctx context.Context, in map[string]any) (map[string]any, error) {
+		args := maps.Clone(in)
+		if args == nil {
+			args = map[string]any{}
+		}
+		for k := range strings.FieldsSeq(t.required) {
+			if args[k] == nil {
+				return invalid(id), nil
+			}
+		}
+		for k := range args {
+			if _, ok := fields[k]; !ok {
+				return invalid(id), nil
+			}
+		}
+		call, err := s.invocation(ctx, t, args, fileFlags)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return invalid(id), nil
+		}
+		defer call.close()
+		doc, err := invoke(context.WithValue(ctx, invocationKey{}, call), args)
+		if err != nil {
+			return nil, err
+		}
+		return call.finish(ctx, doc)
+	}
+}
+
+func handoff(item *op.Operation, t task, fields map[string]any) {
+	switch t.path {
+	case "change":
+		fields["reference"] = map[string]any{"type": "string", "pattern": "^[a-f0-9]{64}$", "x-gatework-cli-placeholder": "PLAN_DIGEST", "description": "已审阅的完整方案摘要"}
+		item.Route = []string{"firemon", "change", "--apply", "PLAN_DIGEST", "--confirm", "PLAN_DIGEST"}
+		item.Usage = "当前 CLI：firemon change --apply PLAN_DIGEST --confirm PLAN_DIGEST；v0.16.1：firemon change apply PLAN_DIGEST --confirm PLAN_DIGEST"
+	case "settings.import":
+		item.Route = []string{"firemon", "settings", "import", "FILE"}
+		item.Usage = "firemon settings import FILE [--replace]"
+	}
+	opCopy := *item
+	item.Invoke = func(ctx context.Context, _ map[string]any) (map[string]any, error) {
+		return op.Handoff(opCopy), ctx.Err()
+	}
+}
+func declare(item *op.Operation, t task, cmd *cobra.Command, fields map[string]any) map[string]string {
+	fileFlags := make(map[string]string)
+	for field := range strings.FieldsSeq(t.files) {
+		flag := fileFlag(t, field)
+		if cmd.Flag(flag) == nil && flag != "" && flag != "show" && flag != "script" {
+			continue
+		}
+		fields[field] = map[string]any{"type": "string", "minLength": 1, "description": "当前环境 artifacts 目录下的相对路径：" + field}
+		fileFlags[field] = flag
+	}
+	if _, ok := fileFlags["device-config"]; ok {
+		fields["management-ip"] = map[string]any{"type": "string", "description": "本地配置所属设备的管理 IP，用于标识离线导出的方案；需同时指定 device-config。"}
+	}
+	if t.required != "" {
+		required, _ := item.InputSchema["required"].([]string)
+		for field := range strings.FieldsSeq(t.required) {
+			if !slices.Contains(required, field) {
+				required = append(required, field)
+			}
+		}
+		item.InputSchema["required"] = required
+	}
+	if t.path == "search" && t.action != "live" {
+		item.InputSchema["oneOf"] = []any{map[string]any{"required": []string{"src", "dst", "service"}}, map[string]any{"required": []string{"file"}}}
+	}
+	if t.path == "change" && t.action == "plan" {
+		item.InputSchema["oneOf"] = []any{map[string]any{"required": []string{"src", "dst", "service"}}, map[string]any{"required": []string{"plan-file"}}}
+	}
+	if t.path == "search" || t.path == "health" {
+		fields["report-format"] = map[string]any{"type": "string", "enum": []string{"json", "text", "markdown"}}
+	}
+	if f := cmd.Flag("verbose"); f != nil && t.action != "cloud_review" && t.action != "cloud_rollback" {
+		value := map[string]any{"type": "integer", "minimum": 0, "maximum": 2}
+		if f.Value.Type() == "bool" {
+			value = map[string]any{"type": "boolean"}
+		}
+		fields["verbose"] = value
+	}
+	if t.exportable() && t.action != "template" {
+		fields["export"] = map[string]any{"type": "boolean", "description": "生成新工件包，并返回其中的相对文件名"}
+	}
+	if t.path == "converge.plan" {
+		fields["export"] = map[string]any{"oneOf": []any{map[string]any{"type": "boolean"}, map[string]any{"type": "string", "enum": []string{"scripts", "plans"}}}, "description": "true 导出脚本和审批包；scripts 仅脚本，plans 仅审批包。"}
+	}
+	if t.path == "change" && t.action == "cloud_rollback" {
+		fields["rollback-of"] = map[string]any{"type": "string", "pattern": "^[a-f0-9]{64}$"}
+	}
+	return fileFlags
+}
+
+func fileFlag(t task, field string) string {
+	if field == "reviewed-script" {
+		return "script"
+	}
+	if field != "file" {
+		return field
+	}
+	switch t.path {
+	case "change":
+		return "show"
+	case "order.verify", "cache.import", "settings.import", "settings.validate":
+		return ""
+	default:
+		return "file"
+	}
+}
+
+func (t task) exportable() bool {
+	return t.path == "collect" || t.path == "block" || t.path == "converge.plan" || t.path == "migrate" || t.path == "search" && t.action == "plan"
+}
+
+func invalid(id string) map[string]any {
+	return map[string]any{"schema": id + ".error.v1", "status": "invalid", "result": nil, "evidence": []any{}, "issues": []any{map[string]string{"code": "invalid_arguments"}}, "next_actions": []any{}}
 }

@@ -170,6 +170,9 @@ func (o *options) runCloudChange(cmd *cobra.Command, ref string, verify bool) (b
 	if err != nil || !ok {
 		return ok, err
 	}
+	if err := o.checkOperatorTarget(order.Baseline.Target); err != nil {
+		return true, err
+	}
 	action, confirm := "apply", stringFlag(cmd, "confirm")
 	if verify {
 		action = "verify"
@@ -317,4 +320,16 @@ func (o *options) cacheCloudReadback(cmd *cobra.Command, r workflow.CloudResult,
 	}
 	_, err := o.cloudConfig(cmd.Context(), actual)
 	return err
+}
+
+func (o *options) checkOperatorTarget(want cloud.Target) error {
+	if o.deps.operatorEnvironment == "" {
+		return nil
+	}
+	o.cloudTarget = want.ID
+	target, err := o.lookupCloudTarget()
+	if err != nil || target != want {
+		return &usageError{errors.New("云端回读要求方案绑定服务拓扑中登记的策略表")}
+	}
+	return nil
 }

@@ -56,6 +56,7 @@ func (o *options) resolveDefaults(cmd *cobra.Command) error {
 	if err != nil {
 		return &usageError{err}
 	}
+	settings = o.operatorSettings(settings)
 	if err := o.selectStorage(cmd, layout, settings.Environment); err != nil {
 		return err
 	}
@@ -68,7 +69,7 @@ func (o *options) resolveDefaults(cmd *cobra.Command) error {
 		return o.applyFileDefaults(cmd, path, settings, getenv)
 	}
 	if cmd.Parent() != nil && (cmd.Parent().Name() == "snapshot" || cmd.Parent().Name() == "cache") {
-		o.profile, err = layout.ReadEnvironment(cmd.Context(), o.read.Environment, settings.Environment)
+		o.profile, err = o.readEnvironment(cmd.Context(), layout, settings.Environment)
 		return err
 	}
 	if cmd.CommandPath() == "firemon order verify" {
@@ -106,6 +107,9 @@ func (o *options) selectStorage(cmd *cobra.Command, layout nbootstrap.Env, confi
 	if err != nil {
 		return &usageError{err}
 	}
+	if o.deps.operatorEnvironment != "" && name != o.deps.operatorEnvironment {
+		return &usageError{errors.New("服务环境与当前配置不一致")}
+	}
 	if selection != "default" {
 		o.environmentName = name
 	}
@@ -135,7 +139,7 @@ func (o *options) resolveOrderInput(cmd *cobra.Command, layout nbootstrap.Env, s
 		}
 		return o.resolveSnapshot(cmd, layout, settings)
 	}
-	profile, err := layout.ReadEnvironment(cmd.Context(), o.read.Environment, settings.Environment)
+	profile, err := o.readEnvironment(cmd.Context(), layout, settings.Environment)
 	o.profile = profile
 	return err
 }
@@ -152,6 +156,9 @@ func (o *options) resolveSnapshot(cmd *cobra.Command, layout nbootstrap.Env, set
 		set, err := cachecmd.Pinned(cmd.Context(), layout, o.read.Environment, settings.Environment, o.snapshotID)
 		if err != nil {
 			return err
+		}
+		if o.deps.operatorEnvironment != "" && !firewallSnapshot(set, o.deps.operatorEnvironment) {
+			return ncli.ErrNoData
 		}
 		if set.Manifest.Kind != "configuration" {
 			return &usageError{fmt.Errorf("firemon 需要配置备份快照")}
@@ -230,7 +237,8 @@ func (o *options) resolveEnvironment(cmd *cobra.Command, layout nbootstrap.Env, 
 	if o.read.Live && localFleet {
 		return &usageError{fmt.Errorf("--live 需要设备环境或在线设备")}
 	}
-	if o.read.Offline && !pinned && !localFleet && o.fleetProfile() == nil && cmd.Name() != "hits" {
+	vendorServices := cmd.Name() == "predefined-service" && o.vendor != ""
+	if o.read.Offline && !pinned && !localFleet && o.fleetProfile() == nil && cmd.Name() != "hits" && !vendorServices {
 		return &usageError{fmt.Errorf("--offline 需要固定输入或环境查询")}
 	}
 	return nil
@@ -238,11 +246,11 @@ func (o *options) resolveEnvironment(cmd *cobra.Command, layout nbootstrap.Env, 
 
 func (o *options) readProfile(cmd *cobra.Command, layout nbootstrap.Env, settings yamlfile.Settings) error {
 	var err error
-	o.profile, err = layout.ReadEnvironment(cmd.Context(), o.read.Environment, settings.Environment)
+	o.profile, err = o.readEnvironment(cmd.Context(), layout, settings.Environment)
 	if err != nil {
 		return &usageError{err}
 	}
-	if o.profile != nil || o.noSettings || o.single() || (cmd.CommandPath() != "firemon collect" && cmd.CommandPath() != "firemon search") {
+	if o.deps.operatorEnvironment != "" || o.profile != nil || o.noSettings || o.single() || (cmd.CommandPath() != "firemon collect" && cmd.CommandPath() != "firemon search") {
 		return nil
 	}
 	if err := o.applyFileDefaults(cmd, o.settings, settings, o.deps.Getenv); err != nil {

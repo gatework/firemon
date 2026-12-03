@@ -23,20 +23,22 @@ import (
 )
 
 func newCacheCmd(o *options, group cachecmd.Factory) *cobra.Command {
-	parent := group(func(cmd *cobra.Command) (cachecmd.Scope, error) {
-		if o.profile == nil {
-			return cachecmd.Scope{}, &usageError{fmt.Errorf("请使用 --environment 指定设备环境")}
-		}
-		sel, filter, err := o.firewallSelection()
-		if err != nil {
-			return cachecmd.Scope{}, err
-		}
-		return cachecmd.Open(cmd.Context(), *o.profile, sel, filter.Match)
-	})
+	parent := group(o.cacheScope)
 	parent.PersistentFlags().StringVar(&o.read.Environment, "environment", "", "设备清单与缓存所属环境")
 	parent.PersistentFlags().StringArrayVar(&o.read.Select, "select", nil, "设备选择器，可重复")
 	parent.PersistentFlags().StringArrayVar(&o.read.Exclude, "exclude", nil, "排除设备")
 	return parent
+}
+
+func (o *options) cacheScope(cmd *cobra.Command) (cachecmd.Scope, error) {
+	if o.profile == nil {
+		return cachecmd.Scope{}, &usageError{fmt.Errorf("请使用 --environment 指定设备环境")}
+	}
+	sel, filter, err := o.firewallSelection()
+	if err != nil {
+		return cachecmd.Scope{}, err
+	}
+	return cachecmd.Open(cmd.Context(), *o.profile, sel, filter.Match)
 }
 
 func (o *options) firewallSelection() (device.Selector, netconnector.FirewallFilter, error) {

@@ -30,6 +30,7 @@ import (
 
 // Deps are the process resources the commands use.
 type Deps struct {
+	operatorEnvironment string
 	// CloudClient supplies a scoped Cloud Firewall client. A nil factory uses the signed official SDK.
 	CloudClient func(region string) (workflow.CloudAPI, error)
 	Interactive bool
@@ -211,6 +212,10 @@ func (o *options) root(ctx context.Context) *cobra.Command {
 	}
 	root.SetContext(ctx)
 	settingsCmd := settings.Command(deps.layout(), settings.WithSnapshotIDs(func(body []byte) error { _, err := yamlfile.ParseSettings(body); return err }, "snapshot"))
+	if deps.operatorEnvironment != "" {
+		show, _, _ := settingsCmd.Find([]string{"show"})
+		show.RunE = o.showOperatorSettings
+	}
 	validate, _, _ := settingsCmd.Find([]string{"validate"})
 	validate.PreRunE = func(_ *cobra.Command, args []string) error {
 		if len(args) == 0 && o.noSettings {
