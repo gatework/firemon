@@ -63,6 +63,17 @@ func sealedAccess(t *testing.T, text string, plan *design.Plan, target ndevice.D
 	return path, doc
 }
 
+// Keep the CLI's receipt index and configuration inside the current test.
+func historyEnvironment(t *testing.T) map[string]string {
+	t.Helper()
+	home := t.TempDir()
+	return map[string]string{
+		"HOME":                 home,
+		"GATEWORK_CONFIG_HOME": filepath.Join(home, "config"),
+		"GATEWORK_DATA_HOME":   filepath.Join(home, "data"),
+	}
+}
+
 // The CLI has no credentials or transport in this invocation. Every prior
 // outcome, including a partial device write, must be available before SSH.
 func assertOfflineReceipt(t *testing.T, reviewPath, dir string, success bool, persist, snapshot deploy.Phase) {
@@ -77,7 +88,7 @@ func assertOfflineReceipt(t *testing.T, reviewPath, dir string, success bool, pe
 		t.Fatal(err)
 	}
 	code := cli.Run(t.Context(), []string{"change", "--apply", string(doc.Digest()), "--plan-file", reviewPath, "--confirm", string(doc.Digest()), "--no-settings", "--json", "--journal", dir}, cli.Deps{
-		Stdout: &out, Stderr: &stderr, Getenv: func(string) string { return "" }, Now: func() time.Time { return now },
+		Environ: historyEnvironment(t), Stdout: &out, Stderr: &stderr, Getenv: func(string) string { return "" }, Now: func() time.Time { return now },
 	})
 	var result struct {
 		Result struct {
@@ -240,7 +251,7 @@ func TestReviewedHistoryWithOlderInventoryID(t *testing.T) {
 	}
 	var out, stderr bytes.Buffer
 	code := cli.Run(t.Context(), []string{"change", "--apply", string(other.Digest()), "--plan-file", otherPath, "--confirm", string(other.Digest()), "--no-settings", "--json", "--journal", dir},
-		cli.Deps{Stdout: &out, Stderr: &stderr, Getenv: func(string) string { return "" }})
+		cli.Deps{Environ: historyEnvironment(t), Stdout: &out, Stderr: &stderr, Getenv: func(string) string { return "" }})
 	var result struct {
 		Result struct {
 			workflow.AttemptResult

@@ -3,6 +3,7 @@ package netconnector_test
 import (
 	"context"
 	"errors"
+	"os"
 	"slices"
 	"testing"
 	"time"
@@ -19,6 +20,22 @@ import (
 	"github.com/gatework/firemon/hits"
 	"github.com/gatework/firemon/vendors/paloalto"
 )
+
+// Scripted device sessions keep their transcripts inside this test run.
+func TestMain(m *testing.M) {
+	dir, err := os.MkdirTemp("", "firemon-scripted-recordings-*")
+	if err != nil {
+		panic(err)
+	}
+	if err := os.Setenv("EXPECT_RECORD_DIR", dir); err != nil {
+		panic(err)
+	}
+	code := m.Run()
+	if err := os.RemoveAll(dir); err != nil {
+		panic(err)
+	}
+	os.Exit(code)
+}
 
 func TestNew(t *testing.T) {
 	t.Parallel()
