@@ -11,7 +11,7 @@ require (
 	github.com/aliyun/credentials-go v1.4.5
 	github.com/gatework/expect v0.7.0
 	github.com/gatework/net-connector v0.21.0
-	github.com/gatework/netops v0.22.0
+	github.com/gatework/netops v0.23.0
 	github.com/google/go-cmp v0.7.0
 	github.com/spf13/cobra v1.10.2
 	github.com/spf13/pflag v1.1.0

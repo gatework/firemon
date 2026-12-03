@@ -139,7 +139,7 @@ func TestBatchInputDiagnostics(t *testing.T) {
 		Error string
 	}
 	if err := json.Unmarshal(resultJSON(t, "search", out), &results); err != nil || code != cli.ExitUsage || len(results) != 2 ||
-		results[0].Ticket.ID != "工单-001" || results[0].Ticket.Line != 3 || results[1].Error == "" || !strings.Contains(diag, "第 4 行") {
+		results[0].Ticket.ID != "工单-001" || results[0].Ticket.Line != 3 || results[1].Error == "" || results[1].Ticket.Line != 4 || strings.TrimSpace(diag) != "invalid_arguments" {
 		t.Fatalf("exit %d: %s%s", code, out, diag)
 	}
 	if _, err := os.Stat(plans); !os.IsNotExist(err) {
@@ -419,7 +419,7 @@ func TestSearch_CurrentPermitWithWiderRequest(t *testing.T) {
 		t.Fatalf("unverified schedule exported %v, %v: %d %s%s", files, err, code, out, diag)
 	}
 	code, out, diag = run(t, "", slices.Concat(cfg, []string{"--file", csv, "--at", "2026-11-17T10:00:00Z", "--json"})...)
-	if code != cli.ExitUsage || !json.Valid([]byte(out)) || !strings.Contains(diag, "第 1 行") || !strings.Contains(diag, "--at") {
+	if code != cli.ExitUsage || !json.Valid([]byte(out)) || !strings.Contains(out, "--at") || strings.TrimSpace(diag) != "invalid_arguments" {
 		t.Errorf("as-of lookup with a grant window: %d %s%s", code, out, diag)
 	}
 }

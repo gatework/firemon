@@ -87,7 +87,9 @@ func (o *options) block(cmd *cobra.Command, req blockRequest) error {
 	opts := intakeOptions(platforms, fws)
 	in, err := intake.Parse(req.src, req.dst, req.service, opts)
 	if err != nil {
-		printNotes(inputPrinter(cmd, o.json), in.Notes)
+		if !o.json {
+			printNotes(&printer{w: cmd.OutOrStdout()}, in.Notes)
+		}
 		return &usageError{err}
 	}
 	intent := design.ForScope(in.Scope())

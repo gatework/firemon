@@ -20,7 +20,10 @@ func Operations() []op.Operation { return catalog(scope{}) }
 // OperationsForEnvironment binds the HTTP catalog to one environment and its
 // shared artifact directory. An empty environment selects standalone default.
 func OperationsForEnvironment(environment, artifactRoot string) []op.Operation {
-	return catalog(scope{environment: environment, artifacts: artifactRoot, bound: true})
+	items := catalog(scope{environment: environment, artifacts: artifactRoot, bound: true})
+	return op.BindManagedChange(items, "firemon", environment, func(ctx context.Context, argv []string, out, diagnostics io.Writer) int {
+		return domain.RunOperatorEnvironment(ctx, environment, argv, out, diagnostics)
+	})
 }
 
 type task struct {
@@ -29,34 +32,35 @@ type task struct {
 }
 
 func tasks() []task {
-	const selectors = "vendor snapshot timezone cloud-target "
+	const deviceScope = "vendor snapshot timezone "
+	const selectors = deviceScope + "cloud-target "
 	const sources = "device-config predefined-service cloud-snapshot topology"
 	const query = "src dst service from-zone to-zone virtual-router strict at user url-category flow-page require-explicit "
-	const design = "description egress name nat nat-ip nat-port no-log schedule until "
+	const design = "description egress name nat nat-ip nat-port no-log schedule "
 	return []task{
 		{path: "search", effect: "read", flags: selectors + query, files: sources + " file", fixed: []string{"--no-design"}, description: "离线核查访问、规则和路径。提供源、目的、服务，或 CSV 工单 file。"},
-		{path: "search", action: "plan", effect: "plan", flags: selectors + query + design, files: sources + " file", fixed: []string{"--offline"}, description: "设计单条访问或批量 CSV 工单，可导出已验证的变更及整单文件。"},
+		{path: "search", action: "plan", effect: "plan", flags: selectors + query + design + "until", files: sources + " file", fixed: []string{"--offline"}, description: "设计单条访问或批量 CSV 工单，可导出已验证的变更及整单文件。"},
 		{path: "search", action: "live", effect: "collect", flags: "src dst service from-zone to-zone virtual-router strict user url-category cloud-target require-explicit resolve", fixed: []string{"--live", "--no-design"}, required: "src dst service", description: "在所选环境中在线核查访问，支持实时解析域名。"},
 		{path: "parse", effect: "read", flags: selectors + "dump", files: sources},
-		{path: "zones.suggest", effect: "read", flags: selectors, files: sources},
+		{path: "zones.suggest", effect: "read", flags: deviceScope, files: sources},
 		{path: "converge", effect: "read", flags: selectors + "cluster min-window", files: sources + " hits hits-dir"},
-		{path: "converge.plan", effect: "plan", flags: selectors + "finding cluster min-window", files: sources + " hits hits-dir", fixed: []string{"--offline"}},
-		{path: "hits.collect", effect: "collect", flags: selectors, files: "predefined-service"},
-		{path: "hits.collect", action: "cached", effect: "read", flags: selectors, files: "predefined-service cloud-snapshot", description: "查看所选环境已归档的策略计数。"},
+		{path: "converge.plan", effect: "plan", flags: deviceScope + "finding cluster min-window", files: sources + " hits hits-dir", fixed: []string{"--offline"}},
+		{path: "hits.collect", effect: "collect", flags: "vendor timezone cloud-target ", files: "predefined-service"},
+		{path: "hits.collect", action: "cached", effect: "read", flags: "vendor timezone cloud-target ", files: "predefined-service cloud-snapshot", description: "查看所选环境已归档的策略计数。"},
 		{path: "cache.status", effect: "read", flags: "vendor"},
 		{path: "cache.import", effect: "collect", flags: "cloud-target vendor", files: "file topology", required: "file"},
 		{path: "cache.import", action: "preview", effect: "read", flags: "cloud-target vendor", files: "file topology", required: "file", fixed: []string{"--dry-run"}, description: "预览所选清单的备份或云观测导入结果。"},
 		{path: "nat", effect: "read", flags: selectors + "ip src dst service virtual-router", files: sources},
-		{path: "usage", effect: "read", flags: selectors + "addr include-any", files: sources},
+		{path: "usage", effect: "read", flags: deviceScope + "addr include-any", files: sources},
 		{path: "audit", effect: "read", flags: selectors, files: sources},
-		{path: "health", effect: "read", flags: selectors + "fail-on cluster", files: sources},
+		{path: "health", effect: "read", flags: deviceScope + "cluster", files: sources},
 		{path: "hits.show", effect: "read", flags: "name", files: "hits-dir", required: "name"},
-		{path: "hits.import", effect: "collect", flags: selectors + "name", files: "file predefined-service", required: "file name"},
-		{path: "predefined-service", effect: "read", flags: selectors, files: sources},
+		{path: "hits.import", effect: "collect", flags: deviceScope + "name", files: "file predefined-service", required: "file name"},
+		{path: "predefined-service", effect: "read", flags: deviceScope, files: sources},
 		{path: "collect", effect: "collect", flags: "parallel cloud-target vendor timezone", files: "predefined-service"},
 		{path: "block", effect: "plan", flags: selectors + "src dst service description name no-log", files: sources, fixed: []string{"--offline"}},
-		{path: "migrate", effect: "plan", flags: selectors + "to", files: sources + " mapping", required: "to", fixed: []string{"--offline"}},
-		{path: "migrate", action: "template", effect: "plan", flags: selectors + "to", files: sources, required: "to", fixed: []string{"--offline"}, description: "从源配置生成目标厂商迁移映射模板。"},
+		{path: "migrate", effect: "plan", flags: deviceScope + "to", files: sources + " mapping", required: "to", fixed: []string{"--offline"}},
+		{path: "migrate", action: "template", effect: "plan", flags: deviceScope + "to", files: sources, required: "to", fixed: []string{"--offline"}, description: "从源配置生成目标厂商迁移映射模板。"},
 		{path: "order.verify", effect: "read", flags: "timezone snapshot", files: "file predefined-service", required: "file"},
 		{path: "change", action: "plan", effect: "plan", flags: selectors + "src dst service from-zone to-zone virtual-router require-explicit " + design, files: "plan-file cloud-snapshot predefined-service", fixed: []string{"--offline"}},
 		{path: "change", action: "show", effect: "read"},
@@ -120,6 +124,9 @@ func catalog(s scope) []op.Operation {
 		}
 		cmd, _, _ := root.Find(strings.Split(t.path, "."))
 		configure(&ops[i], t, cmd, s)
+	}
+	if s.bound {
+		return managedAccess(ops)
 	}
 	return ops
 }

@@ -13,6 +13,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gatework/netops/operator"
+
 	"github.com/spf13/cobra"
 
 	nboot "github.com/gatework/netops/bootstrap"
@@ -279,6 +281,15 @@ func (o *options) showChange(cmd *cobra.Command, root, ref string, verbosity int
 		p, err := workflow.LoadPlan(cmd.Context(), root, ref)
 		if err != nil {
 			return err
+		}
+		if operator.ReviewingChange(cmd.Context()) {
+			if p.Environment != o.deps.operatorEnvironment {
+				return errors.New("firemon: managed plan environment mismatch")
+			}
+			return operator.ReviewChange(cmd.Context(), ref, []device.Device{p.Target}, "deploy", struct {
+				Binding planfile.Binding
+				Plan    json.RawMessage
+			}{p.Binding, p.Document.Bytes()})
 		}
 		return o.printPlan(cmd, p.Document, p.Binding, verbosity)
 	case isAttemptID(ref):
