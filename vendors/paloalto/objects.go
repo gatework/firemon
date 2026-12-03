@@ -135,17 +135,18 @@ func (s *state) service(p *path, st statement) {
 	}
 	if reset {
 		s.cfg.Services[i] = firemon.Service{Name: name}
+		delete(s.servicePorts, name)
 	}
 	svc := &s.cfg.Services[i]
 	switch p.next() {
 	case "protocol":
-		entries, ok := protocolEntries(p)
-		if !ok {
+		ports := s.servicePorts[name]
+		if !ports.read(p) {
 			s.diagnose(st, "invalid service")
 			svc.Invalid = append(svc.Invalid, "protocol")
 			return
 		}
-		svc.Entries = append(svc.Entries, entries...)
+		s.servicePorts[name] = ports
 	case "description":
 		svc.Description = p.scalar()
 	case "tag":
@@ -154,40 +155,52 @@ func (s *state) service(p *path, st statement) {
 	}
 }
 
-// protocolEntries parses "tcp port 80,8000-8080 [source-port 1024-65535]".
-// A statement setting only "override" yields no entries.
-func protocolEntries(p *path) ([]firemon.ServiceEntry, bool) {
+// PAN-OS stores source-port and port as independent attributes of the
+// same protocol. A set-format backup can write either one first.
+type servicePorts struct {
+	proto    traffic.Protocol
+	src, dst traffic.PortSet
+}
+
+func (s *servicePorts) read(p *path) bool {
 	proto, err := traffic.ParseProtocol(p.next())
-	if err != nil {
-		return nil, false
+	if err != nil || !proto.HasPorts() || s.proto != 0 && s.proto != proto {
+		return false
 	}
-	var dst, src []traffic.PortRange
+	s.proto = proto
 	for !p.done() {
-		switch p.next() {
-		case "port":
-			if dst, err = portList(p.next()); err != nil {
-				return nil, false
+		switch field := p.next(); field {
+		case "port", "source-port":
+			ports, err := portList(p.next())
+			if err != nil {
+				return false
 			}
-		case "source-port":
-			if src, err = portList(p.next()); err != nil {
-				return nil, false
+			if field == "port" {
+				s.dst = traffic.NewPortSet(ports...)
+			} else {
+				s.src = traffic.NewPortSet(ports...)
 			}
 		case "override":
 			p.value()
 		default:
-			return nil, false
+			return false
 		}
 	}
+	return true
+}
+
+func (s *servicePorts) entries() []firemon.ServiceEntry {
+	src := s.src.Ranges()
 	if len(src) == 0 {
 		src = []traffic.PortRange{traffic.AnyPort}
 	}
 	var out []firemon.ServiceEntry
-	for _, d := range dst {
+	for _, d := range s.dst.Ranges() {
 		for _, sp := range src {
-			out = append(out, firemon.ServiceEntry{Protocol: proto, Src: sp, Dst: d})
+			out = append(out, firemon.ServiceEntry{Protocol: s.proto, Src: sp, Dst: d})
 		}
 	}
-	return out, true
+	return out
 }
 
 func portList(text string) ([]traffic.PortRange, error) {

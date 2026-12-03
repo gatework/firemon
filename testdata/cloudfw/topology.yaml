@@ -1,0 +1,20 @@
+cloud_targets:
+  - id: lab-internet-in
+    account_id: '1234567890000000'
+    region: cn-hangzhou
+    boundary: internet
+    direction: in
+    ip_version: '4'
+  - id: lab-vpc
+    account_id: '1234567890000000'
+    region: cn-hangzhou
+    boundary: vpc
+    resource_id: vfw-example
+    ip_version: '4'
+  - id: lab-nat
+    account_id: '1234567890000000'
+    region: cn-hangzhou
+    boundary: nat
+    resource_id: ngw-example
+    direction: out
+    ip_version: '4'

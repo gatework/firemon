@@ -2,7 +2,6 @@ package firemon
 
 import (
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/gatework/firemon/traffic"
@@ -16,13 +15,15 @@ import (
 // Rule values are immutable; Spec shares memory with the Firewall and must
 // not be modified.
 type Rule struct {
-	position   int
-	spec       SecurityRule
-	match      traffic.Space
-	bound      traffic.Space
-	issues     []Issue // every reason the match is inexact
-	dstDomains traffic.DomainSet
-	apps       []string // normalized application names
+	destinationDomains
+
+	position int
+	spec     SecurityRule
+	match    traffic.Space
+	bound    traffic.Space
+	issues   []Issue  // every reason the match is inexact
+	apps     []string // normalized application names
+	appSet   []string // apps with the members of the groups they name, sorted
 	// certain is set when Match is certainly matched even though the rule
 	// is undecidable: its unresolved parts can only add to the match.
 	certain  bool
@@ -96,8 +97,26 @@ func (r *Rule) DecidableFor(domains, apps bool) bool {
 	return true
 }
 
-// DstDomains returns the destination domain patterns of the rule.
-func (r *Rule) DstDomains() traffic.DomainSet { return r.dstDomains }
+// ConditionKinds are the issue kinds of criteria a query settles under
+// premises or from its input (ADR 0017): applications, users, URL
+// categories and domain names.
+var ConditionKinds = []IssueKind{IssueKindApplication, IssueKindUser, IssueKindURLCategory, IssueKindDomain, IssueKindDestinationDomain}
+
+// Conditional reports a rule whose only unresolved parts are criteria a
+// query settles (ConditionKinds): it is not exact, but neither is it
+// undecidable.
+func (r *Rule) Conditional() bool { return !r.Decidable() && r.DecidableWithout(ConditionKinds...) }
+
+// DecidableWithout reports whether every issue of the rule is of one of
+// kinds: the rule is exact once those criteria are settled.
+func (r *Rule) DecidableWithout(kinds ...IssueKind) bool {
+	for _, is := range r.issues {
+		if !slices.Contains(kinds, is.Kind) {
+			return false
+		}
+	}
+	return true
+}
 
 // Applications returns the lowercase application names the rule matches;
 // empty means any application.
@@ -105,7 +124,7 @@ func (r *Rule) Applications() []string { return slices.Clone(r.apps) }
 
 // MatchesApplication reports whether the rule admits application app.
 func (r *Rule) MatchesApplication(app string) bool {
-	return len(r.apps) == 0 || slices.Contains(r.apps, strings.ToLower(app))
+	return r.MatchesAnyApplication([]string{app})
 }
 
 // Scheduled reports whether a schedule or validity window restricts the rule.
@@ -169,7 +188,7 @@ type NATRule struct {
 	issues   []string
 }
 
-// Position returns the zero-based position in the NAT rule list.
+// Position returns the zero-based position in the physical NAT table.
 func (n *NATRule) Position() int { return n.position }
 
 // Spec returns the declarative rule. Its slices are shared and read-only.
@@ -243,11 +262,16 @@ func (n *NATRule) translation(side NATKind) Translation {
 
 // StaticMapping is a compiled one-to-one static NAT.
 type StaticMapping struct {
-	spec   StaticNAT
-	real   traffic.AddressSet
-	mapped traffic.AddressSet
-	issues []string
+	position                   int
+	spec                       StaticNAT
+	real                       traffic.AddressSet
+	mapped                     traffic.AddressSet
+	realUnknown, mappedUnknown bool
+	issues                     []string
 }
+
+// Position returns the zero-based position in the physical NAT table.
+func (m *StaticMapping) Position() int { return m.position }
 
 // Spec returns the declarative mapping.
 func (m *StaticMapping) Spec() StaticNAT { return m.spec }
@@ -257,6 +281,20 @@ func (m *StaticMapping) Real() traffic.AddressSet { return m.real }
 
 // Mapped returns the public addresses.
 func (m *StaticMapping) Mapped() traffic.AddressSet { return m.mapped }
+
+// MatchBounds returns upper bounds for the real and mapped addresses. Each
+// operand is resolved independently so a wholly known side can exclude
+// unrelated packets, even when the other side prevents exact translation.
+func (m *StaticMapping) MatchBounds() (inside, mapped traffic.AddressSet) {
+	inside, mapped = m.real, m.mapped
+	if m.realUnknown {
+		inside = traffic.AnyAddress()
+	}
+	if m.mappedUnknown {
+		mapped = traffic.AnyAddress()
+	}
+	return inside, mapped
+}
 
 // Issues returns why the mapping cannot be applied exactly.
 func (m *StaticMapping) Issues() []string { return slices.Clone(m.issues) }
@@ -285,14 +323,20 @@ func (m *StaticMapping) AppliesOutbound(from, to string) bool {
 }
 
 // ToMapped translates the real addresses in s to their mapped counterparts.
-// Addresses of s outside Real are dropped.
+// Addresses outside Real are dropped. An undecidable mapping has no exact result.
 func (m *StaticMapping) ToMapped(s traffic.AddressSet) traffic.AddressSet {
+	if !m.Decidable() {
+		return traffic.AddressSet{}
+	}
 	return shiftSet(s.Intersect(m.real), m.real, m.mapped)
 }
 
 // ToReal translates the mapped addresses in s to their real counterparts.
-// Addresses of s outside Mapped are dropped.
+// Addresses outside Mapped are dropped. An undecidable mapping has no exact result.
 func (m *StaticMapping) ToReal(s traffic.AddressSet) traffic.AddressSet {
+	if !m.Decidable() {
+		return traffic.AddressSet{}
+	}
 	return shiftSet(s.Intersect(m.mapped), m.mapped, m.real)
 }
 

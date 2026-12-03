@@ -1,15 +1,18 @@
-// Package deploy applies a verified design plan to a device.
+// Package deploy applies verified access and cleanup plans to a physical
+// firewall. [CheckPlan] requires proof for the complete request. [Deployer.Deploy]
+// requires a review and an explicit confirmation of its digest.
 //
-// Deployment runs on the go-netops apply state machine: the intent of every
-// write is journaled before it is sent, nothing is retried or replayed, and
-// a failure after a write may have reached the device is reported as
-// uncertain. Around the writes, the plan adds two checks:
+// A [Guard] leases the device across baseline checks, writes, readback and
+// persistence. A candidate platform confirms its commit before readback.
+// A platform with a separate startup configuration saves on the same session
+// after its running configuration matches the predicted result and the
+// session still has the required HA role.
 //
-//   - before: the running configuration must have the fingerprint the plan
-//     was designed against, so a changed device is never modified blindly;
-//   - after: the configuration read back must compile, and planning the
-//     same intent again must need no change.
-//
-// The package performs no I/O itself; the session opener and the journal
-// are injected.
+// [Executions] journals command progress and keeps a [Receipt] across calls.
+// [PreviousReview] reads the outcome of a reviewed script without logging in.
+// Inventory aliases share command history at the same management address.
+// A different approval cannot claim a receipt for the same commands.
+// A previous physical write with an unconfirmed result requires reconciliation.
+// Snapshot and environment publication use the same verified running
+// configuration. Their outcomes are independent of device persistence.
 package deploy

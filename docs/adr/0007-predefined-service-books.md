@@ -8,11 +8,12 @@ Rules reference built-in services ("HTTPS", "SNMP", "service-http") that configu
 
 ## Decision
 
-- `firemon.ServiceBook` maps predefined names to entries; its JSON form uses the service expression syntax (`{"DNS": ["tcp/53", "udp/53"]}`).
+- `firemon.ServiceBook` maps predefined names to entries. Its JSON form uses service expressions such as `{"DNS": ["tcp/53", "udp/53"]}`. Repeated keys must describe the same traffic.
 - Each vendor embeds a default book (`vendors/<vendor>/predefined_services.json`). The Hillstone default holds only names whose ports are protocol standards (IANA); names with model- or release-specific ports are deliberately absent, so rules using them are undecidable instead of wrong, until a device confirms them (HTTP-EXT: tcp/80 and tcp/443, confirmed 2026-11-19). PAN-OS ships `service-http` (tcp/80, tcp/8080) and `service-https` (tcp/443).
-- A device book passed with `--service-book` (parser `Options.Services`) replaces default entries of the same name; services declared in the configuration take precedence over both.
-- Parsed configurations carry the predefined services they used, so snapshots keep the book they were collected with.
+- A device book passed with `--predefined-service` (parser `Options.Services`) replaces default entries of the same spelling. For policy rules, services declared in the configuration take precedence over both.
+- A snapshot stores the effective predefined book alongside the parsed configuration in the same generation. Both named queries and model upgrades use it. Older snapshots recover their materialized predefined objects. Definitions hidden by local objects were absent from those older snapshots.
+- Operator input accepts names case-insensitively. If matching spellings or device books assign different protocol/port sets to a requested name, the request requires an explicit protocol/port expression.
 
 ## Consequences
 
-`firemon services` prints the effective book for review against the device. When a device's book differs from the default, operators save the corrected JSON and pass it with every command for that device (or collect a snapshot with it once).
+`firemon predefined-service --vendor hillstone` prints the effective book for review against the device. Pass corrected JSON with `--predefined-service` when reading the device or importing a backup. `firemon predefined-service --snapshot-name NAME` displays the recorded book. To change a saved definition, collect a new snapshot with the corrected book.

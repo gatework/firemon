@@ -98,7 +98,7 @@ func (tr *translator) addressGroup(g firemon.AddressGroup) {
 	case len(g.Invalid) > 0:
 		fail("the source group has lines that were not parsed")
 		return
-	case g.Filter != "" && tr.t.Vendor != firemon.VendorPaloAlto:
+	case g.Filter != "" && !tr.caps.DynamicAddressGroups:
 		fail("dynamic address groups have no static form")
 		return
 	}
@@ -338,12 +338,16 @@ func (tr *translator) serviceName(name string) (string, string, bool) {
 // schedules translates schedules: PAN-OS holds either windows or one kind
 // of recurrence and counts in minutes.
 func (tr *translator) schedules() {
+	tr.scheduleLoss = make(map[string]string)
 	for _, s := range tr.src.Schedules {
 		out, reason, f := tr.schedule(s)
 		if f == FidelityUntranslatable {
 			tr.markBroken(nsSchedule, s.Name, reason)
 			tr.item(ItemKindSchedule, s.Name, f, reason)
 			continue
+		}
+		if f == FidelityApproximate {
+			tr.scheduleLoss[s.Name] = reason
 		}
 		out.Name = tr.names.name(nsSchedule, s.Name)
 		tr.out.Schedules = append(tr.out.Schedules, out)
@@ -356,14 +360,13 @@ func (tr *translator) schedule(s firemon.Schedule) (firemon.Schedule, string, Fi
 	if s.Unsupported != "" {
 		return firemon.Schedule{}, "unsupported period " + s.Unsupported, FidelityUntranslatable
 	}
-	if tr.t.Vendor != firemon.VendorPaloAlto {
+	if !tr.caps.MonthlySchedules && slices.ContainsFunc(s.Recurrences, func(r firemon.Recurrence) bool { return len(r.MonthDays) != 0 }) {
+		return firemon.Schedule{}, "the target cannot select days of the month", FidelityUntranslatable
+	}
+	if !tr.caps.MinuteSchedules {
 		return s, "", FidelityExact
 	}
-	daily, weekly := false, false
-	for _, r := range s.Recurrences {
-		daily, weekly = daily || len(r.Days) == 0, weekly || len(r.Days) > 0
-	}
-	if (len(s.Windows) > 0 && len(s.Recurrences) > 0) || (daily && weekly) {
+	if len(s.Windows) > 0 && len(s.Recurrences) > 0 {
 		return firemon.Schedule{}, "mixes kinds of periods, which one PAN-OS schedule cannot", FidelityUntranslatable
 	}
 	out := firemon.Schedule{Description: s.Description}
@@ -377,22 +380,67 @@ func (tr *translator) schedule(s firemon.Schedule) (firemon.Schedule, string, Fi
 		return c
 	}
 	for _, w := range s.Windows {
-		if w.Start.IsZero() {
-			return firemon.Schedule{}, "a window without a start", FidelityUntranslatable
+		if w.Start.IsZero() || w.End.IsZero() {
+			return firemon.Schedule{}, "the target requires both start and end of an absolute window", FidelityUntranslatable
 		}
+		rounded = rounded || !w.Start.Equal(w.Start.Truncate(time.Minute))
 		end := w.End.Truncate(time.Minute)
 		if end.Before(w.End) {
 			end, rounded = end.Add(time.Minute), true
 		}
 		out.Windows = append(out.Windows, firemon.TimeWindow{Start: w.Start.Truncate(time.Minute), End: end})
 	}
-	for _, r := range s.Recurrences {
-		out.Recurrences = append(out.Recurrences, firemon.Recurrence{Days: r.Days, Start: r.Start.Truncate(time.Minute), End: min(ceil(r.End), 24*time.Hour)})
+	recurrences := s.Recurrences
+	if !tr.caps.MonthlySchedules {
+		recurrences = weekdayPeriods(recurrences)
+	}
+	for _, r := range recurrences {
+		rounded = rounded || r.Start != r.Start.Truncate(time.Minute)
+		out.Recurrences = append(out.Recurrences, firemon.Recurrence{Days: r.Days, MonthDays: r.MonthDays, Start: r.Start.Truncate(time.Minute), End: min(ceil(r.End), 24*time.Hour)})
 	}
 	if rounded {
-		return out, "ends rounded up to the minute (PAN-OS counts minutes)", FidelityApproximate
+		return out, "period boundaries rounded outward to the target minute precision", FidelityApproximate
 	}
 	return out, "", FidelityExact
+}
+
+// weekdayPeriods expresses daily and selected-day recurrences in one schedule.
+// Split overnight periods before rounding: rounding a nearly 24-hour wrap
+// around its starting minute must not turn it into a one-minute interval.
+func weekdayPeriods(periods []firemon.Recurrence) []firemon.Recurrence {
+	weekly := slices.ContainsFunc(periods, func(r firemon.Recurrence) bool { return len(r.Days) != 0 })
+	var out []firemon.Recurrence
+	for day := time.Sunday; day <= time.Saturday; day++ {
+		var days []time.Weekday
+		if weekly {
+			days = []time.Weekday{day}
+		}
+		add := func(start, end time.Duration) {
+			if start < end {
+				out = append(out, firemon.Recurrence{Days: days, Start: start, End: end})
+			}
+		}
+		for _, r := range periods {
+			if len(r.Days) == 0 || slices.Contains(r.Days, day) {
+				switch {
+				case r.Start == r.End:
+					add(0, 24*time.Hour)
+				case r.Start > r.End:
+					add(r.Start, 24*time.Hour)
+				default:
+					add(r.Start, r.End)
+				}
+			}
+			yesterday := (day + 6) % 7
+			if r.Start > r.End && r.End > 0 && (len(r.Days) == 0 || slices.Contains(r.Days, yesterday)) {
+				add(0, r.End)
+			}
+		}
+		if !weekly {
+			break // one daily time list applies to every weekday
+		}
+	}
+	return out
 }
 
 // orderServiceGroups lists service groups after the groups they contain.

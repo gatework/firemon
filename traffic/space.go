@@ -53,18 +53,18 @@ func (s Space) String() string {
 	return s.Src.String() + " -> " + s.Dst.String() + " " + s.Service.String()
 }
 
-// appendSubtract appends s minus o to dst, so that subtracting from many
-// spaces fills one slice.
-func (s Space) appendSubtract(dst []Space, o Space) []Space {
+// Partition returns the intersection with o and appends the remaining disjoint
+// parts of s to rest. Callers can reuse storage for at most three parts.
+func (s Space) Partition(o Space, rest []Space) (Space, []Space) {
 	if s.IsEmpty() {
-		return dst
+		return Space{}, rest
 	}
-	if !s.Src.Overlaps(o.Src) || !s.Dst.Overlaps(o.Dst) || !s.Service.Overlaps(o.Service) {
-		return append(dst, s)
+	if !s.Src.Overlaps(o.Src) || !s.Dst.Overlaps(o.Dst) {
+		return Space{}, append(rest, s)
 	}
 	inter := s.Intersect(o)
 	if inter.IsEmpty() {
-		return append(dst, s)
+		return Space{}, append(rest, s)
 	}
 	for _, p := range [...]Space{
 		{Src: s.Src.Subtract(o.Src), Dst: s.Dst, Service: s.Service},
@@ -72,8 +72,15 @@ func (s Space) appendSubtract(dst []Space, o Space) []Space {
 		{Src: inter.Src, Dst: inter.Dst, Service: s.Service.Subtract(o.Service)},
 	} {
 		if !p.IsEmpty() {
-			dst = append(dst, p)
+			rest = append(rest, p)
 		}
 	}
+	return inter, rest
+}
+
+// appendSubtract appends s minus o to dst, so that subtracting from many
+// spaces fills one slice.
+func (s Space) appendSubtract(dst []Space, o Space) []Space {
+	_, dst = s.Partition(o, dst)
 	return dst
 }

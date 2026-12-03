@@ -141,6 +141,7 @@ func applyCleanup(cfg *firemon.Config, ch Change) (ok bool, err error) {
 			return true, fmt.Errorf("%w %q", ErrUnknownRule, c.Rule.ID)
 		}
 		cfg.Rules = slices.Delete(cfg.Rules, i, i+1)
+		delete(cfg.Source, firemon.SourceKey(firemon.SourceRule, c.Rule.ID))
 	case DeleteAddress:
 		return true, removeUnused(cfg, firemon.ObjectRef{Kind: firemon.ObjectKindAddress, Name: c.Address.Name}, func() error {
 			return remove(&cfg.Addresses, c.Address.Name, func(a firemon.Address) string { return a.Name })
@@ -189,23 +190,29 @@ func reduce(cfg *firemon.Config, c ReduceRule) error {
 	drop := func(ref firemon.AddressRef) bool { return !ref.IsInline() && slices.Contains(c.Names, ref.Name) }
 	switch c.Field {
 	case FieldSource:
-		r.Source = slices.DeleteFunc(r.Source, drop)
-		if len(r.Source) == 0 {
+		kept := slices.DeleteFunc(slices.Clone(r.Source), drop)
+		if len(kept) == 0 {
 			return fmt.Errorf("%w: rule %s would match any source", ErrInUse, c.RuleID)
 		}
+		r.Source = kept
 	case FieldDestination:
-		r.Destination = slices.DeleteFunc(r.Destination, drop)
-		if len(r.Destination) == 0 {
+		kept := slices.DeleteFunc(slices.Clone(r.Destination), drop)
+		if len(kept) == 0 {
 			return fmt.Errorf("%w: rule %s would match any destination", ErrInUse, c.RuleID)
 		}
+		r.Destination = kept
 	case FieldService:
-		r.Services = slices.DeleteFunc(r.Services, func(s string) bool { return slices.Contains(c.Names, s) })
-		if len(r.Services) == 0 && len(r.ServiceEntries) == 0 {
+		kept := slices.DeleteFunc(slices.Clone(r.Services), func(s string) bool { return slices.Contains(c.Names, s) })
+		if len(kept) == 0 && len(r.ServiceEntries) == 0 {
 			return fmt.Errorf("%w: rule %s would match any service", ErrInUse, c.RuleID)
 		}
+		r.Services = kept
 	case FieldUnset:
-		return fmt.Errorf("design: reduce rule %q: field unset", c.RuleID)
+		fallthrough
+	default:
+		return fmt.Errorf("design: reduce rule %q: invalid field %v", c.RuleID, c.Field)
 	}
+	delete(cfg.Source, firemon.SourceKey(firemon.SourceRule, c.RuleID))
 	return nil
 }
 
@@ -215,7 +222,11 @@ func removeUnused(cfg *firemon.Config, o firemon.ObjectRef, del func() error) er
 	if users := firemon.ReferencesOf(cfg).Users(o); len(users) > 0 {
 		return fmt.Errorf("%w: %s is used by %s %s", ErrInUse, o, users[0].Site, users[0].ID)
 	}
-	return del()
+	if err := del(); err != nil {
+		return err
+	}
+	delete(cfg.Source, firemon.SourceKey(o.Kind.String(), o.Name))
+	return nil
 }
 
 // ErrUnknownObject reports a deletion of an object the configuration does

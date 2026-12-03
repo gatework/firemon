@@ -54,7 +54,7 @@ func (s *state) ensureInterface(name string) *firemon.Interface {
 func (s *state) network(p *path, st statement) {
 	switch p.next() {
 	case "interface":
-		s.iface(p)
+		s.iface(p, st)
 	case "virtual-router":
 		s.virtualRouter(p, st)
 	case "logical-router":
@@ -72,7 +72,7 @@ func (s *state) network(p *path, st statement) {
 //	network interface loopback|vlan|tunnel ip VALUE
 //
 // VALUE is a prefix or the name of an address object.
-func (s *state) iface(p *path) {
+func (s *state) iface(p *path, st statement) {
 	kind := p.next()
 	name := kind // loopback, tunnel and vlan without units
 	if kind == "ethernet" || kind == "aggregate-ethernet" {
@@ -85,6 +85,9 @@ func (s *state) iface(p *path) {
 			name = p.next()
 		case "ip":
 			values = p.value()
+		case "ipv6":
+			s.interfaceIPv6(name, p)
+			return
 		case "comment":
 			s.ensureInterface(name).Description = p.scalar()
 		}
@@ -94,11 +97,66 @@ func (s *state) iface(p *path) {
 	}
 	i := s.ensureInterface(name)
 	for _, v := range values {
-		if p, ok := interfaceAddress(v); ok {
+		if p, ok := interfaceAddress(v); ok && p.Addr().Is4() {
 			i.Addresses = append(i.Addresses, p)
+		} else if ok {
+			s.diagnose(st, "IPv6 interface address under IPv4 ip")
 		} else {
 			s.ifaceRefs[name] = append(s.ifaceRefs[name], v)
 		}
+	}
+}
+
+// ipv6Address holds the attributes PAN-OS writes on separate set paths.
+type ipv6Address struct {
+	value           string
+	enabled, prefix bool
+}
+
+func (s *state) interfaceIPv6(name string, p *path) {
+	switch p.next() {
+	case "enabled":
+		s.ensureInterface(name)
+		s.ipv6Enabled[name] = p.next() == "yes"
+	case "address":
+		value := p.next()
+		if value == "" {
+			return
+		}
+		s.ensureInterface(name)
+		addrs := s.ipv6Addrs[name]
+		idx := slices.IndexFunc(addrs, func(a ipv6Address) bool { return a.value == value })
+		if idx < 0 {
+			idx = len(addrs)
+			addrs = append(addrs, ipv6Address{value: value})
+		}
+		switch p.next() {
+		case "enable-on-interface":
+			addrs[idx].enabled = p.next() == "yes"
+		case "prefix":
+			addrs[idx].prefix = true
+		}
+		s.ipv6Addrs[name] = addrs
+	}
+}
+
+func (s *state) bindIPv6(ifc *firemon.Interface) {
+	for _, a := range s.ipv6Addrs[ifc.Name] {
+		p, ok := interfaceAddress(a.value)
+		if !ok {
+			ifc.AddressObjects = append(ifc.AddressObjects, a.value)
+			p, ok = interfaceAddress(s.hostBits[a.value])
+		}
+		if !s.ipv6Enabled[ifc.Name] || !a.enabled {
+			continue
+		}
+		if !ok || !p.Addr().Is6() || a.prefix {
+			s.cfg.Diagnostics = append(s.cfg.Diagnostics, firemon.Diagnostic{
+				Text: "interface " + ifc.Name + " ipv6 address " + a.value, Reason: "IPv6 interface address could not be resolved offline",
+			})
+			continue
+		}
+		ifc.Addresses = append(ifc.Addresses, p)
 	}
 }
 
@@ -143,22 +201,26 @@ func (s *state) routerBody(vr string, p *path, st statement) {
 			s.ifaceVR[ifname] = vr
 		}
 	case "routing-table":
-		if fam := p.next(); fam != "ip" && fam != "ipv6" {
+		fam := p.next()
+		if fam != "ip" && fam != "ipv6" {
 			return
 		}
 		if p.next() != "static-route" {
 			return
 		}
-		s.staticRoute(vr, p, st)
+		s.staticRoute(routeKey{vr: vr, ipv6: fam == "ipv6", name: p.next()}, p, st)
 	}
 }
 
-func (s *state) staticRoute(vr string, p *path, st statement) {
-	name := p.next()
-	key := vr + "/" + name
+type routeKey struct {
+	vr, name string
+	ipv6     bool
+}
+
+func (s *state) staticRoute(key routeKey, p *path, st statement) {
 	r, ok := s.routes[key]
 	if !ok {
-		r = &firemon.Route{Name: name, VirtualRouter: vr, Distance: 10}
+		r = &firemon.Route{Name: key.name, VirtualRouter: key.vr, Distance: s.cfg.Semantics.StaticRouteDistance}
 		s.routes[key] = r
 		s.routeKeys = append(s.routeKeys, key)
 	}
@@ -167,9 +229,12 @@ func (s *state) staticRoute(vr string, p *path, st statement) {
 	case "destination":
 		s.routeRefs[key] = routeRef{dst: p.scalar(), hop: s.routeRefs[key].hop}
 	case "nexthop":
-		switch p.next() {
+		switch kind := p.next(); kind {
 		case "ip-address", "ipv6-address":
 			s.routeRefs[key] = routeRef{dst: s.routeRefs[key].dst, hop: p.scalar()}
+			if (kind == "ipv6-address") != key.ipv6 {
+				s.routeDrop[key] = "next hop uses a different address family from the routing table"
+			}
 		case "next-vr":
 			r.NextVirtualRouter = p.scalar()
 		case "discard":
@@ -204,12 +269,13 @@ func (s *state) bindInterfaces() {
 		for _, ref := range s.ifaceRefs[ifc.Name] {
 			ifc.AddressObjects = append(ifc.AddressObjects, ref)
 			p, ok := interfaceAddress(s.hostBits[ref])
-			if !ok {
+			if !ok || !p.Addr().Is4() {
 				s.cfg.Diagnostics = append(s.cfg.Diagnostics, firemon.Diagnostic{Text: "interface " + ifc.Name + " ip " + ref, Reason: "unknown address object"})
 				continue
 			}
 			ifc.Addresses = append(ifc.Addresses, p)
 		}
+		s.bindIPv6(ifc)
 	}
 	for i := range s.cfg.Zones {
 		z := &s.cfg.Zones[i]
@@ -238,6 +304,10 @@ func (s *state) flushRoutes() {
 		}
 		if p, ok := s.prefixValue(ref.hop); ok && p.IsSingleIP() {
 			r.NextHop = p.Addr()
+		}
+		if r.Destination.IsValid() && r.Destination.Addr().Is6() != key.ipv6 ||
+			ref.hop != "" && (!r.NextHop.IsValid() || r.NextHop.Is6() != key.ipv6) {
+			s.routeDrop[key] = "unresolved address or address family differs from the routing table"
 		}
 		for _, v := range []string{ref.dst, ref.hop} {
 			if _, isObject := s.addresses[v]; isObject {

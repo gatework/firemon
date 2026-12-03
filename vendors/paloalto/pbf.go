@@ -50,14 +50,36 @@ func (s *state) buildPBF() {
 				s.pbfAction(&r, values)
 			case "disabled":
 				r.Disabled = yes(values)
+			case "enforce-symmetric-return":
+				s.pbfReturn(&r, values, d.line)
 			case "schedule":
 				for _, v := range anyless(values) {
+					r.Conditions = append(r.Conditions, firemon.Criterion(firemon.ConditionOther, "schedule "+v))
 					s.cfg.ExternalUses = append(s.cfg.ExternalUses, firemon.ExternalUse{Site: firemon.UseSitePolicyRoute, ID: "pbf " + d.name, Kind: firemon.ObjectKindSchedule, Name: v})
 				}
 			}
 		}
 		r.VirtualRouter = s.ifaceVR[r.Interface]
 		s.cfg.PolicyRoutes = append(s.cfg.PolicyRoutes, r)
+	}
+}
+
+func (s *state) pbfReturn(r *firemon.PolicyRoute, values []string, line int) {
+	if len(values) < 2 {
+		return
+	}
+	switch values[0] {
+	case "enabled":
+		r.SymmetricReturn = yes(values[1:])
+	case "nexthop-address-list":
+		for _, v := range values[1:] {
+			ip, err := netip.ParseAddr(v)
+			if err != nil {
+				s.cfg.Diagnostics = append(s.cfg.Diagnostics, firemon.Diagnostic{Line: line, Text: v, Reason: "invalid symmetric return next hop"})
+				continue
+			}
+			r.ReturnNextHops = append(r.ReturnNextHops, ip)
+		}
 	}
 }
 
@@ -91,6 +113,10 @@ func (s *state) pbfAction(r *firemon.PolicyRoute, values []string) {
 	switch values[1] {
 	case "egress-interface":
 		r.Interface = values[2]
+	case "monitor":
+		// A monitor profile can change forwarding even when the rule
+		// stays enabled on failure. Offline input has no live path state.
+		r.Conditions = append(r.Conditions, firemon.Criterion(firemon.ConditionOther, strings.Join(values, " ")))
 	case "nexthop":
 		if len(values) >= 4 && values[2] == "ip-address" {
 			if a, err := netip.ParseAddr(values[3]); err == nil {
@@ -111,8 +137,10 @@ func (s *state) externalUses() {
 			site = firemon.UseSiteOther
 		}
 		for _, d := range book.drafts {
+			id := base + " " + d.name
+			s.cfg.ExternalConstructs = append(s.cfg.ExternalConstructs, firemon.Use{Site: site, ID: id})
 			for _, attr := range d.attrs {
-				s.externalAttr(site, base+" "+d.name, attr)
+				s.externalAttr(site, id, attr)
 			}
 		}
 	}

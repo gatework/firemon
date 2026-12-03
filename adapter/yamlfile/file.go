@@ -6,19 +6,22 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/netip"
 	"os"
 
 	"go.yaml.in/yaml/v3"
 
 	"github.com/gatework/firemon/inventory"
+	cloud "github.com/gatework/firemon/vendors/aliyuncloudfw"
 )
 
 // Firewall is one inventory entry.
 type Firewall struct {
-	Name     string `yaml:"name"`
-	Cluster  string `yaml:"cluster,omitempty"`
-	Snapshot string `yaml:"snapshot,omitempty"`
+	Name string `yaml:"name"`
+	// Host is the management address, shown with the name in reports.
+	Host    string `yaml:"host,omitempty"`
+	Cluster string `yaml:"cluster,omitempty"`
 	// Role is active or backup within the cluster; the active member is
 	// evaluated and planned on.
 	Role string `yaml:"role,omitempty"`
@@ -34,10 +37,11 @@ type Firewall struct {
 
 // Zone binds networks to one zone of a firewall.
 type Zone struct {
-	Zone      string   `yaml:"zone"`
-	Protected bool     `yaml:"protected,omitempty"`
-	Networks  []string `yaml:"networks"`
-	Exclude   []string `yaml:"exclude,omitempty"`
+	VirtualRouter string   `yaml:"virtual_router,omitempty"`
+	Zone          string   `yaml:"zone"`
+	Protected     bool     `yaml:"protected,omitempty"`
+	Networks      []string `yaml:"networks"`
+	Exclude       []string `yaml:"exclude,omitempty"`
 }
 
 // Active reports whether the firewall is its cluster's active member.
@@ -45,17 +49,16 @@ func (fw Firewall) Active() bool { return fw.Role == "active" }
 
 // Protected is one group of protected networks behind a zone.
 type Protected struct {
-	Zone     string   `yaml:"zone,omitempty"`
-	Networks []string `yaml:"networks"`
-	Exclude  []string `yaml:"exclude,omitempty"`
+	VirtualRouter string   `yaml:"virtual_router,omitempty"`
+	Zone          string   `yaml:"zone,omitempty"`
+	Networks      []string `yaml:"networks"`
+	Exclude       []string `yaml:"exclude,omitempty"`
 }
 
 // File is a decoded inventory file.
 type File struct {
-	// Store is the snapshot directory of the firewalls, relative to the
-	// inventory file; empty leaves the choice to the command line.
-	Store     string     `yaml:"store,omitempty"`
-	Firewalls []Firewall `yaml:"firewalls"`
+	Firewalls    []Firewall     `yaml:"firewalls"`
+	CloudTargets []cloud.Target `yaml:"cloud_targets,omitempty"`
 }
 
 // Load reads and validates an inventory file. Unknown keys are errors, so
@@ -76,6 +79,9 @@ func Parse(raw []byte) (*File, error) {
 	if err := dec.Decode(&f); err != nil {
 		return nil, fmt.Errorf("yamlfile: %w", err)
 	}
+	if err := dec.Decode(new(any)); !errors.Is(err, io.EOF) {
+		return nil, errors.New("yamlfile: topology must contain a single YAML document")
+	}
 	seen := map[string]bool{}
 	for _, fw := range f.Firewalls {
 		if fw.Name == "" {
@@ -91,6 +97,25 @@ func Parse(raw []byte) (*File, error) {
 		if _, err := fw.bindings(); err != nil {
 			return nil, err
 		}
+	}
+	scopes := map[cloud.Target]string{}
+	for _, target := range f.CloudTargets {
+		if err := target.Validate(); err != nil {
+			return nil, fmt.Errorf("yamlfile: cloud_targets: %w", err)
+		}
+		if seen[target.ID] {
+			return nil, fmt.Errorf("yamlfile: duplicate firewall or cloud target %q", target.ID)
+		}
+		scope := target
+		scope.ID = ""
+		if scope.Boundary == "vpc" && scope.Direction == "both" {
+			scope.Direction = ""
+		}
+		if other, ok := scopes[scope]; ok {
+			return nil, fmt.Errorf("yamlfile: %q and %q refer to the same cloud policy table", other, target.ID)
+		}
+		scopes[scope] = target.ID
+		seen[target.ID] = true
 	}
 	return &f, nil
 }
@@ -122,10 +147,6 @@ func (f *File) ZoneBindings() ([]inventory.ZoneBinding, error) {
 	return out, nil
 }
 
-// SnapshotOf returns the snapshot name of a firewall: its snapshot field,
-// or its name.
-func (fw Firewall) SnapshotOf() string { return cmp.Or(fw.Snapshot, fw.Name) }
-
 func (fw Firewall) bindings() ([]inventory.ZoneBinding, error) {
 	ps, err := fw.protections()
 	if err != nil {
@@ -133,7 +154,7 @@ func (fw Firewall) bindings() ([]inventory.ZoneBinding, error) {
 	}
 	out := make([]inventory.ZoneBinding, 0, len(ps)+len(fw.Zones))
 	for _, p := range ps {
-		out = append(out, inventory.ZoneBinding{Firewall: p.Firewall, Zone: p.Zone, Networks: p.Networks, Exclude: p.Exclude, Protected: true})
+		out = append(out, inventory.ZoneBinding{Firewall: p.Firewall, VirtualRouter: p.VirtualRouter, Zone: p.Zone, Networks: p.Networks, Exclude: p.Exclude, Protected: true})
 	}
 	for _, z := range fw.Zones {
 		if z.Zone == "" {
@@ -147,7 +168,7 @@ func (fw Firewall) bindings() ([]inventory.ZoneBinding, error) {
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, inventory.ZoneBinding{Firewall: fw.Name, Zone: z.Zone, Networks: nets, Exclude: excl, Protected: z.Protected})
+		out = append(out, inventory.ZoneBinding{Firewall: fw.Name, VirtualRouter: z.VirtualRouter, Zone: z.Zone, Networks: nets, Exclude: excl, Protected: z.Protected})
 	}
 	return out, nil
 }
@@ -163,7 +184,7 @@ func (fw Firewall) protections() ([]inventory.Protection, error) {
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, inventory.Protection{Firewall: fw.Name, Zone: cmp.Or(p.Zone, fw.ProtectedZone), Networks: nets, Exclude: excl})
+		out = append(out, inventory.Protection{Firewall: fw.Name, VirtualRouter: p.VirtualRouter, Zone: cmp.Or(p.Zone, fw.ProtectedZone), Networks: nets, Exclude: excl})
 	}
 	return out, nil
 }

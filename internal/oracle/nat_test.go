@@ -2,7 +2,6 @@ package oracle_test
 
 import (
 	"fmt"
-	"os"
 	"path/filepath"
 	"slices"
 	"testing"
@@ -16,8 +15,7 @@ import (
 // natRoundTrip looks every one-host static mapping and destination NAT up
 // from both ends: the internal address must show the public one it is
 // published at, and the public address the internal one it maps to.
-func natRoundTrip(t *testing.T, fw *firemon.Firewall) (checked int, failures []string) {
-	t.Helper()
+func natRoundTrip(fw *firemon.Firewall) (checked int, failures []string) {
 	e := query.New(fw, query.Options{Now: func() time.Time { return at }})
 	find := func(uses []query.NATUse, id string, role query.NATRole, ok func(query.NATUse) bool) bool {
 		return slices.ContainsFunc(uses, func(u query.NATUse) bool { return u.ID == id && u.Role == role && ok(u) })
@@ -76,7 +74,7 @@ func TestNATRoundTrip_Fixtures(t *testing.T) {
 		if !ok {
 			t.Fatal("fixture not recognised")
 		}
-		checked, failures := natRoundTrip(t, d.fw)
+		checked, failures := natRoundTrip(d.fw)
 		total += checked
 		for _, f := range failures {
 			t.Error(f)
@@ -88,31 +86,14 @@ func TestNATRoundTrip_Fixtures(t *testing.T) {
 }
 
 // TestNATRoundTrip_Corpus runs the round trip on the private corpus; it
-// prints counts and rule ids only (TST-3).
+// prints aggregate counts only (TST-3).
 func TestNATRoundTrip_Corpus(t *testing.T) {
 	t.Parallel()
-	dir := os.Getenv("FIREMON_CORPUS")
-	if dir == "" {
-		t.Skip("FIREMON_CORPUS not set")
-	}
-	paths, err := filepath.Glob(filepath.Join(dir, "*.txt"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, path := range paths {
-		t.Run(filepath.Base(path), func(t *testing.T) {
-			t.Parallel()
-			d, ok := loadDevice(t, path)
-			if !ok {
-				t.Skip("not a firewall configuration")
-			}
-			checked, failures := natRoundTrip(t, d.fw)
-			t.Logf("nat entries checked=%d failures=%d", checked, len(failures))
-			for _, f := range failures[:min(len(failures), 10)] {
-				t.Error(f)
-			}
-		})
-	}
+	checkCorpus(t, func(d device, c corpusCounts) bool {
+		checked, failures := natRoundTrip(d.fw)
+		c["nat_entries"] += checked
+		return len(failures) == 0
+	})
 }
 
 // noService looks up every service.

@@ -14,6 +14,8 @@ const (
 	nsSchedule
 	nsRule
 	nsNAT
+	nsPolicyRoute
+	nsRoute
 )
 
 // namer gives source names unique, valid target names.

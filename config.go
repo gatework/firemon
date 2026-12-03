@@ -1,7 +1,9 @@
 package firemon
 
 import (
+	"maps"
 	"slices"
+	"strconv"
 	"time"
 )
 
@@ -16,7 +18,7 @@ type Diagnostic struct {
 // ModelVersion numbers the shape of Config and what its fingerprint
 // covers. It changes whenever either does: a configuration stored by an
 // older version is parsed again from its text rather than trusted.
-const ModelVersion = 4
+const ModelVersion = 13
 
 // Config is the declarative configuration of one firewall as produced by a
 // vendor parser. Order is significant for Rules, DynamicNATs and
@@ -26,6 +28,10 @@ type Config struct {
 	Hostname  string    `json:"hostname,omitempty"`
 	Version   string    `json:"version,omitempty"`
 	Semantics Semantics `json:"semantics"`
+	// VirtualSystem identifies the policy namespace when it differs from the device default.
+	VirtualSystem string `json:"virtual_system,omitempty"`
+	// HAEnabled records configured HA membership. Runtime role is observed separately.
+	HAEnabled bool `json:"ha_enabled,omitempty"`
 	// Location is the device time zone for schedules; nil means UTC.
 	Location *time.Location `json:"-"`
 	// TimeZone is the IANA name of Location, kept so a stored configuration
@@ -50,10 +56,20 @@ type Config struct {
 	// ExternalUses are references from constructs the model does not
 	// evaluate, such as QoS pipes.
 	ExternalUses []ExternalUse `json:"external_uses,omitempty"`
-	Diagnostics  []Diagnostic  `json:"diagnostics,omitempty"`
+	// ExternalConstructs names parsed constructs outside the policy model,
+	// including ones that refer to no named object.
+	ExternalConstructs []Use        `json:"external_constructs,omitempty"`
+	Diagnostics        []Diagnostic `json:"diagnostics,omitempty"`
 	// Applications maps lowercase application names to their default
 	// ports, for application-default services and application queries.
 	Applications ServiceBook `json:"applications,omitempty"`
+	// Source holds the configuration text of each object as the device
+	// writes it, by SourceKey: what a query shows for a rule it hits, with
+	// the objects the rule names. It is not part of the fingerprint.
+	Source map[string][]string `json:"source,omitempty"`
+	// ApplicationGroups maps lowercase predefined application group names
+	// to their members (applications or groups), for rules that name a group.
+	ApplicationGroups map[string][]string `json:"application_groups,omitempty"`
 }
 
 // Clone returns a deep copy of c that shares no slices with it.
@@ -61,10 +77,7 @@ func (c *Config) Clone() *Config {
 	out := *c
 	out.VirtualRouters = slices.Clone(c.VirtualRouters)
 	out.Zones = slices.Clone(c.Zones)
-	out.Interfaces = cloneEach(c.Interfaces, func(i Interface) Interface {
-		i.Addresses, i.AddressObjects = slices.Clone(i.Addresses), slices.Clone(i.AddressObjects)
-		return i
-	})
+	out.Interfaces = cloneEach(c.Interfaces, cloneInterface)
 	out.Routes = cloneEach(c.Routes, func(r Route) Route {
 		r.Objects = slices.Clone(r.Objects)
 		return r
@@ -89,6 +102,7 @@ func (c *Config) Clone() *Config {
 		s.Windows = slices.Clone(s.Windows)
 		s.Recurrences = cloneEach(s.Recurrences, func(r Recurrence) Recurrence {
 			r.Days = slices.Clone(r.Days)
+			r.MonthDays = slices.Clone(r.MonthDays)
 			return r
 		})
 		return s
@@ -111,13 +125,30 @@ func (c *Config) Clone() *Config {
 	out.PolicyRoutes = cloneEach(c.PolicyRoutes, func(p PolicyRoute) PolicyRoute {
 		p.Source, p.Destination = slices.Clone(p.Source), slices.Clone(p.Destination)
 		p.Services, p.Conditions = slices.Clone(p.Services), cloneConditions(p.Conditions)
+		p.ReturnNextHops = slices.Clone(p.ReturnNextHops)
 		return p
 	})
 	out.PolicyBindings = slices.Clone(c.PolicyBindings)
 	out.ExternalUses = slices.Clone(c.ExternalUses)
+	out.ExternalConstructs = slices.Clone(c.ExternalConstructs)
 	out.Diagnostics = slices.Clone(c.Diagnostics)
 	out.Applications = c.Applications.With(nil)
+	out.ApplicationGroups = cloneStringLists(c.ApplicationGroups)
+	out.Source = cloneStringLists(c.Source)
 	return &out
+}
+
+func cloneStringLists(in map[string][]string) map[string][]string {
+	out := maps.Clone(in)
+	for k, values := range out {
+		out[k] = slices.Clone(values)
+	}
+	return out
+}
+
+func cloneInterface(i Interface) Interface {
+	i.Addresses, i.AddressObjects = slices.Clone(i.Addresses), slices.Clone(i.AddressObjects)
+	return i
 }
 
 func cloneRule(r SecurityRule) SecurityRule {
@@ -146,4 +177,46 @@ func cloneEach[T any](in []T, clone func(T) T) []T {
 		out[i] = clone(v)
 	}
 	return out
+}
+
+// Source kinds, the first part of a SourceKey.
+const (
+	SourceAddress      = "address"
+	SourceAddressGroup = "address-group"
+	SourceService      = "service"
+	SourceServiceGroup = "service-group"
+	SourceSchedule     = "schedule"
+	SourceRule         = "rule"
+	SourceNAT          = "nat"
+)
+
+// SourceKey names an object in Config.Source.
+func SourceKey(kind, name string) string { return kind + ":" + name }
+
+// AddSource appends the configuration lines of an object.
+func (c *Config) AddSource(kind, name string, lines ...string) {
+	if c.Source == nil {
+		c.Source = map[string][]string{}
+	}
+	key := SourceKey(kind, name)
+	c.Source[key] = append(c.Source[key], lines...)
+}
+
+// AddNATSource records a native statement in its physical NAT table. Single-table
+// devices share one name space. Separate lists use the routing context and side,
+// with the unset side identifying the static list.
+func (c *Config) AddNATSource(vr string, side NATKind, id string, line string) {
+	c.AddSource(SourceNAT, c.natSourceName(vr, side, id), line)
+}
+
+func (c *Config) natSourceName(vr string, side NATKind, id string) string {
+	if c.Semantics.NATOrder == NATOrderSingle {
+		return id
+	}
+	return strconv.Quote(c.Semantics.NATTableRouter(vr)) + "/" + side.String() + "/" + id
+}
+
+// NATSource returns the original device statements of one native NAT entry.
+func (fw *Firewall) NATSource(vr string, side NATKind, id string) []string {
+	return slices.Clone(fw.cfg.Source[SourceKey(SourceNAT, fw.cfg.natSourceName(vr, side, id))])
 }

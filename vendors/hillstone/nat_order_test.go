@@ -1,6 +1,9 @@
 package hillstone_test
 
 import (
+	"fmt"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -154,5 +157,63 @@ func TestPBR_UndecidableEntryBranches(t *testing.T) {
 	}
 	if !viaPBR || !viaTable || res.Verdict != query.VerdictAllowed {
 		t.Fatalf("paths %+v verdict %s", res.Paths, res.Verdict)
+	}
+}
+
+func TestNAT_OrderIsLocalToRouterAndKind(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct{ table, operands string }{
+		{"snatrule", "trans-to ip 198.51.100.8"},
+		{"dnatrule", "trans-to ip 10.0.0.8"},
+		{"bnatrule", "virtual ip 198.51.100.8 real ip 10.0.0.8"},
+	} {
+		t.Run(test.table, func(t *testing.T) {
+			t.Parallel()
+			rule := func(id string) string {
+				return fmt.Sprintf("  %s id %s %s\n", test.table, id, test.operands)
+			}
+			block := func(vr, rules string) string { return "ip vrouter " + vr + "\n" + rules + "exit\n" }
+			blue := block("blue", rule("1")+rule("99"))
+			red := block("red", rule("7")+rule("1")+rule("3 before 1")+rule("4 after 7")+rule("5 top"))
+			fw := compileText(t, blue+red)
+			want := []string{"5", "7", "4", "3", "1"}
+			var got []string
+			for _, n := range fw.NATRules() {
+				if n.Spec().VirtualRouter == "red" {
+					if n.Position() != len(got) {
+						t.Fatalf("position of %s is %d", n.Spec().ID, n.Position())
+					}
+					got = append(got, n.Spec().ID)
+				}
+			}
+			for _, m := range fw.StaticNATs() {
+				if m.Spec().VirtualRouter == "red" {
+					if m.Position() != len(got) {
+						t.Fatalf("position of %s is %d", m.Spec().ID, m.Position())
+					}
+					got = append(got, m.Spec().ID)
+				}
+			}
+			if !slices.Equal(got, want) {
+				t.Fatalf("red %s order: got %v, want %v", test.table, got, want)
+			}
+			if compileText(t, red+blue).Fingerprint() != fw.Fingerprint() {
+				t.Fatal("independent table declaration order changed the configuration fingerprint")
+			}
+			if compileText(t, blue+strings.Replace(red, "3 before 1", "3 after 1", 1)).Fingerprint() == fw.Fingerprint() {
+				t.Fatal("a change in local precedence kept the configuration fingerprint")
+			}
+			if _, err := hillstone.New(hillstone.Options{}).Parse(blue + block("red", rule("2 before 99"))); err == nil {
+				t.Fatal("accepted an insertion anchor present only in another virtual router")
+			}
+		})
+	}
+}
+
+func TestNAT_AnchorInOppositeTable(t *testing.T) {
+	t.Parallel()
+	_, err := hillstone.New(hillstone.Options{}).Parse("ip vrouter red\n  dnatrule id 1 trans-to ip 10.0.0.8\n  snatrule id 2 before 1 trans-to ip 198.51.100.8\nexit\n")
+	if err == nil {
+		t.Fatal("accepted a destination-table anchor for source NAT")
 	}
 }

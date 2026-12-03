@@ -1,0 +1,10 @@
+{
+  "target": {"id":"lab-internet-in","account_id":"1234567890000000","region":"cn-hangzhou","boundary":"internet","direction":"in","ip_version":"4"},
+  "observed_at": "2026-11-30T09:00:00Z",
+  "complete": true,
+  "protected": true,
+  "engine_mode": "loose",
+  "protection": [{"resource_id":"lab-eip","region":"cn-hangzhou","address":"203.0.113.80","status":"open"}],
+  "books": [{"uuid":"lab-office-book","name":"Office","type":"ip","members":["192.0.2.0/24"]}],
+  "rules": [{"uuid":"lab-deny-office","order":1,"description":"Deny office HTTPS","source_type":"group","source":"Office","destination_type":"net","destination":"203.0.113.80/32","proto":"TCP","dest_port_type":"port","dest_port":"443/443","applications":["ANY"],"action":"drop","release":"true","repeat_type":"Permanent","hit_times":17,"raw":{"AclUuid":"lab-deny-office","HitTimes":17}}]
+}

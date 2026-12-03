@@ -3,10 +3,12 @@ package paloalto_test
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/gatework/firemon"
+	"github.com/gatework/firemon/traffic"
 	"github.com/gatework/firemon/vendors/paloalto"
 )
 
@@ -18,48 +20,123 @@ func TestCorpus(t *testing.T) {
 	if dir == "" {
 		t.Skip("FIREMON_CORPUS not set")
 	}
-	paths, err := filepath.Glob(filepath.Join(dir, "*.txt"))
+	entries, err := os.ReadDir(dir)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal("corpus directory failures=1")
 	}
-	parsed := 0
-	for _, path := range paths {
-		raw, err := os.ReadFile(path)
+	counts := map[string]int{"devices": 0, "failures": 0}
+	for _, entry := range entries {
+		if filepath.Ext(entry.Name()) != ".txt" {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(dir, entry.Name()))
 		if err != nil {
-			t.Fatal(err)
+			counts["failures"]++
+			continue
 		}
 		text := string(raw)
 		if !strings.Contains(text, "\nset rulebase security rules ") {
 			continue
 		}
-		parsed++
-		t.Run(filepath.Base(path), func(t *testing.T) {
-			t.Parallel()
-			cfg, err := paloalto.New(paloalto.Options{}).Parse(text)
-			if err != nil {
-				t.Fatal(err)
+		counts["devices"]++
+		if !checkCorpusConfig(text, counts) {
+			counts["failures"]++
+		}
+	}
+	t.Logf("corpus %v", counts)
+	if counts["failures"] != 0 {
+		t.Fail()
+	} else if counts["devices"] == 0 {
+		t.Skip("no matching firewall configuration")
+	}
+}
+
+// A panic value or parser error can quote the configuration. Only the
+// success flag and aggregate model counts cross the private check boundary.
+func checkCorpusConfig(text string, counts map[string]int) (ok bool) {
+	defer func() {
+		if recover() != nil {
+			ok = false
+		}
+	}()
+	cfg, err := paloalto.New(paloalto.Options{}).Parse(text)
+	if err != nil {
+		return false
+	}
+	fw, err := firemon.Compile(cfg)
+	if err != nil {
+		return false
+	}
+	for _, r := range fw.Rules() {
+		if !r.Decidable() {
+			counts["undecidable"]++
+		}
+	}
+	counts["rules"] += len(cfg.Rules)
+	counts["addresses"] += len(cfg.Addresses)
+	counts["groups"] += len(cfg.AddressGroups)
+	counts["services"] += len(cfg.Services)
+	counts["routes"] += len(cfg.Routes)
+	counts["interfaces"] += len(cfg.Interfaces)
+	counts["nat"] += len(cfg.DynamicNATs)
+	counts["static"] += len(cfg.StaticNATs)
+	counts["diagnostics"] += len(cfg.Diagnostics)
+	counts["issues"] += len(fw.Issues())
+	return len(cfg.Rules) == distinctRules(text) && checkServicePorts(cfg, fw, counts)
+}
+
+// Reconstruct each declared TCP/UDP/SCTP service from the original port
+// and source-port leaves, independently of the vendor parser's entries.
+func checkServicePorts(cfg *firemon.Config, fw *firemon.Firewall, counts map[string]int) bool {
+	for _, svc := range cfg.Services {
+		lines := cfg.Source[firemon.SourceKey(firemon.SourceService, svc.Name)]
+		local := slices.ContainsFunc(lines, func(l string) bool { return !strings.HasPrefix(l, "set shared ") })
+		proto, src, dst := "", "any", ""
+		for _, l := range lines {
+			if local && strings.HasPrefix(l, "set shared ") {
+				continue
 			}
-			if want := distinctRules(text); len(cfg.Rules) != want {
-				t.Errorf("rules: got %d, want %d", len(cfg.Rules), want)
+			_, tail, ok := strings.Cut(l, " service "+svc.Name+" protocol ")
+			if !ok {
+				_, tail, ok = strings.Cut(l, " service \""+svc.Name+"\" protocol ")
 			}
-			fw, err := firemon.Compile(cfg)
-			if err != nil {
-				t.Fatal(err)
+			f := strings.Fields(tail)
+			if !ok || len(f) < 3 {
+				continue
 			}
-			undecidable := 0
-			for _, r := range fw.Rules() {
-				if !r.Decidable() {
-					undecidable++
+			proto = f[0]
+			for i := 1; i+1 < len(f); i += 2 {
+				switch f[i] {
+				case "port":
+					dst = f[i+1]
+				case "source-port":
+					src = f[i+1]
 				}
 			}
-			t.Logf("rules=%d undecidable=%d addresses=%d groups=%d services=%d routes=%d interfaces=%d nat=%d static=%d diagnostics=%d issues=%d",
-				len(cfg.Rules), undecidable, len(cfg.Addresses), len(cfg.AddressGroups), len(cfg.Services), len(cfg.Routes),
-				len(cfg.Interfaces), len(cfg.DynamicNATs), len(cfg.StaticNATs), len(cfg.Diagnostics), len(fw.Issues()))
-		})
+		}
+		if dst == "" {
+			continue
+		}
+		var want traffic.ServiceSet
+		for s := range strings.SplitSeq(src, ",") {
+			for d := range strings.SplitSeq(dst, ",") {
+				tuple, err := traffic.ParseServiceSet(proto + "/" + d + "<-" + s)
+				if err != nil {
+					return false
+				}
+				want = want.Union(tuple)
+			}
+		}
+		counts["service_port_sets_checked"]++
+		if src != "any" {
+			counts["service_source_ports_checked"]++
+		}
+		got, exact := fw.Service(svc.Name)
+		if !exact || !got.Equal(want) {
+			return false
+		}
 	}
-	if parsed == 0 {
-		t.Skip("no PAN-OS configuration in corpus")
-	}
+	return true
 }
 
 // distinctRules counts security rule names independently of the parser.

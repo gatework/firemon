@@ -2,6 +2,7 @@ package migrate
 
 import (
 	"cmp"
+	"context"
 	"errors"
 	"fmt"
 
@@ -11,6 +12,9 @@ import (
 
 // ErrSameVendor reports a translation to the source's own vendor.
 var ErrSameVendor = errors.New("migrate: source and target are the same vendor")
+
+// ErrZoneMapping reports a zone mapping that cannot preserve default policy.
+var ErrZoneMapping = errors.New("migrate: incompatible zone mapping")
 
 // translator holds the state of one translation.
 type translator struct {
@@ -23,24 +27,29 @@ type translator struct {
 	out     *firemon.Config
 	items   []Item
 	changes changeSet
+	// zoneNames and zoneAliases track source zones merged by the mapping.
+	zoneNames   []string
+	zoneAliases [][2]string
 	// broken names source objects (address or service namespace) the
 	// target cannot express; rules that use them are disabled.
 	broken map[namespace]map[string]string
-	// ruleMap lists, per translated source rule, its target rules.
-	ruleMap map[string][]string
+	// scheduleLoss records changed time boundaries that also affect rules.
+	scheduleLoss map[string]string
 	// disabledDenies are the deny rules carried over disabled.
 	disabledDenies []string
+	disabledNATs   []string
+	routers        []string // source routing tables used to prove NAT scope
 }
 
 // changeSet keeps changes by kind so the plan lists them in dependency
 // order whatever order they were found in.
 type changeSet struct {
-	network, schedules, addresses, groups, services, svcGroups, rules, nat []design.Change
+	network, schedules, addresses, groups, services, svcGroups, pbr, rules, nat []design.Change
 }
 
 func (c changeSet) all() []design.Change {
 	var out []design.Change
-	for _, part := range [][]design.Change{c.network, c.schedules, c.addresses, c.groups, c.services, c.svcGroups, c.rules, c.nat} {
+	for _, part := range [][]design.Change{c.network, c.schedules, c.addresses, c.groups, c.services, c.svcGroups, c.pbr, c.rules, c.nat} {
 		out = append(out, part...)
 	}
 	return out
@@ -48,12 +57,29 @@ func (c changeSet) all() []design.Change {
 
 // Translate translates src into a configuration for the target.
 func Translate(src *firemon.Config, m Mapping, t Target) (Result, error) {
-	if src.Vendor == t.Vendor {
-		return Result{}, ErrSameVendor
-	}
 	fw, err := firemon.Compile(src)
 	if err != nil {
 		return Result{}, fmt.Errorf("migrate: source: %w", err)
+	}
+	// Existing callers can replace or omit Parse to control the readback.
+	t.ParseContext = nil
+	return translate(context.Background(), src, fw, m, t)
+}
+
+// TranslateContext translates an already compiled source and stops on cancellation.
+func TranslateContext(ctx context.Context, fw *firemon.Firewall, m Mapping, t Target) (Result, error) {
+	if err := ctx.Err(); err != nil {
+		return Result{}, err
+	}
+	if fw == nil {
+		return Result{}, fmt.Errorf("migrate: source: %w", firemon.ErrInvalidConfig)
+	}
+	return translate(ctx, fw.Config(), fw, m, t)
+}
+
+func translate(ctx context.Context, src *firemon.Config, fw *firemon.Firewall, m Mapping, t Target) (Result, error) {
+	if src.Vendor == t.Vendor {
+		return Result{}, ErrSameVendor
 	}
 	tr := &translator{
 		src: src, fw: fw, t: t, caps: t.Capabilities, m: m, names: newNamer(t),
@@ -63,15 +89,26 @@ func Translate(src *firemon.Config, m Mapping, t Target) (Result, error) {
 	for _, name := range t.Services.Names() {
 		tr.names.reserve(nsService, name)
 	}
+	if err := tr.checkZoneMapping(); err != nil {
+		return Result{}, err
+	}
 	tr.network()
 	tr.schedules()
 	tr.addresses()
 	tr.services()
-	tr.rules()
+	if err := tr.rules(ctx); err != nil {
+		return Result{}, err
+	}
 	tr.defaults()
 	tr.nat()
+	tr.policyRoutes()
+	tr.omissions()
+	if err := ctx.Err(); err != nil {
+		return Result{}, err
+	}
 	tr.out.Services = append(tr.out.Services, t.Services.Services(func(name string) bool { return tr.declared(name) })...)
-	if _, err := firemon.Compile(tr.out); err != nil {
+	expected, err := firemon.Compile(tr.out)
+	if err != nil {
 		return Result{}, fmt.Errorf("migrate: target: %w", err)
 	}
 	res := Result{
@@ -80,9 +117,42 @@ func Translate(src *firemon.Config, m Mapping, t Target) (Result, error) {
 		Items:  tr.items,
 
 		DisabledDenies: tr.disabledDenies,
+		DisabledNATs:   tr.disabledNATs,
 	}
-	tr.verify(&res)
+	if err := tr.readback(ctx, &res, expected); err != nil {
+		return Result{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return Result{}, err
+	}
 	return res, nil
+}
+
+// omissions accounts for constructs which never became a translated item.
+func (tr *translator) omissions() {
+	seen := make(map[string]bool)
+	if tr.src.HAEnabled {
+		tr.item(ItemKindExternal, "HA", FidelityUntranslatable, "configure high availability for the destination device and peer")
+	}
+	add := func(site firemon.UseSite, id string) {
+		if (site == firemon.UseSiteQoS || site == firemon.UseSiteOther) && !seen[id] {
+			seen[id] = true
+			tr.item(ItemKindExternal, id, FidelityUntranslatable, "the source construct is not translated")
+		}
+	}
+	for _, construct := range tr.src.ExternalConstructs {
+		add(construct.Site, construct.ID)
+	}
+	for _, use := range tr.src.ExternalUses {
+		add(use.Site, use.ID)
+	}
+	for i, d := range tr.src.Diagnostics {
+		source := fmt.Sprintf("diagnostic %d", i+1)
+		if d.Line > 0 {
+			source = fmt.Sprintf("line %d", d.Line)
+		}
+		tr.item(ItemKindExternal, source, FidelityUntranslatable, d.Reason)
+	}
 }
 
 func (tr *translator) item(kind ItemKind, source string, f Fidelity, reason string, targets ...string) {

@@ -6,6 +6,7 @@ import (
 
 	"github.com/gatework/firemon"
 	"github.com/gatework/firemon/query"
+	"github.com/gatework/firemon/traffic"
 )
 
 func domainLab() *firemon.Config {
@@ -39,6 +40,88 @@ func TestDomainTarget_AddressRulesNeedResolution(t *testing.T) {
 	}
 }
 
+func TestDomainTarget_RoutesAndTranslatesBeforePolicy(t *testing.T) {
+	t.Parallel()
+	const domain = "service.example.invalid"
+	for _, tc := range []struct {
+		name      string
+		natDst    string
+		twoExits  bool
+		want      query.Verdict
+		wantPaths int
+	}{
+		{"all default destinations translated", "0.0.0.0/0", false, query.VerdictDenied, 1},
+		{"some default destinations translated", "198.51.100.9/32", false, query.VerdictIndeterminate, 1},
+		{"destination on a more specific route", "172.16.0.7/32", false, query.VerdictAllowed, 1},
+		{"two equal default exits", "", true, query.VerdictPartial, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := lab(firemon.AddressStageOriginal, permit("outside", "trust", "untrust", "", ""))
+			if tc.natDst != "" {
+				cfg.DynamicNATs = []firemon.DynamicNAT{{ID: "redirect", To: []string{"untrust"}, Destination: []firemon.AddressRef{inline(tc.natDst)},
+					TranslatedDestination: firemon.Translation{Mode: firemon.TranslationModeAddress, Addresses: []firemon.AddressRef{inline("172.16.0.8/32")}}}}
+			}
+			if tc.twoExits {
+				cfg.Routes = append(cfg.Routes, firemon.Route{VirtualRouter: "vr", Destination: prefix("0.0.0.0/0"), Interface: "e2"})
+			}
+			for _, strict := range []bool{false, true} {
+				req := query.Request{Src: addrs(t, "10.0.0.4"), DstDomains: []string{domain}, Service: svc(t, "tcp/443"), Strict: strict}
+				res := queryOne(t, cfg, req)
+				if res.Verdict != tc.want || len(res.Paths) != tc.wantPaths {
+					t.Fatalf("strict=%v: %s with %d paths", strict, res.Verdict, len(res.Paths))
+				}
+				for _, p := range res.Paths {
+					if p.Domain != domain || p.DomainResolved || p.Original.Dst.Overlaps(traffic.NewAddressSet(prefix("172.16.0.0/24"))) {
+						t.Fatalf("DNS evidence: %+v", p)
+					}
+				}
+				if p := res.Paths[0]; tc.want == query.VerdictDenied && (p.DestinationNAT == nil || p.To != "dmz") ||
+					tc.want == query.VerdictIndeterminate && len(p.NATUncertain) == 0 {
+					t.Fatalf("NAT evidence: %+v", p)
+				}
+			}
+		})
+	}
+}
+
+func TestDomainTarget_ObjectMembership(t *testing.T) {
+	t.Parallel()
+	cfg := domainLab()
+	excluded := firemon.HostEntry(netip.MustParseAddr("198.51.100.7"))
+	excluded.Exclude = true
+	cfg.Addresses = append(cfg.Addresses, firemon.Address{Name: "sites", Entries: []firemon.AddressEntry{firemon.FQDNEntry("*.example.com")}})
+	cfg.AddressGroups = append(cfg.AddressGroups, firemon.AddressGroup{Name: "filtered", Members: []string{"sites"}, Entries: []firemon.AddressEntry{excluded}})
+	cfg.Rules = []firemon.SecurityRule{
+		{ID: "filtered", Action: firemon.ActionDeny, Destination: []firemon.AddressRef{firemon.NamedAddress("filtered")}},
+		permit("rest", "", "", "", ""),
+	}
+	for _, tc := range []struct {
+		name, domain, address string
+		want                  query.Verdict
+	}{
+		{"excluded answer", "www.example.com", "198.51.100.7", query.VerdictAllowed},
+		{"included answer", "www.example.com", "198.51.100.8", query.VerdictDenied},
+		{"missing DNS", "www.example.com", "", query.VerdictIndeterminate},
+		{"partially matching wildcard", "*.com", "198.51.100.8", query.VerdictIndeterminate},
+		{"wildcard outside group", "*.example.net", "", query.VerdictAllowed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			req := query.Request{Src: addrs(t, "10.0.0.9"), DstDomains: []string{tc.domain}, Service: svc(t, "tcp/443")}
+			if tc.address != "" {
+				req.Resolved = map[string][]netip.Addr{tc.domain: {netip.MustParseAddr(tc.address)}}
+			}
+			for _, strict := range []bool{true, false} {
+				req.Strict = strict
+				if got := queryOne(t, cfg, req).Verdict; got != tc.want {
+					t.Fatalf("strict=%v: got %s, want %s", strict, got, tc.want)
+				}
+			}
+		})
+	}
+}
+
 func TestApplicationTarget(t *testing.T) {
 	t.Parallel()
 	cfg := lab(firemon.AddressStageOriginal,
@@ -51,7 +134,9 @@ func TestApplicationTarget(t *testing.T) {
 	}{
 		{"named application on its default port", query.Request{Src: addrs(t, "10.0.0.9"), Dst: addrs(t, "172.16.0.10"), Service: svc(t, "any"), Applications: []string{"ssh"}}, query.VerdictAllowed},
 		{"other application is not matched", query.Request{Src: addrs(t, "10.0.0.9"), Dst: addrs(t, "172.16.0.10"), Service: svc(t, "any"), Applications: []string{"ms-rdp"}}, query.VerdictDenied},
-		{"no application named stays undecided", query.Request{Src: addrs(t, "10.0.0.9"), Dst: addrs(t, "172.16.0.10"), Service: svc(t, "tcp/22")}, query.VerdictIndeterminate},
+		{"strict: no application named stays undecided", query.Request{Src: addrs(t, "10.0.0.9"), Dst: addrs(t, "172.16.0.10"), Service: svc(t, "tcp/22"), Strict: true}, query.VerdictIndeterminate},
+		{"tcp/22 is taken to be SSH", query.Request{Src: addrs(t, "10.0.0.9"), Dst: addrs(t, "172.16.0.10"), Service: svc(t, "tcp/22")}, query.VerdictAllowed},
+		{"a port without a standard application is not SSH", query.Request{Src: addrs(t, "10.0.0.9"), Dst: addrs(t, "172.16.0.10"), Service: svc(t, "tcp/2222")}, query.VerdictDenied},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -63,10 +148,31 @@ func TestApplicationTarget(t *testing.T) {
 	}
 }
 
-// A rule that matches any service but only some applications is judged by
-// the applications' standard ports when the request names no application:
-// off those ports it does not match; on them it may; a rule with its own
-// service is not narrowed, since it names the port the application uses.
+func TestApplicationDefaultWithUserAndExplicitService(t *testing.T) {
+	t.Parallel()
+	r := firemon.SecurityRule{ID: "app-user", Action: firemon.ActionPermit, DefaultPorts: true, Services: []string{"https"},
+		Conditions: []firemon.Condition{firemon.ApplicationCondition("ssh", "uncatalogued"), firemon.Criterion(firemon.ConditionUser, "source-user ops", "ops")}}
+	cfg := lab(firemon.AddressStageOriginal, r, deny("rest", "", "", "", ""))
+	cfg.Applications = firemon.ServiceBook{"ssh": {firemon.PortEntry(6, portOf(22))}}
+	for _, tc := range []struct {
+		app, user, svc string
+		want           query.Verdict
+	}{
+		{"ssh", "ops", "tcp/22", query.VerdictAllowed},
+		{"ssh", "ops", "tcp/443", query.VerdictAllowed},
+		{"ssh", "ops", "tcp/8443", query.VerdictDenied},
+		{"ssh", "guest", "tcp/22", query.VerdictDenied},
+		{"uncatalogued", "ops", "tcp/8443", query.VerdictIndeterminate},
+	} {
+		req := query.Request{Src: addrs(t, "10.0.0.9"), Dst: addrs(t, "172.16.0.10"), Service: svc(t, tc.svc), Applications: []string{tc.app}, Users: []string{tc.user}}
+		if got := queryOne(t, cfg, req).Verdict; got != tc.want {
+			t.Errorf("%s %s %s: got %s, want %s", tc.app, tc.user, tc.svc, got, tc.want)
+		}
+	}
+}
+
+// An application's standard ports constrain a port-only query when the rule
+// explicitly uses application-default.
 func TestApplicationRule_StandardPorts(t *testing.T) {
 	t.Parallel()
 	req := func(s string) query.Request {
@@ -78,15 +184,29 @@ func TestApplicationRule_StandardPorts(t *testing.T) {
 		service string
 		want    query.Verdict
 		noted   bool
+		strict  bool
 	}{
-		{"off the application's ports the rule does not match", []string{"no-ssh", "rest"}, "tcp/12345", query.VerdictAllowed, true},
-		{"on its port it may match", []string{"no-ssh", "rest"}, "tcp/22", query.VerdictIndeterminate, false},
-		{"a rule with its own service is not narrowed", []string{"web-8080", "rest"}, "tcp/8080", query.VerdictIndeterminate, false},
-		{"an application without known ports may match any port", []string{"unknown-app", "rest"}, "tcp/12345", query.VerdictAllowed, false},
-		{"an unknown application may still change the outcome", []string{"unknown-app", "no-ssh"}, "tcp/12345", query.VerdictIndeterminate, true},
+		// Strict: application rules stay possible matches (ADR 0016).
+		{"service any permits application identification on another port", []string{"no-ssh", "rest"}, "tcp/12345", query.VerdictIndeterminate, false, true},
+		{"application-default excludes other ports", []string{"default-ssh", "rest"}, "tcp/12345", query.VerdictAllowed, true, true},
+		{"application-default on its port still needs identification", []string{"default-ssh", "rest"}, "tcp/22", query.VerdictIndeterminate, false, true},
+		{"on its port it may match", []string{"no-ssh", "rest"}, "tcp/22", query.VerdictIndeterminate, false, true},
+		{"a rule with its own service is not narrowed", []string{"web-8080", "rest"}, "tcp/8080", query.VerdictIndeterminate, false, true},
+		{"an application without known ports may match any port", []string{"unknown-app", "rest"}, "tcp/12345", query.VerdictAllowed, false, true},
+		{"an unknown application may still change the outcome", []string{"unknown-app", "no-ssh"}, "tcp/12345", query.VerdictIndeterminate, false, true},
+		{"incomplete default port book leaves rule possible", []string{"some-unknown", "rest"}, "tcp/12345", query.VerdictIndeterminate, false, true},
+		// Inferred (ADR 0017): the traffic is the standard application of its port.
+		{"inferred: SSH deny does not match an unidentified port", []string{"no-ssh", "rest"}, "tcp/12345", query.VerdictAllowed, false, false},
+		{"inferred: SSH deny matches tcp/22", []string{"no-ssh", "rest"}, "tcp/22", query.VerdictDenied, false, false},
+		{"inferred: application-default SSH deny matches tcp/22", []string{"default-ssh", "rest"}, "tcp/22", query.VerdictDenied, false, false},
+		{"inferred: HTTP rule on its own service does not match other traffic", []string{"web-8080", "rest"}, "tcp/8080", query.VerdictAllowed, false, false},
+		{"inferred: an unknown application may use an unclaimed port", []string{"unknown-app", "no-ssh"}, "tcp/12345", query.VerdictIndeterminate, false, false},
+		{"inferred: an unknown application does not claim a standard port", []string{"unknown-app", "no-ssh"}, "tcp/22", query.VerdictDenied, false, false},
 	}
 	all := lab(firemon.AddressStageOriginal,
 		firemon.SecurityRule{ID: "no-ssh", Action: firemon.ActionDeny, Conditions: []firemon.Condition{firemon.ApplicationCondition("SSH")}},
+		firemon.SecurityRule{ID: "default-ssh", Action: firemon.ActionDeny, Conditions: []firemon.Condition{firemon.ApplicationCondition("SSH")}, DefaultPorts: true},
+		firemon.SecurityRule{ID: "some-unknown", Action: firemon.ActionDeny, Conditions: []firemon.Condition{firemon.ApplicationCondition("SSH", "Acme")}, DefaultPorts: true},
 		firemon.SecurityRule{ID: "web-8080", Action: firemon.ActionDeny, Conditions: []firemon.Condition{firemon.ApplicationCondition("HTTP")}, Services: []string{"tcp-8080"}},
 		firemon.SecurityRule{ID: "unknown-app", Action: firemon.ActionPermit, Conditions: []firemon.Condition{firemon.ApplicationCondition("Acme")}},
 		permit("rest", "", "", "", ""))
@@ -104,7 +224,9 @@ func TestApplicationRule_StandardPorts(t *testing.T) {
 			}
 			c.Services = append(c.Services, firemon.Service{Name: "tcp-8080", Entries: []firemon.ServiceEntry{firemon.PortEntry(6, portOf(8080))}})
 			c.Applications = firemon.ServiceBook{"ssh": {firemon.PortEntry(6, portOf(22))}, "http": {firemon.PortEntry(6, portOf(80))}}
-			res := queryOne(t, &c, req(tt.service))
+			r := req(tt.service)
+			r.Strict = tt.strict
+			res := queryOne(t, &c, r)
 			if res.Verdict != tt.want {
 				t.Fatalf("got %s, want %s", res.Verdict, tt.want)
 			}

@@ -1,6 +1,7 @@
 package firemon
 
 import (
+	"cmp"
 	"net/netip"
 	"slices"
 
@@ -25,6 +26,11 @@ type PolicyRoute struct {
 	NextHop           netip.Addr `json:"next_hop,omitzero"`
 	Interface         string     `json:"interface,omitempty"`
 	Disabled          bool       `json:"disabled,omitempty"`
+	// SymmetricReturn constrains the reply path of an established session.
+	// ReturnNextHops lists the configured return gateways, including a list
+	// retained while the feature is disabled.
+	SymmetricReturn bool         `json:"symmetric_return,omitempty"`
+	ReturnNextHops  []netip.Addr `json:"return_next_hops,omitempty"`
 	// Conditions are criteria beyond addresses and services, such as user
 	// groups; they cannot be evaluated offline.
 	Conditions []Condition `json:"conditions,omitempty"`
@@ -40,14 +46,14 @@ type PolicyBinding struct {
 
 // PBRRule is a compiled policy route.
 type PBRRule struct {
-	position   int
-	spec       PolicyRoute
-	match      traffic.Space
-	bound      traffic.Space
-	dstDomains traffic.DomainSet
-	iface      string
-	zone       string
-	issues     []Issue
+	destinationDomains
+
+	position int
+	spec     PolicyRoute
+	match    traffic.Space
+	bound    traffic.Space
+	egresses []Egress
+	issues   []Issue
 }
 
 // Position returns the zero-based position in the policy routes of the
@@ -63,12 +69,16 @@ func (p *PBRRule) Match() traffic.Space { return p.match }
 // Bound returns a space containing every packet the entry can match.
 func (p *PBRRule) Bound() traffic.Space { return p.bound }
 
-// DstDomains returns the destination domain patterns of the entry.
-func (p *PBRRule) DstDomains() traffic.DomainSet { return p.dstDomains }
+// Egress returns the interface and zone when the policy route has one physical exit.
+func (p *PBRRule) Egress() (iface, zone string) {
+	if len(p.egresses) == 1 {
+		return p.egresses[0].Interface, p.egresses[0].Zone
+	}
+	return "", ""
+}
 
-// Egress returns the interface and zone the entry forwards to; empty when
-// the next hop is unreachable.
-func (p *PBRRule) Egress() (iface, zone string) { return p.iface, p.zone }
+// Egresses returns all physical exits for the policy route's next hop.
+func (p *PBRRule) Egresses() []Egress { return slices.Clone(p.egresses) }
 
 // Issues returns why the match is not exact.
 func (p *PBRRule) Issues() []Issue { return slices.Clone(p.issues) }
@@ -105,41 +115,9 @@ func (fw *Firewall) PolicyRoutesFor(zone, iface string) []*PBRRule {
 func (fw *Firewall) compilePolicyRoutes(res *resolver) {
 	for i, spec := range fw.cfg.PolicyRoutes {
 		p := &PBRRule{position: i, spec: spec}
-		src, dst := res.operands(spec.Source), res.operands(spec.Destination)
-		svc := res.serviceList(spec.Services)
-		if spec.NegateSource && src.exact() {
-			src.set = traffic.AnyAddress().Subtract(src.set)
-		}
-		if spec.NegateDestination && dst.exact() {
-			dst.set = traffic.AnyAddress().Subtract(dst.set)
-		}
-		p.match = traffic.Space{Src: src.set, Dst: dst.set, Service: svc.set}
-		p.bound = p.match
-		if !src.exact() {
-			p.bound.Src = traffic.AnyAddress()
-		}
-		if !dst.exact() {
-			p.bound.Dst = traffic.AnyAddress()
-		}
-		if !svc.exact() {
-			p.bound.Service = traffic.AnyService()
-		}
-		p.dstDomains = dst.domains
-		p.issues = slices.Concat(
-			issuesOf(IssueKindObject, src.problems), issuesOf(IssueKindDomain, src.domainProblems),
-			issuesOf(IssueKindObject, dst.problems), issuesOf(IssueKindDestinationDomain, dst.domainProblems),
-			issuesOf(IssueKindObject, svc.problems), criteriaIssues(spec.Conditions))
-		if (spec.NegateSource && !src.exact()) || (spec.NegateDestination && !dst.exact()) {
-			p.issues = append(p.issues, Issue{Kind: IssueKindObject, Reason: "negated operand is not exact"})
-		}
-		p.iface = spec.Interface
-		if p.iface == "" && spec.NextHop.IsValid() {
-			if t, ok := fw.tables[spec.VirtualRouter]; ok {
-				p.iface = t.resolve(spec.NextHop)
-			}
-		}
-		p.zone = fw.interfaces[p.iface].Zone
-		if p.iface == "" {
+		p.compileMatch(res)
+		p.egresses = fw.policyEgresses(spec)
+		if len(p.egresses) == 0 {
 			p.issues = append(p.issues, Issue{Kind: IssueKindConfig, Reason: "next hop " + spec.NextHop.String() + " unreachable"})
 		}
 		for _, is := range p.issues {
@@ -147,4 +125,57 @@ func (fw *Firewall) compilePolicyRoutes(res *resolver) {
 		}
 		fw.pbr = append(fw.pbr, p)
 	}
+}
+
+// compileMatch resolves the entry's match, its bound when operands are
+// not exact, and the issues that make it undecidable.
+func (p *PBRRule) compileMatch(res *resolver) {
+	spec := p.spec
+	src, dst := res.selector(spec.Source), res.selector(spec.Destination)
+	svc := res.serviceList(spec.Services)
+	if spec.NegateSource && src.exact() {
+		src.set = traffic.AnyAddress().Subtract(src.set)
+	}
+	if spec.NegateDestination && dst.exact() {
+		dst.set = traffic.AnyAddress().Subtract(dst.set)
+	}
+	p.match = traffic.Space{Src: src.set, Dst: dst.set, Service: svc.set}
+	p.bound = p.match
+	if !src.exact() {
+		p.bound.Src = traffic.AnyAddress()
+	}
+	if !dst.exact() {
+		p.bound.Dst = traffic.AnyAddress()
+	}
+	if !svc.exact() {
+		p.bound.Service = traffic.AnyService()
+	}
+	p.destinationDomains = resolvedDomains(dst, spec.NegateDestination)
+	p.issues = slices.Concat(
+		issuesOf(IssueKindObject, src.problems), issuesOf(IssueKindDomain, src.domainProblems),
+		issuesOf(IssueKindObject, dst.problems), issuesOf(IssueKindDestinationDomain, dst.domainProblems),
+		issuesOf(IssueKindObject, svc.problems), criteriaIssues(spec.Conditions))
+	if (spec.NegateSource && !src.exact()) || (spec.NegateDestination && !dst.exact()) {
+		p.issues = append(p.issues, Issue{Kind: IssueKindObject, Reason: "negated operand is not exact"})
+	}
+}
+
+// policyEgresses is where an entry forwards: its egress interface, or the
+// routes to its next hop.
+func (fw *Firewall) policyEgresses(spec PolicyRoute) []Egress {
+	switch {
+	case spec.Interface != "":
+		ifc := fw.interfaces[spec.Interface]
+		return []Egress{{Interface: spec.Interface, Zone: ifc.Zone, NextHop: spec.NextHop, Route: Route{VirtualRouter: spec.VirtualRouter}}}
+	case spec.NextHop.IsValid():
+		vr := cmp.Or(spec.VirtualRouter, fw.Semantics().DefaultVirtualRouter)
+		egresses, _ := fw.Forward(vr, traffic.AddressRange(spec.NextHop, spec.NextHop))
+		for j := range egresses {
+			if !egresses[j].NextHop.IsValid() {
+				egresses[j].NextHop = spec.NextHop
+			}
+		}
+		return egresses
+	}
+	return nil
 }

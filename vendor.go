@@ -15,15 +15,27 @@ const (
 	VendorHillstone
 	// VendorPaloAlto is Palo Alto Networks PAN-OS.
 	VendorPaloAlto
+	// VendorAliyunCloudFW is the Alibaba Cloud Firewall managed ACL service.
+	VendorAliyunCloudFW
 )
 
-// ParseVendor accepts "hillstone" or "paloalto", ignoring case.
+// The model keyword and transport identifier are two names for the same OS.
+var vendorNames = [...]struct{ keyword, platform string }{
+	VendorUnset:         {keyword: "unset"},
+	VendorHillstone:     {keyword: "hillstone", platform: "hillstone"},
+	VendorPaloAlto:      {keyword: "paloalto", platform: "palo_alto"},
+	VendorAliyunCloudFW: {keyword: "aliyun-cloudfw"},
+}
+
+// ParseVendor accepts the vendor keyword, ignoring case.
 func ParseVendor(text string) (Vendor, error) {
 	switch strings.ToLower(text) {
 	case "hillstone", "stoneos":
 		return VendorHillstone, nil
 	case "paloalto", "panos", "pan-os":
 		return VendorPaloAlto, nil
+	case "aliyun-cloudfw":
+		return VendorAliyunCloudFW, nil
 	default:
 		return VendorUnset, fmt.Errorf("firemon: unknown vendor %q", text)
 	}
@@ -31,20 +43,22 @@ func ParseVendor(text string) (Vendor, error) {
 
 // String returns the vendor keyword accepted by ParseVendor.
 func (v Vendor) String() string {
-	switch v {
-	case VendorUnset:
-		return "unset"
-	case VendorHillstone:
-		return "hillstone"
-	case VendorPaloAlto:
-		return "paloalto"
-	default:
+	if int(v) >= len(vendorNames) {
 		return "invalid"
 	}
+	return vendorNames[v].keyword
+}
+
+// PlatformKey returns the device transport platform for this operating system.
+func (v Vendor) PlatformKey() string {
+	if !v.Valid() {
+		return ""
+	}
+	return vendorNames[v].platform
 }
 
 // Valid reports whether v is a supported vendor.
-func (v Vendor) Valid() bool { return v == VendorHillstone || v == VendorPaloAlto }
+func (v Vendor) Valid() bool { return v > VendorUnset && int(v) < len(vendorNames) }
 
 // MarshalText implements encoding.TextMarshaler.
 func (v Vendor) MarshalText() ([]byte, error) {
@@ -138,6 +152,9 @@ type Semantics struct {
 	// DefaultVirtualRouter is the routing context used when a request does
 	// not name one.
 	DefaultVirtualRouter string `json:"default_virtual_router,omitempty"`
+	// StaticRouteDistance is the administrative distance of a static route
+	// when the configuration omits it.
+	StaticRouteDistance uint32 `json:"static_route_distance,omitempty"`
 	// NATOrder selects how NAT rules apply; unset behaves as separate.
 	NATOrder NATOrder `json:"nat_order,omitempty"`
 	// StaticNATFirst applies static mappings before dynamic destination NAT
@@ -146,6 +163,13 @@ type Semantics struct {
 	// PortServicesOnly reports that service objects carry only TCP, UDP or
 	// SCTP ports; other protocols need application matching (PAN-OS).
 	PortServicesOnly bool `json:"port_services_only,omitempty"`
+	// IPv4InIPv6Selectors also matches IPv4 packets against their zero-extended
+	// addresses in IPv6 policy selectors. Routes and translation pools keep their family.
+	IPv4InIPv6Selectors bool `json:"ipv4_in_ipv6_selectors,omitempty"`
+	// KnownUser and UnknownUser name the policy selectors for the presence
+	// or absence of an IP-to-user mapping. Empty values mean literal names only.
+	KnownUser   string `json:"known_user,omitempty"`
+	UnknownUser string `json:"unknown_user,omitempty"`
 	// NumericRuleIDs reports that rule IDs are device-assigned numbers
 	// (Hillstone) rather than rule names (PAN-OS).
 	NumericRuleIDs bool `json:"numeric_rule_ids,omitempty"`

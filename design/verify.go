@@ -1,8 +1,10 @@
 package design
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/gatework/firemon"
@@ -21,17 +23,17 @@ var (
 // plan's guarantees for each need.
 func (p *Planner) verify(changes []Change, intent Intent, needs []need, at time.Time) error {
 	cfg := p.fw.Config()
-	if err := Apply(cfg, changes); err != nil {
+	if err := applyChanges(cfg, changes); err != nil {
 		return err
 	}
 	after, err := firemon.Compile(cfg)
 	if err != nil {
 		return err
 	}
-	if err := p.checkScope(after, needs); err != nil {
+	if err := p.checkScope(after, needs, intent); err != nil {
 		return err
 	}
-	res, err := p.engine(after, intent).Query(intent.request(at))
+	res, err := p.engine(after, intent).Query(intent.Request(at))
 	if err != nil {
 		return err
 	}
@@ -49,29 +51,97 @@ func (p *Planner) verify(changes []Change, intent Intent, needs []need, at time.
 	return nil
 }
 
+// selectorWidensIPv4 checks whether a new pair of address selectors would match
+// extra IPv4 packets. A packet cannot have endpoints of different families.
+func (p *Planner) selectorWidensIPv4(space traffic.Space) bool {
+	sem := p.fw.Semantics()
+	if !sem.IPv4InIPv6Selectors {
+		return false
+	}
+	src := sem.PolicyAddresses(space.Src).Intersect(traffic.AnyIPv4())
+	dst := sem.PolicyAddresses(space.Dst).Intersect(traffic.AnyIPv4())
+	return !src.IsEmpty() && !dst.IsEmpty() && (!space.Src.ContainsSet(src) || !space.Dst.ContainsSet(dst))
+}
+
 // checkScope verifies that every rule's newly matched packets lie inside
 // the intent scope of its zone pair.
-func (p *Planner) checkScope(after *firemon.Firewall, needs []need) error {
+func (p *Planner) checkScope(after *firemon.Firewall, needs []need, intent Intent) error {
+	if err := checkIngressScope(after, needs, intent); err != nil {
+		return err
+	}
 	for _, r := range after.Rules() {
 		if r.Action() != firemon.ActionPermit {
 			continue
 		}
 		before, existed := p.fw.Rule(r.ID())
-		added := []traffic.Space{r.Match()}
+		match := r.Match()
+		if !existed && r.DefaultPorts() {
+			spec := r.Spec()
+			apps := spec.Applications()
+			if len(apps) != 1 || !slices.Equal(apps, intent.Applications) || len(spec.Services)+len(spec.ServiceEntries) != 0 {
+				return fmt.Errorf("%w: application-default of rule %s", ErrOutsideIntent, r.ID())
+			}
+			ports, ok := after.ApplicationPorts(apps[0])
+			if !ok || !p.applicationDefault(intent, ports) {
+				return fmt.Errorf("%w: default service of %s", ErrOutsideIntent, apps[0])
+			}
+			match.Service = ports
+		}
+		added := []traffic.Space{match}
 		if existed {
 			added = r.Match().Subtract(before.Match())
 		}
 		if len(added) == 0 {
 			continue
 		}
+		if len(intent.Applications) > 0 && !slices.Equal(r.Spec().Applications(), intent.Applications) {
+			return fmt.Errorf("%w: application selector of rule %s", ErrOutsideIntent, r.ID())
+		}
 		scope, ok := scopeOf(needs, r)
 		if !ok {
 			return fmt.Errorf("%w: rule %s", ErrOutsideIntent, r.ID())
 		}
 		for _, s := range added {
-			if !scope.ContainsSpace(s) {
+			if !containsPackets(scope, s) {
 				return fmt.Errorf("%w: rule %s", ErrOutsideIntent, r.ID())
 			}
+		}
+	}
+	return nil
+}
+
+// Only same-family endpoint pairs can form a packet. A projected IPv4
+// source cannot widen an IPv6-only policy unless its destination admits IPv4.
+func containsPackets(scope traffic.Region, s traffic.Space) bool {
+	if scope.ContainsSpace(s) {
+		return true
+	}
+	for _, family := range []traffic.AddressSet{traffic.AnyIPv4(), traffic.AnyIPv6()} {
+		part := traffic.Space{Src: s.Src.Intersect(family), Dst: s.Dst.Intersect(family), Service: s.Service}
+		if !part.IsEmpty() && !scope.ContainsSpace(part) {
+			return false
+		}
+	}
+	return true
+}
+
+// A zone-based security rule also applies to other interfaces in the same
+// zone. A scoped permit can be verified only when they are in scope too.
+func checkIngressScope(after *firemon.Firewall, needs []need, intent Intent) error {
+	if intent.VirtualRouter == "" && intent.IngressInterface == "" {
+		return nil
+	}
+	for _, iface := range after.Interfaces() {
+		if iface.Management || iface.Zone == "" {
+			continue
+		}
+		vr := cmp.Or(iface.VirtualRouter, after.Semantics().DefaultVirtualRouter)
+		if (intent.VirtualRouter == "" || intent.VirtualRouter == vr) &&
+			(intent.IngressInterface == "" || intent.IngressInterface == iface.Name) {
+			continue
+		}
+		if slices.ContainsFunc(needs, func(n need) bool { return n.from == iface.Zone }) {
+			return fmt.Errorf("%w: zone %s also accepts traffic on interface %s in virtual router %s", ErrOutsideIntent, iface.Zone, iface.Name, vr)
 		}
 	}
 	return nil
@@ -101,11 +171,6 @@ func permittedOn(res *query.Result, from, to string) traffic.Region {
 			continue
 		}
 		out = out.Union(path.Region(query.OutcomePermit))
-		for _, d := range path.Decisions {
-			if d.Outcome == query.OutcomeUnknown && d.Final == query.OutcomePermit && onlyNarrowing(d.Possible) {
-				out = out.Union(d.Space)
-			}
-		}
 	}
 	return out
 }

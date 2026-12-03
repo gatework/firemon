@@ -1,146 +1,71 @@
 package cli
 
 import (
-	"cmp"
-	"context"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
-	"time"
 
 	"github.com/spf13/cobra"
 
-	"github.com/gatework/firemon"
-	"github.com/gatework/firemon/adapter/filestore"
-	"github.com/gatework/firemon/internal/bootstrap"
-	"github.com/gatework/firemon/internal/workflow"
+	"github.com/gatework/netops/batch"
+	"github.com/gatework/netops/device"
 )
 
 func newCollectCmd(o *options) *cobra.Command {
-	var name string
-	var list bool
 	cmd := &cobra.Command{
-		Use:   "collect",
-		Short: "保存设备配置为快照，或列出已保存的快照",
-		Long: "读取运行配置（或 --config 指定的文件），解析后以 --name 为名保存到快照目录 --store；\n" +
-			"其他命令用 --snapshot 名称 使用该快照。--list 列出已保存的快照。",
-		Args: cobra.NoArgs,
+		Use: "collect", Short: "通过 SSH 采集防火墙当前运行配置", Args: usageArgs(cobra.NoArgs),
+		Long: "每次都登录所选防火墙，读取并保存运行配置，供 search 核查策略。\n" +
+			"有设备环境时，采集清单中支持的防火墙。独立使用时，从 swtele.yml 的 inventory 匹配 Firemon 拓扑中登记的成员。\n" +
+			"用 --select 限定设备，-p 指定同时登录的设备数。采集结束后显示本次快照目录。采集云策略表时用 --cloud-target。\n\n" +
+			"配置环境示例（mgmt 为管理地址，platform 可填 palo_alto 或 hillstone）\n" +
+			"~/.gatework/environments/lab.yml\n  inventory: lab-devices.yml\n" +
+			"~/.gatework/environments/lab-devices.yml\n  devices:\n    - {id: edge-a, mgmt: 192.0.2.10, platform: palo_alto}",
+		Example: "  firemon collect\n  firemon collect -p 2\n  firemon collect --select 192.0.2.10",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			store, err := bootstrap.OpenSnapshots(o.store)
-			if err != nil {
-				return err
+			if o.cloudInput() {
+				return o.cloudCollect(cmd)
 			}
-			if list {
-				return o.listSnapshots(cmd, store)
-			}
-			if name == "" {
-				return &usageError{errors.New("需要 --name 指定快照名称")}
-			}
-			loaded, _, err := o.load(cmd.Context())
-			if err != nil {
-				return err
-			}
-			snap, err := store.Save(cmd.Context(), filestore.Snapshot{
-				Device: name, Host: o.device.host, CollectedAt: o.deps.Now().UTC(), Config: loaded.Config, Raw: loaded.Raw,
-			})
-			if err != nil {
-				return err
-			}
-			if o.json {
-				return writeJSON(cmd.OutOrStdout(), snap)
-			}
-			p := &printer{w: cmd.OutOrStdout()}
-			p.f("已保存快照 %s（%s，%d 条策略，指纹 %s）到 %s\n", snap.Device, snap.Vendor, len(loaded.Config.Rules), snap.Fingerprint[:16], o.store)
-			return p.err
+			return o.collectFirewalls(cmd)
 		},
 	}
-	cmd.Flags().StringVar(&name, "name", "", "快照名称，通常用设备名")
-	cmd.Flags().BoolVar(&list, "list", false, "列出已保存的快照")
+	cmd.Flags().IntVarP(&o.collectParallel, "parallel", "p", batch.DefaultWorkers, "最多同时登录的设备数")
+	cmd.Flags().StringVarP(&o.collectDir, "output", "o", "", "快照根目录（默认使用环境中 firemon 的 snapshots 目录）")
+	o.read.Bind(cmd)
 	return cmd
 }
 
-func (o *options) listSnapshots(cmd *cobra.Command, store *filestore.Store) error {
-	snaps, err := store.List(cmd.Context())
+// Per-device failures have already been reported with their device and cause.
+var errCollectIncomplete = errors.New("部分设备未完成采集")
+
+func (o *options) collectFirewalls(cmd *cobra.Command) error {
+	configs, targets, err := o.openFirewallFleet(cmd.Context(), o.topologyProfile != nil || cmd.Flags().Changed("topology"))
 	if err != nil {
 		return err
 	}
-	if o.json {
-		return writeJSON(cmd.OutOrStdout(), snaps)
+	devices := make([]device.Device, len(targets))
+	for i, t := range targets {
+		devices[i] = t.device
 	}
-	rows := make([][]string, 0, len(snaps))
-	for _, s := range snaps {
-		rows = append(rows, []string{s.Device, s.Vendor.String(), s.Host, s.CollectedAt.Format(time.RFC3339), s.Fingerprint[:16]})
-	}
-	p := &printer{w: cmd.OutOrStdout()}
-	p.table("设备\t厂商\t主机名\t采集时间\t指纹", rows)
-	return p.err
+	return o.collectBatch(cmd, configs, devices)
 }
 
-// loadSnapshot compiles a stored snapshot; its vendor selects the platform.
-func (o *options) loadSnapshot(ctx context.Context) (workflow.Loaded, bootstrap.Platform, error) {
-	if o.file != "" {
-		return workflow.Loaded{}, bootstrap.Platform{}, &usageError{errors.New("--config 和 --snapshot 只能二选一")}
+// validateCollectEnvironment checks physical collection before credentials or the cache are opened.
+func (o *options) validateCollectEnvironment(cmd *cobra.Command, configDir string) error {
+	profile := o.fleetProfile()
+	switch {
+	case cmd.Flags().Changed("snapshot-out"):
+		return &usageError{errors.New("--snapshot-out 需要选择云策略表")}
+	case o.read.Offline:
+		return &usageError{errors.New("采集设备配置需要联机读取，请移除 --offline。已有配置备份可用 firemon cache import 导入")}
+	case o.collectParallel < 1 || o.collectParallel > batch.MaxWorkers:
+		return &usageError{fmt.Errorf("--parallel 需要在 1 至 %d 之间", batch.MaxWorkers)}
+	case o.collectDir == "":
+		return &usageError{errors.New("--output 需要快照根目录")}
+	case profile == nil:
+		path := filepath.Join(configDir, "environments", "lab.yml")
+		return &usageError{fmt.Errorf("未找到采集目标。请为 Firemon 拓扑关联 swtele.yml 中的 inventory，或在环境文件 %s 设置 inventory 后重新运行 firemon collect", path)}
+	case profile.Inventory == "":
+		return &usageError{fmt.Errorf("设备环境 %s 缺少 inventory，请填写设备清单文件路径", profile.Path)}
 	}
-	store, err := bootstrap.OpenSnapshots(o.store)
-	if err != nil {
-		return workflow.Loaded{}, bootstrap.Platform{}, err
-	}
-	snap, err := o.loadStored(ctx, store, o.snapshot)
-	if err != nil {
-		return workflow.Loaded{}, bootstrap.Platform{}, snapshotError(err, o.snapshot, o.store)
-	}
-	if o.vendor != "" {
-		if v, err := firemon.ParseVendor(o.vendor); err != nil || v != snap.Vendor {
-			return workflow.Loaded{}, bootstrap.Platform{}, &usageError{errors.New("--vendor 与快照的厂商 " + snap.Vendor.String() + " 不一致")}
-		}
-	}
-	p, err := bootstrap.Lookup(snap.Vendor, snap.Config.Location, nil)
-	if err != nil {
-		return workflow.Loaded{}, bootstrap.Platform{}, err
-	}
-	loaded, err := workflow.FromConfig(snap.Config)
-	return loaded, p, err
-}
-
-func defaultStore() string {
-	dir, err := os.UserConfigDir()
-	if err != nil {
-		return "firemon-snapshots"
-	}
-	return filepath.Join(dir, "firemon", "snapshots")
-}
-
-// loadStored loads a snapshot; one stored by another firemon version is
-// parsed again from its collected text and saved, so upgrades never strand
-// the store.
-func (o *options) loadStored(ctx context.Context, store *filestore.Store, name string) (filestore.Snapshot, error) {
-	snap, err := store.Load(ctx, name)
-	if !errors.Is(err, filestore.ErrStale) {
-		return snap, err
-	}
-	raw, err := store.Raw(ctx, name)
-	if err != nil {
-		return filestore.Snapshot{}, err
-	}
-	loc, err := time.LoadLocation(cmp.Or(o.timezone, "Local"))
-	if err != nil {
-		return filestore.Snapshot{}, &usageError{err}
-	}
-	p, err := bootstrap.Lookup(snap.Vendor, loc, nil)
-	if err != nil {
-		return filestore.Snapshot{}, err
-	}
-	cfg, err := p.Parse(raw)
-	if err != nil {
-		return filestore.Snapshot{}, fmt.Errorf("重新解析快照 %s：%w", name, err)
-	}
-	snap.Config, snap.Raw = cfg, raw
-	saved, err := store.Save(ctx, snap)
-	if err != nil {
-		return filestore.Snapshot{}, err
-	}
-	fmt.Fprintf(o.deps.Stderr, "提示：快照 %s 由旧版本保存，已按当前版本从原始配置重新解析并更新\n", name)
-	saved.Config = cfg
-	return saved, nil
+	return nil
 }

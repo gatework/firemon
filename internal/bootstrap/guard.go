@@ -1,9 +1,12 @@
 package bootstrap
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"time"
+
+	"github.com/gatework/netops/operator"
 
 	"github.com/gatework/netops/authz"
 	nbootstrap "github.com/gatework/netops/bootstrap"
@@ -20,7 +23,7 @@ import (
 // $USER. getenv reads the process environment.
 func Guard(ctx context.Context, getenv func(string) string, authzPath string, ttl time.Duration) (deploy.Guard, error) {
 	home := getenv("HOME")
-	env := nbootstrap.Env{App: "firemon", Home: home, Environ: map[string]string{"GATEWORK_LEASES_DIR": getenv("GATEWORK_LEASES_DIR")}}
+	env := nbootstrap.Env{App: "firemon", Home: home, Environ: map[string]string{"GATEWORK_LEASES_DIR": getenv("GATEWORK_LEASES_DIR"), "GATEWORK_DATA_HOME": getenv("GATEWORK_DATA_HOME")}}
 	dir := env.SharedDir(nbootstrap.LeaseArea)
 	if dir == "" {
 		return deploy.Guard{}, fmt.Errorf("bootstrap: no home directory for the shared lease area")
@@ -29,7 +32,7 @@ func Guard(ctx context.Context, getenv func(string) string, authzPath string, tt
 	if err != nil {
 		return deploy.Guard{}, fmt.Errorf("bootstrap: leases: %w", err)
 	}
-	actor := getenv("USER")
+	actor := cmp.Or(operator.ManagedActor(ctx), getenv("USER"))
 	g := deploy.Guard{Leases: lease.NewManager(st, nil), Holder: lease.Holder{Tool: "firemon", Actor: actor}, LeaseTTL: ttl}
 	if authzPath == "" {
 		return g, nil

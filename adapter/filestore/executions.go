@@ -1,0 +1,265 @@
+package filestore
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path"
+	"reflect"
+	"regexp"
+	"slices"
+
+	"github.com/gatework/netops/apply"
+	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/store"
+	"github.com/gatework/netops/store/journal"
+
+	"github.com/gatework/firemon"
+	"github.com/gatework/firemon/deploy"
+)
+
+// OpenExecutions opens the durable deployment history shared by invocations.
+func OpenExecutions(root string) (*Executions, error) {
+	s, err := store.Open(root)
+	if err != nil {
+		return nil, err
+	}
+	j, err := journal.Open(s.Root(), nil)
+	if err != nil {
+		return nil, err
+	}
+	return &Executions{Journal: j, ReceiptHistory: &ReceiptHistory{files: s}}, nil
+}
+
+// Executions journals command progress and the outcomes of subsequent steps.
+type Executions struct {
+	*journal.Journal
+	*ReceiptHistory
+}
+
+// ReceiptHistory reads physical execution evidence without creating a journal.
+type ReceiptHistory struct{ files *store.Store }
+
+// OpenReceiptHistory opens an existing private journal for offline verification.
+func OpenReceiptHistory(root string) (*ReceiptHistory, error) {
+	files, err := store.OpenExisting(root)
+	if err != nil {
+		return nil, err
+	}
+	return &ReceiptHistory{files: files}, nil
+}
+
+func receiptPath(planID, deviceID string) string {
+	return "receipts/" + store.Name(planID) + "/" + store.Name(deviceID) + ".json"
+}
+
+// Receipt resolves all physical write evidence in one lookup. A sent command
+// journal without phase evidence is returned as an unresolved physical attempt.
+func (j *ReceiptHistory) Receipt(ctx context.Context, id apply.Identity) (deploy.Receipt, bool, error) {
+	r, found, err := j.physicalReceipt(ctx, id.PlanID, id.Device.ID)
+	if err != nil {
+		return r, found, err
+	}
+	if found && r.MayHaveWritten() {
+		key, err := resolutionPath(r)
+		if err != nil {
+			return r, false, err
+		}
+		var v deploy.Reconciliation
+		switch err := j.files.ReadJSON(ctx, key, 4096, &v); {
+		case err == nil:
+			r.Reconciliation = &v
+		case !errors.Is(err, store.ErrNotFound):
+			return r, false, err
+		}
+		return r, true, nil
+	}
+	rec, sent, err := j.priorCommands(ctx, id)
+	if err != nil || !sent {
+		return r, found, err
+	}
+	r = deploy.Receipt{Record: rec, Previous: true, ReportUnconfirmed: true, Writes: deploy.Unconfirmed, Readback: deploy.Unconfirmed, Persistence: deploy.Unconfirmed, Snapshot: deploy.Skipped}
+	if rec.Observed != "" {
+		r.Readback = deploy.Confirmed
+	}
+	return r, true, deploy.ErrUnconfirmedExecution
+}
+
+// Reconcile attaches an independently journaled dry read to the exact previous receipt.
+func (j *Executions) Reconcile(ctx context.Context, r deploy.Receipt, v deploy.Reconciliation) error {
+	at, err := journal.OpenAttempt(ctx, j.files.Root(), v.Attempt)
+	if err != nil {
+		return err
+	}
+	id := r.Record.Identity
+	rec, err := at.Record(ctx, at.Plan, firemon.ManagementID(id.Device.Mgmt))
+	if err != nil {
+		return err
+	}
+	if !v.Observed.Valid() || rec.Observed != v.Observed || rec.Unconfirmed || rec.Mode != apply.ModeDryRun || rec.Sent() ||
+		(rec.Status != apply.StatusDryRun && rec.Status != apply.StatusSatisfied) ||
+		string(r.ReviewDigest) != at.Plan || rec.Identity.PlanDigest != id.PlanDigest || rec.Identity.Baseline != id.Baseline ||
+		rec.Identity.Device.Mgmt.Unmap() != id.Device.Mgmt.Unmap() || rec.Identity.Device.Platform != id.Device.Platform {
+		return deploy.ErrReviewMismatch
+	}
+	key, err := resolutionPath(r)
+	if err != nil {
+		return err
+	}
+	_, err = j.files.WriteJSON(ctx, key, v)
+	return err
+}
+
+// SaveReceipt atomically replaces the current receipt.
+func (j *Executions) SaveReceipt(ctx context.Context, r deploy.Receipt) error {
+	id := r.Record.Identity
+	_, err := j.files.WriteJSON(ctx, receiptPath(id.PlanID, id.Device.ID), r)
+	return err
+}
+
+// Another attempt with the same wire commands has a distinct receipt and cannot
+// inherit this reconciliation.
+func resolutionPath(r deploy.Receipt) (string, error) {
+	r.Previous, r.Reconciliation = false, nil
+	b, err := json.Marshal(r)
+	if err != nil {
+		return "", fmt.Errorf("filestore: encode original deployment receipt: %w", err)
+	}
+	return "reconciliations/" + string(evidence.DigestOf(b)) + ".json", nil
+}
+
+func (j *ReceiptHistory) physicalReceipt(ctx context.Context, planID, deviceID string) (r deploy.Receipt, found bool, err error) {
+	records, err := deviceRecords(ctx, j.files, path.Dir(receiptPath(planID, deviceID)), planID, deviceID,
+		func(r deploy.Receipt) apply.Identity { return r.Record.Identity })
+	if err != nil || len(records) == 0 {
+		return r, false, err
+	}
+	r = records[0]
+	var sent bool
+	for _, prior := range records {
+		if prior.MayHaveWritten() {
+			if sent {
+				return r, true, fmt.Errorf("%w: multiple receipts for one physical device and plan", deploy.ErrUnconfirmedExecution)
+			}
+			r, sent = prior, true
+		}
+	}
+	return r, true, nil
+}
+
+// Earlier SDKs keyed files by inventory ID. Within this one execution,
+// locate those aliases by their recorded physical address. The record must
+// still belong to its plan directory and original inventory filename.
+func deviceRecords[T any](ctx context.Context, files *store.Store, dir, planID, deviceID string, identity func(T) apply.Identity) ([]T, error) {
+	names, err := files.List(dir)
+	if err != nil {
+		return nil, err
+	}
+	exact := store.Name(deviceID) + ".json"
+	var matches []T
+	for _, name := range names {
+		if path.Ext(name) != ".json" {
+			continue
+		}
+		var r T
+		if err := files.ReadJSON(ctx, path.Join(dir, name), 0, &r); err != nil {
+			return nil, err
+		}
+		id := identity(r)
+		if name != exact && firemon.ManagementID(id.Device.Mgmt) != deviceID {
+			continue
+		}
+		if id.PlanID != planID || name != store.Name(id.Device.ID)+".json" {
+			return nil, fmt.Errorf("filestore: execution in %q disagrees with its identity", name)
+		}
+		matches = append(matches, r)
+	}
+	return matches, nil
+}
+
+// priorCommands finds a possibly sent command record without a deployment
+// receipt. Older releases keyed their record by the first 16 hex digits of
+// the wire digest. The full digest, baseline and physical device must agree.
+func (j *ReceiptHistory) priorCommands(ctx context.Context, id apply.Identity) (apply.Record, bool, error) {
+	if id.PlanID == "" || !id.PlanDigest.Valid() || !id.Baseline.Valid() {
+		return apply.Record{}, false, errors.New("filestore: incomplete execution identity")
+	}
+	id.Device = id.Device.Normalize()
+	if err := id.Device.Validate(); err != nil || id.Device.Platform == "" {
+		return apply.Record{}, false, errors.New("filestore: incomplete execution target")
+	}
+	legacy := "firemon-" + string(id.PlanDigest)[:16]
+	for _, key := range []string{id.PlanID, legacy} {
+		if r, found, err := j.commandRecord(ctx, id, "", key); found || err != nil {
+			return r, found, err
+		}
+	}
+	// Previous CLI invocations each created a netops NewBatch directory.
+	// Inspect the plan directory for this digest in each historical batch.
+	batches, err := os.ReadDir(j.files.Root())
+	if err != nil {
+		return apply.Record{}, false, fmt.Errorf("filestore: list deployment batches: %w", err)
+	}
+	for _, b := range slices.Backward(batches) {
+		if b.IsDir() && batchDirectory.MatchString(b.Name()) {
+			if r, found, err := j.commandRecord(ctx, id, b.Name(), legacy); found || err != nil {
+				return r, found, err
+			}
+		}
+	}
+	return apply.Record{}, false, nil
+}
+
+// NewBatch uses UTC+8 seconds with an optional two-digit collision suffix.
+var batchDirectory = regexp.MustCompile(`^[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}-[0-9]{2}(_[0-9]{2})?$`)
+
+func (j *ReceiptHistory) commandRecord(ctx context.Context, id apply.Identity, batch, key string) (apply.Record, bool, error) {
+	dir := path.Join(batch, "executions", store.Name(key))
+	records, err := deviceRecords(ctx, j.files, dir, key, id.Device.ID, func(r apply.Record) apply.Identity { return r.Identity })
+	if err != nil {
+		return apply.Record{}, false, err
+	}
+	for _, r := range records {
+		old := r.Identity
+		device := old.Device.Normalize()
+		if device.Mgmt != id.Device.Mgmt || device.Platform != id.Device.Platform || !old.PlanDigest.Valid() || !old.Baseline.Valid() {
+			return apply.Record{}, false, fmt.Errorf("filestore: cannot establish the identity of execution %q", key)
+		}
+		if old.PlanDigest != id.PlanDigest || old.Baseline != id.Baseline {
+			if key != id.PlanID {
+				continue // the short key did not distinguish this different execution
+			}
+			return apply.Record{}, false, fmt.Errorf("filestore: execution %q disagrees with its baseline or script", key)
+		}
+		if !r.Sent() {
+			continue
+		}
+		if batch == "" && key == id.PlanID {
+			local, err := j.onlyBuffered(ctx, r)
+			if err != nil {
+				return apply.Record{}, false, err
+			}
+			if local {
+				continue
+			}
+		}
+		return r, true, nil
+	}
+	return apply.Record{}, false, nil
+}
+
+// A candidate's journal can acknowledge locally buffered commands. Only the
+// phase receipt for the exact same record can rule out a physical write.
+func (j *ReceiptHistory) onlyBuffered(ctx context.Context, rec apply.Record) (bool, error) {
+	var r deploy.Receipt
+	err := j.files.ReadJSON(ctx, receiptPath(rec.Identity.PlanID, rec.Identity.Device.ID), 0, &r)
+	if errors.Is(err, store.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return r.Writes == deploy.Skipped && !r.MayHaveWritten() && reflect.DeepEqual(r.Record, rec), nil
+}

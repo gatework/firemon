@@ -5,15 +5,22 @@ package main
 import (
 	"context"
 	"os"
-	"os/signal"
+
+	"golang.org/x/term"
+
+	"github.com/gatework/netops/bootstrap"
+
 	"time"
+
+	ncli "github.com/gatework/netops/cli"
 
 	"github.com/gatework/firemon/internal/cli"
 )
 
 func main() {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
-	code := cli.Run(ctx, os.Args[1:], cli.Deps{Stdin: os.Stdin, Stdout: os.Stdout, Stderr: os.Stderr, Getenv: os.Getenv, Now: time.Now})
-	stop()
-	os.Exit(code)
+	os.Exit(ncli.RunProcess(run))
+}
+
+func run(ctx context.Context) int {
+	return cli.Run(ctx, os.Args[1:], cli.Deps{Interactive: term.IsTerminal(int(os.Stdin.Fd())), Environ: bootstrap.Environ(os.Environ()), Stdin: os.Stdin, Stdout: os.Stdout, Stderr: os.Stderr, Getenv: os.Getenv, Now: time.Now})
 }

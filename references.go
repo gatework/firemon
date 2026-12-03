@@ -187,10 +187,16 @@ func sameNamespace(a, b ObjectKind) bool {
 // compiling it, for checks on configurations being changed.
 func ReferencesOf(cfg *Config) References { return buildReferences(cfg) }
 
-// References returns the reference graph of the configuration.
-func (fw *Firewall) References() References { return fw.refs }
+// References builds the reference graph on first use and shares it across
+// subsequent callers of the same compiled configuration.
+func (fw *Firewall) References() References {
+	if fw.refs == nil {
+		return References{}
+	}
+	return fw.refs()
+}
 
-// buildReferences computes the graph once at compile time.
+// buildReferences resolves declarations and their direct and transitive uses.
 func buildReferences(cfg *Config) References {
 	b := refBuilder{cfg: cfg, r: References{users: map[ObjectRef][]Use{}, live: map[ObjectRef]bool{}}}
 	b.index()

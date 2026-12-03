@@ -2,6 +2,7 @@ package converge
 
 import (
 	"cmp"
+	"context"
 	"errors"
 	"fmt"
 	"runtime"
@@ -43,6 +44,8 @@ type Selection struct {
 type PlanOptions struct {
 	Now    func() time.Time
 	Naming design.Naming
+	// Workers caps concurrent rule proofs. Zero uses GOMAXPROCS.
+	Workers int
 }
 
 // Plan designs the changes that resolve the selected Safe findings and
@@ -53,6 +56,14 @@ type PlanOptions struct {
 // first. Deleting rules can leave more objects unused: review again after
 // applying.
 func Plan(fw *firemon.Firewall, rep Report, sel Selection, opts PlanOptions) (*design.Plan, error) {
+	return PlanContext(context.Background(), fw, rep, sel, opts)
+}
+
+// PlanContext plans a cleanup and stops the policy proof when ctx is canceled.
+func PlanContext(ctx context.Context, fw *firemon.Firewall, rep Report, sel Selection, opts PlanOptions) (*design.Plan, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	now := opts.Now
 	if now == nil {
 		now = time.Now
@@ -76,23 +87,21 @@ func Plan(fw *firemon.Firewall, rep Report, sel Selection, opts PlanOptions) (*d
 		}
 	}
 	for _, f := range chosen {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if err := b.add(f); err != nil {
 			return nil, err
 		}
 	}
-	plan := &design.Plan{Kind: design.PlanKindCleanup, Baseline: fw.Fingerprint(), Status: design.StatusChange, Changes: b.changes()}
-	if len(plan.Changes) == 0 {
-		plan.Status, plan.Verified = design.StatusNoChange, true
-		return plan, nil
+	ids := make([]string, len(chosen))
+	for i, f := range chosen {
+		ids[i] = f.ID
 	}
-	// A failed verification is a result: the plan is returned unverified
-	// with the reason, never deployed.
-	verr := verify(fw, plan.Changes, b.affected, b.merged, now())
-	plan.Verified = verr == nil
-	if verr != nil {
-		plan.VerifyError = verr.Error()
-	}
-	return plan, nil
+	affected, merged, workers := b.affected, b.merged, opts.Workers
+	return design.NewCleanupPlanContext(ctx, fw, b.changes(), now(), func(ctx context.Context, before, after *firemon.Firewall, at time.Time) error {
+		return verify(ctx, before, after, affected, merged, at, workers)
+	}, ids...)
 }
 
 func selectFindings(rep Report, sel Selection) ([]Finding, error) {
@@ -154,12 +163,11 @@ func (b *builder) add(f Finding) error {
 		}
 	case CategoryNeverMatches, CategoryIncomplete, CategoryDisabled, CategoryExpired:
 		for _, id := range f.Rules {
-			if _, ok := b.fw.Rule(id); !ok {
+			r, ok := b.fw.Rule(id)
+			if !ok {
 				return fmt.Errorf("%w %q", ErrUnknownRule, id)
 			}
-			// The engine ignores the rule in every schedule mode (disabled,
-			// incomplete, expired for good, or an empty match): deleting
-			// it changes no decision, so there is nothing to verify.
+			b.affect(r)
 			b.deleteRules[id] = true
 		}
 	case CategoryMergeable:
@@ -302,44 +310,34 @@ func (b *builder) changes() []design.Change {
 	return out
 }
 
-// verify applies the changes and compares the decisions before and after,
-// for each changed rule's traffic on every zone pair the rule applies to,
-// with schedules as they are now, all active and all inactive: a cleanup
-// only moves or removes the decisions of that traffic. A merged rule must
-// match exactly what it and the rules merged into it matched. Deleting an
-// object something still uses fails in Apply, as on the device.
-func verify(fw *firemon.Firewall, changes []design.Change, affected []*firemon.Rule, merged []mergeCheck, at time.Time) error {
-	cfg := fw.Config()
-	if err := design.Apply(cfg, changes); err != nil {
-		return err
-	}
-	after, err := firemon.Compile(cfg)
-	if err != nil {
-		return err
-	}
+// verify compares each affected rule's possible traffic across all relevant
+// time states. Merged rules must also preserve the union of their matches.
+func verify(ctx context.Context, fw, after *firemon.Firewall, affected []*firemon.Rule, merged []mergeCheck, at time.Time, workers int) error {
 	for _, m := range merged {
 		r, ok := after.Rule(m.keep)
-		if !ok || !sameRegion(traffic.NewRegion(r.Match()), m.want) {
+		if !ok || !(withinRegion(traffic.NewRegion(r.Match()), m.want) && withinRegion(m.want, traffic.NewRegion(r.Match()))) {
 			return fmt.Errorf("%w: merged rule %s does not match exactly what it replaces", ErrPolicyChanged, m.keep)
 		}
 	}
-	zones := zoneNames(cfg)
-	type engines struct{ before, after *query.Engine }
-	modes := map[query.ScheduleMode]engines{}
-	for _, mode := range []query.ScheduleMode{query.ScheduleAt, query.ScheduleAlwaysActive, query.ScheduleNeverActive} {
-		modes[mode] = engines{query.New(fw, query.Options{Schedules: mode}), query.New(after, query.Options{Schedules: mode})}
-	}
+	zones := zoneNames(fw.Config())
+	beforeEngine, afterEngine := query.New(fw, query.Options{}), query.New(after, query.Options{})
 	timed := slices.Concat(scheduledRules(fw), scheduledRules(after))
-	return parallel(affected, func(r *firemon.Rule) error {
-		// The schedule modes treat only rules with a schedule or a
-		// validity window differently: when none of them can match the
-		// rule's traffic, every mode decides it alike and one suffices.
-		check := []query.ScheduleMode{query.ScheduleAt}
-		if slices.ContainsFunc(timed, func(s *firemon.Rule) bool { return s.Bound().Overlaps(r.Match()) }) {
-			check = append(check, query.ScheduleAlwaysActive, query.ScheduleNeverActive)
+	return parallel(ctx, affected, workers, func(r *firemon.Rule) error {
+		if r.Ignored() || r.ExpiredAt(at) || r.Bound().IsEmpty() {
+			return nil
 		}
-		for _, mode := range check {
-			if err := sameDecisions(modes[mode].before, modes[mode].after, r, zones, at); err != nil {
+		var relevant []*firemon.Rule
+		for _, s := range timed {
+			if s.Bound().Overlaps(r.Bound()) && zonesMeet(s, r) {
+				relevant = append(relevant, s)
+			}
+		}
+		times, err := fw.PolicyTimes(at, "", relevant)
+		if err != nil {
+			return fmt.Errorf("converge: schedule proof for rule %s: %w", r.ID(), err)
+		}
+		for _, instant := range times {
+			if err := sameDecisions(ctx, beforeEngine, afterEngine, r, zones, instant); err != nil {
 				return err
 			}
 		}
@@ -354,14 +352,20 @@ func scheduledRules(fw *firemon.Firewall) []*firemon.Rule {
 
 // sameDecisions compares the decisions of rule r's traffic before and
 // after on every zone pair r applies to.
-func sameDecisions(before, after *query.Engine, r *firemon.Rule, zones []string, at time.Time) error {
+func sameDecisions(ctx context.Context, before, after *query.Engine, r *firemon.Rule, zones []string, at time.Time) error {
 	for _, pair := range pairsOf(r, zones) {
-		a, b := before.Evaluate(pair.from, pair.to, r.Match(), at), after.Evaluate(pair.from, pair.to, r.Match(), at)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		a, b := before.Evaluate(pair.from, pair.to, r.Bound(), at), after.Evaluate(pair.from, pair.to, r.Bound(), at)
 		if a.Incomplete || b.Incomplete {
 			return fmt.Errorf("converge: verification of rule %s exceeded the budget", r.ID())
 		}
-		for _, o := range []query.Outcome{query.OutcomePermit, query.OutcomeDeny, query.OutcomeDefault, query.OutcomeUnknown} {
-			if !sameRegion(a.Region(o), b.Region(o)) {
+		// Both evaluations partition the same bound. Every packet must
+		// keep its disposition, logging, inspection and policy group.
+		observed := treatmentRegions(b)
+		for key, spaces := range treatmentRegions(a) {
+			if !withinRegion(traffic.DisjointRegion(spaces...), traffic.DisjointRegion(observed[key]...)) {
 				return fmt.Errorf("%w: rule %s, %s -> %s", ErrPolicyChanged, r.ID(), pair.from, pair.to)
 			}
 		}
@@ -369,22 +373,65 @@ func sameDecisions(before, after *query.Engine, r *firemon.Rule, zones []string,
 	return nil
 }
 
+type disposition struct {
+	outcome   query.Outcome
+	treatment treatment
+}
+
+func treatmentRegions(p query.Path) map[disposition][]traffic.Space {
+	regions := make(map[disposition][]traffic.Space)
+	for _, d := range p.Decisions {
+		key := disposition{outcome: d.Outcome}
+		if d.Rule != nil {
+			key.treatment = treatmentOf(d.Rule)
+		}
+		regions[key] = append(regions[key], d.Space.Spaces()...)
+	}
+	return regions
+}
+
 // parallel runs check for every rule on a bounded number of goroutines and
 // returns the first error in rule order, so the result does not depend on
 // scheduling. The engines are safe for concurrent use.
-func parallel(rules []*firemon.Rule, check func(*firemon.Rule) error) error {
-	errs := make([]error, len(rules))
-	sem := make(chan struct{}, runtime.GOMAXPROCS(0))
-	var wg sync.WaitGroup
-	for i, r := range rules {
-		wg.Add(1)
-		sem <- struct{}{}
-		go func() {
-			defer func() { <-sem; wg.Done() }()
-			errs[i] = check(r)
-		}()
+func parallel(ctx context.Context, rules []*firemon.Rule, workers int, check func(*firemon.Rule) error) error {
+	workers = max(1, min(cmp.Or(workers, runtime.GOMAXPROCS(0)), len(rules)))
+	if workers == 1 {
+		for _, r := range rules {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := check(r); err != nil {
+				return err
+			}
+		}
+		return ctx.Err()
 	}
+	errs := make([]error, len(rules))
+	work := make(chan int)
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Go(func() {
+			for i := range work {
+				if ctx.Err() != nil {
+					return
+				}
+				errs[i] = check(rules[i])
+			}
+		})
+	}
+dispatch:
+	for i := range rules {
+		select {
+		case work <- i:
+		case <-ctx.Done():
+			break dispatch
+		}
+	}
+	close(work)
 	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	for _, err := range errs {
 		if err != nil {
 			return err
@@ -440,13 +487,14 @@ func zoneNames(cfg *firemon.Config) []string {
 	}
 }
 
-func sameRegion(a, b traffic.Region) bool {
-	// A change that leaves a decision alone usually yields the very same
-	// pieces: compare them first, subtract only when they differ.
+// withinRegion reports a ⊆ b. A change that leaves a decision alone
+// usually yields the very same pieces: compare them first, subtract only
+// when they differ.
+func withinRegion(a, b traffic.Region) bool {
 	if x, y := a.Spaces(), b.Spaces(); slices.EqualFunc(x, y, traffic.Space.Equal) {
 		return true
 	}
-	return regionCovers(b, a) && regionCovers(a, b)
+	return regionCovers(b, a)
 }
 
 // regionCovers reports whether every packet of inner is in outer, space by

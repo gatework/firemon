@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -14,6 +15,13 @@ import (
 // DefaultVirtualRouter is the StoneOS routing context of layer-3 zones that
 // do not name one.
 const DefaultVirtualRouter = "trust-vr"
+
+// IsConfigLine recognizes the version banner and top-level StoneOS commands
+// that identify a running configuration in a mixed backup directory.
+func IsConfigLine(line string) bool {
+	return strings.HasPrefix(line, "Version 5.") || strings.HasPrefix(line, "StoneOS ") ||
+		strings.HasPrefix(line, "ip vrouter ") || strings.HasPrefix(line, "rule id ")
+}
 
 // Options configures a Parser. The zero value parses with UTC schedules
 // and the default input limits.
@@ -45,17 +53,36 @@ func New(opts Options) *Parser {
 
 // Parse converts the text of "show configuration running".
 func (p *Parser) Parse(text string) (*firemon.Config, error) {
-	content, err := parse.New(context.Background(), text, p.opts.Limits)
+	return p.ParseContext(context.Background(), text)
+}
+
+// ParseContext parses the configuration until completion or cancellation.
+func (p *Parser) ParseContext(ctx context.Context, text string) (*firemon.Config, error) {
+	content, err := parse.New(ctx, text, p.opts.Limits)
 	if err != nil {
 		return nil, fmt.Errorf("hillstone: %w", err)
 	}
 	s := newState(content, p.location())
 	s.book = p.book()
-	for _, b := range segment(content) {
+	blocks, err := segment(ctx, content)
+	if err != nil {
+		return nil, err
+	}
+	for _, b := range blocks {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		s.dispatch(b)
+		if s.natOrderErr != nil {
+			return nil, s.natOrderErr
+		}
 	}
 	cfg := s.finish()
 	cfg.Applications = p.applications()
+	cfg.ApplicationGroups = DefaultApplicationGroups()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	return cfg, nil
 }
 
@@ -76,23 +103,21 @@ func (p *Parser) location() *time.Location {
 
 // state accumulates one parse.
 type state struct {
-	cfg       *firemon.Config
-	cursor    *parse.Cursor
-	loc       *time.Location
-	addresses *catalog[addressDraft]
-	services  *catalog[firemon.Service]
-	groups    *catalog[firemon.ServiceGroup]
-	schedules *catalog[firemon.Schedule]
-	zones     *catalog[firemon.Zone]
-	ifaces    *catalog[firemon.Interface]
-	routers   *catalog[firemon.VirtualRouter]
-	ruleIndex map[string]int
-	ruleGroup map[string]string // aggregate rule id -> group name
-	book      firemon.ServiceBook
-	// place is the placement keyword of the NAT rule being read ("top",
-	// "before ID", "after ID"); it appears in commands, never in a running
-	// configuration, which lists rules in order.
-	place string
+	cfg          *firemon.Config
+	cursor       *parse.Cursor
+	loc          *time.Location
+	addresses    *catalog[addressDraft]
+	services     *catalog[firemon.Service]
+	groups       *catalog[firemon.ServiceGroup]
+	schedules    *catalog[firemon.Schedule]
+	zones        *catalog[firemon.Zone]
+	ifaces       *catalog[firemon.Interface]
+	routers      *catalog[firemon.VirtualRouter]
+	ruleIndex    map[string]int
+	ruleGroup    map[string]string // aggregate rule id -> group name
+	declarations map[string]bool   // only empty declarations have been recorded for this key
+	book         firemon.ServiceBook
+	natOrderErr  error
 }
 
 func newState(content *parse.Content, loc *time.Location) *state {
@@ -106,22 +131,24 @@ func newState(content *parse.Content, loc *time.Location) *state {
 				IntrazoneAction:      firemon.ActionDeny,
 				InterzoneAction:      firemon.ActionDeny,
 				DefaultVirtualRouter: DefaultVirtualRouter,
+				StaticRouteDistance:  1,
 				NumericRuleIDs:       true,
 				NATOrder:             firemon.NATOrderSeparate,
 				StaticNATFirst:       true,
 			},
 		},
-		cursor:    content.Cursor(),
-		loc:       loc,
-		addresses: newCatalog[addressDraft](),
-		services:  newCatalog[firemon.Service](),
-		groups:    newCatalog[firemon.ServiceGroup](),
-		schedules: newCatalog[firemon.Schedule](),
-		zones:     newCatalog[firemon.Zone](),
-		ifaces:    newCatalog[firemon.Interface](),
-		routers:   newCatalog[firemon.VirtualRouter](),
-		ruleIndex: map[string]int{},
-		ruleGroup: map[string]string{},
+		cursor:       content.Cursor(),
+		loc:          loc,
+		addresses:    newCatalog[addressDraft](),
+		services:     newCatalog[firemon.Service](),
+		groups:       newCatalog[firemon.ServiceGroup](),
+		schedules:    newCatalog[firemon.Schedule](),
+		zones:        newCatalog[firemon.Zone](),
+		ifaces:       newCatalog[firemon.Interface](),
+		routers:      newCatalog[firemon.VirtualRouter](),
+		ruleIndex:    map[string]int{},
+		ruleGroup:    map[string]string{},
+		declarations: map[string]bool{},
 	}
 }
 
@@ -132,13 +159,23 @@ func (s *state) dispatch(b block) {
 		s.cfg.Version = words.rest()
 	case "hostname":
 		s.cfg.Hostname = words.next()
+	case "ha":
+		if words.next() == "cluster" {
+			if _, err := strconv.ParseUint(words.next(), 10, 32); err == nil {
+				s.cfg.HAEnabled = true
+			}
+		}
 	case "address":
+		s.recordSource(b, firemon.SourceAddress, words.peek())
 		s.address(b, words)
 	case "service":
+		s.recordSource(b, firemon.SourceService, words.peek())
 		s.service(b, words)
 	case "servgroup":
+		s.recordSource(b, firemon.SourceServiceGroup, words.peek())
 		s.serviceGroup(b, words)
 	case "schedule":
+		s.recordSource(b, firemon.SourceSchedule, words.peek())
 		s.schedule(b, words)
 	case "zone":
 		s.zone(b, words)
@@ -160,15 +197,13 @@ func (s *state) dispatch(b block) {
 	case "no":
 		s.undo(words)
 	case "policy-global":
-		if containsRule(b) {
-			s.policy(b, words) // rules nested in the global policy block
-		} else {
-			s.markRange(b.head.Number, b.last)
+		if !s.policy(b, words) {
+			s.markRange(b.head.Number, b.lastLine())
 		}
 	}
 	s.markHead(b)
 	if !isPolicySection(b.keyword()) {
-		s.markRange(b.head.Number, b.last)
+		s.markRange(b.head.Number, b.lastLine())
 	}
 }
 
@@ -192,8 +227,9 @@ func (s *state) finish() *firemon.Config {
 	cfg.Zones = s.zones.items()
 	cfg.Interfaces = s.interfaceVRs()
 	for line := range s.cursor.Unparsed() {
-		if !isBlank(line.Text) && line.Text != "exit" && !strings.HasPrefix(line.Text, "#") {
-			cfg.Diagnostics = append(cfg.Diagnostics, firemon.Diagnostic{Line: line.Number, Text: strings.TrimSpace(line.Text), Reason: "unrecognized"})
+		trimmed := strings.TrimSpace(line.Text)
+		if trimmed != "" && trimmed != "exit" && !strings.HasPrefix(line.Text, "#") {
+			cfg.Diagnostics = append(cfg.Diagnostics, firemon.Diagnostic{Line: line.Number, Text: trimmed, Reason: "unrecognized"})
 		}
 	}
 	return cfg
@@ -282,15 +318,6 @@ func isPolicySection(keyword string) bool {
 	}
 }
 
-func containsRule(b block) bool {
-	for _, l := range b.body {
-		if strings.HasPrefix(strings.TrimSpace(l.Text), "rule ") {
-			return true
-		}
-	}
-	return false
-}
-
 // applications returns the effective application book; the zero Parser
 // uses the default.
 func (p *Parser) applications() firemon.ServiceBook {
@@ -304,23 +331,33 @@ func (p *Parser) applications() firemon.ServiceBook {
 // Running configurations never hold them; deployment commands do, and
 // reading them back as the device would lets tests check a cleanup.
 func (s *state) undo(w *words) {
+	var kind, name string
 	switch kw := w.next(); kw {
 	case "rule":
 		if w.next() != "id" {
 			return
 		}
-		id := w.next()
-		s.dropRule(id)
-		s.dropGroup(id)
+		kind, name = firemon.SourceRule, w.next()
+		s.dropRule(name)
+		s.dropGroup(name)
 	case "address":
-		s.addresses.remove(w.next())
+		kind, name = firemon.SourceAddress, w.next()
+		s.addresses.remove(name)
 	case "service":
-		s.services.remove(w.next())
+		kind, name = firemon.SourceService, w.next()
+		s.services.remove(name)
 	case "servgroup":
-		s.groups.remove(w.next())
+		kind, name = firemon.SourceServiceGroup, w.next()
+		s.groups.remove(name)
 	case "schedule":
-		s.schedules.remove(w.next())
+		kind, name = firemon.SourceSchedule, w.next()
+		s.schedules.remove(name)
+	default:
+		return
 	}
+	key := firemon.SourceKey(kind, name)
+	delete(s.cfg.Source, key)
+	delete(s.declarations, key)
 }
 
 // Capabilities describes what StoneOS configurations express.
@@ -328,6 +365,24 @@ func Capabilities() firemon.Capabilities {
 	return firemon.Capabilities{
 		ExcludeEntries: true, MixedAddressObjects: true, GroupEntries: true, WildcardFQDN: true,
 		MultiProtocolServices: true, RuleWindows: true, InlineServices: true, InlineFQDN: true, LogDeny: true,
-		MaxNameLength: 95,
+		MonthlySchedules: true, ApplicationAlias: applicationAlias, MaxNameLength: 95,
 	}
+}
+
+// recordSource preserves a declaration until the device supplies its definition.
+func (s *state) recordSource(b block, kind, name string) {
+	if name == "" {
+		return
+	}
+	key := firemon.SourceKey(kind, name)
+	if len(b.body) == 0 {
+		if len(s.cfg.Source[key]) > 0 && !s.declarations[key] {
+			return
+		}
+		s.declarations[key] = true
+	} else if s.declarations[key] {
+		delete(s.cfg.Source, key)
+		delete(s.declarations, key)
+	}
+	s.cfg.AddSource(kind, name, b.sourceLines()...)
 }

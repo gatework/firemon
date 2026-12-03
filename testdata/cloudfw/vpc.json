@@ -1,0 +1,6 @@
+{
+  "target": {"id":"lab-vpc","account_id":"1234567890000000","region":"cn-hangzhou","boundary":"vpc","resource_id":"vfw-example","ip_version":"4"},
+  "observed_at":"2026-11-30T09:00:00Z", "complete":true,"protected":true,"engine_mode":"strict",
+  "protection":[{"resource_id":"vfw-example","region":"cn-hangzhou","status":"opened"}],
+  "rules":[{"uuid":"lab-vpc-log","order":1,"description":"Monitor HTTPS","source_type":"net","source":"10.0.0.0/24","destination_type":"net","destination":"10.1.0.0/24","proto":"TCP","dest_port_type":"port","dest_port":"443/443","applications":["ANY"],"action":"log","release":"true","repeat_type":"Permanent"}]
+}

@@ -33,12 +33,21 @@ const (
 	// CodeUnknownApplication: an application no configuration or
 	// application book knows.
 	CodeUnknownApplication
+	// CodeFullWidth: full-width characters (digits, dots, slashes) were read
+	// as their ASCII forms.
+	CodeFullWidth
+	// CodeNetworkHost: a host address is the network or broadcast address
+	// of its /24, often a network written without its mask.
+	CodeNetworkHost
+	// CodeAmbiguousService: a requested name has different protocol/port definitions.
+	CodeAmbiguousService
 )
 
 // String returns the code name used in JSON output.
 func (c Code) String() string {
 	names := [...]string{"unset", "masked", "mask", "short-range", "wildcard", "domain", "default-tcp",
-		"inherited-protocol", "service-name", "application", "duplicate", "invalid", "unsupported", "unknown-application"}
+		"inherited-protocol", "service-name", "application", "duplicate", "invalid", "unsupported", "unknown-application",
+		"full-width", "network-host", "ambiguous-service"}
 	if int(c) < len(names) {
 		return names[c]
 	}
@@ -69,5 +78,5 @@ type Note struct {
 
 // Skipped reports whether the item was not used.
 func (n Note) Skipped() bool {
-	return n.Code == CodeInvalid || n.Code == CodeUnsupported || n.Code == CodeDuplicate
+	return n.Code == CodeInvalid || n.Code == CodeUnsupported || n.Code == CodeDuplicate || n.Code == CodeAmbiguousService
 }

@@ -3,6 +3,7 @@ package query
 import (
 	"cmp"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/gatework/firemon"
@@ -18,11 +19,20 @@ type Engine struct {
 	max       int
 	maxPaths  int
 	schedules ScheduleMode
+	activity  func(*firemon.Rule) Activity
 	bridges   bool // some zone forwards at layer 2
 	pre       []natEntry
-	// appPorts are the standard ports of the applications of the rules that
-	// match any service with applications all known to the port book.
+	// appPorts bounds application-default rules whose applications all
+	// have known standard ports.
 	appPorts map[*firemon.Rule]traffic.ServiceSet
+	// appRules are the rules restricted to applications, in order.
+	appRules []*firemon.Rule
+	// unknownApps marks application rules naming an application neither
+	// the book nor a group knows: on unidentified ports they may match.
+	unknownApps map[*firemon.Rule]bool
+	// urlRules reports rules by URL category, which identification
+	// settles for traffic that is not web.
+	urlRules bool
 }
 
 // New returns an engine for fw.
@@ -34,35 +44,37 @@ func New(fw *firemon.Firewall, opts Options) *Engine {
 	e := &Engine{
 		fw: fw, rules: fw.Rules(), now: now,
 		max: positiveOr(opts.MaxSpaces, DefaultMaxSpaces), maxPaths: positiveOr(opts.MaxPaths, DefaultMaxPaths),
-		schedules: opts.Schedules, bridges: fw.Bridges(),
+		schedules: opts.Schedules, activity: opts.Activity, bridges: fw.Bridges(),
 	}
 	e.pre = e.preEntries()
 	e.appPorts = applicationPorts(fw, e.rules)
+	for _, r := range e.rules {
+		if len(r.Applications()) > 0 {
+			e.appRules = append(e.appRules, r)
+		}
+		e.urlRules = e.urlRules || len(firemon.ConditionValues(r.Spec().Conditions, firemon.ConditionURLCategory)) > 0
+		for _, a := range r.Applications() {
+			if !fw.KnowsApplication(a) {
+				if e.unknownApps == nil {
+					e.unknownApps = map[*firemon.Rule]bool{}
+				}
+				e.unknownApps[r] = true
+			}
+		}
+	}
 	return e
 }
 
-// applicationPorts collects, for every rule that matches any service but
-// only some applications, the union of those applications' standard ports;
-// a rule naming an application the book does not know is left out and
-// stays a possible match on every port.
+// applicationPorts collects the port bound explicitly requested by each
+// application-default rule. An incomplete port book cannot bound the rule.
 func applicationPorts(fw *firemon.Firewall, rules []*firemon.Rule) map[*firemon.Rule]traffic.ServiceSet {
 	out := map[*firemon.Rule]traffic.ServiceSet{}
 	for _, r := range rules {
 		apps := r.Applications()
-		if len(apps) == 0 || r.DefaultPorts() || !r.Bound().Service.IsAny() {
+		if !r.DefaultPorts() || len(apps) == 0 {
 			continue
 		}
-		var ports traffic.ServiceSet
-		known := true
-		for _, a := range apps {
-			p, ok := fw.ApplicationPorts(a)
-			if !ok {
-				known = false
-				break
-			}
-			ports = ports.Union(p)
-		}
-		if known {
+		if ports, exact := fw.RuleServices(r, apps); exact {
 			out[r] = ports
 		}
 	}
@@ -91,16 +103,48 @@ func (e *Engine) Query(req Request) (*Result, error) {
 	if at.IsZero() {
 		at = e.now()
 	}
-	vr := cmp.Or(req.VirtualRouter, e.fw.Semantics().DefaultVirtualRouter)
-	table, ok := e.fw.RoutingTable(vr)
-	if !ok && (req.FromZone == "" || req.ToZone == "") {
-		return nil, fmt.Errorf("query: unknown virtual router %q", vr)
+	if err := e.resolveIngress(&req); err != nil {
+		return nil, err
 	}
-	res := &Result{Request: req, ZonesNeeded: (req.FromZone == "" || req.ToZone == "") && e.bridges}
+	res := &Result{Request: req}
+	for _, name := range []string{req.FromZone, req.ToZone} {
+		if _, ok := e.fw.Zone(name); name != "" && !ok && !slices.Contains(res.UnknownZones, name) {
+			res.UnknownZones = append(res.UnknownZones, name)
+		}
+	}
+	if len(res.UnknownZones) > 0 {
+		res.Verdict = VerdictIndeterminate
+		return res, nil
+	}
+	defaultVR := e.fw.Semantics().DefaultVirtualRouter
+	vr := cmp.Or(req.VirtualRouter, defaultVR)
+	table, ok := e.fw.RoutingTable(vr)
+	if !ok {
+		from, _ := e.fw.Zone(req.FromZone)
+		to, _ := e.fw.Zone(req.ToZone)
+		// Inventory assigns the device default VR to a virtual-wire pair
+		// even on a firewall with no routing table. Both zones establish
+		// the layer-2 path without a route.
+		bridged := vr == defaultVR && from.Mode == firemon.ZoneModeLayer2 && to.Mode == firemon.ZoneModeLayer2
+		if req.FromZone == "" || req.ToZone == "" || (req.VirtualRouter != "" && !bridged) {
+			return nil, fmt.Errorf("query: unknown virtual router %q", vr)
+		}
+	}
 	res.Paths, res.Unrouted, res.Incomplete = (&search{Engine: e}).discoverTargets(req, table)
+	// On a bridging firewall routing cannot tell whether an address sits on
+	// a layer-2 segment: zones are needed. Unplaced is the narrower case
+	// routing does not place at all, an end without a route or a path
+	// whose zone is unknown; the rest is routed at layer 3, and only
+	// possibly bridged.
+	res.ZonesNeeded = (req.FromZone == "" || req.ToZone == "") && e.bridges
+	res.Unplaced = res.ZonesNeeded &&
+		(!res.Unrouted.IsEmpty() || slices.ContainsFunc(res.Paths, func(p Path) bool { return p.From == "" || p.To == "" }))
 	outcomes := map[Outcome]bool{}
 	if res.Incomplete {
 		outcomes[OutcomeUnknown] = true
+	}
+	for i := range res.Paths {
+		res.Paths[i].users, res.Paths[i].urlCategories, res.Paths[i].strict = req.Users, req.URLCategories, req.Strict
 	}
 	// Paths are independent: each evaluation writes only its own path.
 	Each(len(res.Paths), func(i int) { e.evaluate(&res.Paths[i], at) })
@@ -117,10 +161,41 @@ func (e *Engine) Query(req Request) (*Result, error) {
 	return res, nil
 }
 
+// QueryFromInterface evaluates a request arriving on a known data-plane
+// interface, including policy routes bound specifically to that interface.
+func (e *Engine) QueryFromInterface(req Request, name string) (*Result, error) {
+	req.IngressInterface = name
+	return e.Query(req)
+}
+
 // Evaluate runs ordered first-match on a policy space between two zones
 // without path discovery. Design uses it to verify candidate changes.
 func (e *Engine) Evaluate(from, to string, policy traffic.Space, at time.Time) Path {
 	p := Path{From: from, To: to, Original: policy, Policy: policy}
 	e.evaluate(&p, at)
 	return p
+}
+
+// EvaluateApplication evaluates policy-space packets of a named application.
+// An empty application keeps all application matches possible. Unspecified
+// criteria remain possible during proofs of a block.
+func (e *Engine) EvaluateApplication(from, to string, policy traffic.Space, application string, at time.Time) Path {
+	p := Path{From: from, To: to, Original: policy, Policy: policy, Application: application, strict: true}
+	e.evaluate(&p, at)
+	return p
+}
+
+func (e *Engine) resolveIngress(req *Request) error {
+	if req.IngressInterface != "" {
+		i, ok := e.fw.Interface(req.IngressInterface)
+		if !ok || i.Management || i.Zone == "" {
+			return fmt.Errorf("query: no data-plane zone for interface %q", req.IngressInterface)
+		}
+		vr := cmp.Or(i.VirtualRouter, e.fw.Semantics().DefaultVirtualRouter)
+		if req.FromZone != "" && req.FromZone != i.Zone || req.VirtualRouter != "" && req.VirtualRouter != vr {
+			return fmt.Errorf("query: interface %q conflicts with the requested zone or virtual router", i.Name)
+		}
+		req.FromZone, req.VirtualRouter = i.Zone, vr
+	}
+	return nil
 }

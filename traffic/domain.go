@@ -57,6 +57,15 @@ func (d DomainSet) Match(name string) bool {
 	return slices.ContainsFunc(d.patterns, func(p string) bool { return patternCovers(p, name) })
 }
 
+// Overlaps reports whether at least one name belongs both to d and to
+// name, which may itself be a wildcard pattern.
+func (d DomainSet) Overlaps(name string) bool {
+	name = NormalizeDomain(name)
+	return name != "" && slices.ContainsFunc(d.patterns, func(p string) bool {
+		return patternCovers(p, name) || patternCovers(name, p)
+	})
+}
+
 // String writes the patterns joined by commas, or "none".
 func (d DomainSet) String() string {
 	if d.IsEmpty() {

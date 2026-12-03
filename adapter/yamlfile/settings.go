@@ -1,24 +1,25 @@
 package yamlfile
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"os"
+	"time"
 
-	"go.yaml.in/yaml/v3"
+	"github.com/gatework/netops/batch"
+	"github.com/gatework/netops/bootstrap"
 )
 
 // Settings are the operator's defaults, read from the user configuration
-// file (for example ~/.config/firemon/config.yaml), so that everyday
+// file (~/.gatework/firemon.yml by default), so that everyday
 // commands need no repeated flags.
 type Settings struct {
-	// Store is the snapshot directory.
-	Store string `yaml:"store,omitempty"`
-	// Inventory is the inventory file.
-	Inventory string `yaml:"inventory,omitempty"`
+	Environment string `yaml:"environment,omitempty"`
+	Snapshot    string `yaml:"snapshot,omitempty"`
+	Topology    string `yaml:"topology,omitempty"`
+	Parallel    int    `yaml:"parallel,omitempty"`
+	Snapshots   string `yaml:"snapshots,omitempty"`
 	// Timezone is the IANA zone of the devices' schedules.
 	Timezone string `yaml:"timezone,omitempty"`
 	// LogSetting is the log forwarding profile new PAN-OS rules use.
@@ -40,10 +41,16 @@ func LoadSettings(path string) (Settings, error) {
 // ParseSettings decodes settings; unknown keys are errors.
 func ParseSettings(raw []byte) (Settings, error) {
 	var s Settings
-	dec := yaml.NewDecoder(bytes.NewReader(raw))
-	dec.KnownFields(true)
-	if err := dec.Decode(&s); err != nil && !errors.Is(err, io.EOF) {
+	if err := bootstrap.DecodeYAML(raw, &s); err != nil {
 		return Settings{}, fmt.Errorf("yamlfile: settings: %w", err)
+	}
+	if s.Parallel < 0 || s.Parallel > batch.MaxWorkers {
+		return Settings{}, fmt.Errorf("yamlfile: parallel 需要在 1 至 %d 之间", batch.MaxWorkers)
+	}
+	if s.Timezone != "" {
+		if _, err := time.LoadLocation(s.Timezone); err != nil {
+			return Settings{}, errors.New("yamlfile: timezone 需要有效的 IANA 时区名称")
+		}
 	}
 	return s, nil
 }

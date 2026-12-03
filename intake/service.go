@@ -2,6 +2,7 @@ package intake
 
 import (
 	"errors"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -21,15 +22,21 @@ type serviceSide struct {
 
 // parseServices reads the service field.
 func parseServices(text string, opts Options) serviceSide {
+	if opts.Services != nil {
+		opts.ServiceBooks = append(slices.Clip(opts.ServiceBooks), opts.Services)
+	}
 	side := serviceSide{opts: opts}
 	tokens := fields(text)
 	for i := 0; i < len(tokens); i++ {
 		tok := tokens[i]
 		// "tcp 80": a protocol keyword followed by its ports.
-		if p, err := traffic.ParseProtocol(tok); err == nil && p.HasPorts() && i+1 < len(tokens) && isPortSpec(tokens[i+1]) {
-			side.explicit(tok+" "+tokens[i+1], p, tokens[i+1])
-			i++
-			continue
+		if p, err := traffic.ParseProtocol(tok); err == nil && p.HasPorts() && i+1 < len(tokens) {
+			dst, _, _ := strings.Cut(tokens[i+1], "<-")
+			if isPortSpec(dst) {
+				side.explicit(tok+" "+tokens[i+1], p, tokens[i+1])
+				i++
+				continue
+			}
 		}
 		side.item(tok)
 	}
@@ -45,10 +52,12 @@ func (s *serviceSide) item(tok string) {
 		s.application(tok, tok[4:])
 	case isPortSpec(tok):
 		s.barePort(tok)
-	case low == "ping":
-		s.merge(tok, traffic.PortService(traffic.ProtocolICMP, traffic.ICMPRange(8, 0, 0xff)), CodeServiceName)
 	default:
 		if s.protocolForm(tok) || s.named(tok) {
+			return
+		}
+		if low == "ping" {
+			s.merge(tok, traffic.PortService(traffic.ProtocolICMP, traffic.ICMPRange(8, 0, 0xff)), CodeServiceName)
 			return
 		}
 		if s.opts.IsApplication != nil && s.opts.IsApplication(low) {
@@ -92,16 +101,21 @@ func suffix(rest string) string {
 	return "/" + rest
 }
 
-// explicit adds ports of protocol p; ports may be a list ("80,443" was
-// split already) or a range.
+// explicit adds a destination port or range, optionally restricted by
+// the source port as in the canonical expression "tcp/443<-1024-4095".
 func (s *serviceSide) explicit(input string, p traffic.Protocol, ports string) {
-	r, err := parsePorts(ports)
+	dstText, srcText, hasSrc := strings.Cut(ports, "<-")
+	dst, err := parsePorts(dstText)
+	src := traffic.AnyPort
+	if hasSrc && err == nil {
+		src, err = traffic.ParsePortRange(srcText)
+	}
 	if err != nil {
 		s.notes = append(s.notes, Note{Field: FieldService, Code: CodeInvalid, Input: input})
 		return
 	}
 	s.last = p
-	s.merge(input, traffic.PortService(p, r), CodeUnset)
+	s.merge(input, traffic.NewService(p, src, dst), CodeUnset)
 }
 
 // barePort takes a port or port range without protocol: TCP, or the
@@ -119,19 +133,29 @@ func (s *serviceSide) barePort(tok string) {
 	s.merge(tok, traffic.PortService(p, r), code)
 }
 
-// named looks a service name up in the book, ignoring case.
+// named resolves a case-insensitive request only when all matching
+// spellings and device books agree. It consumes an ambiguous token so it
+// cannot fall through to an application of the same name.
 func (s *serviceSide) named(tok string) bool {
-	for name, entries := range s.opts.Services {
-		if strings.EqualFold(name, tok) {
-			var set traffic.ServiceSet
-			for _, e := range entries {
-				set = set.Union(e.Set())
+	var set traffic.ServiceSet
+	found := false
+	for _, book := range s.opts.ServiceBooks {
+		for name := range book {
+			if !strings.EqualFold(name, tok) {
+				continue
 			}
-			s.merge(tok, set, CodeServiceName)
-			return true
+			next, _ := book.Lookup(name)
+			if found && !set.Equal(next) {
+				s.notes = append(s.notes, Note{Field: FieldService, Code: CodeAmbiguousService, Input: tok})
+				return true
+			}
+			set, found = next, true
 		}
 	}
-	return false
+	if found {
+		s.merge(tok, set, CodeServiceName)
+	}
+	return found
 }
 
 func (s *serviceSide) application(input, name string) {

@@ -94,8 +94,83 @@ func TestQ4_ExemptionConsumesTheTraffic(t *testing.T) {
 		TranslatedDestination: firemon.Translation{Mode: firemon.TranslationModeNone}}
 	cfg.DynamicNATs = []firemon.DynamicNAT{exempt, dnatTo("untrust")}
 	res := queryOne(t, cfg, req(t, "10.0.0.9", "203.0.113.208", "tcp/80"))
-	if res.Paths[0].DestinationNAT != nil {
-		t.Fatal("an earlier no-NAT rule must exempt the traffic")
+	if path := res.Paths[0]; path.DestinationNAT != nil || len(path.Exemptions) != 1 || path.Exemptions[0].Rule.Spec().ID != "x" {
+		t.Fatal("the first exemption must be reported without a destination translation")
+	}
+}
+
+// A no-NAT hit decides matching traffic while leaving its packet untouched.
+func TestExemptionLookupCoverage(t *testing.T) {
+	for _, order := range []firemon.NATOrder{firemon.NATOrderSingle, firemon.NATOrderSeparate} {
+		t.Run(order.String(), func(t *testing.T) {
+			cfg := lab(firemon.AddressStageOriginal, permit("allow", "", "", "", "", ""))
+			cfg.Semantics.NATOrder = order
+			cfg.DynamicNATs = []firemon.DynamicNAT{
+				{ID: "vpn", From: []string{"trust"}, Source: []firemon.AddressRef{inline("10.0.0.10/32")}, TranslatedSource: firemon.Translation{Mode: firemon.TranslationModeNone}},
+				{ID: "pat", From: []string{"trust"}, Source: []firemon.AddressRef{inline("10.0.0.0/24")}, TranslatedSource: firemon.Translation{Mode: firemon.TranslationModeInterface, Interface: "e0"}},
+			}
+			e := engine(t, cfg)
+			target := addrs(t, "203.0.113.208")
+			for _, tc := range []struct {
+				src  string
+				want query.NATState
+				by   string
+			}{
+				{"10.0.0.10", query.NATStateShadowed, "vpn"},
+				{"10.0.0.11", query.NATStateActive, ""},
+				{"10.0.0.10/31", query.NATStatePartiallyShadowed, "vpn"},
+			} {
+				src := addrs(t, tc.src)
+				uses := e.NATLookupIn(src, svc(t, "tcp/22"), query.NATLookupOptions{Source: src, Destination: target})
+				found, exempt := false, false
+				for _, u := range uses {
+					switch u.ID {
+					case "pat":
+						found = true
+						if u.State != tc.want || u.ShadowedBy != tc.by {
+							t.Errorf("%s: PAT %s by %s, want %s by %s", tc.src, u.State, u.ShadowedBy, tc.want, tc.by)
+						}
+					case "vpn":
+						exempt = true
+						if u.State != query.NATStateActive || u.Role != query.NATRoleExempt {
+							t.Errorf("%s: unexpected exemption %v", tc.src, u)
+						}
+					}
+				}
+				if !found || exempt != (tc.by != "") {
+					t.Errorf("%s: missing or unexpected evidence: %+v", tc.src, uses)
+				}
+			}
+			path := queryOne(t, cfg, req(t, "10.0.0.10", "203.0.113.208", "tcp/22")).Paths[0]
+			if len(path.Exemptions) != 1 || !path.Leaving().Equal(path.Original) || len(path.SourceNAT) != 0 {
+				t.Fatalf("exempt packet or evidence changed: %+v", path.Exemptions)
+			}
+		})
+	}
+}
+
+// An unresolved destination cannot confirm a destination-specific exemption.
+func TestUnresolvedExemption(t *testing.T) {
+	for _, order := range []firemon.NATOrder{firemon.NATOrderSeparate, firemon.NATOrderSingle} {
+		t.Run(order.String(), func(t *testing.T) {
+			cfg := lab(firemon.AddressStageOriginal, permit("allow", "trust", "untrust", "", ""))
+			cfg.Semantics.NATOrder = order
+			cfg.DynamicNATs = []firemon.DynamicNAT{{
+				ID: "vpn", From: []string{"trust"}, Destination: []firemon.AddressRef{inline("198.51.100.9/32")},
+				TranslatedSource: firemon.Translation{Mode: firemon.TranslationModeNone},
+			}}
+			r := query.Request{Src: addrs(t, "10.0.0.4"), DstDomains: []string{"service.example.invalid"}, Service: svc(t, "tcp/443")}
+			got := queryOne(t, cfg, r)
+			if got.Verdict != query.VerdictIndeterminate || len(got.Paths) != 1 ||
+				len(got.Paths[0].Exemptions) != 0 || len(got.Paths[0].NATUncertain) != 1 || got.Paths[0].NATUncertain[0].ID() != "vpn" {
+				t.Fatalf("unresolved exemption: %s, paths %+v", got.Verdict, got.Paths)
+			}
+			cfg.DynamicNATs[0].Disabled = true
+			got = queryOne(t, cfg, r)
+			if got.Verdict != query.VerdictAllowed || len(got.Paths) != 1 || len(got.Paths[0].Exemptions) != 0 {
+				t.Fatalf("disabled exemption: %s, paths %+v", got.Verdict, got.Paths)
+			}
+		})
 	}
 }
 
@@ -145,6 +220,15 @@ func TestQ9_EgressUsesTheIngressRoutingContext(t *testing.T) {
 	res := queryOne(t, cfg, req(t, "192.168.9.5", "192.168.8.5", "tcp/22"))
 	if len(res.Paths) != 1 || res.Paths[0].From != "lab" || res.Paths[0].To != "lab-out" {
 		t.Fatalf("paths %+v unrouted %s", res.Paths, res.Unrouted)
+	}
+	// A zone declaration still follows the specific reverse route into
+	// vr2, even when the initial table has another interface in that zone.
+	cfg.Interfaces = append(cfg.Interfaces, firemon.Interface{Name: "local", Zone: "lab", VirtualRouter: "vr"})
+	bound := res.Request
+	bound.FromZone = "lab"
+	res = queryOne(t, cfg, bound)
+	if len(res.Paths) != 1 || res.Paths[0].Ingress != "e9" || res.Paths[0].Egress != "e8" || res.Paths[0].VirtualRouter != "vr2" {
+		t.Fatalf("declared zone lost next-VR ingress: %+v", res.Paths)
 	}
 }
 

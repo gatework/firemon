@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"maps"
 	"net/netip"
 	"slices"
 	"strconv"
@@ -50,20 +51,31 @@ func (m NATMode) String() string {
 // MarshalText implements encoding.TextMarshaler.
 func (m NATMode) MarshalText() ([]byte, error) { return []byte(m.String()), nil }
 
+// UnmarshalText restores the translation mode of a reviewed intent.
+func (m *NATMode) UnmarshalText(b []byte) error {
+	for _, mode := range []NATMode{NATModeUnset, NATModeSource, NATModeDestination, NATModeStatic} {
+		if string(b) == mode.String() {
+			*m = mode
+			return nil
+		}
+	}
+	return fmt.Errorf("design: unsupported NAT mode %q", b)
+}
+
 // NATIntent asks for a translation with the access. The intent's
 // addresses are the real ones: the private sources of source NAT, the
 // private server of destination and static NAT.
 type NATIntent struct {
-	Mode NATMode
+	Mode NATMode `json:"mode"`
 	// Address is the public address: the translated source, or the
 	// published destination. Zero reuses the address of an existing rule
 	// on the same egress, or for source NAT the egress interface address.
-	Address netip.Addr
+	Address netip.Addr `json:"address,omitzero"`
 	// Port is the published port of destination NAT; zero publishes the
 	// intent's service unchanged.
-	Port uint16
+	Port uint16 `json:"port,omitempty"`
 	// Interface is the egress of source NAT; empty takes it from routing.
-	Interface string
+	Interface string `json:"interface,omitempty"`
 }
 
 // NATStatus is the outcome of the NAT part of a plan.
@@ -77,8 +89,8 @@ const (
 	NATStatusSatisfied
 	// NATStatusAdded: a new rule is placed where it matches first.
 	NATStatusAdded
-	// NATStatusNeedsAddress: destination or static NAT without a public
-	// address to use; assign one and plan again.
+	// NATStatusNeedsAddress: a missing or ambiguous public address; assign
+	// the intended address and plan again.
 	NATStatusNeedsAddress
 	// NATStatusIndeterminate: NAT rules that cannot be evaluated, or a
 	// request the planner cannot translate safely.
@@ -135,83 +147,212 @@ var errNATUnplanned = errors.New("design: NAT")
 
 // natPlan is the NAT part being designed.
 type natPlan struct {
-	intent  Intent
-	req     query.Request // the traffic as it arrives, before NAT
-	paths   []query.Path
-	public  traffic.AddressSet
-	service traffic.ServiceSet // published service of destination NAT
+	intent      Intent
+	req         query.Request // the traffic as it arrives, before NAT
+	postRouting bool          // source NAT matches the translated traffic on separate lists
+	paths       []query.Path
+	public      traffic.AddressSet
+	service     traffic.ServiceSet // published service of destination NAT
 }
 
 // planNAT designs the NAT part of intent on p.fw. It returns the outcome,
 // the changes (with the objects they need), and the intent of the access
 // part: the traffic as the firewall sees it before NAT.
 func (p *Planner) planNAT(intent Intent, at time.Time) (NATOutcome, []Change, Intent) {
-	n := natPlan{intent: intent}
+	n, _, out := p.observeNAT(intent, at)
 	access := intent
 	access.NAT = nil
+	if !n.public.IsEmpty() {
+		access.Dst, access.Service = n.public, n.service
+	}
+	if out.Status != NATStatusUnset {
+		return out, nil, access
+	}
+	if !intent.Until.IsZero() || intent.Schedule != "" {
+		return NATOutcome{Status: NATStatusIndeterminate, Reason: "a new NAT mapping would remain active outside the access window"}, nil, access
+	}
+	if taken, conflict := n.taken(); conflict && !intent.OverrideNAT {
+		taken.Address, taken.Reused = out.Address, out.Reused
+		return taken, nil, access
+	}
+	addr := intent.NAT.Address
+	if !n.public.IsEmpty() {
+		addr, _ = n.public.Single()
+	}
+	out, changes := p.addNAT(n, addr, out.Reused)
+	return out, changes, access
+}
+
+// observeNAT inspects the first translation and its coverage without proposing
+// changes. An unset outcome means the observed mapping does not cover the intent.
+func (p *Planner) observeNAT(intent Intent, at time.Time) (natPlan, *query.Result, NATOutcome) {
+	n := natPlan{intent: intent, req: intent.Request(at), postRouting: p.fw.Semantics().NATOrder != firemon.NATOrderSingle}
+	n.req.VirtualRouter = cmp.Or(n.req.VirtualRouter, p.fw.Semantics().DefaultVirtualRouter)
 	in := intent.NAT
-	n.req = intent.request(at)
 	if in.Mode != NATModeSource {
 		svc, err := publishedService(intent.Service, in.Port)
 		if err != nil {
-			return NATOutcome{Status: NATStatusIndeterminate, Reason: err.Error()}, nil, access
+			return n, nil, NATOutcome{Status: NATStatusIndeterminate, Reason: err.Error()}
 		}
 		n.service = svc
 		if !singleHost(intent.Dst) {
-			return NATOutcome{Status: NATStatusIndeterminate, Reason: "destination and static NAT publish one server"}, nil, access
+			return n, nil, NATOutcome{Status: NATStatusIndeterminate, Reason: "destination and static NAT publish one server"}
 		}
 	}
-	addr, reused, ok := p.publicAddress(intent)
+	engine := p.engine(p.fw, intent)
+	addr, reused, reason := p.publicAddress(n, engine)
 	if in.Mode != NATModeSource {
-		if !ok {
-			return NATOutcome{Status: NATStatusNeedsAddress, Reason: "no public address given or in use for " + intent.Dst.String()}, nil, access
+		if reason != "" {
+			return n, nil, NATOutcome{Status: NATStatusNeedsAddress, Reason: reason}
 		}
-		n.public = host(addr)
-		n.req.Dst, n.req.Service = n.public, n.service
-		access.Dst, access.Service = n.public, n.service
+		n = n.withPublication(addr)
+		if !sameNATFamily(n.public, intent.Dst) {
+			return n, nil, NATOutcome{Status: NATStatusIndeterminate, Reason: natFamilyReason}
+		}
 	}
-	res, err := p.engine(p.fw, intent).Query(n.req)
-	if err != nil || len(res.Paths) == 0 {
-		return NATOutcome{Status: NATStatusIndeterminate, Reason: "no path through the firewall"}, nil, access
+	res, err := engine.Query(n.req)
+	if why := natCoverage(res, err); why != "" {
+		return n, res, NATOutcome{Status: NATStatusIndeterminate, Reason: why}
 	}
 	n.paths = res.Paths
-	if out, done := n.current(); done {
-		return out, nil, access
+	if in.Mode == NATModeSource && addr.IsValid() && slices.ContainsFunc(n.paths, func(path query.Path) bool {
+		return !sameNATFamily(path.Original.Src, host(addr))
+	}) {
+		return n, res, NATOutcome{Status: NATStatusIndeterminate, Reason: natFamilyReason}
 	}
-	if out, taken := n.taken(); taken && !intent.OverrideNAT {
-		return out, nil, access
+	out := p.currentNAT(p.fw, n, at)
+	if in.Mode != NATModeSource {
+		out.Address, out.Reused = addr.String(), reused
+	}
+	return n, res, out
+}
+
+func (p *Planner) addNAT(n natPlan, addr netip.Addr, reused bool) (NATOutcome, []Change) {
+	selectors := n.req.Space()
+	if n.intent.NAT.Mode == NATModeStatic {
+		// Either endpoint of a bidirectional mapping can receive packets
+		// from any peer, independent of the access request's source.
+		selectors = traffic.Space{Src: n.intent.Dst.Union(n.public), Dst: traffic.AnyAddress()}
+	}
+	if p.selectorWidensIPv4(selectors) {
+		return NATOutcome{Status: NATStatusIndeterminate, Reason: "the new NAT selector would also match IPv4 traffic outside the request"}, nil
+	}
+	path := n.paths[0]
+	for _, other := range n.paths[1:] {
+		if other.From != path.From || other.To != path.To || other.Egress != path.Egress {
+			return NATOutcome{Status: NATStatusIndeterminate, Reason: "the intent leaves by several egresses; plan each separately"}, nil
+		}
+	}
+	if n.intent.NAT.Mode == NATModeSource && !addr.IsValid() {
+		egress := cmp.Or(n.intent.NAT.Interface, path.Egress)
+		pool := p.egressPool(egress, path.Original.Src, n.req.VirtualRouter)
+		if !pool.IsEmpty() {
+			addr, reused = hostOf(pool)
+			if !reused {
+				return NATOutcome{Status: NATStatusNeedsAddress, Reason: fmt.Sprintf("egress %s has multiple source NAT addresses %s", egress, pool)}, nil
+			}
+		}
 	}
 	cat := newCatalog(p.fw, p.naming)
 	cat.threshold = p.threshold
 	out, change, err := p.natRule(n, cat, addr, reused)
 	if err != nil {
-		return NATOutcome{Status: NATStatusIndeterminate, Reason: err.Error()}, nil, access
+		return NATOutcome{Status: NATStatusIndeterminate, Reason: err.Error()}, nil
 	}
 	changes := append(slices.Clone(cat.created), change)
-	if err := p.verifyNAT(n, changes, at); err != nil {
-		return NATOutcome{Status: NATStatusIndeterminate, Reason: err.Error()}, nil, access
+	if err := p.verifyNAT(n, out.Rule, changes, n.req.At); err != nil {
+		return NATOutcome{Status: NATStatusIndeterminate, Reason: err.Error()}, nil
 	}
-	return out, changes, access
+	return out, changes
+}
+
+const natFamilyReason = "cross-family NAT cannot be verified"
+
+func sameNATFamily(a, b traffic.AddressSet) bool {
+	return !a.IsEmpty() && !b.IsEmpty() && (traffic.AnyIPv4().ContainsSet(a) && traffic.AnyIPv4().ContainsSet(b) ||
+		traffic.AnyIPv6().ContainsSet(a) && traffic.AnyIPv6().ContainsSet(b))
+}
+
+func natPaths(engine *query.Engine, req query.Request) ([]query.Path, string) {
+	res, err := engine.Query(req)
+	if why := natCoverage(res, err); why != "" {
+		return nil, why
+	}
+	return res.Paths, ""
+}
+
+func natCoverage(res *query.Result, err error) string {
+	if err != nil || len(res.Paths) == 0 {
+		return "no path through the firewall"
+	}
+	if res.Incomplete || res.ZonesNeeded || !res.Unrouted.IsEmpty() {
+		return "NAT paths do not cover the whole request"
+	}
+	return ""
+}
+
+func (n natPlan) withPublication(addr netip.Addr) natPlan {
+	n.public = host(addr)
+	n.req.Dst, n.req.Service = n.public, n.service
+	return n
 }
 
 // current reports whether the rules that match first already translate
 // every path as asked, or cannot be evaluated.
-func (n natPlan) current() (NATOutcome, bool) {
+func (n natPlan) current() NATOutcome {
 	var existing []string
+	complete := true
 	for _, path := range n.paths {
-		if len(path.NATUncertain) > 0 {
-			return NATOutcome{Status: NATStatusIndeterminate, Reason: "NAT rules that cannot be evaluated may match first"}, true
+		if len(path.NATUncertain) > 0 || path.Incomplete {
+			return NATOutcome{Status: NATStatusIndeterminate, Reason: "NAT rules or paths cannot be evaluated completely"}
 		}
-		hit := n.hit(path)
-		if hit == nil || !n.wanted(*hit) {
-			return NATOutcome{}, false
+		if h := path.DestinationNAT; h != nil && !sameNATFamily(path.Original.Dst, h.Translated) {
+			return NATOutcome{Status: NATStatusIndeterminate, Reason: natFamilyReason}
 		}
-		id := hitID(*hit)
-		if !slices.Contains(existing, id) {
-			existing = append(existing, id)
+		if slices.ContainsFunc(path.SourceNAT, func(h query.NATHit) bool { return !sameNATFamily(path.Original.Src, h.Translated) }) {
+			return NATOutcome{Status: NATStatusIndeterminate, Reason: natFamilyReason}
+		}
+		ids, ok := n.translations(path)
+		complete = complete && ok
+		for _, id := range ids {
+			if !slices.Contains(existing, id) {
+				existing = append(existing, id)
+			}
 		}
 	}
-	return NATOutcome{Status: NATStatusSatisfied, Existing: existing}, true
+	if !complete || len(existing) == 0 {
+		return NATOutcome{}
+	}
+	return NATOutcome{Status: NATStatusSatisfied, Existing: existing}
+}
+
+// translations proves coverage of each packet on this path. Separate source
+// rules can jointly cover the path or leave an untranslated remainder.
+func (n natPlan) translations(path query.Path) ([]string, bool) {
+	if n.intent.NAT.Mode != NATModeSource {
+		h := path.DestinationNAT
+		if h == nil || !n.wanted(*h) {
+			return nil, false
+		}
+		return []string{hitID(*h)}, true
+	}
+	if n.intent.NAT.Interface != "" && n.intent.NAT.Interface != path.Egress {
+		return nil, false
+	}
+	space := path.Original
+	if n.postRouting {
+		space = path.Policy
+	}
+	missing := traffic.NewRegion(space)
+	var ids []string
+	for _, h := range path.SourceNAT {
+		if !n.wanted(h) {
+			return nil, false
+		}
+		missing = missing.SubtractRegion(h.Space)
+		ids = append(ids, hitID(h))
+	}
+	return ids, missing.IsEmpty()
 }
 
 // taken reports a published address and port that the first matching
@@ -238,17 +379,6 @@ func PublishedService(s traffic.ServiceSet, port uint16) (traffic.ServiceSet, er
 	return publishedService(s, port)
 }
 
-// hit returns the translation of the intent's side on a path.
-func (n natPlan) hit(path query.Path) *query.NATHit {
-	if n.intent.NAT.Mode == NATModeSource {
-		if len(path.SourceNAT) != 1 {
-			return nil // untranslated, or split between several rules
-		}
-		return &path.SourceNAT[0]
-	}
-	return path.DestinationNAT
-}
-
 // wanted reports whether a translation is the one asked for.
 func (n natPlan) wanted(h query.NATHit) bool {
 	in := n.intent.NAT
@@ -259,11 +389,18 @@ func (n natPlan) wanted(h query.NATHit) bool {
 		if !h.Translated.Equal(n.intent.Dst) {
 			return false
 		}
-		if h.Rule != nil && in.Port != 0 {
-			want, _ := singlePort(n.intent.Service)
-			return h.Rule.Translation(firemon.NATKindDestination).Port == want
+		if in.Mode == NATModeStatic && h.Static == nil {
+			return false
 		}
-		return in.Mode == NATModeDestination || h.Static != nil
+		var port uint16
+		if h.Rule != nil {
+			port = h.Rule.Translation(firemon.NATKindDestination).Port
+		}
+		if port == 0 {
+			return n.service.Equal(n.intent.Service)
+		}
+		want, ok := singlePort(n.intent.Service)
+		return ok && port == want
 	case NATModeUnset:
 	}
 	return false
@@ -276,47 +413,75 @@ func hitID(h query.NATHit) string {
 	return "static " + h.Static.Spec().ID
 }
 
-// publicAddress chooses the public address: the intent's, or one an
-// existing rule already uses for the same purpose.
-func (p *Planner) publicAddress(intent Intent) (addr netip.Addr, reused, ok bool) {
-	in := intent.NAT
-	if in.Address.IsValid() {
-		return in.Address, false, true
+// publicAddress uses an assigned address, an unambiguous existing publication,
+// or the only address already serving this complete client and service scope.
+func (p *Planner) publicAddress(n natPlan, engine *query.Engine) (addr netip.Addr, reused bool, reason string) {
+	in := n.intent.NAT
+	if in.Address.IsValid() || in.Mode == NATModeSource {
+		return in.Address, false, ""
 	}
-	if in.Mode == NATModeSource {
-		return netip.Addr{}, false, false // decided per egress in natRule
+	candidates := p.publications(n)
+	switch len(candidates) {
+	case 0:
+		return netip.Addr{}, false, "no public address given or in use for " + n.intent.Dst.String()
+	case 1:
+		return candidates[0], true, ""
 	}
-	for _, r := range p.fw.NATRules() {
-		if r.Spec().Disabled || !r.Translated(firemon.NATKindDestination).Equal(intent.Dst) {
+
+	if matched := p.currentPublication(n, engine, candidates); matched.IsValid() {
+		return matched, true, ""
+	}
+	return netip.Addr{}, false, fmt.Sprintf("server %s has multiple public addresses %v", n.intent.Dst, candidates)
+}
+
+func (p *Planner) currentPublication(n natPlan, engine *query.Engine, candidates []netip.Addr) netip.Addr {
+	var matched netip.Addr
+	for _, candidate := range candidates {
+		trial := n.withPublication(candidate)
+		var reason string
+		trial.paths, reason = natPaths(engine, trial.req)
+		if reason != "" {
+			return netip.Addr{} // an unobserved path cannot disambiguate the endpoint
+		}
+		out := p.currentNAT(p.fw, trial, n.req.At)
+		if out.Status == NATStatusIndeterminate {
+			return netip.Addr{}
+		}
+		if out.Status != NATStatusSatisfied {
 			continue
 		}
-		if a, ok := hostOf(r.Match().Dst); ok {
-			return a, true, true
+		if matched.IsValid() {
+			return netip.Addr{}
+		}
+		matched = candidate
+	}
+	return matched
+}
+
+func (p *Planner) publications(n natPlan) []netip.Addr {
+	found := make(map[netip.Addr]struct{})
+	for _, r := range p.fw.NATRulesFor(firemon.NATKindDestination) {
+		if r.Spec().Disabled || !r.Decidable() || !r.InVirtualRouter(n.req.VirtualRouter) || !r.Translated(firemon.NATKindDestination).Equal(n.intent.Dst) {
+			continue
+		}
+		if a, ok := hostOf(r.Match().Dst); ok && sameNATFamily(r.Match().Dst, n.intent.Dst) {
+			found[a] = struct{}{}
 		}
 	}
 	for _, m := range p.fw.StaticNATs() {
-		if m.Enabled() && m.Real().Equal(intent.Dst) {
-			if a, ok := hostOf(m.Mapped()); ok {
-				return a, true, true
+		if m.Enabled() && m.InVirtualRouter(n.req.VirtualRouter) && m.Real().Equal(n.intent.Dst) {
+			if a, ok := hostOf(m.Mapped()); ok && sameNATFamily(m.Mapped(), n.intent.Dst) {
+				found[a] = struct{}{}
 			}
 		}
 	}
-	return netip.Addr{}, false, false
+	return slices.SortedFunc(maps.Keys(found), netip.Addr.Compare)
 }
 
 // natRule builds the rule (or mapping) and its placement.
 func (p *Planner) natRule(n natPlan, cat *catalog, addr netip.Addr, reused bool) (NATOutcome, Change, error) {
-	path := n.paths[0]
-	for _, other := range n.paths[1:] {
-		if other.From != path.From || other.To != path.To || other.Egress != path.Egress {
-			return NATOutcome{}, nil, fmt.Errorf("%w: the intent leaves by several egresses; plan each separately", errNATUnplanned)
-		}
-	}
 	single := p.fw.Semantics().NATOrder == firemon.NATOrderSingle
 	vr := cmp.Or(n.intent.VirtualRouter, p.fw.Semantics().DefaultVirtualRouter)
-	if single {
-		vr = ""
-	}
 	var (
 		r     firemon.DynamicNAT
 		match traffic.Space
@@ -332,7 +497,7 @@ func (p *Planner) natRule(n natPlan, cat *catalog, addr netip.Addr, reused bool)
 		if single {
 			return p.staticPAN(n, cat, addr, reused)
 		}
-		m := firemon.StaticNAT{ID: p.nextStaticID(), VirtualRouter: vr, Real: inlineHost(mustHost(n.intent.Dst)), Mapped: inlineHost(addr)}
+		m := firemon.StaticNAT{ID: p.nextStaticID(vr), VirtualRouter: vr, Real: inlineHost(mustHost(n.intent.Dst)), Mapped: inlineHost(addr)}
 		return NATOutcome{Status: NATStatusAdded, Rule: m.ID, Address: addr.String(), Reused: reused}, AddStaticNAT{Mapping: m}, nil
 	case NATModeUnset:
 		err = fmt.Errorf("%w: no mode", errNATUnplanned)
@@ -340,7 +505,9 @@ func (p *Planner) natRule(n natPlan, cat *catalog, addr netip.Addr, reused bool)
 	if err != nil {
 		return NATOutcome{}, nil, err
 	}
-	r.VirtualRouter = vr
+	if !single {
+		r.VirtualRouter = vr
+	}
 	r.Name = n.intent.Name
 	r.ID = p.nextNATID(r, cat, single)
 	r.Name = ""
@@ -359,9 +526,6 @@ func (p *Planner) sourceRule(n natPlan, cat *catalog, addr netip.Addr, reused, s
 	egress := cmp.Or(n.intent.NAT.Interface, path.Egress)
 	if egress == "" {
 		return firemon.DynamicNAT{}, traffic.Space{}, NATOutcome{}, fmt.Errorf("%w: the egress interface is unknown; set it", errNATUnplanned)
-	}
-	if !addr.IsValid() {
-		addr, reused = p.egressAddress(egress)
 	}
 	name := "NAT_" + n.intent.Name
 	r := firemon.DynamicNAT{
@@ -386,6 +550,7 @@ func (p *Planner) sourceRule(n natPlan, cat *catalog, addr netip.Addr, reused, s
 // addr on the published service.
 func (p *Planner) destinationRule(n natPlan, cat *catalog, addr netip.Addr, reused, single bool, vr string) (firemon.DynamicNAT, traffic.Space, NATOutcome) {
 	r := firemon.DynamicNAT{
+		Source:                refs(cat.oneAddress(cat.addressNames(n.intent.Src), n.intent.Src, "NAT_"+n.intent.Name+"_src")),
 		Destination:           []firemon.AddressRef{inlineHost(addr)},
 		Services:              cat.oneService(cat.serviceNames(n.service), n.service, "NAT_"+n.intent.Name+"_svc"),
 		TranslatedDestination: firemon.Translation{Mode: firemon.TranslationModeAddress, Addresses: []firemon.AddressRef{inlineHost(mustHost(n.intent.Dst))}},
@@ -398,7 +563,7 @@ func (p *Planner) destinationRule(n natPlan, cat *catalog, addr netip.Addr, reus
 		// routes to, before translation.
 		r.From, r.To = []string{n.paths[0].From}, []string{p.zoneOf(n.public, vr)}
 	}
-	match := traffic.Space{Src: traffic.AnyAddress(), Dst: n.public, Service: n.service}
+	match := traffic.Space{Src: n.intent.Src, Dst: n.public, Service: n.service}
 	return r, match, NATOutcome{Address: addr.String(), Reused: reused}
 }
 
@@ -408,7 +573,7 @@ func (p *Planner) staticPAN(n natPlan, cat *catalog, addr netip.Addr, reused boo
 	server := mustHost(n.intent.Dst)
 	outside := n.paths[0].From
 	r := firemon.DynamicNAT{
-		From: []string{p.zoneOf(n.intent.Dst, "")}, To: []string{outside},
+		From: []string{p.zoneOf(n.intent.Dst, n.req.VirtualRouter)}, To: []string{outside},
 		Source:           []firemon.AddressRef{inlineHost(server)},
 		TranslatedSource: firemon.Translation{Mode: firemon.TranslationModeAddress, Addresses: []firemon.AddressRef{inlineHost(addr)}},
 	}
@@ -425,10 +590,9 @@ func (p *Planner) staticPAN(n natPlan, cat *catalog, addr netip.Addr, reused boo
 // match some of its traffic: the new rule goes in front of it so that it
 // matches first. Empty means the end of the list.
 func (p *Planner) natPlacement(r firemon.DynamicNAT, match traffic.Space, single bool) string {
-	side := NATSide(r)
 	for _, e := range p.fw.NATRules() {
 		spec := e.Spec()
-		if spec.Disabled || (!single && NATSide(spec) != side) {
+		if spec.Disabled || !p.fw.Semantics().SameNATTable(spec, r) {
 			continue // disabled rules match nothing
 		}
 		if spec.Egress != "" && r.Egress != "" && spec.Egress != r.Egress {
@@ -474,7 +638,7 @@ func (p *Planner) nextNATID(r firemon.DynamicNAT, cat *catalog, single bool) str
 	}
 	highest := 0
 	for _, e := range p.fw.NATRules() {
-		if NATSide(e.Spec()) != NATSide(r) {
+		if !p.fw.Semantics().SameNATTable(e.Spec(), r) {
 			continue
 		}
 		if v, err := strconv.Atoi(e.Spec().ID); err == nil {
@@ -484,9 +648,12 @@ func (p *Planner) nextNATID(r firemon.DynamicNAT, cat *catalog, single bool) str
 	return strconv.Itoa(highest + 1)
 }
 
-func (p *Planner) nextStaticID() string {
+func (p *Planner) nextStaticID(vr string) string {
 	highest := 0
 	for _, m := range p.fw.StaticNATs() {
+		if p.fw.Semantics().NATTableRouter(m.Spec().VirtualRouter) != vr {
+			continue
+		}
 		if v, err := strconv.Atoi(m.Spec().ID); err == nil {
 			highest = max(highest, v)
 		}
@@ -494,19 +661,25 @@ func (p *Planner) nextStaticID() string {
 	return strconv.Itoa(highest + 1)
 }
 
-// egressAddress reuses the address an enabled source NAT rule on the same
-// egress translates to, as operators keep one public address per uplink.
-func (p *Planner) egressAddress(egress string) (netip.Addr, bool) {
+// egressPool finds the configured source address pools of this uplink. For
+// an unassigned request only a unique address can be reused across policies.
+func (p *Planner) egressPool(egress string, src traffic.AddressSet, vr string) traffic.AddressSet {
+	if egress == "" {
+		return traffic.AddressSet{}
+	}
+	family := traffic.AnyIPv4()
+	if traffic.AnyIPv6().ContainsSet(src) {
+		family = traffic.AnyIPv6()
+	}
+	var pool traffic.AddressSet
 	for _, r := range p.fw.NATRulesFor(firemon.NATKindSource) {
 		spec := r.Spec()
-		if spec.Disabled || spec.Egress != egress || spec.TranslatedSource.Mode != firemon.TranslationModeAddress {
+		if spec.Disabled || !r.Decidable() || !r.InVirtualRouter(vr) || spec.Egress != egress || spec.TranslatedSource.Mode != firemon.TranslationModeAddress {
 			continue
 		}
-		if a, ok := hostOf(r.Translated(firemon.NATKindSource)); ok {
-			return a, true
-		}
+		pool = pool.Union(r.Translated(firemon.NATKindSource).Intersect(family))
 	}
-	return netip.Addr{}, false
+	return pool
 }
 
 // zoneOf returns the zone routing sends addresses to; empty when unknown.
@@ -526,9 +699,9 @@ func (p *Planner) zoneOf(s traffic.AddressSet, vr string) string {
 
 // verifyNAT applies the NAT changes and checks that every path of the
 // intent is now translated as asked by the new rule.
-func (p *Planner) verifyNAT(n natPlan, changes []Change, at time.Time) error {
+func (p *Planner) verifyNAT(n natPlan, id string, changes []Change, at time.Time) error {
 	cfg := p.fw.Config()
-	if err := Apply(cfg, changes); err != nil {
+	if err := applyChanges(cfg, changes); err != nil {
 		return err
 	}
 	after, err := firemon.Compile(cfg)
@@ -539,16 +712,75 @@ func (p *Planner) verifyNAT(n natPlan, changes []Change, at time.Time) error {
 	if err != nil {
 		return err
 	}
-	if len(res.Paths) == 0 {
-		return fmt.Errorf("%w: no path after the change", errNATUnplanned)
+	if res.Incomplete || res.ZonesNeeded || !res.Unrouted.IsEmpty() {
+		return fmt.Errorf("%w: incomplete NAT paths", errNATUnplanned)
+	}
+	n.paths = res.Paths
+	if p.currentNAT(after, n, at).Status != NATStatusSatisfied {
+		return fmt.Errorf("%w: the effective translations do not cover the request", errNATUnplanned)
+	}
+	return n.verifyMappingScope(p.fw, after, id, at)
+}
+
+// currentNAT proves both halves of a static publication. An earlier source
+// rule can override it even when inbound packets reach the correct server.
+func (p *Planner) currentNAT(fw *firemon.Firewall, n natPlan, at time.Time) NATOutcome {
+	out := n.current()
+	if out.Status != NATStatusSatisfied || n.intent.NAT.Mode != NATModeStatic {
+		return out
+	}
+	addr, _ := n.public.Single() // withPublication pins one public IP
+	reverse := natPlan{intent: Intent{NAT: &NATIntent{Mode: NATModeSource, Address: addr}}, postRouting: n.postRouting}
+	engine := p.engine(fw, n.intent)
+	for _, forward := range n.paths {
+		reverse.paths = staticReturnPaths(fw, engine, forward, at)
+		if len(reverse.paths) == 0 {
+			return NATOutcome{Status: NATStatusIndeterminate, Reason: "incomplete NAT exposure proof"}
+		}
+		result := reverse.current()
+		if result.Status == NATStatusSatisfied {
+			continue
+		}
+		if result.Status == NATStatusIndeterminate {
+			return result
+		}
+		if len(forward.Conditions) != 0 || slices.ContainsFunc(reverse.paths, func(path query.Path) bool { return len(path.Conditions) != 0 }) {
+			return NATOutcome{Status: NATStatusIndeterminate, Reason: "NAT rules or paths cannot be evaluated completely"}
+		}
+		return NATOutcome{Status: NATStatusConflict, Reason: "the outbound translation of the static mapping differs"}
+	}
+	return out
+}
+
+// staticReturnPaths starts the server's outbound connection where the forward
+// packet left. Routed exits must be discovered independently. For bridged
+// forwarding, the known pair of zones supplies the missing direction.
+func staticReturnPaths(fw *firemon.Firewall, engine *query.Engine, forward query.Path, at time.Time) []query.Path {
+	if forward.Ingress == "" || forward.Egress == "" || forward.VirtualRouter == "" || forward.EgressVirtualRouter == "" {
+		return nil
+	}
+	req := query.Request{
+		Src: forward.Translated.Dst, Dst: forward.Original.Src, Service: traffic.AnyService(),
+		FromZone: forward.To, VirtualRouter: forward.EgressVirtualRouter, IngressInterface: forward.Egress, At: at,
+	}
+	clientZone, clientOK := fw.Zone(forward.From)
+	serverZone, serverOK := fw.Zone(forward.To)
+	if !clientOK || !serverOK {
+		return nil
+	}
+	if clientZone.Mode == firemon.ZoneModeLayer2 || serverZone.Mode == firemon.ZoneModeLayer2 {
+		req.ToZone = forward.From
+	}
+	res, err := engine.Query(req)
+	if err != nil || res.Incomplete || res.Unplaced || !res.Unrouted.IsEmpty() {
+		return nil
 	}
 	for _, path := range res.Paths {
-		hit := n.hit(path)
-		if hit == nil || !n.wanted(*hit) {
-			return fmt.Errorf("%w: %s -> %s is not translated as asked after the change", errNATUnplanned, path.From, path.To)
+		if path.To == "" || path.EgressVirtualRouter == "" || path.Egress == "" {
+			return nil
 		}
 	}
-	return nil
+	return res.Paths
 }
 
 // publishedService is the service clients reach: the intent's service on

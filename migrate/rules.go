@@ -1,6 +1,7 @@
 package migrate
 
 import (
+	"context"
 	"slices"
 	"strconv"
 	"strings"
@@ -32,10 +33,12 @@ func (r *ruleResult) untranslatable(note string) {
 
 // rules translates the rulebase in order. A rule the target cannot express
 // is carried over disabled, with the reason in its description.
-func (tr *translator) rules() {
-	tr.ruleMap = map[string][]string{}
+func (tr *translator) rules(ctx context.Context) error {
 	compiled := tr.fw.Rules() // by position: rule IDs may repeat
 	for i, src := range tr.src.Rules {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if src.Incomplete != "" {
 			tr.item(ItemKindRule, src.ID, FidelityExact, "ignored by the source device ("+src.Incomplete+"); not carried over")
 			continue
@@ -48,21 +51,19 @@ func (tr *translator) rules() {
 				r.Description = strings.TrimSpace("[migrate: " + strings.Join(res.notes, "; ") + "] " + r.Description)
 			}
 			r.ID = tr.ruleID(src, len(ids))
-			if tr.t.Vendor == firemon.VendorPaloAlto {
+			if !tr.t.Semantics.NumericRuleIDs {
 				r.Name = r.ID
 			}
 			tr.out.Rules = append(tr.out.Rules, r)
 			tr.changes.rules = append(tr.changes.rules, design.AddRule{Rule: r})
 			ids = append(ids, r.ID)
 		}
-		switch {
-		case res.fidelity != FidelityUntranslatable:
-			tr.ruleMap[src.ID] = ids
-		case src.Action == firemon.ActionDeny && !src.Disabled:
+		if res.fidelity == FidelityUntranslatable && src.Action == firemon.ActionDeny && !src.Disabled {
 			tr.disabledDenies = append(tr.disabledDenies, src.ID)
 		}
 		tr.item(ItemKindRule, src.ID, max(res.fidelity, FidelityExact), strings.Join(res.notes, "; "), ids...)
 	}
+	return nil
 }
 
 // ruleID returns the target identifier of the n-th rule made from src.
@@ -82,6 +83,9 @@ func (tr *translator) ruleID(src firemon.SecurityRule, n int) string {
 
 func (tr *translator) rule(src firemon.SecurityRule, compiled *firemon.Rule) ruleResult {
 	res := ruleResult{fidelity: FidelityExact}
+	if tr.mergesRuleZones(compiled) {
+		res.untranslatable("the zone mapping merges source zone pairs that the rule distinguishes")
+	}
 	out := firemon.SecurityRule{
 		Name: src.Name, Description: src.Description, From: tr.zones(src.From), To: tr.zones(src.To),
 		Action: src.Action, Disabled: src.Disabled, Log: src.Log,
@@ -161,6 +165,44 @@ func (tr *translator) operands(res *ruleResult, refs []firemon.AddressRef, negat
 		res.notes = append(res.notes, "negated "+side+" written as its complement "+name)
 		return []firemon.AddressRef{firemon.NamedAddress(name)}
 	}
+	out := tr.addressOperands(res, refs)
+	if extra := tr.familyDifference(refs); !extra.IsEmpty() {
+		if tr.t.Semantics.IPv4InIPv6Selectors {
+			res.untranslatable("the target IPv6 " + side + " selector would also match IPv4 addresses outside its source scope")
+		} else if len(out) > 0 {
+			for _, entry := range entriesOf(extra) {
+				out = append(out, firemon.InlineAddress(entry))
+			}
+		}
+	}
+	return out
+}
+
+// familyDifference is the IPv4 portion that the same literal selectors match
+// on only one platform. Endpoint values used for translations stay literal.
+func (tr *translator) familyDifference(refs []firemon.AddressRef) traffic.AddressSet {
+	if tr.src.Semantics.IPv4InIPv6Selectors == tr.t.Semantics.IPv4InIPv6Selectors || len(refs) == 0 {
+		return traffic.AddressSet{}
+	}
+	var operands []traffic.AddressSet
+	for _, ref := range refs {
+		var addr traffic.AddressSet
+		if ref.IsInline() {
+			addr, _ = ref.Entry.Set()
+		} else {
+			addr, _ = tr.fw.Address(ref.Name)
+		}
+		operands = append(operands, addr)
+	}
+	literal := traffic.UnionAll(operands...)
+	sem := tr.src.Semantics
+	if tr.t.Semantics.IPv4InIPv6Selectors {
+		sem = tr.t.Semantics
+	}
+	return sem.PolicyAddresses(literal).Subtract(literal)
+}
+
+func (tr *translator) addressOperands(res *ruleResult, refs []firemon.AddressRef) []firemon.AddressRef {
 	var out []firemon.AddressRef
 	for _, ref := range refs {
 		switch {
@@ -331,6 +373,9 @@ func (tr *translator) ruleTime(res *ruleResult, out *firemon.SecurityRule, src f
 				res.untranslatable("schedule " + src.Schedule + " is not defined on the source")
 			}
 			out.Schedule = name
+			if reason := tr.scheduleLoss[src.Schedule]; reason != "" {
+				res.approximate(reason)
+			}
 		}
 	}
 	if src.Window == (firemon.TimeWindow{}) {
@@ -408,7 +453,7 @@ func (tr *translator) defaults() {
 		var ids []string
 		for _, r := range rules {
 			r.ID = tr.ruleID(firemon.SecurityRule{ID: what + "-default", Name: "migrated-" + what + "-default"}, len(ids))
-			if tr.t.Vendor == firemon.VendorPaloAlto {
+			if !tr.t.Semantics.NumericRuleIDs {
 				r.Name = r.ID
 			}
 			tr.out.Rules = append(tr.out.Rules, r)

@@ -1,10 +1,9 @@
 package converge
 
 import (
+	"context"
 	"fmt"
 	"slices"
-	"strconv"
-	"strings"
 	"time"
 
 	"github.com/gatework/firemon"
@@ -17,12 +16,12 @@ import (
 // on everything else that decides or labels traffic (zones, rule-type,
 // action, applications, logging, group), and only when moving the later
 // rules' traffic up to the first rule's position changes no decision: no
-// rule in between with another action, or that cannot be evaluated, may
+// rule in between with different treatment, or that cannot be evaluated, may
 // match it.
-func mergeable(fw *firemon.Firewall, flagged map[string]bool, at time.Time, budget int) (out []Finding, incomplete []string) {
+func mergeable(ctx context.Context, fw *firemon.Firewall, flagged map[string]bool, at time.Time, budget int) (out []Finding, incomplete []string) {
 	rules := fw.Rules()
-	buckets := map[string][]*firemon.Rule{}
-	var keys []string
+	buckets := map[mergeClass][]*firemon.Rule{}
+	var keys []mergeClass
 	for _, r := range rules {
 		if !mergeEligible(r, flagged, at) {
 			continue
@@ -34,7 +33,10 @@ func mergeable(fw *firemon.Firewall, flagged map[string]bool, at time.Time, budg
 		buckets[k] = append(buckets[k], r)
 	}
 	for _, k := range keys {
-		f, cut := mergeBucket(rules, buckets[k], budget)
+		if ctx.Err() != nil {
+			return nil, nil
+		}
+		f, cut := mergeBucket(ctx, rules, buckets[k], budget)
 		out, incomplete = append(out, f...), append(incomplete, cut...)
 	}
 	return out, incomplete
@@ -47,20 +49,46 @@ func mergeEligible(r *firemon.Rule, flagged map[string]bool, at time.Time) bool 
 		!spec.NegateSource && !spec.NegateDestination && !r.Match().IsEmpty()
 }
 
-// mergeKey holds what must be equal for two rules to merge.
-func mergeKey(r *firemon.Rule) string {
+// treatment holds the effects and labels applied to a matched packet.
+type treatment struct {
+	action     firemon.Action
+	log        firemon.Logging
+	group      string
+	inspection string
+}
+
+func treatmentOf(r *firemon.Rule) treatment {
 	spec := r.Spec()
-	sorted := func(s []string) string { return strings.Join(slices.Sorted(slices.Values(s)), ",") }
-	return strings.Join([]string{
-		sorted(spec.From), sorted(spec.To), spec.Scope.String(), spec.Action.String(), sorted(r.Applications()),
-		strconv.FormatBool(spec.DefaultPorts), fmt.Sprint(spec.Log), spec.Group,
-		sorted(spec.Inspection), sorted(firemon.Criteria(spec.Conditions)),
-	}, "|")
+	return treatment{spec.Action, spec.Log, spec.Group, sortedNames(spec.Inspection)}
+}
+
+type mergeClass struct {
+	treatment    treatment
+	from, to     string
+	scope        firemon.ZoneScope
+	applications string
+	defaultPorts bool
+	criteria     string
+}
+
+func mergeKey(r *firemon.Rule) mergeClass {
+	s := r.Spec()
+	return mergeClass{treatmentOf(r), sortedNames(s.From), sortedNames(s.To), s.Scope,
+		sortedNames(r.Applications()), s.DefaultPorts, sortedNames(firemon.Criteria(s.Conditions))}
+}
+
+func sortedNames(names []string) string {
+	if len(names) == 0 {
+		return ""
+	}
+	// Quote individual names so embedded commas or other separators never
+	// equate a single name with several.
+	return fmt.Sprintf("%q", slices.Sorted(slices.Values(names)))
 }
 
 // mergeBucket groups the rules of one bucket, each with the earliest rule
 // it can join.
-func mergeBucket(all, bucket []*firemon.Rule, budget int) (out []Finding, incomplete []string) {
+func mergeBucket(ctx context.Context, all, bucket []*firemon.Rule, budget int) (out []Finding, incomplete []string) {
 	used := map[string]bool{}
 	for i, first := range bucket {
 		if used[first.ID()] {
@@ -69,6 +97,9 @@ func mergeBucket(all, bucket []*firemon.Rule, budget int) (out []Finding, incomp
 		var field design.Field
 		var later []string
 		for _, l := range bucket[i+1:] {
+			if ctx.Err() != nil {
+				return nil, nil
+			}
 			if used[l.ID()] {
 				continue
 			}
@@ -119,16 +150,17 @@ func differing(a, b traffic.Space) (design.Field, bool) {
 // the same way.
 // It stops, unsafe and incomplete, after budget rules in between.
 func orderSafe(all []*firemon.Rule, first, later *firemon.Rule, budget int) (safe, complete bool) {
-	m := later.Match()
 	between := all[first.Position()+1 : later.Position()]
 	if len(between) > budget {
 		return false, false
 	}
+	moved := traffic.NewRegion(later.Match()).Subtract(first.Match())
+	want := treatmentOf(later)
 	for _, x := range between {
-		if x.Ignored() || !zonesMeet(x, later) || !x.Bound().Overlaps(m) {
+		if x.Ignored() || !zonesMeet(x, later) || !moved.Overlaps(x.Bound()) {
 			continue
 		}
-		if x.Action() != later.Action() || !x.Decidable() || x.Scheduled() {
+		if treatmentOf(x) != want || !x.Decidable() || x.Scheduled() {
 			return false, true
 		}
 	}

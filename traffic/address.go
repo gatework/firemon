@@ -207,6 +207,13 @@ func (s AddressSet) IsEmpty() bool { return len(s.rs) == 0 }
 // Equal reports whether s and o hold the same addresses.
 func (s AddressSet) Equal(o AddressSet) bool { return slices.Equal(s.rs, o.rs) }
 
+// SharesFamily reports whether a packet can use one address from each set
+// without changing IP families.
+func (s AddressSet) SharesFamily(o AddressSet) bool {
+	v4, v6 := AnyIPv4(), AnyIPv6()
+	return s.Overlaps(v4) && o.Overlaps(v4) || s.Overlaps(v6) && o.Overlaps(v6)
+}
+
 // Contains reports whether addr is in s. IPv4-mapped IPv6 addresses are
 // treated as IPv4.
 func (s AddressSet) Contains(addr netip.Addr) bool {
@@ -302,6 +309,19 @@ func (s AddressSet) String() string {
 
 // MarshalText implements encoding.TextMarshaler with the String form.
 func (s AddressSet) MarshalText() ([]byte, error) { return []byte(s.String()), nil }
+
+// UnmarshalText reads the canonical set representation used in reviewed plans.
+func (s *AddressSet) UnmarshalText(text []byte) error {
+	if string(text) == "none" {
+		*s = AddressSet{}
+		return nil
+	}
+	set, err := ParseAddressSet(string(text))
+	if err == nil {
+		*s = set
+	}
+	return err
+}
 
 // FormatRange writes r as an address, a prefix or "from-to".
 func FormatRange(r netipx.IPRange) string {

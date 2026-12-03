@@ -107,6 +107,7 @@ func TestEngine_Query(t *testing.T) {
 		service  string
 		want     query.Verdict
 		paths    int
+		strict   bool
 	}{
 		{
 			name: "permit covers request",
@@ -136,11 +137,19 @@ func TestEngine_Query(t *testing.T) {
 			src:  "10.0.0.9", dst: "172.16.0.10", service: "tcp/443", want: query.VerdictDenied, paths: 1,
 		},
 		{
-			name: "undecidable rule before permit is indeterminate",
+			name: "strict: undecidable rule before permit is indeterminate",
 			cfg: lab(firemon.AddressStageOriginal,
 				firemon.SecurityRule{ID: "1", Action: firemon.ActionDeny, Destination: []firemon.AddressRef{firemon.NamedAddress("cdn")}},
 				permit("2", "", "", "", "", "https")),
-			src: "10.0.0.9", dst: "172.16.0.10", service: "tcp/443", want: query.VerdictIndeterminate, paths: 1,
+			src: "10.0.0.9", dst: "172.16.0.10", service: "tcp/443", want: query.VerdictIndeterminate, paths: 1, strict: true,
+		},
+		{
+			// ADR 0017: the address is taken not to be one cdn resolves to.
+			name: "deny by domain name before permit is a premise",
+			cfg: lab(firemon.AddressStageOriginal,
+				firemon.SecurityRule{ID: "1", Action: firemon.ActionDeny, Destination: []firemon.AddressRef{firemon.NamedAddress("cdn")}},
+				permit("2", "", "", "", "", "https")),
+			src: "10.0.0.9", dst: "172.16.0.10", service: "tcp/443", want: query.VerdictAllowed, paths: 1,
 		},
 		{
 			name: "undecidable rule that cannot overlap is ignored",
@@ -176,7 +185,7 @@ func TestEngine_Query(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			res, err := engine(t, tt.cfg).Query(query.Request{Src: addrs(t, tt.src), Dst: addrs(t, tt.dst), Service: svc(t, tt.service)})
+			res, err := engine(t, tt.cfg).Query(query.Request{Src: addrs(t, tt.src), Dst: addrs(t, tt.dst), Service: svc(t, tt.service), Strict: tt.strict})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -212,6 +221,7 @@ func TestEngine_DestinationNAT(t *testing.T) {
 	t.Parallel()
 	dnat := firemon.DynamicNAT{
 		ID:          "1",
+		To:          []string{"untrust"},
 		Destination: []firemon.AddressRef{inline("198.51.100.80/32")}, Services: []string{"http"},
 		TranslatedDestination: firemon.Translation{Mode: firemon.TranslationModeAddress, Addresses: []firemon.AddressRef{inline("172.16.0.10/32")}, Port: 8080},
 	}
@@ -239,6 +249,13 @@ func TestEngine_DestinationNAT(t *testing.T) {
 			if p.DestinationNAT == nil || p.To != "dmz" || p.From != "untrust" {
 				t.Fatalf("path %+v", p)
 			}
+			req := res.Request
+			req.ToZone = "dmz"
+			bound, err := engine(t, cfg).Query(req)
+			if err != nil || len(bound.Paths) != 1 || bound.Paths[0].DestinationNAT == nil ||
+				!bound.Paths[0].Translated.Equal(p.Translated) || bound.Paths[0].Egress != p.Egress {
+				t.Fatalf("the final zone must preserve pre-routing NAT: %+v, %v", bound, err)
+			}
 		})
 	}
 }
@@ -255,6 +272,116 @@ func TestEngine_ZoneOverride(t *testing.T) {
 	}
 	if res.Verdict != query.VerdictAllowed {
 		t.Fatalf("got %s", res.Verdict)
+	}
+}
+
+func TestEngine_BridgeWithoutRoutingTable(t *testing.T) {
+	t.Parallel()
+	cfg := lab(firemon.AddressStageOriginal, permit("1", "trust", "dmz", "", "", "https"))
+	cfg.VirtualRouters, cfg.Routes, cfg.Interfaces = nil, nil, nil
+	cfg.Zones[0].Mode, cfg.Zones[1].Mode, cfg.Zones[2].Mode = firemon.ZoneModeLayer2, firemon.ZoneModeLayer2, firemon.ZoneModeLayer3
+	e := engine(t, cfg)
+	req := query.Request{Src: addrs(t, "10.0.0.9"), Dst: addrs(t, "10.0.0.10"), Service: svc(t, "tcp/443"), FromZone: "trust", ToZone: "dmz", VirtualRouter: "vr"}
+	if res, err := e.Query(req); err != nil || res.Verdict != query.VerdictAllowed {
+		t.Fatalf("virtual wire with the device default routing context: %v, %v", res, err)
+	}
+	for _, tc := range []struct{ vr, to string }{{"unknown", "dmz"}, {"vr", "untrust"}, {"vr", ""}} {
+		req.VirtualRouter, req.ToZone = tc.vr, tc.to
+		if _, err := e.Query(req); err == nil {
+			t.Fatalf("accepted absent router %q for destination zone %q", tc.vr, tc.to)
+		}
+	}
+}
+
+func TestEngine_NATLookupWithoutRoutingTable(t *testing.T) {
+	t.Parallel()
+	cfg := lab(firemon.AddressStageOriginal)
+	cfg.VirtualRouters, cfg.Routes, cfg.Interfaces = nil, nil, nil
+	cfg.Semantics.NATOrder = firemon.NATOrderSingle
+	cfg.Zones[0].Mode, cfg.Zones[1].Mode, cfg.Zones[2].Mode = firemon.ZoneModeLayer2, firemon.ZoneModeLayer2, firemon.ZoneModeLayer3
+	cfg.DynamicNATs = []firemon.DynamicNAT{{ID: "pat", Source: []firemon.AddressRef{inline("10.0.0.9/32")},
+		TranslatedSource: firemon.Translation{Mode: firemon.TranslationModeAddress, Addresses: []firemon.AddressRef{inline("192.0.2.9/32")}}}}
+	e := engine(t, cfg)
+	for _, tc := range []struct {
+		to    string
+		state query.NATState
+	}{{"dmz", query.NATStateActive}, {"untrust", query.NATStatePossible}} {
+		uses := e.NATLookupIn(addrs(t, "10.0.0.9"), svc(t, "tcp/443"), query.NATLookupOptions{
+			Destination: addrs(t, "203.0.113.9"), Bind: func(r query.Request) ([]query.Request, bool) {
+				r.FromZone, r.ToZone = "trust", tc.to
+				return []query.Request{r}, false
+			},
+		})
+		if len(uses) != 1 || uses[0].State != tc.state {
+			t.Fatalf("NAT from trust to %s without a routing table: %+v, want %s", tc.to, uses, tc.state)
+		}
+	}
+}
+
+func TestEngine_ExplicitIngressZoneKeepsInterfacePolicy(t *testing.T) {
+	t.Parallel()
+	cfg := lab(firemon.AddressStageOriginal, permit("servers", "trust", "dmz", "", ""))
+	cfg.PolicyRoutes = []firemon.PolicyRoute{{Policy: "divert", ID: "1", VirtualRouter: "vr", Interface: "e0"}}
+	cfg.PolicyBindings = []firemon.PolicyBinding{{Policy: "divert", Interface: "e1"}}
+	req := query.Request{Src: addrs(t, "10.0.0.5"), Dst: addrs(t, "172.16.0.5"), Service: svc(t, "tcp/443"), FromZone: "trust"}
+	check := func(fw *query.Engine, r query.Request, want map[string]query.Verdict) {
+		t.Helper()
+		res, err := fw.Query(r)
+		if err != nil || len(res.Paths) != len(want) {
+			t.Fatalf("query: %v paths %+v, want %v", err, res, want)
+		}
+		for _, path := range res.Paths {
+			if w, ok := want[path.Ingress]; !ok || path.Verdict != w {
+				t.Fatalf("ingress %q: %v via %q, want %v", path.Ingress, path.Verdict, path.PolicyRoute, want)
+			}
+			delete(want, path.Ingress)
+		}
+	}
+	check(engine(t, cfg), req, map[string]query.Verdict{"e1": query.VerdictDenied})
+	cfg.Interfaces = append(cfg.Interfaces,
+		firemon.Interface{Name: "second", Zone: "trust", VirtualRouter: "vr", Addresses: []netip.Prefix{prefix("10.5.0.1/24")}},
+		firemon.Interface{Name: "other-vr", Zone: "trust", VirtualRouter: "other"},
+		firemon.Interface{Name: "management", Zone: "trust", VirtualRouter: "vr", Management: true})
+	fw := engine(t, cfg)
+	check(fw, req, map[string]query.Verdict{"e1": query.VerdictDenied})
+	req.Src = addrs(t, "10.5.0.4")
+	check(fw, req, map[string]query.Verdict{"second": query.VerdictAllowed})
+	// The default reverse route leaves a different zone. Either interface
+	// in the declared zone can be the ingress.
+	req.Src = addrs(t, "192.0.2.80")
+	check(fw, req, map[string]query.Verdict{"e1": query.VerdictDenied, "second": query.VerdictAllowed})
+	res, err := fw.QueryFromInterface(req, "second")
+	if err != nil || res.Verdict != query.VerdictAllowed || len(res.Paths) != 1 || res.Paths[0].Ingress != "second" {
+		t.Fatalf("known interface: %+v, %v", res, err)
+	}
+	// Routed source addresses cannot identify a port on a bridge.
+	cfg.Zones[0].Mode = firemon.ZoneModeLayer2
+	req.Src, req.ToZone = addrs(t, "10.0.0.5"), "dmz"
+	check(engine(t, cfg), req, map[string]query.Verdict{"e1": query.VerdictDenied, "second": query.VerdictAllowed})
+	cfg.PolicyBindings = append(cfg.PolicyBindings, firemon.PolicyBinding{Policy: "divert", Interface: "second"})
+	check(engine(t, cfg), req, map[string]query.Verdict{"": query.VerdictDenied})
+}
+
+func TestEngine_ExplicitEgressZoneKeepsInterfaceNAT(t *testing.T) {
+	t.Parallel()
+	for _, order := range []firemon.NATOrder{firemon.NATOrderSingle, firemon.NATOrderSeparate} {
+		t.Run(order.String(), func(t *testing.T) {
+			t.Parallel()
+			cfg := lab(firemon.AddressStageOriginal)
+			cfg.Semantics.NATOrder = order
+			cfg.DynamicNATs = []firemon.DynamicNAT{{ID: "pat", Egress: "e0", To: []string{"untrust"},
+				TranslatedSource: firemon.Translation{Mode: firemon.TranslationModeInterface}}}
+			req := query.Request{Src: addrs(t, "10.0.0.5"), Dst: addrs(t, "192.0.2.8"),
+				Service: svc(t, "tcp/443"), FromZone: "trust", ToZone: "untrust"}
+			res, err := engine(t, cfg).Query(req)
+			if err != nil || len(res.Paths) != 1 || res.Paths[0].Egress != "e0" {
+				t.Fatalf("%v egress: %+v, %v", order, res, err)
+			}
+			p := res.Paths[0]
+			if len(p.SourceNAT) != 1 || !p.Leaving().Src.Equal(addrs(t, "203.0.113.2")) {
+				t.Fatalf("%v interface PAT: %+v, leaving %s", order, p.SourceNAT, p.Leaving())
+			}
+		})
 	}
 }
 

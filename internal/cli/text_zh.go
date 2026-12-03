@@ -69,11 +69,14 @@ var noteText = map[intake.Code]string{
 	intake.CodeDefaultTCP:         "未写协议，按 TCP 处理",
 	intake.CodeInheritedProtocol:  "沿用前一项的协议",
 	intake.CodeServiceName:        "按服务名解析",
+	intake.CodeAmbiguousService:   "服务表中有不同定义，请写明确的协议/端口",
 	intake.CodeApplication:        "按应用识别匹配",
 	intake.CodeDuplicate:          "重复或已被覆盖，已忽略",
 	intake.CodeInvalid:            "无法识别",
 	intake.CodeUnknownApplication: "未知应用：配置和预定义应用表中都没有",
 	intake.CodeUnsupported:        "此处不支持，已忽略",
+	intake.CodeFullWidth:          "全角字符已按半角读取",
+	intake.CodeNetworkHost:        "按单个主机处理；它是网络或广播地址，若指网段请写掩码（如 /24）",
 }
 
 var fieldText = map[intake.Field]string{
@@ -130,7 +133,7 @@ var categoryText = map[converge.Category]string{
 }
 
 var tierText = map[converge.Tier]string{
-	converge.TierSafe:   "可安全清理",
+	converge.TierSafe:   "可纳入清理方案验证",
 	converge.TierReview: "需人工确认",
 }
 
@@ -148,7 +151,7 @@ var convergeReasonText = map[converge.Reason]string{
 	converge.ReasonWideSource:      "源含 /16 及以上网段",
 	converge.ReasonWideDestination: "目的含 /16 及以上网段",
 	converge.ReasonVeryWide:        "含 /8 及以上网段",
-	converge.ReasonNoHits:          "观察期内零命中，建议删除",
+	converge.ReasonNoHits:          "观察期内零命中，需复核业务用途",
 	converge.ReasonHits:            "有命中，收窄需结合流量日志",
 	converge.ReasonCountersReset:   "计数观察期不足",
 }
@@ -178,6 +181,9 @@ var itemKindText = map[migrate.ItemKind]string{
 	migrate.ItemKindZone:          "区域",
 	migrate.ItemKindInterface:     "接口",
 	migrate.ItemKindRoute:         "路由",
+	migrate.ItemKindPolicyRoute:   "策略路由",
+	migrate.ItemKindPolicyBinding: "策略路由入口绑定",
+	migrate.ItemKindExternal:      "未迁移的源配置",
 	migrate.ItemKindSchedule:      "时间计划",
 	migrate.ItemKindAddress:       "地址",
 	migrate.ItemKindAddressGroup:  "地址组",
@@ -319,7 +325,7 @@ var planStatusText = map[design.Status]string{
 var countText = map[string]string{
 	"zones": "安全区域", "interfaces": "接口", "routes": "路由", "addresses": "地址对象",
 	"address_groups": "地址组", "services": "服务对象", "service_groups": "服务组", "schedules": "时间计划",
-	"rules": "策略", "undecidable_rules": "无法离线判定的策略", "static_nats": "静态 NAT", "dynamic_nats": "动态 NAT",
+	"rules": "策略", "conditional_rules": "按条件匹配的策略", "undecidable_rules": "无法离线判定的策略", "static_nats": "静态 NAT", "dynamic_nats": "动态 NAT",
 }
 
 func yesNo(b bool) string {

@@ -316,7 +316,7 @@ func renderNAT(c design.AddNAT) (do, undo []string, err error) {
 	r := c.Rule
 	kind := "snatrule"
 	t := r.TranslatedSource
-	if design.NATSide(r) == firemon.NATKindDestination {
+	if r.TableSide() == firemon.NATKindDestination {
 		kind, t = "dnatrule", r.TranslatedDestination
 	}
 	if len(r.Services) > 1 {

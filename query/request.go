@@ -5,6 +5,7 @@ import (
 	"net/netip"
 	"time"
 
+	"github.com/gatework/firemon"
 	"github.com/gatework/firemon/traffic"
 )
 
@@ -25,6 +26,8 @@ type Request struct {
 	// (layer-2) deployments and for asking about one zone pair.
 	FromZone string
 	ToZone   string
+	// IngressInterface identifies the physical data-plane arrival when known.
+	IngressInterface string
 	// DstDomains are destination domain names. Rules match them by their
 	// domain patterns; rules written with addresses only match them through
 	// Resolved, or are possible matches when the name is not resolved.
@@ -32,15 +35,57 @@ type Request struct {
 	DstDomains []string
 	// Resolved maps a domain name to its addresses, when known.
 	Resolved map[string][]netip.Addr
+	// domainRoute is the packet destination at this hop for one named
+	// target. A NAT hand-off may change it without changing the requested name.
+	domainRoute traffic.AddressSet
 	// Applications are application names. Rules restricted to other
 	// applications do not match; with Service any, the application's
 	// default ports are evaluated.
 	Applications []string
+	// Strict keeps rules by application, user and URL category possible
+	// matches when the request does not give those criteria, the
+	// conservative reading of ADR 0016. By default the request is taken to be the
+	// standard application of its ports (tcp/22 is SSH): rules restricted
+	// to other applications do not match, and each path records the
+	// application it assumed.
+	Strict bool
+	// Users are the users, groups or roles the source is known to be. Rules
+	// that match by user are matched against them; with none given they are
+	// taken not to match, a premise every path records.
+	Users []string
+	// URLCategories are the URL categories of the request, matched the same
+	// way. Rules by URL category never match traffic identified as an
+	// application that is not web traffic.
+	URLCategories []string
+}
+
+// ForScope evaluates the operator's complete match criteria.
+func ForScope(s firemon.Scope) Request {
+	return Request{Src: s.Src, Dst: s.Dst, Service: s.Service, FromZone: s.FromZone, ToZone: s.ToZone,
+		VirtualRouter: s.VirtualRouter, IngressInterface: s.IngressInterface, DstDomains: s.DstDomains, Applications: s.Applications, Users: s.Users, URLCategories: s.URLCategories}
 }
 
 // Space returns the request as one traffic space.
 func (r Request) Space() traffic.Space {
 	return traffic.Space{Src: r.Src, Dst: r.Dst, Service: r.Service}
+}
+
+// DomainAddresses returns the known DNS answers for domain.
+func (r Request) DomainAddresses(domain string) traffic.AddressSet {
+	var prefixes []netip.Prefix
+	for _, a := range r.Resolved[domain] {
+		if a = a.Unmap(); a.IsValid() {
+			prefixes = append(prefixes, netip.PrefixFrom(a, a.BitLen()))
+		}
+	}
+	return traffic.NewAddressSet(prefixes...)
+}
+
+// ForDestinationDomain selects one name and the addresses of its packets
+// at this hop. An empty set leaves routing to DNS or the default route.
+func (r Request) ForDestinationDomain(domain string, addresses traffic.AddressSet) Request {
+	r.Dst, r.DstDomains, r.domainRoute = traffic.AddressSet{}, []string{domain}, addresses
+	return r
 }
 
 // empty reports whether the request has nothing to evaluate.
@@ -59,6 +104,10 @@ type Options struct {
 	MaxPaths int
 	// Schedules selects how rules with schedules or validity windows count.
 	Schedules ScheduleMode
+	// Activity tells, under ScheduleWorstCase, how each timed rule behaves
+	// over the evaluated period. Nil, or a rule it does not know, is
+	// ActivityPartial.
+	Activity func(*firemon.Rule) Activity
 }
 
 // ScheduleMode tells how scheduled rules take part in evaluation.
@@ -74,6 +123,25 @@ const (
 	// ScheduleNeverActive ignores scheduled rules, for checking permanent
 	// access: a rule that permits only part of the time does not count.
 	ScheduleNeverActive
+	// ScheduleWorstCase reads each timed rule by Options.Activity over the
+	// period access must hold: a rule in force throughout is active, one
+	// never in force is inactive, and one in force only part of the time
+	// counts against the traffic: a deny is active, any other rule is not.
+	ScheduleWorstCase
+)
+
+// Activity is how a timed rule behaves over an evaluated period.
+type Activity uint8
+
+// Activities.
+const (
+	// ActivityPartial: in force for part of the period, or not provably
+	// either way.
+	ActivityPartial Activity = iota
+	// ActivityAlways: in force throughout the period.
+	ActivityAlways
+	// ActivityNever: never in force during the period.
+	ActivityNever
 )
 
 // Default evaluation budgets.

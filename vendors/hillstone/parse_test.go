@@ -5,6 +5,7 @@ import (
 	"flag"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -27,6 +28,67 @@ func parseFixture(t *testing.T, name string) *firemon.Config {
 		t.Fatal(err)
 	}
 	return cfg
+}
+
+func TestRuleSourcePreservesRecordedLines(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		body string
+		want []string
+	}{
+		{"top-level and wrapped value", "rule id 7\r\n  name \"two\r\nlines\"\r\n  action permit\t \r\nexit \t\r\nrule id 8\n  action deny\nexit\n",
+			[]string{"rule id 7", "  name \"two", "lines\"", "  action permit\t ", "exit \t"}},
+		{"unfinished block", "rule id 7\n  action deny", []string{"rule id 7", "  action deny"}},
+		{"unfinished with blank line", "rule id 7\n  action deny\n\n", []string{"rule id 7", "  action deny", ""}},
+		{"zone policy", "policy from \"inside\" to \"dmz\"\nrule id 8\naction deny\nexit\nrule id 7\naction permit\nexit\t\nexit  \n",
+			[]string{"policy from \"inside\" to \"dmz\"", "rule id 7", "action permit", "exit\t", "exit  "}},
+		{"global policy", "policy-global\n  rule id 7\n    action permit\n  exit  \n  rule id 8\n    action deny\n  exit\nexit\t\n",
+			[]string{"policy-global", "  rule id 7", "    action permit", "  exit  ", "exit\t"}},
+		{"legacy global policy", "policy-global\nrule id 7\naction permit\nexit\nrule id 8\naction deny\nexit\nexit\n",
+			[]string{"policy-global", "rule id 7", "action permit", "exit", "exit"}},
+		{"unfinished policy", "policy-global\n  rule id 7\n    action deny\n  exit\n",
+			[]string{"policy-global", "  rule id 7", "    action deny", "  exit"}},
+		{"unfinished nested rule", "policy from \"a\" to \"b\"\n  rule id 7\n    action deny ",
+			[]string{"policy from \"a\" to \"b\"", "  rule id 7", "    action deny "}},
+		{"delete and reuse ID", "rule id 7\n  action permit\nexit\nno rule id 7\nrule id 7\n  action deny\nexit\n",
+			[]string{"rule id 7", "  action deny", "exit"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := mustParse(t, hillstone.Options{}, tc.body)
+			got, ok := cfg.RuleSource("7")
+			if diff := cmp.Diff(tc.want, got); !ok || diff != "" {
+				t.Fatalf("recorded rule (-want +got):\n%s", diff)
+			}
+			// The recorded fragment must have the same zone context and rule
+			// attributes when parsed on its own.
+			single := mustParse(t, hillstone.Options{}, strings.Join(got, "\n")+"\n")
+			for _, rule := range cfg.Rules {
+				if rule.ID == "7" {
+					if len(single.Rules) != 1 || !cmp.Equal(rule, single.Rules[0]) {
+						t.Fatalf("standalone fragment describes different rules: %v", single.Rules)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestStandaloneGlobalPolicyAndDiagnosticLine(t *testing.T) {
+	t.Parallel()
+	body := "policy-global\nhostname edge\nrule id 7\n  action permit\n  unknown-setting 42\nexit\t\n"
+	cfg := mustParse(t, hillstone.Options{}, body)
+	if cfg.Hostname != "edge" || len(cfg.Rules) != 1 || cfg.Rules[0].ID != "7" {
+		t.Fatalf("standalone policy-global consumed the following commands: %q %v", cfg.Hostname, cfg.Rules)
+	}
+	want := []firemon.Diagnostic{
+		{Line: 3, Text: "rule id 7", Reason: "incomplete rule, ignored by the device: no source, destination, service"},
+		{Line: 5, Text: "unknown-setting 42", Reason: "unrecognized"},
+	}
+	if diff := cmp.Diff(want, cfg.Diagnostics); diff != "" {
+		t.Fatalf("policy diagnostics (-want +got):\n%s", diff)
+	}
 }
 
 func TestParse_Golden(t *testing.T) {

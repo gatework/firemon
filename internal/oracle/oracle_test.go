@@ -3,10 +3,8 @@ package oracle_test
 import (
 	"fmt"
 	"net/netip"
-	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 
@@ -14,8 +12,6 @@ import (
 	"github.com/gatework/firemon/internal/oracle"
 	"github.com/gatework/firemon/query"
 	"github.com/gatework/firemon/traffic"
-	"github.com/gatework/firemon/vendors/hillstone"
-	"github.com/gatework/firemon/vendors/paloalto"
 )
 
 var at = time.Date(2026, 11, 18, 10, 30, 0, 0, time.UTC)
@@ -46,8 +42,8 @@ func crossCheck(fw *firemon.Firewall, maxMismatches int) stats {
 				st.agreed++
 			case len(st.mismatches) < maxMismatches:
 				st.mismatches = append(st.mismatches, msg)
-			default:
-				st.mismatches = append(st.mismatches[:maxMismatches], "...")
+			case maxMismatches > 0 && len(st.mismatches) == maxMismatches:
+				st.mismatches = append(st.mismatches, "...")
 			}
 		}
 	}
@@ -59,15 +55,58 @@ func crossCheck(fw *firemon.Firewall, maxMismatches int) stats {
 // point after translation are skipped.
 func compare(fw *firemon.Firewall, engine *query.Engine, r *firemon.Rule, p oracle.Packet) (msg string, ok, skipped bool) {
 	res, err := engine.Query(query.Request{
-		Src: host(p.Src), Dst: host(p.Dst), Service: p.Service(), FromZone: p.From, ToZone: p.To, At: at,
+		// The oracle models application rules as possible matches: compare
+		// with the strict engine (ADR 0017 inference is tested in query).
+		Src: host(p.Src), Dst: host(p.Dst), Service: p.Service(), FromZone: p.From, ToZone: p.To, At: at, Strict: true,
 	})
 	if err != nil {
 		return fmt.Sprintf("rule %s %v: engine error %v", r.ID(), p, err), false, false
 	}
-	if res.Incomplete || len(res.Paths) != 1 {
+	if res.Incomplete || len(res.Paths) == 0 {
 		return "", false, true
 	}
-	path := res.Paths[0]
+	var permit, unknown bool
+	deny := !res.Unrouted.IsEmpty()
+	for i := range res.Paths {
+		path := &res.Paths[i]
+		msg, ok, skip := comparePath(fw, r, p, path)
+		if skip {
+			skipped = true
+			continue
+		}
+		if !ok {
+			return msg, false, false
+		}
+		switch path.Decisions[0].Outcome {
+		case query.OutcomePermit:
+			permit = true
+		case query.OutcomeDeny, query.OutcomeDefault:
+			deny = true
+		case query.OutcomeUnknown, query.OutcomeUnset:
+			unknown = true
+		}
+	}
+	if skipped {
+		return "", false, true
+	}
+	expected := query.VerdictDenied
+	switch {
+	case unknown:
+		expected = query.VerdictIndeterminate
+	case permit && deny:
+		expected = query.VerdictPartial
+	case permit:
+		expected = query.VerdictAllowed
+	}
+	if res.Verdict != expected {
+		return fmt.Sprintf("packet %v: combined paths give %s, want %s", p, res.Verdict, expected), false, false
+	}
+	return "", true, false
+}
+
+// comparePath also checks alternate physical paths sharing a zone. A
+// packet is counted as agreed only when every possible path is comparable.
+func comparePath(fw *firemon.Firewall, r *firemon.Rule, p oracle.Packet, path *query.Path) (msg string, ok, skipped bool) {
 	if len(path.NATUncertain) > 0 || len(path.Conditions) > 0 {
 		return "", false, true
 	}
@@ -88,11 +127,14 @@ func compare(fw *firemon.Firewall, engine *query.Engine, r *firemon.Rule, p orac
 			r.ID(), policy, name(d.Rule), ids(d.Possible), name(want.Rule), ids(want.Possible)), false, false
 	}
 	final := outcome(want)
-	if d.Final != final {
-		return fmt.Sprintf("packet %v: %s gives %s, want %s", policy, name(d.Rule), d.Final, final), false, false
+	if d.FallbackOutcome != final {
+		return fmt.Sprintf("packet %v: %s gives %s, want %s", policy, name(d.Rule), d.FallbackOutcome, final), false, false
 	}
-	if settled := d.Outcome != query.OutcomeUnknown; settled != want.Settled() {
-		return fmt.Sprintf("packet %v: engine outcome %s, oracle settled %v (possible %v)", policy, d.Outcome, want.Settled(), ids(want.Possible)), false, false
+	if !want.Settled() {
+		final = query.OutcomeUnknown
+	}
+	if d.Outcome != final {
+		return fmt.Sprintf("packet %v: engine outcome %s, oracle %s (possible %v)", policy, d.Outcome, final, ids(want.Possible)), false, false
 	}
 	return "", true, false
 }
@@ -298,32 +340,6 @@ func serviceEdges(s traffic.ServiceSet) []svcPoint {
 	return out
 }
 
-func compileFile(t *testing.T, path string) (*firemon.Firewall, bool) {
-	t.Helper()
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	text := string(raw)
-	var cfg *firemon.Config
-	switch {
-	case strings.Contains(text[:min(len(text), 4096)], "\nVersion 5.") || strings.HasSuffix(path, filepath.Join("hillstone", "testdata", "basic.conf")):
-		cfg, err = hillstone.New(hillstone.Options{}).Parse(text)
-	case strings.Contains(text, "set rulebase security rules "):
-		cfg, err = paloalto.New(paloalto.Options{}).Parse(text)
-	default:
-		return nil, false
-	}
-	if err != nil {
-		t.Fatal(err)
-	}
-	fw, err := firemon.Compile(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return fw, true
-}
-
 func report(t *testing.T, st stats) {
 	t.Helper()
 	t.Logf("packets=%d agreed=%d skipped=%d mismatches=%d", st.packets, st.agreed, st.skipped, len(st.mismatches))
@@ -344,36 +360,26 @@ func TestOracle_Fixtures(t *testing.T) {
 	} {
 		t.Run(filepath.Base(filepath.Dir(filepath.Dir(path))), func(t *testing.T) {
 			t.Parallel()
-			fw, ok := compileFile(t, path)
+			d, ok := loadDevice(t, path)
 			if !ok {
 				t.Fatal("fixture not recognised")
 			}
-			report(t, crossCheck(fw, 20))
+			report(t, crossCheck(d.fw, 20))
 		})
 	}
 }
 
 // TestOracle_Corpus cross-checks the engine on every configuration of the
-// private corpus named by FIREMON_CORPUS; it prints aggregate counts and
-// rule ids only (TST-3).
+// private corpus named by FIREMON_CORPUS; it prints aggregate counts only (TST-3).
 func TestOracle_Corpus(t *testing.T) {
 	t.Parallel()
-	dir := os.Getenv("FIREMON_CORPUS")
-	if dir == "" {
-		t.Skip("FIREMON_CORPUS not set")
-	}
-	paths, err := filepath.Glob(filepath.Join(dir, "*.txt"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, path := range paths {
-		t.Run(filepath.Base(path), func(t *testing.T) {
-			t.Parallel()
-			fw, ok := compileFile(t, path)
-			if !ok {
-				t.Skip("not a firewall configuration")
-			}
-			report(t, crossCheck(fw, 10))
-		})
-	}
+	checkCorpus(t, func(d device, c corpusCounts) bool {
+		r := crossCheck(d.fw, 0)
+		c["packets"] += r.packets
+		c["agreed"] += r.agreed
+		c["skipped"] += r.skipped
+		mismatches := r.packets - r.agreed - r.skipped
+		c["mismatches"] += mismatches
+		return r.agreed > 0 && mismatches == 0
+	})
 }

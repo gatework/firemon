@@ -1,0 +1,204 @@
+package cli
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/netip"
+	"time"
+
+	"github.com/spf13/cobra"
+
+	"github.com/gatework/firemon/adapter/netconnector"
+	"github.com/gatework/firemon/deploy"
+	"github.com/gatework/netops/cache"
+	"github.com/gatework/netops/cli/cachecmd"
+	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/store/archive"
+
+	"github.com/gatework/firemon/internal/bootstrap"
+	"github.com/gatework/firemon/internal/workflow"
+)
+
+func newCacheCmd(o *options, group cachecmd.Factory) *cobra.Command {
+	parent := group(o.cacheScope)
+	parent.PersistentFlags().StringVar(&o.read.Environment, "environment", "", "设备清单与缓存所属环境")
+	parent.PersistentFlags().StringArrayVar(&o.read.Select, "select", nil, "设备选择器，可重复")
+	parent.PersistentFlags().StringArrayVar(&o.read.Exclude, "exclude", nil, "排除设备")
+	return parent
+}
+
+func (o *options) cacheScope(cmd *cobra.Command) (cachecmd.Scope, error) {
+	if o.profile == nil {
+		return cachecmd.Scope{}, &usageError{fmt.Errorf("请使用 --environment 指定设备环境")}
+	}
+	sel, filter, err := o.firewallSelection()
+	if err != nil {
+		return cachecmd.Scope{}, err
+	}
+	return cachecmd.Open(cmd.Context(), *o.profile, sel, filter.Match)
+}
+
+func (o *options) firewallSelection() (device.Selector, netconnector.FirewallFilter, error) {
+	var f netconnector.FirewallFilter
+	sel, err := device.ParseSelection(o.read.Select, o.read.Exclude)
+	if err != nil {
+		return sel, f, &usageError{err}
+	}
+	if o.device.host != "" {
+		f.Host, err = netip.ParseAddr(o.device.host)
+		if err != nil {
+			return sel, f, &usageError{err}
+		}
+	}
+	if o.vendor != "" {
+		f.Vendor, err = vendor("--vendor", o.vendor)
+	}
+	return sel, f, err
+}
+
+type readEvidence struct {
+	archive.Observation
+	identity device.Device
+
+	Device           string       `json:"device"`
+	Environment      string       `json:"environment,omitempty"`
+	BackupBatch      string       `json:"backup_batch,omitempty"`
+	SnapshotDir      string       `json:"snapshot_dir,omitempty"`
+	BatchGeneratedAt time.Time    `json:"batch_generated_at,omitzero"`
+	View             string       `json:"view,omitempty"`
+	Persistence      string       `json:"persistence,omitempty"`
+	Source           cache.Source `json:"source"`
+	ModelFingerprint string       `json:"model_fingerprint,omitempty"`
+	Failure          failure.Code `json:"failure,omitempty"`
+}
+
+func (o *options) loadEnvironment(ctx context.Context) (workflow.Loaded, bootstrap.Platform, error) {
+	var empty workflow.Loaded
+	var p bootstrap.Platform
+	env := o.deps.layout()
+	configs, err := netconnector.OpenConfigurations(ctx, env, *o.profile)
+	if err != nil {
+		return empty, p, err
+	}
+	sel, filter, err := o.firewallSelection()
+	if err != nil {
+		return empty, p, err
+	}
+	found, _, err := filter.Select(configs.Inventory, sel)
+	if err != nil {
+		return empty, p, &usageError{err}
+	}
+	return o.loadDevice(ctx, configs, found)
+}
+
+type configurationReader interface {
+	Read(ctx context.Context, d device.Device, mode cache.Mode) (archive.Observation, error)
+}
+
+func (o *options) loadDevice(ctx context.Context, configs configurationReader, found device.Device) (workflow.Loaded, bootstrap.Platform, error) {
+	var empty workflow.Loaded
+	selectedVendor, _ := netconnector.FirewallVendor(found.Platform)
+	o.vendor = selectedVendor.String()
+	o.device.host = found.Mgmt.String()
+	p, err := o.platform(ctx)
+	if err != nil {
+		return empty, p, err
+	}
+	mode := o.read.Mode()
+	publication := newEnvironmentPublication(o.profile, found)
+	if err := publication.beforeRead(ctx, mode); err != nil {
+		return empty, p, &evidenceReadError{err, &readEvidence{Device: found.ID, Environment: o.profile.Name,
+			View: found.Labels["view"], Source: cache.SourceUnavailable, Failure: failure.CodeUnconfirmed}}
+	}
+	defer func() { _ = publication.close() }()
+	obs, err := configs.Read(ctx, found, mode)
+	row := publication.readEvidence(obs, err)
+	if err != nil && obs.Text == "" {
+		return empty, p, &evidenceReadError{err, row}
+	}
+	o.readErr = err
+	if obs.RefreshError != nil && row.Source == cache.SourceFallback {
+		fmt.Fprintf(o.deps.Stderr, "设备 %s 刷新失败（%s），使用 %s 的缓存\n", found.Label(), row.Failure, obs.RecordedAt)
+	} else if obs.RefreshError != nil && err == nil {
+		fmt.Fprintf(o.deps.Stderr, "设备 %s 已取得配置，本次采集部分失败（%s）\n", found.Label(), row.Failure)
+	}
+	o.evidence = row
+	loaded, p, parseErr := o.parseObservation(ctx, p, obs, row)
+	if parseErr != nil {
+		return empty, p, parseErr
+	}
+	persistence, checkErr := publication.checkRead(ctx, obs, err)
+	if checkErr != nil {
+		row.Failure = failure.CodeUnconfirmed
+		return empty, p, &evidenceReadError{checkErr, row}
+	}
+	if persistence != "" && persistence != deploy.Confirmed && persistence != deploy.Skipped {
+		row.Persistence = string(persistence)
+		loaded.Evidence.Persistence = row.Persistence
+		if !o.json {
+			fmt.Fprintln(o.deps.Stderr, "设备运行配置已回读；上次变更的持久化尚未确认。")
+		}
+	}
+	return loaded, p, nil
+}
+
+func (p *environmentPublication) readEvidence(obs archive.Observation, err error) *readEvidence {
+	row := &readEvidence{identity: p.member, Observation: obs, Environment: p.name(), Device: p.member.ID,
+		View: p.member.Labels["view"], Source: cache.SourceUnavailable, Failure: failure.Primary(errors.Join(err, obs.RefreshError))}
+	row.Text = ""
+	if obs.Receipt != nil {
+		row.Source = obs.Receipt.Source
+	} else if err != nil {
+		row.Receipt = &cache.Receipt{Device: p.member, Source: cache.SourceUnavailable, Failure: row.Failure, Dimensions: []cache.DimensionReceipt{{Dimension: "configuration", Status: evidence.StatusFailed, Source: cache.SourceUnavailable}}}
+	}
+	return row
+}
+
+func (o *options) parseObservation(ctx context.Context, p bootstrap.Platform, obs archive.Observation, row *readEvidence) (workflow.Loaded, bootstrap.Platform, error) {
+	var err error
+	observedVendor, zone := bootstrap.IdentifyConfig(obs.Text)
+	if observedVendor.Valid() && observedVendor != p.Vendor {
+		row.Failure = failure.CodeInvalid
+		return workflow.Loaded{}, p, &evidenceReadError{fmt.Errorf("设备清单厂商 %s 与读取的配置 %s 不一致", p.Vendor, observedVendor), row}
+	}
+	if o.timezoneDefault && zone != "" {
+		p, err = platformFor(p.Vendor, zone, p.ServiceOverrides)
+		if err != nil {
+			row.Failure = failure.CodeInvalid
+			return workflow.Loaded{}, p, &evidenceReadError{err, row}
+		}
+	}
+	src := workflow.Source{Platform: p, Host: o.device.host, Now: func() time.Time { return obs.RecordedAt }}
+	loaded, err := o.parseSource(ctx, src, obs.Text, o.effectiveZone(zone))
+	if err != nil {
+		row.Failure = failure.CodeInvalid
+		return workflow.Loaded{}, p, &evidenceReadError{err, row}
+	}
+	row.ModelFingerprint = loaded.Firewall.Fingerprint()
+	if obs.Cached {
+		loaded.Evidence.Source = "archive"
+	}
+	return loaded, p, nil
+}
+
+func (o *options) writeReadResult(cmd *cobra.Command, v any) error {
+	if len(o.fleetEvidence) > 0 {
+		return writeResult(cmd, v, o.fleetEvidence)
+	}
+	if o.evidence == nil {
+		return writeJSON(cmd, v)
+	}
+	return writeResult(cmd, v, []*readEvidence{o.evidence})
+}
+
+// evidenceReadError retains acquisition evidence even when there is no query result.
+type evidenceReadError struct {
+	cause     error
+	freshness *readEvidence
+}
+
+func (e *evidenceReadError) Error() string { return e.cause.Error() }
+func (e *evidenceReadError) Unwrap() error { return e.cause }

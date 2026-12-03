@@ -222,12 +222,16 @@ type Plan struct {
 	Status    Status     `json:"status"`
 	Changes   []Change   `json:"-"`
 	Conflicts []Conflict `json:"conflicts,omitempty"`
+	// VirtualSystem identifies the policy namespace a renderer must target.
+	VirtualSystem string `json:"virtual_system,omitempty"`
 	// Unknown lists the intent parts that depend on undecidable rules or
 	// unknown zones.
 	Unknown []string `json:"unknown,omitempty"`
 	// Warnings note planned parts that undecidable permit rules may already
 	// allow.
 	Warnings []string `json:"warnings,omitempty"`
+	// Searches explain which existing rules were priced and verified.
+	Searches []CandidateSearch `json:"searches,omitempty"`
 	// Verified reports that applying Changes permits the planned need and
 	// nothing outside the intent.
 	Verified bool `json:"verified"`
@@ -238,6 +242,16 @@ type Plan struct {
 	// Bypassed are the deny rules the new rules are placed before, in rule
 	// order: the change overrides them for the traffic it permits.
 	Bypassed []string `json:"bypassed,omitempty"`
+
+	parts   []planPart
+	access  []accessProof
+	cleanup *cleanupProof
+}
+
+// Ready reports whether the entire request has a verified change for deployment.
+func (p *Plan) Ready() bool {
+	return p != nil && (p.Kind == PlanKindAccess || p.Kind == PlanKindCleanup) &&
+		p.Verified && p.Status == StatusChange && len(p.Changes) > 0 && len(p.Unknown) == 0 && len(p.Conflicts) == 0
 }
 
 // Merge combines the plans of the parts of one request on one firewall,
@@ -252,11 +266,20 @@ func Merge(plans ...*Plan) *Plan {
 	out := *plans[0]
 	out.Changes = slices.Clone(out.Changes)
 	out.Bypassed = slices.Clone(out.Bypassed)
+	out.Conflicts = slices.Clone(out.Conflicts)
+	out.Unknown = slices.Clone(out.Unknown)
+	out.Warnings = slices.Clone(out.Warnings)
+	out.Searches = slices.Clone(out.Searches)
+	out.parts = slices.Clone(out.parts)
+	out.access = slices.Clone(out.access)
 	for _, p := range plans[1:] {
 		out.Changes = append(out.Changes, p.Changes...)
 		out.Conflicts = append(out.Conflicts, p.Conflicts...)
 		out.Unknown = append(out.Unknown, p.Unknown...)
 		out.Warnings = append(out.Warnings, p.Warnings...)
+		out.Searches = append(out.Searches, p.Searches...)
+		out.parts = append(out.parts, p.parts...)
+		out.access = append(out.access, p.access...)
 		for _, id := range p.Bypassed {
 			if !slices.Contains(out.Bypassed, id) {
 				out.Bypassed = append(out.Bypassed, id)
@@ -269,12 +292,15 @@ func Merge(plans ...*Plan) *Plan {
 			out.NAT = p.NAT
 		}
 	}
+	if len(plans) > 1 {
+		out.Verified = false // VerifyParts checks all scopes on the combined result.
+	}
 	return &out
 }
 
-// bypassed records the deny rules the changes opening n are placed before,
-// in rule order.
-func (p *Plan) bypassed(n need, changes []Change) {
+// recordRuleEffects identifies denied traffic the change bypasses and rules
+// that would permit the new traffic without a log.
+func (p *Plan) recordRuleEffects(fw *firemon.Firewall, n need, changes []Change) {
 	if len(changes) == 0 {
 		return
 	}
@@ -283,6 +309,15 @@ func (p *Plan) bypassed(n need, changes []Change) {
 	for _, r := range rules {
 		if !slices.Contains(p.Bypassed, r.ID()) {
 			p.Bypassed = append(p.Bypassed, r.ID())
+		}
+	}
+	for _, change := range changes {
+		extension, ok := change.(ExtendRule)
+		if !ok {
+			continue
+		}
+		if r, found := fw.Rule(extension.RuleID); found && !r.Spec().Log.Enabled() {
+			p.Warnings = append(p.Warnings, "rule "+extension.RuleID+" does not log its sessions; consider enabling logging")
 		}
 	}
 }
