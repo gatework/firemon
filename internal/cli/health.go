@@ -16,32 +16,27 @@ import (
 type healthFlags struct {
 	clusters  []string
 	verbosity int
-	format    string
 }
 
 func newHealthCmd(o *options) *cobra.Command {
 	var f healthFlags
 	cmd := &cobra.Command{
-		Use:   "health [--config 配置文件 | --snapshot-name 快照名 | --backup-dir 备份目录 | --inventory 清单文件]",
-		Short: "评估单台或全网的策略健康，按设备统计不会生效的策略、过宽放通、未开日志、未用对象与解析问题，给出健康分和优先处理项",
-		Long: "审查指定配置、具名快照或库存。每个集群选取一份成员配置评分，报告注明评估成员。\n" +
-			"统计不会生效的策略（冗余、被覆盖、禁用、过期、不完整、永不命中）、\n" +
-			"过宽放通、放通未开日志、未使用或为空的对象、无法解析或判定的配置，按公开的扣分规则给出健康分，\n" +
-			"并列出最该先处理的问题和下一步命令。-v 显示每台的扣分明细。\n" +
-			"  firemon health --config firewall.conf\n" +
-			"  firemon health --backup-dir ~/Documents/2026-10-14",
-		Args: usageArgs(cobra.NoArgs),
+		Use:   "health",
+		Short: "评估策略健康分，定位优先处理的配置问题",
+		Long: "从设备环境或固定配置快照审查策略。按独立防火墙或 HA 集群评分，每个集群注明实际评估的物理成员。\n" +
+			"汇总无效策略、过宽放通、日志缺失、闲置对象和解析问题，并给出沿用本次配置来源的处理命令。用 -v 查看各项扣分的占比和权重。",
+		Example: "  firemon health --environment lab --select id=edge-a --offline -v\n  firemon health --environment lab --snapshot ID --topology fleet.yml --format markdown",
+		Args:    usageArgs(cobra.NoArgs),
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			if o.file == "" && o.snapshot == "" && (o.device.host != "" || o.inventoryFile == "" && o.backupDir == "") {
-				return &usageError{errors.New("请用 --config 配置文件或 --snapshot-name 快照名评估单台，用 --backup-dir 备份目录或 --inventory 清单文件与快照评估库存")}
+			if o.file == "" && o.fixedSet == nil && o.profile == nil {
+				return &usageError{errors.New("请用 --device-config 指定单台配置文件、--environment 选择设备环境或 --snapshot 选择固定快照")}
 			}
 			return o.health(cmd, f)
 		},
 	}
 	fl := cmd.Flags()
 	fl.StringSliceVar(&f.clusters, "cluster", nil, "只评估这些集群")
-	fl.CountVarP(&f.verbosity, "verbose", "v", "显示每台设备的扣分明细")
-	fl.StringVar(&f.format, "format", "", "输出格式：text（默认）、markdown、json")
+	fl.CountVarP(&f.verbosity, "verbose", "v", "显示每台设备的分类计数、扣分占比和权重")
 	return cmd
 }
 
@@ -73,24 +68,24 @@ type healthReport struct {
 }
 
 func (o *options) health(cmd *cobra.Command, f healthFlags) error {
-	format, err := o.outputFormat(f.format)
-	if err != nil {
-		return err
-	}
 	targets, err := o.reviewTargets(cmd, f.clusters)
 	if err != nil {
 		return err
 	}
 	report := healthReport{Devices: make([]healthResult, len(targets))}
-	if err := eachParallel(cmd.Context(), len(targets), func(i int) {
+	if err := eachParallel(cmd.Context(), len(targets), func(i int) error {
 		t := targets[i]
-		review := converge.Analyze(t.Firewall, converge.Options{Now: o.deps.Now})
+		review, err := converge.AnalyzeContext(cmd.Context(), t.Firewall, converge.Options{Now: o.deps.Now})
+		if err != nil {
+			return err
+		}
 		counts := health.CountsOf(t.Firewall, review)
 		members, _ := physicalMembers(t.Devices, nil)
 		report.Devices[i] = healthResult{
 			Device: health.Device{Cluster: t.Name, Counts: counts, Score: health.Assess(counts)},
 			Label:  t.Label(), MemberCount: len(members), EvaluatedMember: t.Devices[0],
 		}
+		return nil
 	}); err != nil {
 		return err
 	}
@@ -110,37 +105,41 @@ func (o *options) health(cmd *cobra.Command, f healthFlags) error {
 		evaluated := resultOf(report.Devices, pr.Cluster).EvaluatedMember
 		report.Priorities = append(report.Priorities, healthPriority{Priority: pr, NextCommand: o.healthCommand(pr, evaluated)})
 	}
-	if format == formatJSON {
-		return writeJSON(cmd, report)
+	if o.format == formatJSON {
+		return o.writeReadResult(cmd, report)
 	}
 	p := &printer{w: cmd.OutOrStdout()}
-	printHealth(p, report, format == formatMarkdown, f.verbosity > 0)
+	printHealth(p, report, o.format == formatMarkdown, f.verbosity > 0)
 	return p.err
 }
 
-// healthHeader names the columns of the health table.
-var healthHeader = []string{"评估对象", "评估成员", "物理成员", "策略", "不生效", "过宽放通", "未开日志", "未用对象", "可合并", "解析问题", "可安全清理", "健康分"}
-
-func healthRow(r healthResult) []string {
+func healthRow(r healthResult, verbose bool) []string {
 	c := r.Counts
-	return []string{r.Cluster, r.Label, itoa(r.MemberCount), itoa(c.Rules), itoa(c.Ineffective), itoa(c.Broad), itoa(c.NoLog), itoa(c.Unused + c.Empty),
-		itoa(c.Mergeable), itoa(c.Unreadable), itoa(c.Safe), itoa(r.Score.Value)}
+	row := []string{r.Cluster, r.Label, itoa(r.MemberCount), itoa(r.Score.Value), itoa(c.Rules), itoa(c.Ineffective), itoa(c.Safe)}
+	if verbose {
+		row = append(row, itoa(c.Broad), itoa(c.NoLog), itoa(c.Unused), itoa(c.Empty), itoa(c.Mergeable), itoa(c.Unreadable))
+	}
+	return row
 }
 
 func printHealth(p *printer, report healthReport, markdown, verbose bool) {
 	summary := report.Summary
-	p.f("策略健康：物理成员 %d 台，评估对象 %d 个，策略 %d 条，其中 %d 条不会生效；可安全清理 %d 项\n\n",
+	p.f("策略健康：物理成员 %d 台，评估对象 %d 个，策略 %d 条，其中 %d 条不会生效；可纳入清理方案验证 %d 项\n\n",
 		summary.PhysicalMembers, summary.EvaluatedTargets, summary.Rules, summary.Ineffective, summary.Safe)
 	results, priorities := report.Devices, report.Priorities
+	header := []string{"评估对象", "评估成员", "物理成员", "健康分", "策略", "不生效", "可纳入清理"}
+	if verbose {
+		header = append(header, "过宽放通", "未开日志", "未用对象", "空对象", "可合并", "解析问题")
+	}
 	if markdown {
-		p.f("| %s |\n|%s\n", strings.Join(healthHeader, " | "), strings.Repeat("---|", len(healthHeader)))
+		p.f("| %s |\n|%s\n", strings.Join(header, " | "), strings.Repeat("---|", len(header)))
 		for _, r := range results {
-			p.f("| %s |\n", strings.Join(healthRow(r), " | "))
+			mdRow(p, healthRow(r, verbose))
 		}
 	} else {
-		rows := [][]string{healthHeader}
+		rows := [][]string{header}
 		for _, r := range results {
-			rows = append(rows, healthRow(r))
+			rows = append(rows, healthRow(r, verbose))
 		}
 		columns(p, "", rows)
 	}
@@ -149,7 +148,7 @@ func printHealth(p *printer, report healthReport, markdown, verbose bool) {
 		for i, pr := range priorities {
 			r := resultOf(results, pr.Cluster)
 			if markdown {
-				p.f("%d. %s（健康分 %d）：%s\n\n       %s\n\n", i+1, r.Label, pr.Score, priorityText(pr.Priority, r.Counts), pr.NextCommand)
+				p.f("%d. %s（健康分 %d）：%s\n\n       %s\n\n", i+1, mdText(r.Label), pr.Score, priorityText(pr.Priority, r.Counts), pr.NextCommand)
 			} else {
 				p.f("  %d. %s（健康分 %d）：%s\n     → %s\n", i+1, r.Label, pr.Score, priorityText(pr.Priority, r.Counts), pr.NextCommand)
 			}
@@ -167,7 +166,7 @@ func printHealth(p *printer, report healthReport, markdown, verbose bool) {
 			p.f("  %s %d：%s\n", r.Label, r.Score.Value, orDash(strings.Join(parts, "，")))
 		}
 	} else {
-		p.f("\n（-v 查看扣分明细；--json 输出全部计数）\n")
+		p.f("\n用 -v 查看分类计数和扣分明细。\n")
 	}
 }
 
@@ -189,13 +188,13 @@ func resultOf(results []healthResult, cluster string) healthResult {
 func priorityText(pr health.Priority, c health.Counts) string {
 	switch pr.Worst.Factor {
 	case health.FactorIneffective:
-		return fmt.Sprintf("%d 条策略不会生效（冗余 %d、被覆盖 %d、禁用 %d、过期 %d、不完整 %d），占 %.0f%%", c.Ineffective, c.Redundant, c.Shadowed, c.Disabled, c.Expired, c.Incomplete, pr.Worst.Ratio*100)
+		return fmt.Sprintf("%d 条策略不会生效（冗余 %d、被覆盖 %d、禁用 %d、过期 %d、不完整 %d、永不匹配 %d），占 %.0f%%", c.Ineffective, c.Redundant, c.Shadowed, c.Disabled, c.Expired, c.Incomplete, c.NeverMatch, pr.Worst.Ratio*100)
 	case health.FactorBroad:
 		return fmt.Sprintf("%d 条放通过宽，占放通策略 %.0f%%", c.Broad, pr.Worst.Ratio*100)
 	case health.FactorNoLog:
 		return fmt.Sprintf("%d 条放通未开日志，占放通策略 %.0f%%", c.NoLog, pr.Worst.Ratio*100)
 	case health.FactorUnused:
-		return fmt.Sprintf("%d 个对象未使用或为空，占全部对象 %.0f%%", c.Unused+c.Empty, pr.Worst.Ratio*100)
+		return fmt.Sprintf("未用对象 %d 个，空对象 %d 个", c.Unused, c.Empty)
 	default:
 		return fmt.Sprintf("%d 处配置无法解析或判定", c.Unreadable)
 	}
@@ -213,6 +212,12 @@ func (o *options) healthCommand(pr health.Priority, member inventory.Device) str
 		command = "parse"
 	}
 	args := []string{"firemon", command}
+	args = o.reviewSourceArgs(args, command == "parse", pr.Cluster, member)
+	return strings.Join(append(args, "-v"), " ")
+}
+
+// reviewSourceArgs reopens the same source, optionally narrowed to one member or cluster.
+func (o *options) reviewSourceArgs(args []string, memberOnly bool, cluster string, member inventory.Device) []string {
 	add := func(flag, value string) {
 		if value != "" {
 			args = append(args, flag, quoteArgument(value))
@@ -227,36 +232,41 @@ func (o *options) healthCommand(pr health.Priority, member inventory.Device) str
 		add("--timezone", o.timezone)
 	}
 	add("--predefined-service", o.book)
-	if command == "parse" || o.single() {
-		if o.single() {
-			add("--vendor", o.vendor)
-		}
+	if o.hitsDirectory != "" && (args[1] == "converge" || args[1] == "hits") {
+		add("--hits-dir", o.hitsDirectory)
+	}
+	environment := o.read.Environment
+	if o.fixedSet != nil {
+		environment = o.fixedSet.Manifest.Environment
+	} else if o.profile != nil {
+		environment = o.profile.Name
+	}
+	add("--environment", environment)
+	add("--vendor", o.vendor)
+	if o.read.Offline || o.profile != nil && (o.evidence != nil || args[1] == "search") {
+		args = append(args, "--offline")
+	} else if o.read.Live {
+		args = append(args, "--live")
+	}
+	add("--snapshot", o.snapshotID)
+	add("--device-config", o.file)
+	for _, v := range o.read.Select {
+		add("--select", v)
+	}
+	for _, v := range o.read.Exclude {
+		add("--exclude", v)
+	}
+	if !memberOnly {
+		add("--topology", o.inventoryFile)
+	}
+	if memberOnly || o.single() {
 		add("--host", member.Host)
-		if member.Evidence.Snapshot != "" {
-			add("--snapshot-name", member.Evidence.Snapshot)
-			add("--snapshot-store", o.store)
-		} else {
-			add("--config", member.Evidence.File)
-		}
 	} else {
-		add("--inventory", o.inventoryFile)
-		if o.backupDir != "" {
-			add("--backup-dir", o.backupDir)
-		} else {
-			add("--snapshot-store", o.store)
-		}
 		// The cluster flag parses comma-separated fields after shell quoting.
-		cluster := pr.Cluster
 		if strings.ContainsAny(cluster, ",\"\r\n") {
 			cluster = `"` + strings.ReplaceAll(cluster, `"`, `""`) + `"`
 		}
 		add("--cluster", cluster)
 	}
-	switch pr.Worst.Factor {
-	case health.FactorIneffective, health.FactorUnused:
-		args = append(args, "--plan", "--out", "./cleanup")
-	case health.FactorBroad, health.FactorNoLog:
-		args = append(args, "-v")
-	}
-	return strings.Join(args, " ")
+	return args
 }

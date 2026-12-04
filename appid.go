@@ -145,6 +145,12 @@ func (r *Rule) MatchesAnyApplication(apps []string) bool {
 	return false
 }
 
+// OverlapsApplications reports whether two rules admit a common application,
+// including members of distinct application groups.
+func (r *Rule) OverlapsApplications(other *Rule) bool {
+	return len(other.apps) == 0 || r.MatchesAnyApplication(other.appSet)
+}
+
 // KnowsApplication reports whether the application book or a predefined
 // group names app.
 func (fw *Firewall) KnowsApplication(app string) bool {

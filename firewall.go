@@ -8,6 +8,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gatework/firemon/traffic"
@@ -30,7 +31,7 @@ type Firewall struct {
 	nat         []*NATRule
 	statics     []*StaticMapping
 	pbr         []*PBRRule
-	refs        References
+	refs        func() References
 	issues      []Issue
 	fingerprint string
 	// appClasses are the application book grouped by standard ports, most
@@ -68,7 +69,7 @@ func Compile(cfg *Config) (*Firewall, error) {
 	fw.tables, issues = buildRoutingTables(cfg, fw.interfaces)
 	fw.issues = append(fw.issues, issues...)
 	fw.compilePolicyRoutes(res)
-	fw.refs = buildReferences(fw.cfg)
+	fw.refs = sync.OnceValue(func() References { return buildReferences(cfg) })
 	return fw, nil
 }
 
@@ -77,6 +78,9 @@ func (fw *Firewall) Vendor() Vendor { return fw.cfg.Vendor }
 
 // Hostname returns the device hostname.
 func (fw *Firewall) Hostname() string { return fw.cfg.Hostname }
+
+// VirtualSystem returns the non-default policy namespace, if present.
+func (fw *Firewall) VirtualSystem() string { return fw.cfg.VirtualSystem }
 
 // Semantics returns the vendor evaluation semantics.
 func (fw *Firewall) Semantics() Semantics { return fw.cfg.Semantics }
@@ -168,6 +172,12 @@ func (fw *Firewall) ZoneInterfaces(zone, vr string) []string {
 	return names
 }
 
+// Zones returns the declared zones in device order.
+func (fw *Firewall) Zones() []Zone { return slices.Clone(fw.cfg.Zones) }
+
+// Interfaces returns an independent copy of the interfaces in device order.
+func (fw *Firewall) Interfaces() []Interface { return cloneEach(fw.cfg.Interfaces, cloneInterface) }
+
 // Zone returns the zone with the given name.
 func (fw *Firewall) Zone(name string) (Zone, bool) {
 	z, ok := fw.zones[name]
@@ -177,9 +187,7 @@ func (fw *Firewall) Zone(name string) (Zone, bool) {
 // Interface returns the interface with the given name.
 func (fw *Firewall) Interface(name string) (Interface, bool) {
 	i, ok := fw.interfaces[name]
-	i.Addresses = slices.Clone(i.Addresses)
-	i.AddressObjects = slices.Clone(i.AddressObjects)
-	return i, ok
+	return cloneInterface(i), ok
 }
 
 // RoutingTable returns the table of a virtual router.
@@ -322,7 +330,7 @@ func (fw *Firewall) compileRules(res *resolver) {
 // ruleSpace resolves a rule's operands into its exact match space, an
 // upper bound of what it can match, and the reasons the match is inexact.
 func ruleSpace(res *resolver, spec SecurityRule) (match, bound traffic.Space, issues []Issue, domains destinationDomains, certain bool) {
-	src, dst := res.operands(spec.Source), res.operands(spec.Destination)
+	src, dst := res.selector(spec.Source), res.selector(spec.Destination)
 	svc := res.serviceList(spec.Services)
 	if len(spec.ServiceEntries) > 0 {
 		if len(spec.Services) == 0 {
@@ -387,9 +395,12 @@ func (fw *Firewall) ruleSemanticIssues(spec SecurityRule) []Issue {
 }
 
 func (fw *Firewall) compileNAT(res *resolver) {
-	for i, spec := range fw.cfg.DynamicNATs {
-		n := &NATRule{position: i, spec: spec}
-		src, dst := res.operands(spec.Source), res.operands(spec.Destination)
+	for _, spec := range fw.cfg.DynamicNATs {
+		if fw.Semantics().NATOrder == NATOrderSeparate {
+			spec.VirtualRouter = fw.Semantics().NATTableRouter(spec.VirtualRouter)
+		}
+		n := &NATRule{spec: spec}
+		src, dst := res.selector(spec.Source), res.selector(spec.Destination)
 		svc := res.serviceList(spec.Services)
 		n.match = traffic.Space{Src: src.set, Dst: dst.set, Service: svc.set}
 		n.bound = n.match
@@ -414,8 +425,12 @@ func (fw *Firewall) compileNAT(res *resolver) {
 		fw.nat = append(fw.nat, n)
 	}
 	for _, spec := range fw.cfg.StaticNATs {
+		if fw.Semantics().NATOrder == NATOrderSeparate {
+			spec.VirtualRouter = fw.Semantics().NATTableRouter(spec.VirtualRouter)
+		}
 		inside, outside := res.operands([]AddressRef{spec.Real}), res.operands([]AddressRef{spec.Mapped})
-		m := &StaticMapping{spec: spec, real: inside.set, mapped: outside.set, issues: slices.Concat(inside.allProblems(), outside.allProblems())}
+		m := &StaticMapping{spec: spec, real: inside.set, mapped: outside.set,
+			realUnknown: !inside.exact(), mappedUnknown: !outside.exact(), issues: slices.Concat(inside.allProblems(), outside.allProblems())}
 		if m.Decidable() && !sameSize(m.real, m.mapped) {
 			m.issues = append(m.issues, "real and mapped addresses differ in size or are not contiguous")
 		}
@@ -423,6 +438,61 @@ func (fw *Firewall) compileNAT(res *resolver) {
 			fw.issue("static nat "+spec.ID, reason)
 		}
 		fw.statics = append(fw.statics, m)
+	}
+	fw.numberNATRules()
+}
+
+// numberNATRules gives each mapping its physical position, including disabled
+// rules. Separate tables restart for each router and kind of NAT.
+func (fw *Firewall) numberNATRules() {
+	if fw.Semantics().NATOrder == NATOrderSingle {
+		fw.numberSingleNATList()
+		return
+	}
+	type table struct {
+		router string
+		side   NATKind // unset is the static table
+	}
+	counts := make(map[table]int)
+	for _, n := range fw.nat {
+		key := table{fw.Semantics().NATTableRouter(n.spec.VirtualRouter), n.spec.TableSide()}
+		n.position = counts[key]
+		counts[key]++
+	}
+	for _, m := range fw.statics {
+		key := table{fw.Semantics().NATTableRouter(m.spec.VirtualRouter), NATKindUnset}
+		m.position = counts[key]
+		counts[key]++
+	}
+}
+
+func (fw *Firewall) numberSingleNATList() {
+	type row struct {
+		precedence int
+		position   *int
+		reverse    *int
+	}
+	rows := make([]row, 0, len(fw.nat)+len(fw.statics))
+	byID := make(map[string]int, len(fw.nat))
+	for _, n := range fw.nat {
+		byID[n.spec.ID] = len(rows)
+		rows = append(rows, row{precedence: n.spec.Precedence, position: &n.position})
+	}
+	for _, m := range fw.statics {
+		// PAN-OS exposes the reverse translation of a bidirectional rule
+		// at the very same position as its outbound declaration.
+		if i, ok := byID[m.spec.ID]; m.spec.InboundOnly && ok && m.spec.Precedence == rows[i].precedence {
+			rows[i].reverse = &m.position
+			continue
+		}
+		rows = append(rows, row{precedence: m.spec.Precedence, position: &m.position})
+	}
+	slices.SortStableFunc(rows, func(a, b row) int { return cmp.Compare(a.precedence, b.precedence) })
+	for i, row := range rows {
+		*row.position = i
+		if row.reverse != nil {
+			*row.reverse = i
+		}
 	}
 }
 

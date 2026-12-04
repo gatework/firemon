@@ -2,6 +2,7 @@ package migrate
 
 import (
 	"cmp"
+	"context"
 	"errors"
 	"fmt"
 
@@ -36,6 +37,8 @@ type translator struct {
 	scheduleLoss map[string]string
 	// disabledDenies are the deny rules carried over disabled.
 	disabledDenies []string
+	disabledNATs   []string
+	routers        []string // source routing tables used to prove NAT scope
 }
 
 // changeSet keeps changes by kind so the plan lists them in dependency
@@ -58,6 +61,23 @@ func Translate(src *firemon.Config, m Mapping, t Target) (Result, error) {
 	if err != nil {
 		return Result{}, fmt.Errorf("migrate: source: %w", err)
 	}
+	// Existing callers can replace or omit Parse to control the readback.
+	t.ParseContext = nil
+	return translate(context.Background(), src, fw, m, t)
+}
+
+// TranslateContext translates an already compiled source and stops on cancellation.
+func TranslateContext(ctx context.Context, fw *firemon.Firewall, m Mapping, t Target) (Result, error) {
+	if err := ctx.Err(); err != nil {
+		return Result{}, err
+	}
+	if fw == nil {
+		return Result{}, fmt.Errorf("migrate: source: %w", firemon.ErrInvalidConfig)
+	}
+	return translate(ctx, fw.Config(), fw, m, t)
+}
+
+func translate(ctx context.Context, src *firemon.Config, fw *firemon.Firewall, m Mapping, t Target) (Result, error) {
 	if src.Vendor == t.Vendor {
 		return Result{}, ErrSameVendor
 	}
@@ -76,11 +96,16 @@ func Translate(src *firemon.Config, m Mapping, t Target) (Result, error) {
 	tr.schedules()
 	tr.addresses()
 	tr.services()
-	tr.rules()
+	if err := tr.rules(ctx); err != nil {
+		return Result{}, err
+	}
 	tr.defaults()
 	tr.nat()
 	tr.policyRoutes()
 	tr.omissions()
+	if err := ctx.Err(); err != nil {
+		return Result{}, err
+	}
 	tr.out.Services = append(tr.out.Services, t.Services.Services(func(name string) bool { return tr.declared(name) })...)
 	expected, err := firemon.Compile(tr.out)
 	if err != nil {
@@ -92,8 +117,12 @@ func Translate(src *firemon.Config, m Mapping, t Target) (Result, error) {
 		Items:  tr.items,
 
 		DisabledDenies: tr.disabledDenies,
+		DisabledNATs:   tr.disabledNATs,
 	}
-	if err := tr.readback(&res, expected); err != nil {
+	if err := tr.readback(ctx, &res, expected); err != nil {
+		return Result{}, err
+	}
+	if err := ctx.Err(); err != nil {
 		return Result{}, err
 	}
 	return res, nil

@@ -18,6 +18,8 @@ type Intent struct {
 	FromZone      string `json:"from_zone,omitempty"`
 	ToZone        string `json:"to_zone,omitempty"`
 	VirtualRouter string `json:"virtual_router,omitempty"`
+	// IngressInterface pins a downstream change to the data-plane arrival of the trace.
+	IngressInterface string `json:"ingress_interface,omitempty"`
 	// Name names new rules; Description is copied to them.
 	Name        string `json:"name,omitempty"`
 	Description string `json:"description,omitempty"`
@@ -53,7 +55,7 @@ type Intent struct {
 // Scope returns the traffic whose behaviour this change may alter.
 func (i Intent) Scope() firemon.Scope {
 	return firemon.Scope{
-		Src: i.Src, Dst: i.Dst, Service: i.Service, FromZone: i.FromZone, ToZone: i.ToZone, VirtualRouter: i.VirtualRouter,
+		Src: i.Src, Dst: i.Dst, Service: i.Service, FromZone: i.FromZone, ToZone: i.ToZone, VirtualRouter: i.VirtualRouter, IngressInterface: i.IngressInterface,
 		Users: i.Users, URLCategories: i.URLCategories, Applications: i.Applications, DstDomains: i.DstDomains,
 	}
 }
@@ -61,7 +63,7 @@ func (i Intent) Scope() firemon.Scope {
 // ForScope builds an access intent without discarding operator-supplied selectors.
 func ForScope(s firemon.Scope) Intent {
 	return Intent{Src: s.Src, Dst: s.Dst, Service: s.Service, FromZone: s.FromZone, ToZone: s.ToZone,
-		VirtualRouter: s.VirtualRouter, Users: s.Users, URLCategories: s.URLCategories, Applications: s.Applications, DstDomains: s.DstDomains}
+		VirtualRouter: s.VirtualRouter, IngressInterface: s.IngressInterface, Users: s.Users, URLCategories: s.URLCategories, Applications: s.Applications, DstDomains: s.DstDomains}
 }
 
 // Request is the corresponding policy query at the given instant.

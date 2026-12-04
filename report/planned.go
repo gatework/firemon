@@ -15,11 +15,15 @@ type PlannedRule struct {
 	Kind string `json:"kind"`
 	// Before is the rule a new rule goes before; empty means the end.
 	Before string `json:"before,omitempty"`
+	// Anchor is the original definition of the insertion point in the device snapshot.
+	Anchor *RuleDetail `json:"anchor,omitempty"`
 	// Rule is the rule after the change; Original the rule before a
 	// modification, and Fields the dimensions modified.
 	Rule     RuleDetail  `json:"rule"`
 	Original *RuleDetail `json:"original,omitempty"`
 	Fields   []string    `json:"fields,omitempty"`
+	// AddedMembers are the actual new references in each changed dimension.
+	AddedMembers map[string][]Object `json:"added_members,omitempty"`
 	// Created names the objects the plan creates.
 	Created []string `json:"created,omitempty"`
 	// opens is the traffic the change starts to match: the new rule's
@@ -28,37 +32,35 @@ type PlannedRule struct {
 }
 
 // OpensTraffic reports whether this change adds a match for any part of the observed traffic.
-func (pr PlannedRule) OpensTraffic(region traffic.Region) bool {
+func (pr *PlannedRule) OpensTraffic(region traffic.Region) bool {
 	return slices.ContainsFunc(pr.opens, region.Overlaps)
 }
 
-// plannedRules applies the plan to a copy of fw and describes every rule
+// PlannedRules applies the plan to a copy of fw and describes every rule
 // it adds or modifies. A plan that does not apply describes nothing.
-func plannedRules(fw *firemon.Firewall, plan *design.Plan) []PlannedRule {
+func PlannedRules(fw *firemon.Firewall, plan *design.Plan) []PlannedRule {
 	if fw == nil || plan == nil || len(plan.Changes) == 0 {
 		return nil
 	}
-	cfg := fw.Config()
-	if design.Apply(cfg, plan.Changes) != nil {
-		return nil
-	}
-	after, err := firemon.Compile(cfg)
+	after, err := plan.ApplyTo(fw)
 	if err != nil {
 		return nil
 	}
+	return plannedRules(fw, after, plan)
+}
+
+func plannedRules(fw, after *firemon.Firewall, plan *design.Plan) []PlannedRule {
 	created := createdNames(plan.Changes)
 	var out []PlannedRule
 	for _, c := range plan.Changes {
 		switch x := c.(type) {
 		case design.AddRule:
-			if pr, ok := addedRule(after, x, created); ok {
+			if pr, ok := addedRule(fw, after, x, created); ok {
 				out = append(out, pr)
 			}
 		case design.ExtendRule:
 			if i := slices.IndexFunc(out, func(p PlannedRule) bool { return p.Kind == "modify" && p.Rule.Rule == x.RuleID }); i >= 0 {
-				if !slices.Contains(out[i].Fields, x.Field.String()) {
-					out[i].Fields = append(out[i].Fields, x.Field.String())
-				}
+				out[i].recordExtension(x.Field.String())
 				continue
 			}
 			if pr, ok := extendedRule(fw, after, x, created); ok {
@@ -69,11 +71,26 @@ func plannedRules(fw *firemon.Firewall, plan *design.Plan) []PlannedRule {
 	return out
 }
 
+// preview binds the rule details and risk findings to one simulated configuration.
+func (f *Firewall) preview(fw *firemon.Firewall) {
+	if f.Plan == nil || !f.Plan.Verified || len(f.Plan.Changes) == 0 {
+		return
+	}
+	after, risks, err := f.Plan.Preview(fw)
+	if err != nil {
+		return
+	}
+	f.Risks = risks
+	f.Planned = plannedRules(fw, after, f.Plan)
+}
+
 // createdNames are the objects a plan creates.
 func createdNames(changes []design.Change) []string {
 	var out []string
 	for _, c := range changes {
 		switch x := c.(type) {
+		case design.AddSchedule:
+			out = append(out, x.Schedule.Name)
 		case design.AddAddress:
 			out = append(out, x.Address.Name)
 		case design.AddService:
@@ -87,13 +104,42 @@ func createdNames(changes []design.Change) []string {
 	return out
 }
 
+// usedCreated keeps only objects referenced by this rule, including members of groups.
+func usedCreated(rule RuleDetail, created []string) []string {
+	if len(created) == 0 {
+		return nil
+	}
+	used := make(map[string]bool)
+	var visit func(Object)
+	visit = func(o Object) {
+		used[o.Name] = true
+		for _, m := range o.Members {
+			visit(m)
+		}
+	}
+	for _, refs := range [][]Object{rule.Source, rule.Destination, rule.Services} {
+		for _, o := range refs {
+			visit(o)
+		}
+	}
+	if rule.Schedule != nil {
+		visit(*rule.Schedule)
+	}
+	return slices.DeleteFunc(slices.Clone(created), func(name string) bool { return !used[name] })
+}
+
 // addedRule describes a rule the plan adds, as the firewall will hold it.
-func addedRule(after *firemon.Firewall, x design.AddRule, created []string) (PlannedRule, bool) {
+func addedRule(fw, after *firemon.Firewall, x design.AddRule, created []string) (PlannedRule, bool) {
 	d := details(after, []string{x.Rule.ID}, nil)
 	if len(d) != 1 {
 		return PlannedRule{}, false
 	}
-	pr := PlannedRule{Kind: "add", Before: x.Before, Rule: d[0], Created: created}
+	pr := PlannedRule{Kind: "add", Before: x.Before, Rule: d[0], Created: usedCreated(d[0], created)}
+	if x.Before != "" {
+		if anchor := RuleDefinitions(fw, []string{x.Before}); len(anchor) == 1 {
+			pr.Anchor = &anchor[0]
+		}
+	}
 	if r, ok := after.Rule(x.Rule.ID); ok {
 		pr.opens = []traffic.Space{r.Match()}
 	}
@@ -106,11 +152,45 @@ func extendedRule(fw, after *firemon.Firewall, x design.ExtendRule, created []st
 	if len(was) != 1 || len(now) != 1 {
 		return PlannedRule{}, false
 	}
-	pr := PlannedRule{Kind: "modify", Rule: now[0], Original: &was[0], Fields: []string{x.Field.String()}, Created: created}
+	pr := PlannedRule{Kind: "modify", Rule: now[0], Original: &was[0], Created: usedCreated(now[0], created)}
+	pr.recordExtension(x.Field.String())
 	a, ok1 := after.Rule(x.RuleID)
 	b, ok2 := fw.Rule(x.RuleID)
 	if ok1 && ok2 {
 		pr.opens = a.Match().Subtract(b.Match())
 	}
 	return pr, true
+}
+
+// Members returns the configured references for an extendable rule dimension.
+func (r RuleDetail) Members(field string) []Object {
+	switch field {
+	case "source":
+		return r.Source
+	case "destination":
+		return r.Destination
+	case "service":
+		return r.Services
+	default:
+		return nil
+	}
+}
+
+func (pr *PlannedRule) recordExtension(field string) {
+	if slices.Contains(pr.Fields, field) {
+		return
+	}
+	pr.Fields = append(pr.Fields, field)
+	before := pr.Original.Members(field)
+	for _, member := range pr.Rule.Members(field) {
+		if slices.ContainsFunc(before, func(old Object) bool {
+			return old.Name == member.Name && (old.Name != "" || slices.Equal(old.Values, member.Values))
+		}) {
+			continue
+		}
+		if pr.AddedMembers == nil {
+			pr.AddedMembers = make(map[string][]Object)
+		}
+		pr.AddedMembers[field] = append(pr.AddedMembers[field], member)
+	}
 }

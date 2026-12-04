@@ -1,6 +1,7 @@
 package paloalto_test
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -25,7 +26,7 @@ func TestParseHits(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(s.Counters) != 4 {
+	if s.VirtualSystem == nil || *s.VirtualSystem != "" || s.MatchesVirtualSystem("vsys2") || len(s.Counters) != 4 {
 		t.Fatalf("counters %+v", s.Counters)
 	}
 	c, _ := s.Counter("Allow updates")
@@ -34,6 +35,17 @@ func TestParseHits(t *testing.T) {
 	}
 	if c, ok := s.Counter("a-rule-with-a-very-long-name-that-pushes-the-columns-to-the-right"); !ok || c.Hits != 7 {
 		t.Fatal("long names shift columns")
+	}
+	if _, err := paloalto.SecurityHitCommand("vsys2", paloalto.HitCountCommand); err == nil {
+		t.Fatal("foreign override accepted for scoped hit counts")
+	}
+	if _, err := paloalto.SecurityHitCommand("vsys1\nshow", ""); err == nil {
+		t.Fatal("unsafe scope used in a device command")
+	}
+	for _, report := range []string{hitOutput, strings.Replace(hitOutput, "vsys1", "vsys2", 1) + hitOutput, strings.NewReplacer("vsys1", "vsys2", "security", "nat").Replace(hitOutput)} {
+		if s, err := paloalto.ParseScopedHits("vsys2", report, "pa1", now, loc); err == nil || len(s.Counters) > 0 {
+			t.Fatal("accepted counters from a foreign scope or rulebase")
+		}
 	}
 	if _, err := paloalto.ParseHits("Error: no such vsys\n", "pa1", now, loc); err == nil {
 		t.Fatal("no rows is an error")

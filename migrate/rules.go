@@ -1,6 +1,7 @@
 package migrate
 
 import (
+	"context"
 	"slices"
 	"strconv"
 	"strings"
@@ -32,9 +33,12 @@ func (r *ruleResult) untranslatable(note string) {
 
 // rules translates the rulebase in order. A rule the target cannot express
 // is carried over disabled, with the reason in its description.
-func (tr *translator) rules() {
+func (tr *translator) rules(ctx context.Context) error {
 	compiled := tr.fw.Rules() // by position: rule IDs may repeat
 	for i, src := range tr.src.Rules {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if src.Incomplete != "" {
 			tr.item(ItemKindRule, src.ID, FidelityExact, "ignored by the source device ("+src.Incomplete+"); not carried over")
 			continue
@@ -59,6 +63,7 @@ func (tr *translator) rules() {
 		}
 		tr.item(ItemKindRule, src.ID, max(res.fidelity, FidelityExact), strings.Join(res.notes, "; "), ids...)
 	}
+	return nil
 }
 
 // ruleID returns the target identifier of the n-th rule made from src.
@@ -160,6 +165,44 @@ func (tr *translator) operands(res *ruleResult, refs []firemon.AddressRef, negat
 		res.notes = append(res.notes, "negated "+side+" written as its complement "+name)
 		return []firemon.AddressRef{firemon.NamedAddress(name)}
 	}
+	out := tr.addressOperands(res, refs)
+	if extra := tr.familyDifference(refs); !extra.IsEmpty() {
+		if tr.t.Semantics.IPv4InIPv6Selectors {
+			res.untranslatable("the target IPv6 " + side + " selector would also match IPv4 addresses outside its source scope")
+		} else if len(out) > 0 {
+			for _, entry := range entriesOf(extra) {
+				out = append(out, firemon.InlineAddress(entry))
+			}
+		}
+	}
+	return out
+}
+
+// familyDifference is the IPv4 portion that the same literal selectors match
+// on only one platform. Endpoint values used for translations stay literal.
+func (tr *translator) familyDifference(refs []firemon.AddressRef) traffic.AddressSet {
+	if tr.src.Semantics.IPv4InIPv6Selectors == tr.t.Semantics.IPv4InIPv6Selectors || len(refs) == 0 {
+		return traffic.AddressSet{}
+	}
+	var operands []traffic.AddressSet
+	for _, ref := range refs {
+		var addr traffic.AddressSet
+		if ref.IsInline() {
+			addr, _ = ref.Entry.Set()
+		} else {
+			addr, _ = tr.fw.Address(ref.Name)
+		}
+		operands = append(operands, addr)
+	}
+	literal := traffic.UnionAll(operands...)
+	sem := tr.src.Semantics
+	if tr.t.Semantics.IPv4InIPv6Selectors {
+		sem = tr.t.Semantics
+	}
+	return sem.PolicyAddresses(literal).Subtract(literal)
+}
+
+func (tr *translator) addressOperands(res *ruleResult, refs []firemon.AddressRef) []firemon.AddressRef {
 	var out []firemon.AddressRef
 	for _, ref := range refs {
 		switch {

@@ -35,6 +35,8 @@ func (e *Engine) conditionView(r *firemon.Rule, p *Path, v view, named bool) vie
 	if p.Domain != "" {
 		settled = append(settled, firemon.IssueKindDestinationDomain)
 	}
+	userMatch := e.userMatch(users, p.users)
+	v.userUncertain = userMatch == appliesMaybe
 	if !r.DecidableWithout(settled...) {
 		return v
 	}
@@ -51,9 +53,11 @@ func (e *Engine) conditionView(r *firemon.Rule, p *Path, v view, named bool) vie
 	}
 	if len(users) > 0 {
 		switch {
+		case v.userUncertain:
+			return v
 		case len(p.users) == 0:
 			assumed = true
-		case !anyFold(users, p.users):
+		case userMatch == appliesNo:
 			return view{skip: true}
 		}
 	}
@@ -64,6 +68,41 @@ func (e *Engine) conditionView(r *firemon.Rule, p *Path, v view, named bool) vie
 	// application or domain view left it undecidable for other reasons.
 	v.decidable = v.decidable || r.DecidableWithout(settled...)
 	return v
+}
+
+// userMatch compares the identity supplied for this source with the rule.
+// A known-user selector includes mapped users, their groups and pre-logon.
+// A class alone gives no evidence of a particular name or group.
+func (e *Engine) userMatch(rule, observed []string) applicability {
+	if len(rule) == 0 {
+		return appliesYes
+	}
+	sem := e.fw.Semantics()
+	if sem.KnownUser != "" {
+		known := func(user string) bool { return strings.EqualFold(user, sem.KnownUser) }
+		unknown := func(user string) bool { return strings.EqualFold(user, sem.UnknownUser) }
+		if len(observed) == 0 {
+			if slices.ContainsFunc(rule, known) || slices.ContainsFunc(rule, unknown) {
+				return appliesMaybe
+			}
+		} else if slices.ContainsFunc(observed, unknown) {
+			if slices.ContainsFunc(observed, func(u string) bool { return !unknown(u) }) {
+				return appliesMaybe
+			}
+		} else {
+			if slices.ContainsFunc(rule, known) {
+				return appliesYes
+			}
+			if !slices.ContainsFunc(observed, func(u string) bool { return !known(u) }) &&
+				slices.ContainsFunc(rule, func(u string) bool { return !unknown(u) }) {
+				return appliesMaybe
+			}
+		}
+	}
+	if anyFold(rule, observed) {
+		return appliesYes
+	}
+	return appliesNo
 }
 
 // webTraffic reports whether the applications of a path may be web

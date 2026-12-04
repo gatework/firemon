@@ -2,14 +2,17 @@ package cli
 
 import (
 	"cmp"
+	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
 
 	"github.com/gatework/firemon/adapter/filestore"
+	"github.com/gatework/firemon/adapter/netconnector"
 	"github.com/gatework/firemon/converge"
 	"github.com/gatework/firemon/design"
 	"github.com/gatework/firemon/hits"
@@ -29,75 +32,113 @@ type convergeFlags struct {
 
 func newConvergeCmd(o *options) *cobra.Command {
 	var f convergeFlags
+	args := usageArgs(func(cmd *cobra.Command, args []string) error {
+		if err := cobra.NoArgs(cmd, args); err != nil {
+			return err
+		}
+		if cmd.Flags().Changed("finding") && len(f.selection) == 0 {
+			return errors.New("--finding 需要至少一个发现编号")
+		}
+		if cmd.Flags().Changed("hits") && f.hitsFile == "" {
+			return errors.New("--hits 需要计数文件路径")
+		}
+		if cmd.Flags().Changed("out") && f.out == "" || cmd.Flags().Changed("plan-out") && f.planOut == "" {
+			return errors.New("--out 和 --plan-out 需要指定输出目录")
+		}
+		if f.minWindow < 0 {
+			return errors.New("--min-window 不能为负数")
+		}
+		return nil
+	})
 	cmd := &cobra.Command{
 		Use:   "converge",
-		Short: "策略收敛：不会生效的策略、未用对象、可合并策略、过宽放通，安全项生成已验证的清理脚本与回退",
-		Long: "审查策略：不会生效的策略（冗余、被覆盖、禁用、过期、不完整、永不命中），未使用、为空或重复的对象，\n" +
-			"可合并的策略，以及需要人工评估的过宽放通和未开日志的放通。默认每台给出汇总，-v 逐条列出（方括号里是 --select 用的编号）。\n" +
-			"--plan 把安全项（或 --select 指定的发现）设计为变更，验证每个判定都不变后给出脚本与回退；--out 目录 保存为文件。\n" +
-			"--backup-dir 指定配置备份目录，--inventory 指定设备清单，--cluster 只处理指定集群：\n" +
-			"  firemon converge --backup-dir ~/Documents/2026-10-14 --cluster LAB9-IN --plan --out ./cleanup",
-		Args: usageArgs(cobra.NoArgs),
+		Short: "审查无效策略、闲置对象、可合并规则和策略风险",
+		Long: "按设备顺序分析策略覆盖关系，检查重复或闲置的对象，并列出过宽放通、未记录日志等人工复核项。默认按防火墙汇总，-v 列出每项发现的编号与依据。\n" +
+			"命中计数用于判断观察期内的使用情况。HA 集群需要逐个核对成员计数与配置，零命中策略列入人工复核。",
+		Example: "  firemon converge --environment lab --snapshot ID --select id=edge-a -v\n  firemon converge --environment lab --snapshot ID --topology fleet.yml --cluster edge",
+		Args:    args,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if o.cloudInput() {
+				return o.cloudConverge(cmd)
+			}
 			return o.converge(cmd, f)
 		},
 	}
-	fl := cmd.Flags()
-	fl.StringVar(&f.hitsFile, "hits", "", "命中计数文件（JSON 或 CSV）；默认使用快照库中该快照最新的计数")
-	fl.DurationVar(&f.minWindow, "min-window", converge.DefaultMinWindow, "判定零命中所需的最短观察时长")
-	fl.BoolVar(&f.plan, "plan", false, "为安全项生成变更方案、命令与回退命令")
-	fl.StringSliceVar(&f.selection, "select", nil, "只处理这些发现（-v 列表方括号中的编号）；默认全部安全项")
-	fl.StringSliceVar(&f.clusters, "cluster", nil, "只处理指定的集群（备份目录或设备清单）")
-	fl.StringVar(&f.planOut, "plan-out", "", "将已验证的安全清理方案按物理设备导出（与 --plan 一起使用）")
-	fl.StringVar(&f.out, "out", "", "清理脚本与回退写入此目录（每台 <设备>-cleanup.txt 与 <设备>-rollback.txt）")
-	fl.CountVarP(&f.verbosity, "verbose", "v", "逐条列出发现及证据")
+	fl := cmd.PersistentFlags()
+	fl.StringVar(&f.hitsFile, "hits", "", "成员命中计数文件（JSON 或 CSV），按快照审查时默认取库中最新计数")
+	fl.DurationVar(&f.minWindow, "min-window", converge.DefaultMinWindow, "将零命中策略列入人工复核所需的最短观察时长")
+	fl.StringSliceVar(&f.clusters, "cluster", nil, "限定审查的 HA 集群或独立防火墙，多个名称以逗号分隔")
+	fl.CountVarP(&f.verbosity, "verbose", "v", "逐项列出收敛发现的编号和判定依据")
+	plan := &cobra.Command{
+		Use: "plan", Short: "为可安全清理项生成并验证变更与回退方案",
+		Long:    "在当前配置上验证清理前后的访问判定一致。默认处理所有可安全清理的发现，也可用 --finding 指定 converge -v 报告中的编号。默认按评估的物理成员列出将变更的策略、对象、设备命令和回退命令。可用 --out 保存两份脚本。",
+		Example: "  firemon converge plan --environment lab --snapshot ID --select id=edge-a --out ./cleanup\n  firemon converge plan --environment lab --snapshot ID --select id=edge-a --plan-out ./plans",
+		Args:    args,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			f.plan = true
+			return o.converge(cmd, f)
+		},
+	}
+	plan.Flags().StringSliceVar(&f.selection, "finding", nil, "选择本次清理的发现编号（逗号分隔，与 converge -v 对应）")
+	plan.Flags().StringVar(&f.planOut, "plan-out", "", "将可执行的已验证方案按评估成员导出为 JSON，供 firemon change --show FILE 审阅")
+	plan.Flags().StringVar(&f.out, "out", "", "按评估成员写入清理与回退脚本的目录")
+	cmd.SetFlagErrorFunc(func(c *cobra.Command, err error) error {
+		if c == cmd {
+			return &usageError{fmt.Errorf("%w（审查参数见 firemon converge --help，清理方案参数见 firemon converge plan --help）", err)}
+		}
+		return &usageError{fmt.Errorf("%w（查看 %s --help）", err, c.CommandPath())}
+	})
+	cmd.AddCommand(plan)
 	return cmd
 }
 
 // review is one firewall reviewed, with its cleanup when planned.
 type review struct {
 	converge.Report
-	Cluster string             `json:"cluster"`
-	Devices []inventory.Device `json:"devices"`
-	Plan    *design.Plan       `json:"plan,omitempty"`
-	Script  *design.Script     `json:"script,omitempty"`
+	HitMembers   []string           `json:"expected_hit_members,omitempty"`
+	HitsSince    time.Time          `json:"hits_since,omitzero"`
+	Cluster      string             `json:"cluster"`
+	NextCommand  string             `json:"next_command,omitempty"`
+	ReviewReason string             `json:"review_reason,omitempty"`
+	Devices      []inventory.Device `json:"devices"`
+	Plan         *design.Plan       `json:"plan,omitempty"`
+	Script       *design.Script     `json:"script,omitempty"`
 	// Files are where the script and rollback were written.
 	Files []string `json:"files,omitempty"`
-	err   error
+	// PreviousExport retains scripts withdrawn while reviewing this member.
+	PreviousExport string `json:"previous_export,omitempty"`
 }
 
 func (o *options) converge(cmd *cobra.Command, f convergeFlags) error {
-	if f.planOut != "" && !f.plan {
-		return &usageError{errors.New("--plan-out 需要 --plan")}
-	}
 	targets, err := o.reviewTargets(cmd, f.clusters)
 	if err != nil {
 		return err
 	}
 	reviews := make([]review, len(targets))
-	counters, err := o.reviewCounters(cmd, f, targets)
+	at := o.deps.Now()
+	counters, err := o.reviewCounters(cmd, f, targets, at)
 	if err != nil {
 		return err
 	}
-	if err := eachParallel(cmd.Context(), len(targets), func(i int) {
-		reviews[i] = o.reviewOne(targets[i], counters[i], f)
+	// Share the available CPUs between cluster reviews and their rule proofs.
+	workers := max(1, runtime.GOMAXPROCS(0)/max(1, len(targets)))
+	if err := eachParallel(cmd.Context(), len(targets), func(i int) error {
+		r, err := reviewOne(cmd.Context(), targets[i], counters[i], f, at, workers)
+		reviews[i] = r
+		return err
 	}); err != nil {
 		return err
 	}
-	for _, r := range reviews {
-		if r.err != nil {
-			return r.err
+	if !f.plan {
+		for i, r := range reviews {
+			if safeCount(r.Report) > 0 {
+				reviews[i].NextCommand = o.cleanupCommand(cmd, r)
+			}
 		}
 	}
 	if f.planOut != "" {
-		for i, t := range targets {
-			path, err := o.exportPlan(cmd, f.planOut, t, reviews[i].Plan)
-			if err != nil {
-				return err
-			}
-			if path != "" {
-				reviews[i].Files = append(reviews[i].Files, path)
-			}
+		if err := o.exportCleanupPlans(cmd, f.planOut, targets, reviews); err != nil {
+			return err
 		}
 	}
 	if f.out != "" && f.plan {
@@ -105,10 +146,45 @@ func (o *options) converge(cmd *cobra.Command, f convergeFlags) error {
 			return err
 		}
 	}
+	if err := o.writeReviews(cmd, reviews, f); err != nil {
+		return err
+	}
+	for _, r := range reviews {
+		if r.ReviewReason != "" || r.Plan != nil && !r.Plan.Verified {
+			return errUndecided
+		}
+	}
+	return nil
+}
+
+// exportCleanupPlans writes only the changes rendered for each target member.
+func (o *options) exportCleanupPlans(cmd *cobra.Command, dir string, targets []fleetCluster, reviews []review) error {
+	for i, t := range targets {
+		if reviews[i].Script == nil {
+			continue
+		}
+		path, err := o.exportPlan(cmd, dir, t, reviews[i].Plan)
+		if err != nil {
+			return err
+		}
+		if path != "" {
+			reviews[i].Files = append(reviews[i].Files, path)
+		}
+	}
+	return nil
+}
+
+func (o *options) writeReviews(cmd *cobra.Command, reviews []review, f convergeFlags) error {
 	if o.json {
-		return writeJSON(cmd, reviews)
+		return o.writeReadResult(cmd, reviews)
 	}
 	p := &printer{w: cmd.OutOrStdout()}
+	var roster []inventory.Device
+	for _, r := range reviews {
+		roster = append(roster, r.Devices...)
+	}
+	members, _ := physicalMembers(roster, nil)
+	p.f("策略收敛审查覆盖 %d 台物理成员，评估 %d 份配置\n", len(members), len(reviews))
 	for _, r := range reviews {
 		printReview(p, r, f)
 	}
@@ -117,36 +193,25 @@ func (o *options) converge(cmd *cobra.Command, f convergeFlags) error {
 
 // reviewCounters attributes each counter collection to the appropriate
 // inventory member before calculating the cluster's common window.
-func (o *options) reviewCounters(cmd *cobra.Command, f convergeFlags, targets []fleetCluster) ([]*hits.Snapshot, error) {
-	if f.minWindow < 0 {
-		return nil, &usageError{errors.New("--min-window 不能为负数")}
-	}
+func (o *options) reviewCounters(cmd *cobra.Command, f convergeFlags, targets []fleetCluster, at time.Time) ([]*hits.Snapshot, error) {
 	out := make([]*hits.Snapshot, len(targets))
 	owners := counterOwners(targets)
 	if f.hitsFile != "" {
-		s, err := o.readHits(cmd, "", "", f.hitsFile)
-		if err != nil {
-			return nil, err
-		}
-		return importedCounters(targets, owners, s)
+		return o.reviewImportedCounters(cmd, f.hitsFile, targets, owners, at)
 	}
-	if o.snapshot == "" && (o.inventoryFile == "" || o.single() || o.backupDir != "") {
+	if o.fixedSet == nil && o.profile == nil {
 		for i, t := range targets {
 			if len(t.Devices) > 1 || (len(t.Devices) == 1 && t.Devices[0].HA) {
-				out[i] = clusterCounters(t)
+				out[i] = clusterCounters(t, at)
 			}
 		}
 		return out, nil
-	}
-	store, err := bootstrap.OpenSnapshots(o.store)
-	if err != nil {
-		return nil, err
 	}
 	for i, t := range targets {
 		var snapshots []hits.Snapshot
 		for j, d := range t.Devices {
 			key := cmp.Or(d.Evidence.Snapshot, d.Name)
-			s, err := store.LatestHits(cmd.Context(), key)
+			s, err := filestore.ReadLatestHits(cmd.Context(), o.store, key, netconnector.PrivateFiles{})
 			if errors.Is(err, filestore.ErrNotFound) {
 				continue
 			}
@@ -161,14 +226,32 @@ func (o *options) reviewCounters(cmd *cobra.Command, f convergeFlags, targets []
 				snapshots = append(snapshots, s)
 			}
 		}
-		out[i] = clusterCounters(t, snapshots...)
+		out[i] = clusterCounters(t, at, snapshots...)
 	}
 	return out, nil
 }
 
+func (o *options) reviewImportedCounters(cmd *cobra.Command, path string, targets []fleetCluster, owners map[string]hitOwner, at time.Time) ([]*hits.Snapshot, error) {
+	s, err := o.readHitFile("", path)
+	if err != nil {
+		return nil, err
+	}
+	// A cluster-specific follow-up can reuse the original fleet-wide file.
+	// Counters for a known, unselected member contribute to no selected cluster.
+	if _, selected := owners[s.Firewall]; !selected && len(targets) > 0 && targets[0].hitMembers[s.Firewall] != "" {
+		fmt.Fprintf(cmd.ErrOrStderr(), "计数文件属于审查范围外的成员 %s，本次审查没有使用该文件中的计数\n", s.Firewall)
+		out := make([]*hits.Snapshot, len(targets))
+		for i, t := range targets {
+			out[i] = clusterCounters(t, at)
+		}
+		return out, nil
+	}
+	return importedCounters(targets, owners, s, at)
+}
+
 // importedCounters accepts an unnamed file only for a single member. A
 // named import must identify exactly one inventory member in the selection.
-func importedCounters(targets []fleetCluster, owners map[string]hitOwner, snap hits.Snapshot) ([]*hits.Snapshot, error) {
+func importedCounters(targets []fleetCluster, owners map[string]hitOwner, snap hits.Snapshot, at time.Time) ([]*hits.Snapshot, error) {
 	if snap.Firewall == "" {
 		if len(targets) != 1 || len(targets[0].Devices) != 1 {
 			return nil, &usageError{errors.New("多台设备的命中计数必须用 firewall 字段标明成员名称")}
@@ -181,6 +264,10 @@ func importedCounters(targets []fleetCluster, owners map[string]hitOwner, snap h
 	}
 	t := targets[owner.cluster]
 	member := t.Devices[owner.member]
+	fw := cmp.Or(t.members[member.Name], t.Firewall)
+	if snap.VirtualSystem != nil && fw != nil && !snap.MatchesVirtualSystem(fw.VirtualSystem()) {
+		return nil, &usageError{fmt.Errorf("成员 %s 的计数属于虚拟系统 %s，审查配置使用 %s", member.Name, cmp.Or(*snap.VirtualSystem, "（默认）"), cmp.Or(fw.VirtualSystem(), "（默认）"))}
+	}
 	if !matchesHitMember(snap, t, member) {
 		return nil, &usageError{fmt.Errorf("成员 %s 的计数与审查配置的设备地址、厂商或指纹不符", member.Name)}
 	}
@@ -188,9 +275,9 @@ func importedCounters(targets []fleetCluster, owners map[string]hitOwner, snap h
 	snap.Firewall = member.Name
 	for i, t := range targets {
 		if i == owner.cluster {
-			out[i] = clusterCounters(t, snap)
+			out[i] = clusterCounters(t, at, snap)
 		} else {
-			out[i] = clusterCounters(t)
+			out[i] = clusterCounters(t, at)
 		}
 	}
 	return out, nil
@@ -198,10 +285,11 @@ func importedCounters(targets []fleetCluster, owners map[string]hitOwner, snap h
 
 func matchesHitMember(s hits.Snapshot, t fleetCluster, member inventory.Device) bool {
 	_, err := filestore.BindHost(member.Host, s.Host)
-	return err == nil && s.MatchesConfig(t.Platform.Vendor, member.Evidence.Fingerprint)
+	fw := cmp.Or(t.members[member.Name], t.Firewall)
+	return err == nil && fw != nil && s.MatchesVirtualSystem(fw.VirtualSystem()) && s.MatchesConfig(t.Platform.Vendor, member.Evidence.Fingerprint)
 }
 
-func clusterCounters(t fleetCluster, snaps ...hits.Snapshot) *hits.Snapshot {
+func clusterCounters(t fleetCluster, at time.Time, snaps ...hits.Snapshot) *hits.Snapshot {
 	observed := make(map[string]string, len(snaps))
 	for _, s := range snaps {
 		observed[s.Firewall] = s.Host
@@ -213,7 +301,7 @@ func clusterCounters(t fleetCluster, snaps ...hits.Snapshot) *hits.Snapshot {
 		}
 		snaps[i].Firewall = aliases[s.Firewall]
 	}
-	merged := hits.Merge(t.Name, members, snaps...)
+	merged := hits.MergeAt(at, t.Name, members, snaps...)
 	if len(members) == 1 && (len(t.Devices) > 1 || t.Devices[0].HA) {
 		merged.RosterIncomplete = true
 	}
@@ -252,24 +340,38 @@ func counterOwners(targets []fleetCluster) map[string]hitOwner {
 }
 
 // reviewOne analyzes a firewall and, when asked, plans its cleanup.
-func (o *options) reviewOne(t fleetCluster, counters *hits.Snapshot, f convergeFlags) review {
-	rep := converge.Analyze(t.Firewall, converge.Options{Now: o.deps.Now, Hits: counters, MinWindow: f.minWindow})
-	r := review{Cluster: t.Name, Devices: t.Devices, Report: rep}
-	if !f.plan {
-		return r
-	}
-	plan, err := converge.Plan(t.Firewall, rep, converge.Selection{IDs: f.selection}, converge.PlanOptions{Now: o.deps.Now, Naming: t.Platform.Naming})
+func reviewOne(ctx context.Context, t fleetCluster, counters *hits.Snapshot, f convergeFlags, at time.Time, workers int) (review, error) {
+	now := func() time.Time { return at }
+	rep, err := converge.AnalyzeContext(ctx, t.Firewall, converge.Options{Now: now, Hits: counters, MinWindow: f.minWindow})
 	if err != nil {
-		r.err = &usageError{fmt.Errorf("%s：%w", t.Label(), err)}
-		return r
+		return review{}, err
+	}
+	r := review{Cluster: t.Name, Devices: t.Devices, Report: rep}
+	if counters != nil {
+		r.HitMembers = counters.ExpectedMembers
+		r.HitsSince = counters.Since
+	}
+	if !f.plan {
+		return r, nil
+	}
+	plan, err := converge.PlanContext(ctx, t.Firewall, rep, converge.Selection{IDs: f.selection}, converge.PlanOptions{Now: now, Naming: t.Platform.Naming, Workers: workers})
+	if err != nil {
+		return r, &usageError{fmt.Errorf("%s：%w", t.Label(), err)}
+	}
+	r.Plan = plan
+	if !plan.Ready() {
+		return r, nil
 	}
 	script, err := t.Platform.Render(plan)
-	if err != nil {
-		r.err = err
-		return r
+	if errors.Is(err, bootstrap.ErrChangeVirtualSystem) {
+		r.ReviewReason = localizeError(err)
+		return r, nil
 	}
-	r.Plan, r.Script = plan, scriptOrNil(plan, script)
-	return r
+	if err != nil {
+		return r, err
+	}
+	r.Script = &script
+	return r, nil
 }
 
 func fileSafe(s string) string {
@@ -291,50 +393,86 @@ func label(devices []inventory.Device, fallback string) string {
 // printReview writes one firewall: the summary, the findings with -v, and
 // the cleanup when planned.
 func printReview(p *printer, r review, f convergeFlags) {
-	p.f("\n━━ %s", label(r.Devices, r.Cluster))
+	p.f("\n评估成员 %s", label(r.Devices, r.Cluster))
 	if len(r.Devices) > 1 {
 		peers := make([]string, 0, len(r.Devices)-1)
 		for _, d := range r.Devices[1:] {
 			peers = append(peers, d.Label())
 		}
-		p.f("  HA 同步至 %s", strings.Join(peers, "、"))
+		p.f("，其他登记成员 %s", strings.Join(peers, "、"))
 	}
 	p.f("\n")
 	printReviewSummary(p, r.Report)
+	if len(r.HitMembers) > 0 {
+		p.f("  命中分析应覆盖的物理成员 %s\n", strings.Join(r.HitMembers, "、"))
+	}
+	if !r.HitsTaken.IsZero() {
+		p.f("  成员共同观察起点 %s，采集截止 %s；单条策略从最近复位后计数，零命中复核要求至少 %s\n",
+			hitTime(r.HitsSince), hitTime(r.HitsTaken), cmp.Or(f.minWindow, converge.DefaultMinWindow))
+	} else if f.verbosity > 0 || len(r.HitMembers) > 0 || f.hitsFile != "" {
+		p.f("  缺少有效的采集时刻，无法确认零命中的观察时长\n")
+	} else {
+		p.f("  命中分析：无可用计数，仅评估配置\n")
+	}
 	if f.verbosity > 0 {
 		printConverge(p, r.Report)
 	}
 	switch {
 	case r.Plan != nil:
-		printCleanupPlan(p, r, f.out != "")
-	case safeCount(r.Report) > 0:
-		p.f("  → 加 --plan 生成已验证的清理脚本（--out 目录 保存为文件）；-v 逐条列出\n")
+		printCleanupPlan(p, r)
+	case r.NextCommand != "":
+		p.f("  预览清理和回退命令\n    %s\n", r.NextCommand)
 	}
+}
+
+// cleanupCommand preserves credentials, source and observation window while
+// limiting the next review to the same physical member or HA cluster.
+func (o *options) cleanupCommand(cmd *cobra.Command, r review) string {
+	args := o.reviewSourceArgs([]string{"firemon", "converge", "plan"}, false, r.Cluster, r.Devices[0])
+	for _, name := range []string{"hits", "min-window", "env-file", "ssh-user", "port", "known-hosts", "command-timeout"} {
+		if f := cmd.Flags().Lookup(name); f != nil && f.Changed {
+			args = append(args, "--"+name, quoteArgument(f.Value.String()))
+		}
+	}
+	return strings.Join(args, " ")
 }
 
 // printReviewSummary counts a review by what an operator does with it.
 func printReviewSummary(p *printer, rep converge.Report) {
-	n := rep.Count
-	ineffective := n(converge.CategoryRedundant) + n(converge.CategoryShadowed) + n(converge.CategoryDisabled) +
-		n(converge.CategoryExpired) + n(converge.CategoryIncomplete) + n(converge.CategoryNeverMatches)
-	if ineffective > 0 {
-		p.f("  不会生效的策略 %d 条：%s\n", ineffective, countList(rep, converge.CategoryRedundant, converge.CategoryShadowed,
-			converge.CategoryDisabled, converge.CategoryExpired, converge.CategoryIncomplete, converge.CategoryNeverMatches))
+	if len(rep.Findings) == 0 {
+		p.f("  本次配置审查未发现收敛项\n")
 	}
-	if objects := countList(rep, converge.CategoryUnusedObject, converge.CategoryEmptyObject, converge.CategoryDuplicateObject); objects != "" {
-		p.f("  对象：%s\n", objects)
-	}
-	if m := n(converge.CategoryMergeable); m > 0 {
-		p.f("  可合并策略：%d 组\n", m)
-	}
-	if review := countList(rep, converge.CategoryBroad, converge.CategoryNoLog, converge.CategoryZeroHit); review != "" {
-		p.f("  需人工评估：%s\n", review)
-	}
-	if !rep.HitsTaken.IsZero() {
-		p.f("  命中计数采集于 %s\n", rep.HitsTaken.Format("2006-01-02 15:04"))
+	for _, tier := range []converge.Tier{converge.TierSafe, converge.TierReview} {
+		var order []converge.Category
+		counts := make(map[converge.Category]int)
+		total := 0
+		for _, finding := range rep.Findings {
+			if finding.Tier != tier {
+				continue
+			}
+			if counts[finding.Category] == 0 {
+				order = append(order, finding.Category)
+			}
+			counts[finding.Category]++
+			total++
+		}
+		if total > 0 {
+			parts := make([]string, 0, len(order))
+			for _, c := range order {
+				parts = append(parts, shortCategory(c)+" "+itoa(counts[c]))
+			}
+			label := "需人工复核"
+			if tier == converge.TierSafe {
+				label = "可纳入清理方案验证"
+			}
+			p.f("  %s %d 项（%s）\n", label, total, strings.Join(parts, "、"))
+		}
 	}
 	if len(rep.MissingHitMembers) > 0 {
 		p.f("  缺少成员命中证据：%s\n", strings.Join(rep.MissingHitMembers, ", "))
+	}
+	if len(rep.FutureHitMembers) > 0 {
+		p.f("  采集时刻晚于本次审查，已忽略该观测：%s\n", strings.Join(rep.FutureHitMembers, ", "))
 	}
 	if rep.HitRosterIncomplete {
 		p.f("  HA 成员名册不完整，无法判定整个集群零命中\n")
@@ -342,30 +480,13 @@ func printReviewSummary(p *printer, rep converge.Report) {
 	if len(rep.Incomplete) > 0 {
 		p.f("  覆盖分析未完成的策略：%s\n", strings.Join(rep.Incomplete, ","))
 	}
-	if ineffective == 0 && len(rep.Findings) == 0 {
-		p.f("  没有发现问题\n")
-	}
-	if s := safeCount(rep); s > 0 {
-		p.f("  可安全清理 %d 项\n", s)
-	}
-}
-
-// countList writes the categories with findings as "name N".
-func countList(rep converge.Report, cats ...converge.Category) string {
-	var parts []string
-	for _, c := range cats {
-		if k := rep.Count(c); k > 0 {
-			parts = append(parts, shortCategory(c)+" "+itoa(k))
-		}
-	}
-	return strings.Join(parts, "、")
 }
 
 func shortCategory(c converge.Category) string {
 	return map[converge.Category]string{
 		converge.CategoryRedundant: "冗余", converge.CategoryShadowed: "被覆盖", converge.CategoryDisabled: "禁用",
 		converge.CategoryExpired: "过期", converge.CategoryIncomplete: "不完整", converge.CategoryNeverMatches: "永不匹配",
-		converge.CategoryUnusedObject: "未使用", converge.CategoryEmptyObject: "空", converge.CategoryDuplicateObject: "重复",
+		converge.CategoryUnusedObject: "未用对象", converge.CategoryEmptyObject: "空对象", converge.CategoryDuplicateObject: "重复对象", converge.CategoryMergeable: "可合并策略组",
 		converge.CategoryBroad: "过宽放通", converge.CategoryNoLog: "放通未开日志", converge.CategoryZeroHit: "零命中",
 	}[c]
 }
@@ -378,15 +499,6 @@ func safeCount(rep converge.Report) int {
 		}
 	}
 	return n
-}
-
-// scriptOrNil returns the script of a verified plan: commands of a plan
-// whose verification failed must never be handed out.
-func scriptOrNil(plan *design.Plan, s design.Script) *design.Script {
-	if plan == nil || !plan.Verified {
-		return nil
-	}
-	return &s
 }
 
 // printConverge lists the findings by category, each with its selector.
@@ -432,26 +544,39 @@ func findingText(f converge.Finding) string {
 	return strings.Join(parts, "；")
 }
 
-// printCleanupPlan writes a verified cleanup: the files it went to, or the
-// commands and rollback.
-func printCleanupPlan(p *printer, r review, toFiles bool) {
+// printCleanupPlan shows device commands and rollback for a verified cleanup.
+func printCleanupPlan(p *printer, r review) {
 	plan := r.Plan
+	if r.PreviousExport != "" {
+		p.f("  上次导出的清理和回退文件已移至 %s\n", r.PreviousExport)
+	}
+	if r.ReviewReason != "" {
+		p.f("  清理方案需复核：%s\n", r.ReviewReason)
+		return
+	}
 	if !plan.Verified {
 		// Never print commands that are not proven to keep every decision.
-		p.f("  清理方案验证未通过：%s。不输出命令；请用 --select 缩小范围后重试\n", cmp.Or(plan.VerifyError, "未验证"))
+		p.f("  清理方案验证未通过：%s。不输出命令；请用 --finding 缩小范围后重试\n", cmp.Or(plan.VerifyError, "未验证"))
 		return
 	}
 	if r.Script == nil || len(r.Script.Commands) == 0 {
-		p.f("  没有需要清理的项\n")
+		p.f("  本次没有可执行的清理变更\n")
 		return
 	}
 	p.f("  清理方案：%d 项变更，已验证全部判定不变；命令 %d 行\n", len(plan.Changes), len(r.Script.Commands))
-	if toFiles {
-		for _, path := range r.Files {
-			p.f("    %s\n", path)
-		}
-	} else {
-		p.f("  命令：\n    %s\n  回退：\n    %s\n", strings.Join(r.Script.Commands, "\n    "), strings.Join(r.Script.Rollback, "\n    "))
+	for _, ch := range plan.Changes {
+		p.f("    %s\n", changeText(ch))
 	}
-	p.f("  删除策略后可能产生新的未使用对象，下发后请再运行一次 converge\n")
+	for _, path := range r.Files {
+		switch {
+		case strings.HasSuffix(path, "-cleanup.txt"):
+			p.f("  清理脚本 %s\n", path)
+		case strings.HasSuffix(path, "-rollback.txt"):
+			p.f("  回退脚本 %s\n", path)
+		default:
+			p.f("  审阅方案 %s\n", path)
+		}
+	}
+	printNativeScript(p, *r.Script)
+	p.f("\n  删除策略后可能产生新的未使用对象，下发后请再运行一次 converge\n")
 }

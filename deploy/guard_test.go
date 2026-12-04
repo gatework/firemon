@@ -27,10 +27,11 @@ func TestDeployer_Guard(t *testing.T) {
 	leases := lease.NewManager(st, nil)
 	policy, _ := authz.Decode([]byte("roles: [{name: fw, permissions: [deploy], scope: ['site=dc2']}]\nbindings: {alice: [fw]}\n"))
 
+	req := approved(t, p, fw, fixed(commands))
 	dev := &device{text: text, identity: fw}
 	d := deploy.New(dev.open, deploy.Options{Writer: fixed(commands), Journal: &journal{}, Now: func() time.Time { return now },
 		Guard: deploy.Guard{Authorize: func(d ndevice.Device) error { return policy.Authorize("alice", authz.PermDeploy, d) }}})
-	if _, err := d.Deploy(t.Context(), deploy.Request{Plan: p, Device: fw}); !errors.Is(err, deploy.ErrUnauthorized) || len(dev.writes) != 0 {
+	if _, err := d.Deploy(t.Context(), req); !errors.Is(err, deploy.ErrUnauthorized) || len(dev.writes) != 0 {
 		t.Fatalf("unauthorized deploy: %v, %d writes", err, len(dev.writes))
 	}
 
@@ -40,12 +41,12 @@ func TestDeployer_Guard(t *testing.T) {
 	}
 	guard := deploy.Guard{Leases: leases, Holder: lease.Holder{Actor: "alice"}}
 	d = deploy.New(dev.open, deploy.Options{Writer: fixed(commands), Journal: &journal{}, Now: func() time.Time { return now }, Guard: guard})
-	receipt, err := d.Deploy(t.Context(), deploy.Request{Plan: p, Device: fw})
+	receipt, err := d.Deploy(t.Context(), req)
 	if !errors.Is(err, lease.ErrHeld) || receipt.Record.Failure != failure.CodeBusy || len(dev.writes) != 0 {
 		t.Fatalf("leased device: %v %+v", err, receipt.Record)
 	}
 	_ = leases.Release(t.Context(), held)
-	if _, err := d.Deploy(t.Context(), deploy.Request{Plan: p, Device: fw}); err != nil {
+	if _, err := d.Deploy(t.Context(), req); err != nil {
 		t.Fatalf("deploy after release: %v", err)
 	}
 	if hs, _ := leases.Holders(t.Context(), []string{lease.Key(fw)}); len(hs) != 0 {

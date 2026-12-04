@@ -103,12 +103,33 @@ func (e *Engine) Query(req Request) (*Result, error) {
 	if at.IsZero() {
 		at = e.now()
 	}
-	vr := cmp.Or(req.VirtualRouter, e.fw.Semantics().DefaultVirtualRouter)
-	table, ok := e.fw.RoutingTable(vr)
-	if !ok && (req.FromZone == "" || req.ToZone == "") {
-		return nil, fmt.Errorf("query: unknown virtual router %q", vr)
+	if err := e.resolveIngress(&req); err != nil {
+		return nil, err
 	}
 	res := &Result{Request: req}
+	for _, name := range []string{req.FromZone, req.ToZone} {
+		if _, ok := e.fw.Zone(name); name != "" && !ok && !slices.Contains(res.UnknownZones, name) {
+			res.UnknownZones = append(res.UnknownZones, name)
+		}
+	}
+	if len(res.UnknownZones) > 0 {
+		res.Verdict = VerdictIndeterminate
+		return res, nil
+	}
+	defaultVR := e.fw.Semantics().DefaultVirtualRouter
+	vr := cmp.Or(req.VirtualRouter, defaultVR)
+	table, ok := e.fw.RoutingTable(vr)
+	if !ok {
+		from, _ := e.fw.Zone(req.FromZone)
+		to, _ := e.fw.Zone(req.ToZone)
+		// Inventory assigns the device default VR to a virtual-wire pair
+		// even on a firewall with no routing table. Both zones establish
+		// the layer-2 path without a route.
+		bridged := vr == defaultVR && from.Mode == firemon.ZoneModeLayer2 && to.Mode == firemon.ZoneModeLayer2
+		if req.FromZone == "" || req.ToZone == "" || (req.VirtualRouter != "" && !bridged) {
+			return nil, fmt.Errorf("query: unknown virtual router %q", vr)
+		}
+	}
 	res.Paths, res.Unrouted, res.Incomplete = (&search{Engine: e}).discoverTargets(req, table)
 	// On a bridging firewall routing cannot tell whether an address sits on
 	// a layer-2 segment: zones are needed. Unplaced is the narrower case
@@ -143,15 +164,7 @@ func (e *Engine) Query(req Request) (*Result, error) {
 // QueryFromInterface evaluates a request arriving on a known data-plane
 // interface, including policy routes bound specifically to that interface.
 func (e *Engine) QueryFromInterface(req Request, name string) (*Result, error) {
-	i, ok := e.fw.Interface(name)
-	if !ok || i.Management || i.Zone == "" {
-		return nil, fmt.Errorf("query: no data-plane zone for interface %q", name)
-	}
-	vr := cmp.Or(i.VirtualRouter, e.fw.Semantics().DefaultVirtualRouter)
-	if req.FromZone != "" && req.FromZone != i.Zone || req.VirtualRouter != "" && req.VirtualRouter != vr {
-		return nil, fmt.Errorf("query: interface %q conflicts with the requested zone or virtual router", name)
-	}
-	req.ingressInterface, req.FromZone, req.VirtualRouter = name, i.Zone, vr
+	req.IngressInterface = name
 	return e.Query(req)
 }
 
@@ -170,4 +183,19 @@ func (e *Engine) EvaluateApplication(from, to string, policy traffic.Space, appl
 	p := Path{From: from, To: to, Original: policy, Policy: policy, Application: application, strict: true}
 	e.evaluate(&p, at)
 	return p
+}
+
+func (e *Engine) resolveIngress(req *Request) error {
+	if req.IngressInterface != "" {
+		i, ok := e.fw.Interface(req.IngressInterface)
+		if !ok || i.Management || i.Zone == "" {
+			return fmt.Errorf("query: no data-plane zone for interface %q", req.IngressInterface)
+		}
+		vr := cmp.Or(i.VirtualRouter, e.fw.Semantics().DefaultVirtualRouter)
+		if req.FromZone != "" && req.FromZone != i.Zone || req.VirtualRouter != "" && req.VirtualRouter != vr {
+			return fmt.Errorf("query: interface %q conflicts with the requested zone or virtual router", i.Name)
+		}
+		req.FromZone, req.VirtualRouter = i.Zone, vr
+	}
+	return nil
 }

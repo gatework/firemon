@@ -7,6 +7,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/gatework/netops/batch"
 	"github.com/gatework/netops/bootstrap"
 )
 
@@ -15,10 +16,10 @@ import (
 // commands need no repeated flags.
 type Settings struct {
 	Environment string `yaml:"environment,omitempty"`
-	// Store is the snapshot directory.
-	Store string `yaml:"store,omitempty"`
-	// Inventory is the inventory file.
-	Inventory string `yaml:"inventory,omitempty"`
+	Snapshot    string `yaml:"snapshot,omitempty"`
+	Topology    string `yaml:"topology,omitempty"`
+	Parallel    int    `yaml:"parallel,omitempty"`
+	Snapshots   string `yaml:"snapshots,omitempty"`
 	// Timezone is the IANA zone of the devices' schedules.
 	Timezone string `yaml:"timezone,omitempty"`
 	// LogSetting is the log forwarding profile new PAN-OS rules use.
@@ -42,6 +43,9 @@ func ParseSettings(raw []byte) (Settings, error) {
 	var s Settings
 	if err := bootstrap.DecodeYAML(raw, &s); err != nil {
 		return Settings{}, fmt.Errorf("yamlfile: settings: %w", err)
+	}
+	if s.Parallel < 0 || s.Parallel > batch.MaxWorkers {
+		return Settings{}, fmt.Errorf("yamlfile: parallel 需要在 1 至 %d 之间", batch.MaxWorkers)
 	}
 	if s.Timezone != "" {
 		if _, err := time.LoadLocation(s.Timezone); err != nil {

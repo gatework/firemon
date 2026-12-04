@@ -84,10 +84,16 @@ func New(open Opener, opts Options) *Deployer {
 
 // Request is one deployment.
 type Request struct {
-	Plan    *design.Plan
-	Device  device.Device
-	Review  Review
-	Refresh Refresh
+	Plan   *design.Plan
+	Device device.Device
+	Review Review
+	// Confirm is the digest explicitly authorized by the caller for this write.
+	Confirm     evidence.Digest
+	Publication *Publication
+	// UnversionedPAN permits a set-format baseline without system metadata.
+	UnversionedPAN bool
+	// LiveVersion pins a software version observed while loading a portable baseline.
+	LiveVersion string
 }
 
 // CheckPlan reports whether plan proves the whole work order and can be sent.
@@ -112,6 +118,9 @@ func CheckPlan(plan *design.Plan) error {
 func (d *Deployer) Deploy(ctx context.Context, req Request) (Receipt, error) {
 	if err := CheckPlan(req.Plan); err != nil {
 		return Receipt{}, err
+	}
+	if req.Review == nil || !req.Confirm.Valid() || req.Confirm != req.Review.Digest() {
+		return Receipt{}, ErrReviewMismatch
 	}
 	if d.journal == nil || d.write == nil || d.open == nil {
 		return Receipt{}, errors.New("deploy: opener, journal and writer required")
@@ -147,36 +156,56 @@ func (d *Deployer) Deploy(ctx context.Context, req Request) (Receipt, error) {
 
 func (d *Deployer) execute(ctx context.Context, req Request, p *checkedPlan) (Receipt, error) {
 	id := apply.Identity{PlanID: p.meta.ID, Device: p.target.Clone(), PlanDigest: p.digest, Baseline: p.Baseline()}
-	if prev, found, err := previous(ctx, d.journal, id, p.reviewDigest, p.commands); found || err != nil {
+	if prev, found, err := previous(ctx, d.journal, id, p.reviewDigest, p.commands, p.expected); found || err != nil {
 		return prev, err
 	}
 	r := Receipt{
-		Record: apply.Record{Identity: id}, ReviewDigest: p.reviewDigest,
+		Record: apply.Record{Identity: id}, ReviewDigest: p.reviewDigest, LiveVersion: req.LiveVersion,
 		Writes: Skipped, Readback: Skipped, Persistence: Skipped, Snapshot: Skipped,
+	}
+	if pub := req.Publication; pub != nil {
+		r.SnapshotName, r.Environment, r.Archive = pub.Name, pub.Environment, Skipped
 	}
 	journal := d.journal.Execution(p.meta.ID, p.target.ID)
 	opErr, closeErr := d.open(ctx, func(ctx context.Context, s Session) error {
-		step := progress{store: d.journal, journal: journal, receipt: &r, session: s, plan: p}
-		p.checkTarget = func(haEnabled bool) error {
+		step := &progress{store: d.journal, journal: journal, receipt: &r, session: s, plan: p, publication: req.Publication}
+		p.checkTarget = func(fw *firemon.Firewall, haEnabled bool) error {
+			if err := p.plan.VerifyBeforeContext(ctx, fw, p.now()); err != nil {
+				return failure.Wrap(failure.CodeDrifted, "deploy", err)
+			}
 			p.requireActive = p.requireActive || haEnabled
 			return step.active(ctx, req.Device, p.requireActive)
 		}
-		rec, err := apply.Run(ctx, apply.Request[*firemon.Config]{
-			Plan: p, Session: s, Journal: step, Now: d.now,
+		p.verifyResult = func(fw *firemon.Firewall) error { return p.plan.VerifyResultContext(ctx, fw, p.now()) }
+		transport, err := p.transport(s, req.UnversionedPAN, &r)
+		if err != nil {
+			return err
+		}
+		step.read = transport.Read
+		rec, err := apply.Run(ctx, apply.Request[*firemon.Firewall]{
+			Mode: apply.ModeExecute, Plan: p, Session: transport, Journal: step, Now: d.now,
 		})
 		if rec.Status != "" {
 			r.Record = rec
 		}
-		if err != nil {
+		if p.verified == transport.normalized {
+			p.observed = transport.raw
+		}
+		if p.verified == nil {
+			if r.Snapshot == Pending {
+				r.Snapshot = Unconfirmed
+			}
+			if r.Archive == Pending {
+				r.Archive = Unconfirmed
+			}
 			return err
 		}
-		saveErr := step.save(ctx, req.Device, p.requireActive)
-		if r.Persistence != Confirmed {
-			return saveErr
+		if err == nil {
+			err = step.save(ctx, req.Device, p.requireActive)
 		}
-		// Once the device confirms persistence, a failed local checkpoint
-		// must not discard a requested snapshot. Settlement retries the record.
-		return errors.Join(saveErr, step.refresh(ctx, req.Refresh))
+		// The verified running state is observed independently of a startup
+		// save or the local journal checkpoint. Publish it even if either failed.
+		return errors.Join(err, step.publish(ctx, r.Persistence))
 	})
 	if r.Record.Status == "" {
 		if opErr == nil {
@@ -184,20 +213,17 @@ func (d *Deployer) execute(ctx context.Context, req Request, p *checkedPlan) (Re
 		}
 		r.Record.Status, r.Record.Stage, r.Record.Failure = apply.StatusFailed, apply.StagePrecheck, failure.Primary(opErr)
 	}
-	var changed bool
-	r.Record, changed = apply.Settle(r.Record, closeErr)
-	r.ReportUnconfirmed = r.Record.Unconfirmed || changed
+	// A separate save can fail after apply.Run has journaled verified readback.
+	if r.Record.Stage == "save" {
+		r.Record.Unconfirmed = true
+	}
+	r.ReportUnconfirmed = closeErr != nil
+	r.Record, closeErr = apply.Finalize(ctx, journal, r.Record, closeErr)
+	r.ReportUnconfirmed = r.ReportUnconfirmed || r.Record.Unconfirmed
 	r.Interrupted = failure.Cancelled(opErr)
 	r.Settled = true
 	pctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), apply.DefaultPersistTimeout)
 	defer cancel()
-	// Settle the netops record on close errors and after a failed save.
-	if changed || r.Record.Stage == "save" {
-		if err := journal.Write(pctx, r.Record); err != nil {
-			r.ReportUnconfirmed = true
-			closeErr = errors.Join(closeErr, err)
-		}
-	}
 	if err := d.journal.SaveReceipt(pctx, r); err != nil {
 		r.ReportUnconfirmed = true
 		closeErr = errors.Join(closeErr, err)
@@ -208,19 +234,25 @@ func (d *Deployer) execute(ctx context.Context, req Request, p *checkedPlan) (Re
 // checkedPlan adapts a design plan to apply.Plan.
 type checkedPlan struct {
 	plan          *design.Plan
+	verified      *firemon.Firewall
+	observed      *firemon.Firewall
 	meta          change.Meta
 	target        device.Device
 	baseline      evidence.Digest
+	expected      evidence.Digest
 	commands      []change.Command
 	digest        evidence.Digest
 	reviewDigest  evidence.Digest
+	nativeCommit  bool
 	requireActive bool
 	now           func() time.Time
-	checkTarget   func(bool) error
+	checkTarget   func(*firemon.Firewall, bool) error
+	verifyResult  func(*firemon.Firewall) error
 }
 
 func newCheckedPlan(req Request, script change.Script, now func() time.Time) (*checkedPlan, error) {
-	p := &checkedPlan{plan: req.Plan, target: req.Device.Clone(), baseline: fingerprint(req.Plan.Baseline), now: now}
+	p := &checkedPlan{plan: req.Plan, target: req.Device.Clone(), baseline: fingerprint(req.Plan.Baseline),
+		expected: evidence.Digest(req.Plan.ExpectedFingerprint()), now: now}
 	// Authorization uses the supplied inventory identity. The lease, command
 	// journal and receipt identify the physical member across inventory aliases.
 	p.target.ID = firemon.ManagementID(p.target.Mgmt)
@@ -228,7 +260,7 @@ func newCheckedPlan(req Request, script change.Script, now func() time.Time) (*c
 		target, original := normalizeTarget(review.Target()), review.Script()
 		p.reviewDigest, p.requireActive = review.Digest(), review.RequireActive()
 		if target.ID != p.target.ID || target.Mgmt != p.target.Mgmt || target.Platform != p.target.Platform ||
-			!p.reviewDigest.Valid() || review.Baseline() != p.Baseline() ||
+			!p.reviewDigest.Valid() || review.Baseline() != p.Baseline() || !p.expected.Valid() || review.Expected() != p.expected ||
 			!slices.Equal(original.Commands, script.Commands) || !slices.Equal(original.Rollback, script.Rollback) {
 			return nil, ErrReviewMismatch
 		}
@@ -273,13 +305,17 @@ func normalizeTarget(d device.Device) device.Device {
 }
 
 // Commands implements apply.Plan.
-func (p *checkedPlan) Commands() []change.Command { return slices.Clone(p.commands) }
+func (p *checkedPlan) Commands() []change.Command {
+	if p.nativeCommit {
+		return slices.Clone(p.commands[len(p.commands)-1:])
+	}
+	return slices.Clone(p.commands)
+}
 
 // Precheck implements apply.Plan: the device must still be the baseline.
-func (p *checkedPlan) Precheck(before *firemon.Config) (change.Readiness, error) {
-	fw, err := firemon.Compile(before)
-	if err != nil {
-		return 0, err
+func (p *checkedPlan) Precheck(fw *firemon.Firewall) (change.Readiness, error) {
+	if fw == nil {
+		return 0, firemon.ErrInvalidConfig
 	}
 	if fw.Vendor().PlatformKey() != p.target.Platform {
 		return 0, failure.New(failure.CodeInvalid, "deploy: running configuration belongs to a different platform")
@@ -287,10 +323,10 @@ func (p *checkedPlan) Precheck(before *firemon.Config) (change.Readiness, error)
 	if fw.Fingerprint() != p.plan.Baseline {
 		return 0, failure.Wrap(failure.CodeDrifted, "deploy", ErrDrift)
 	}
-	if err := p.plan.VerifyBefore(fw, p.now()); err != nil {
-		return 0, failure.Wrap(failure.CodeDrifted, "deploy", err)
+	if fw.VirtualSystem() != "" {
+		return 0, failure.New(failure.CodeInvalid, "deploy: change commands require the default virtual system")
 	}
-	if err := p.checkTarget(before.HAEnabled); err != nil {
+	if err := p.checkTarget(fw, fw.HAEnabled()); err != nil {
 		return 0, err
 	}
 	return change.Ready, nil
@@ -298,25 +334,19 @@ func (p *checkedPlan) Precheck(before *firemon.Config) (change.Readiness, error)
 
 // Verify implements apply.Plan: the readback must be exactly the baseline
 // with the plan applied, and planning the intent on it must need no change.
-func (p *checkedPlan) Verify(before, after *firemon.Config) (evidence.Digest, error) {
-	fw, err := firemon.Compile(after)
-	if err != nil {
-		return "", err
+func (p *checkedPlan) Verify(_, fw *firemon.Firewall) (evidence.Digest, error) {
+	if fw == nil {
+		return "", firemon.ErrInvalidConfig
 	}
-	expected := before.Clone()
-	if err := design.Apply(expected, p.plan.Changes); err != nil {
-		return "", err
-	}
-	want, err := firemon.Compile(expected)
-	if err != nil {
-		return "", err
-	}
-	if want.Fingerprint() != fw.Fingerprint() {
+	// Precheck already applied the changes to the live baseline and proved
+	// that the resulting configuration matches the expected fingerprint.
+	if evidence.Digest(fw.Fingerprint()) != p.expected {
 		return "", failure.Wrap(failure.CodeUnconfirmed, "deploy", ErrUnexpectedReadback)
 	}
-	if err := p.plan.VerifyResult(fw, p.now()); err != nil {
+	if err := p.verifyResult(fw); err != nil {
 		return "", failure.Wrap(failure.CodeUnconfirmed, "deploy", fmt.Errorf("%w: %w", ErrNotApplied, err))
 	}
+	p.verified = fw
 	return fingerprint(fw.Fingerprint()), nil
 }
 

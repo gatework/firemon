@@ -16,6 +16,12 @@ import (
 // Platform bundles one vendor's syntax capabilities (package platform).
 type Platform = platform.Platform
 
+// ErrMultipleVirtualSystems identifies an input that needs a separate export for each virtual system.
+var ErrMultipleVirtualSystems = paloalto.ErrMultipleVirtualSystems
+
+// ErrChangeVirtualSystem identifies a proposal whose target policy scope cannot be rendered.
+var ErrChangeVirtualSystem = paloalto.ErrChangeVirtualSystem
+
 // IdentifyConfig returns the vendor and any declared time zone of a backup.
 func IdentifyConfig(text string) (firemon.Vendor, string) {
 	for line := range strings.SplitSeq(text, "\n") {
@@ -39,16 +45,12 @@ func Lookup(vendor firemon.Vendor, loc *time.Location, book firemon.ServiceBook)
 	return platform.For(vendor, platform.Options{Location: loc, Services: book})
 }
 
-// OpenSnapshots opens the private device snapshot store.
-func OpenSnapshots(root string) (*filestore.Store, error) {
+// OpenHitStore opens the private rule counter store.
+func OpenHitStore(root string) (*filestore.Store, error) {
 	return filestore.New(root, netconnector.PrivateFiles{})
 }
 
-// Journal opens the deployment history shared by CLI invocations.
-func Journal(root string) (*filestore.Executions, string, error) {
-	j, err := filestore.OpenExecutions(root)
-	if err != nil {
-		return nil, "", err
-	}
-	return j, root, nil
+// OpenSnapshots opens the local running-configuration observations used for change verification.
+func OpenSnapshots(root string) (*filestore.Store, error) {
+	return filestore.New(root, netconnector.PrivateFiles{})
 }

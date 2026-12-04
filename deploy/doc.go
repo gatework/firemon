@@ -1,5 +1,6 @@
 // Package deploy applies verified access and cleanup plans to a physical
-// firewall. [CheckPlan] requires proof for the complete request.
+// firewall. [CheckPlan] requires proof for the complete request. [Deployer.Deploy]
+// requires a review and an explicit confirmation of its digest.
 //
 // A [Guard] leases the device across baseline checks, writes, readback and
 // persistence. A candidate platform confirms its commit before readback.
@@ -12,5 +13,6 @@
 // Inventory aliases share command history at the same management address.
 // A different approval cannot claim a receipt for the same commands.
 // A previous physical write with an unconfirmed result requires reconciliation.
-// Snapshot refresh uses the verified readback and has a distinct outcome.
+// Snapshot and environment publication use the same verified running
+// configuration. Their outcomes are independent of device persistence.
 package deploy

@@ -3,6 +3,7 @@ package firemon
 import (
 	"maps"
 	"slices"
+	"strconv"
 	"time"
 )
 
@@ -17,7 +18,7 @@ type Diagnostic struct {
 // ModelVersion numbers the shape of Config and what its fingerprint
 // covers. It changes whenever either does: a configuration stored by an
 // older version is parsed again from its text rather than trusted.
-const ModelVersion = 10
+const ModelVersion = 13
 
 // Config is the declarative configuration of one firewall as produced by a
 // vendor parser. Order is significant for Rules, DynamicNATs and
@@ -27,6 +28,8 @@ type Config struct {
 	Hostname  string    `json:"hostname,omitempty"`
 	Version   string    `json:"version,omitempty"`
 	Semantics Semantics `json:"semantics"`
+	// VirtualSystem identifies the policy namespace when it differs from the device default.
+	VirtualSystem string `json:"virtual_system,omitempty"`
 	// HAEnabled records configured HA membership. Runtime role is observed separately.
 	HAEnabled bool `json:"ha_enabled,omitempty"`
 	// Location is the device time zone for schedules; nil means UTC.
@@ -74,10 +77,7 @@ func (c *Config) Clone() *Config {
 	out := *c
 	out.VirtualRouters = slices.Clone(c.VirtualRouters)
 	out.Zones = slices.Clone(c.Zones)
-	out.Interfaces = cloneEach(c.Interfaces, func(i Interface) Interface {
-		i.Addresses, i.AddressObjects = slices.Clone(i.Addresses), slices.Clone(i.AddressObjects)
-		return i
-	})
+	out.Interfaces = cloneEach(c.Interfaces, cloneInterface)
 	out.Routes = cloneEach(c.Routes, func(r Route) Route {
 		r.Objects = slices.Clone(r.Objects)
 		return r
@@ -140,10 +140,15 @@ func (c *Config) Clone() *Config {
 
 func cloneStringLists(in map[string][]string) map[string][]string {
 	out := maps.Clone(in)
-	for key, values := range out {
-		out[key] = slices.Clone(values)
+	for k, values := range out {
+		out[k] = slices.Clone(values)
 	}
 	return out
+}
+
+func cloneInterface(i Interface) Interface {
+	i.Addresses, i.AddressObjects = slices.Clone(i.Addresses), slices.Clone(i.AddressObjects)
+	return i
 }
 
 func cloneRule(r SecurityRule) SecurityRule {
@@ -182,6 +187,7 @@ const (
 	SourceServiceGroup = "service-group"
 	SourceSchedule     = "schedule"
 	SourceRule         = "rule"
+	SourceNAT          = "nat"
 )
 
 // SourceKey names an object in Config.Source.
@@ -194,4 +200,23 @@ func (c *Config) AddSource(kind, name string, lines ...string) {
 	}
 	key := SourceKey(kind, name)
 	c.Source[key] = append(c.Source[key], lines...)
+}
+
+// AddNATSource records a native statement in its physical NAT table. Single-table
+// devices share one name space. Separate lists use the routing context and side,
+// with the unset side identifying the static list.
+func (c *Config) AddNATSource(vr string, side NATKind, id string, line string) {
+	c.AddSource(SourceNAT, c.natSourceName(vr, side, id), line)
+}
+
+func (c *Config) natSourceName(vr string, side NATKind, id string) string {
+	if c.Semantics.NATOrder == NATOrderSingle {
+		return id
+	}
+	return strconv.Quote(c.Semantics.NATTableRouter(vr)) + "/" + side.String() + "/" + id
+}
+
+// NATSource returns the original device statements of one native NAT entry.
+func (fw *Firewall) NATSource(vr string, side NATKind, id string) []string {
+	return slices.Clone(fw.cfg.Source[SourceKey(SourceNAT, fw.cfg.natSourceName(vr, side, id))])
 }

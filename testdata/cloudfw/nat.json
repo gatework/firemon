@@ -1,0 +1,6 @@
+{
+  "target": {"id":"lab-nat","account_id":"1234567890000000","region":"cn-hangzhou","boundary":"nat","resource_id":"ngw-example","direction":"out","ip_version":"4"},
+  "observed_at":"2026-11-30T09:00:00Z", "complete":true,"protected":true,"engine_mode":"loose",
+  "protection":[{"resource_id":"proxy-example","region":"cn-hangzhou","status":"normal"}],
+  "nat_mappings":[{"id":"snat-example","kind":"snat","source":"10.0.0.0/24","external_ip":"203.0.113.72","status":"Available"},{"id":"forward-example","kind":"dnat","external_ip":"203.0.113.80","external_port":"443","internal_ip":"10.0.0.80","internal_port":"8443","protocol":"TCP","status":"Available"}]
+}

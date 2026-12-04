@@ -44,17 +44,17 @@ func (o *options) reviewTargets(cmd *cobra.Command, clusters []string) ([]fleetC
 	if cmd.Flags().Changed("cluster") && len(clusters) == 0 {
 		return nil, &usageError{errors.New("--cluster 需要集群名称")}
 	}
-	if !o.single() && (o.inventoryFile != "" || o.backupDir != "") {
+	if !o.single() && (o.profile != nil || o.fixedSet != nil) {
 		return o.fleetClusters(cmd, clusters)
 	}
 	if len(clusters) > 0 {
-		return nil, &usageError{errors.New("--cluster 需要 --backup-dir 备份目录或 --inventory 清单文件；单台设备已由配置、快照或管理地址指定")}
+		return nil, &usageError{errors.New("--cluster 需要 --environment 设备环境或 --snapshot 固定快照；单台设备已由配置、快照或管理地址指定")}
 	}
 	loaded, platform, err := o.load(cmd.Context())
 	if err != nil {
 		return nil, err
 	}
-	name := cmp.Or(o.snapshot, loaded.Config.Hostname, "firewall")
+	name := cmp.Or(loaded.Config.Hostname, "firewall")
 	device := inventory.Device{Name: name, Host: cmp.Or(loaded.Host, o.device.host), Evidence: loaded.Evidence, HA: loaded.Config.HAEnabled, Evaluated: true}
 	return []fleetCluster{{Name: name, Firewall: loaded.Firewall, Platform: platform, Devices: []inventory.Device{device}}}, nil
 }
@@ -127,29 +127,34 @@ func physicalMembers(devices []inventory.Device, observed map[string]string) ([]
 
 // eachParallel runs work on every index, as many at once as there are
 // CPUs; results go to their own index, so the order stays the input's.
-func eachParallel(ctx context.Context, n int, work func(i int)) error {
-	jobs := make(chan int)
+func eachParallel(ctx context.Context, n int, work func(i int) error) error {
+	sem := make(chan struct{}, runtime.GOMAXPROCS(0))
+	errs := make([]error, n)
 	var wg sync.WaitGroup
-	for range min(n, max(1, runtime.GOMAXPROCS(0))) {
-		wg.Go(func() {
-			for i := range jobs {
-				if ctx.Err() == nil {
-					work(i)
-				}
-			}
-		})
-	}
 dispatch:
 	for i := range n {
 		select {
+		case sem <- struct{}{}:
 		case <-ctx.Done():
 			break dispatch
-		case jobs <- i:
+		}
+		wg.Go(func() {
+			defer func() { <-sem }()
+			if ctx.Err() == nil {
+				errs[i] = work(i)
+			}
+		})
+	}
+	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	for _, err := range errs {
+		if err != nil {
+			return err
 		}
 	}
-	close(jobs)
-	wg.Wait()
-	return ctx.Err()
+	return nil
 }
 
 // selectClusters prefers an exact inventory name. A case-insensitive alias
@@ -165,13 +170,13 @@ func selectClusters(names, requested []string) (map[string]bool, error) {
 		for _, name := range names {
 			if strings.EqualFold(name, want) {
 				if match != "" {
-					return nil, &usageError{fmt.Errorf("--cluster %q 对应多个集群，请使用库存中准确的大小写", want)}
+					return nil, &usageError{fmt.Errorf("--cluster %q 对应多个集群，请使用设备清单中准确的大小写", want)}
 				}
 				match = name
 			}
 		}
 		if match == "" {
-			return nil, &usageError{fmt.Errorf("--cluster %q 不在库存中", want)}
+			return nil, &usageError{fmt.Errorf("--cluster %q 不在设备清单中", want)}
 		}
 		selected[match] = true
 	}

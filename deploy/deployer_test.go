@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -21,8 +22,11 @@ import (
 	"github.com/gatework/firemon/adapter/filestore"
 	"github.com/gatework/firemon/deploy"
 	"github.com/gatework/firemon/design"
+	"github.com/gatework/firemon/internal/bootstrap"
+	"github.com/gatework/firemon/internal/workflow"
 	"github.com/gatework/firemon/traffic"
 	"github.com/gatework/firemon/vendors/hillstone"
+	"github.com/gatework/firemon/vendors/paloalto"
 )
 
 var now = time.Date(2026, 11, 17, 10, 0, 0, 0, time.UTC)
@@ -40,14 +44,17 @@ type device struct {
 	saves        int
 	role         firemon.HARole
 	readbackRole firemon.HARole
-	cfg          *firemon.Config
+	fw           *firemon.Firewall
 	extra        string // appended by the device after the last write
 }
 
-func (d *device) Read(context.Context) (*firemon.Config, error) {
-	cfg, err := hillstone.New(hillstone.Options{}).Parse(d.text) //nolint:contextcheck // synthetic configuration is already in memory
-	d.cfg = cfg
-	return cfg, err
+func (d *device) Read(ctx context.Context) (*firemon.Firewall, error) {
+	cfg, err := hillstone.New(hillstone.Options{}).ParseContext(ctx, d.text)
+	if err != nil {
+		return nil, err
+	}
+	d.fw, err = firemon.Compile(cfg)
+	return d.fw, err
 }
 
 func (d *device) Write(_ context.Context, cmd change.Command) error {
@@ -79,8 +86,8 @@ func (d *device) Save(ctx context.Context) error {
 	d.saves++
 	return d.saveErr
 }
-func (d *device) CommitState() (bool, bool, bool)     { return false, false, false }
-func (d *device) Readback() (*firemon.Config, string) { return d.cfg, d.text }
+func (d *device) CommitState() (bool, bool, bool)                  { return false, false, false }
+func (d *device) Readback() (*firemon.Firewall, string, time.Time) { return d.fw, d.text, now }
 func (d *device) Role(context.Context) (firemon.HARole, error) {
 	if len(d.writes) != 0 && d.readbackRole != "" {
 		return d.readbackRole, nil
@@ -105,18 +112,23 @@ func (d *device) open(ctx context.Context, run func(context.Context, deploy.Sess
 
 // journal keeps every execution record in memory.
 type journal struct {
-	failFirstIntent bool
-	failAfterSave   bool
-	records         []apply.Record
-	receipt         deploy.Receipt
-	hasReceipt      bool
+	failFirstIntent        bool
+	failAfterSave          bool
+	failReadbackCheckpoint bool
+	records                []apply.Record
+	receipt                deploy.Receipt
+	hasReceipt             bool
 }
 
-func (j *journal) Receipt(context.Context, string, string) (deploy.Receipt, bool, error) {
+func (j *journal) Receipt(context.Context, apply.Identity) (deploy.Receipt, bool, error) {
 	return j.receipt, j.hasReceipt, nil
 }
 
 func (j *journal) SaveReceipt(_ context.Context, r deploy.Receipt) error {
+	if j.failReadbackCheckpoint && r.Readback == deploy.Confirmed {
+		j.failReadbackCheckpoint = false
+		return errors.New("cannot record verified readback")
+	}
 	if j.failAfterSave && r.Persistence == deploy.Confirmed && !r.Settled {
 		j.failAfterSave = false
 		return errors.New("cannot record device save acknowledgement")
@@ -184,7 +196,7 @@ func TestDeployer_Deploy(t *testing.T) {
 		return script, err
 	})
 	d := deploy.New(dev.open, deploy.Options{Guard: testGuard(t), Writer: writer, Journal: j, Now: func() time.Time { return now }})
-	req := deploy.Request{Plan: p, Device: labDevice}
+	req := approved(t, p, labDevice, writer)
 	receipt, err := d.Deploy(t.Context(), req)
 	if err != nil {
 		t.Fatalf("deploy: %v (state %+v)", err, receipt.Record)
@@ -215,7 +227,7 @@ func TestDeployer_PersistsCloseFailure(t *testing.T) {
 		return err, closeErr
 	}
 	d := deploy.New(open, deploy.Options{Guard: testGuard(t), Writer: fixed(commands), Journal: j, Now: func() time.Time { return now }})
-	receipt, err := d.Deploy(t.Context(), deploy.Request{Plan: p, Device: labDevice, Review: review})
+	receipt, err := d.Deploy(t.Context(), deploy.Request{Plan: p, Device: labDevice, Review: review, Confirm: review.Digest()})
 	if !errors.Is(err, closeErr) || !receipt.ReportUnconfirmed || receipt.Record.Status != apply.StatusUncertain {
 		t.Fatalf("receipt = %+v, error = %v", receipt, err)
 	}
@@ -231,7 +243,7 @@ func TestDeployer_RefusesDrift(t *testing.T) {
 	p, commands := planFor(t, text)
 	dev := &device{text: text + "address \"late\"\n  ip 192.0.2.1/32\nexit\n"}
 	d := deploy.New(dev.open, deploy.Options{Guard: testGuard(t), Writer: fixed(commands), Journal: &journal{}, Now: func() time.Time { return now }})
-	_, err := d.Deploy(t.Context(), deploy.Request{Plan: p, Device: labDevice})
+	_, err := d.Deploy(t.Context(), approved(t, p, labDevice, fixed(commands)))
 	if !errors.Is(err, deploy.ErrDrift) || len(dev.writes) != 0 {
 		t.Fatalf("err %v writes %d", err, len(dev.writes))
 	}
@@ -243,7 +255,7 @@ func TestDeployer_StopsOnRejectedCommand(t *testing.T) {
 	p, commands := planFor(t, text)
 	dev := &device{text: text, failOn: commands[2]}
 	d := deploy.New(dev.open, deploy.Options{Guard: testGuard(t), Writer: fixed(commands), Journal: &journal{}, Now: func() time.Time { return now }})
-	receipt, err := d.Deploy(t.Context(), deploy.Request{Plan: p, Device: labDevice})
+	receipt, err := d.Deploy(t.Context(), approved(t, p, labDevice, fixed(commands)))
 	if err == nil || receipt.Record.Status == apply.StatusVerified || len(dev.writes) != 2 {
 		t.Fatalf("err %v status %s writes %d", err, receipt.Record.Status, len(dev.writes))
 	}
@@ -257,7 +269,7 @@ func TestD7_UnexpectedReadbackFails(t *testing.T) {
 	p, commands := planFor(t, text)
 	dev := &device{text: text, extra: "address \"device-added\"\n  ip 192.0.2.77/32\nexit\n"}
 	d := deploy.New(dev.open, deploy.Options{Guard: testGuard(t), Writer: fixed(commands), Journal: &journal{}, Now: func() time.Time { return now }})
-	_, err := d.Deploy(t.Context(), deploy.Request{Plan: p, Device: labDevice})
+	_, err := d.Deploy(t.Context(), approved(t, p, labDevice, fixed(commands)))
 	if !errors.Is(err, deploy.ErrUnexpectedReadback) {
 		t.Fatalf("got %v", err)
 	}
@@ -304,7 +316,7 @@ func TestDeployer_ReviewedWireAndBaseline(t *testing.T) {
 				return nil, nil
 			}
 			d := deploy.New(open, deploy.Options{Guard: testGuard(t), Writer: writer, Journal: &journal{}})
-			if _, err := d.Deploy(t.Context(), deploy.Request{Device: labDevice, Plan: &p, Review: review}); !errors.Is(err, deploy.ErrReviewMismatch) {
+			if _, err := d.Deploy(t.Context(), deploy.Request{Device: labDevice, Plan: &p, Review: review, Confirm: review.Digest()}); !errors.Is(err, deploy.ErrReviewMismatch) {
 				t.Fatalf("got %v", err)
 			}
 		})
@@ -318,9 +330,10 @@ func TestDeployer_RefreshAfterDeviceAcknowledgement(t *testing.T) {
 	dev := &device{text: text}
 	d := deploy.New(dev.open, deploy.Options{Guard: testGuard(t), Writer: fixed(commands), Journal: &journal{failAfterSave: true}, Now: func() time.Time { return now }})
 	refreshed := 0
-	req := deploy.Request{Plan: p, Device: labDevice, Refresh: func(context.Context, *firemon.Config, string) (bool, error) {
+	req := approved(t, p, labDevice, fixed(commands))
+	req.Publication = &deploy.Publication{Name: "edge", Snapshot: func(context.Context, *firemon.Firewall, string, time.Time, deploy.Phase) error {
 		refreshed++
-		return true, nil
+		return nil
 	}}
 	first, err := d.Deploy(t.Context(), req)
 	if err == nil || first.Persistence != deploy.Confirmed || first.Snapshot != deploy.Confirmed {
@@ -329,6 +342,73 @@ func TestDeployer_RefreshAfterDeviceAcknowledgement(t *testing.T) {
 	next, err := d.Deploy(t.Context(), req)
 	if err != nil || !next.Previous || next.Snapshot != deploy.Confirmed || refreshed != 1 || dev.saves != 1 {
 		t.Fatalf("repeated data or missing snapshot: %+v, %v, %d refreshes, %d saves", next, err, refreshed, dev.saves)
+	}
+}
+
+func TestDeployer_PublishesVerifiedRunningState(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name                    string
+		save, snapshot, archive deploy.Phase
+	}{
+		{"snapshot unavailable", deploy.Confirmed, deploy.Failed, deploy.Confirmed},
+		{"environment unavailable", deploy.Confirmed, deploy.Confirmed, deploy.Failed},
+		{"cancel during save", deploy.Unconfirmed, deploy.Confirmed, deploy.Confirmed},
+		{"lost verification checkpoint", deploy.Skipped, deploy.Confirmed, deploy.Confirmed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			start := fixture(t)
+			p, cmds := planFor(t, start)
+			dev := &device{text: start}
+			if tc.name == "cancel during save" {
+				dev.beforeSave = func(context.Context) { cancel() }
+				dev.saveErr = context.Canceled
+			}
+			j := &journal{failReadbackCheckpoint: tc.name == "lost verification checkpoint"}
+			_, review := sealedAccess(t, start, p, labDevice, false)
+			d := deploy.New(dev.open, deploy.Options{Guard: testGuard(t), Writer: fixed(cmds), Journal: j, Now: func() time.Time { return now }})
+			seen := 0
+			sink := func(phase deploy.Phase) func(context.Context, *firemon.Firewall, string, time.Time, deploy.Phase) error {
+				return func(ctx context.Context, fw *firemon.Firewall, raw string, at time.Time, save deploy.Phase) error {
+					seen++
+					if _, bounded := ctx.Deadline(); !bounded || ctx.Err() != nil || fw != dev.fw || raw != dev.text || raw == start || !at.Equal(now) || save != tc.save {
+						t.Fatalf("inconsistent verified readback: at=%v save=%s bounded=%t ctx=%v", at, save, bounded, ctx.Err())
+					}
+					if phase == deploy.Failed {
+						return errors.New("unavailable query source")
+					}
+					return nil
+				}
+			}
+			marks := 0
+			pub := &deploy.Publication{
+				Name: "edge", Environment: "lab",
+				Begin: func(_ context.Context, _ *firemon.Firewall, _ string, _ time.Time, at time.Time) error {
+					marks++
+					if len(dev.writes) != 0 || at.IsZero() {
+						t.Fatal("previous generation still current after sending started")
+					}
+					return nil
+				},
+				Snapshot: sink(tc.snapshot), Archive: sink(tc.archive),
+			}
+			req := deploy.Request{Plan: p, Device: labDevice, Review: review, Confirm: review.Digest(), Publication: pub}
+			r, err := d.Deploy(ctx, req)
+			if err == nil || seen != 2 || marks != 1 || r.Snapshot != tc.snapshot || r.Archive != tc.archive ||
+				r.Persistence != tc.save || r.Readback != deploy.Confirmed || !r.ObservedAt.Equal(now) ||
+				r.SnapshotName != "edge" || r.Environment != "lab" {
+				t.Fatalf("incomplete publication: %+v, %v, destinations=%d marks=%d", r, err, seen, marks)
+			}
+			previous, repeatErr := d.Deploy(t.Context(), req)
+			if repeatErr == nil || !previous.Previous || len(dev.writes) != len(cmds) || seen != 2 || marks != 1 ||
+				errors.Is(repeatErr, deploy.ErrArchive) != (tc.archive == deploy.Failed) ||
+				errors.Is(repeatErr, deploy.ErrSnapshot) != (tc.snapshot == deploy.Failed) {
+				t.Fatalf("unexpected repeat: %+v, %v, writes=%d", previous, repeatErr, len(dev.writes))
+			}
+		})
 	}
 }
 
@@ -343,9 +423,9 @@ func TestDeployer_ReceiptsAcrossInvocations(t *testing.T) {
 		repeatErr                     error
 	}{
 		{"verified", deploy.Confirmed, deploy.Confirmed, nil},
-		{"save failed", deploy.Unconfirmed, deploy.Skipped, deploy.ErrUnconfirmedExecution},
+		{"save failed", deploy.Unconfirmed, deploy.Confirmed, deploy.ErrUnconfirmedExecution},
 		{"snapshot failed", deploy.Confirmed, deploy.Failed, deploy.ErrSnapshot},
-		{"partially sent", deploy.Skipped, deploy.Skipped, deploy.ErrUnconfirmedExecution},
+		{"partially sent", deploy.Skipped, deploy.Unconfirmed, deploy.ErrUnconfirmedExecution},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
@@ -367,16 +447,16 @@ func TestDeployer_ReceiptsAcrossInvocations(t *testing.T) {
 					t.Fatal(err)
 				}
 				d := deploy.New(dev.open, deploy.Options{Guard: guard, Writer: fixed(commands), Journal: j, Now: func() time.Time { return now }})
-				return d.Deploy(t.Context(), deploy.Request{Plan: plan, Device: labDevice, Review: review,
-					Refresh: func(_ context.Context, cfg *firemon.Config, raw string) (bool, error) {
-						if cfg == nil || raw != dev.text || raw == text || dev.saves != 1 {
-							t.Fatal("snapshot did not receive the persisted readback")
+				return d.Deploy(t.Context(), deploy.Request{Plan: plan, Device: labDevice, Review: review, Confirm: review.Digest(),
+					Publication: &deploy.Publication{Name: "edge", Snapshot: func(_ context.Context, fw *firemon.Firewall, raw string, at time.Time, persistence deploy.Phase) error {
+						if fw == nil || raw != dev.text || raw == text || dev.saves != 1 || !at.Equal(now) || persistence != tt.wantPersistence {
+							t.Fatal("snapshot did not receive the verified running configuration and persistence outcome")
 						}
 						if tt.name == "snapshot failed" {
-							return false, errors.New("snapshot store unavailable")
+							return errors.New("snapshot store unavailable")
 						}
-						return true, nil
-					},
+						return nil
+					}},
 				})
 			}
 			r, err := run()
@@ -426,7 +506,7 @@ func TestDeployer_BindsPhysicalTargetAndRole(t *testing.T) {
 				dev.identity.Mgmt = netip.MustParseAddr("192.0.2.3")
 			}
 			d := deploy.New(dev.open, deploy.Options{Writer: fixed(commands), Journal: &journal{}, Guard: testGuard(t), Now: func() time.Time { return now }})
-			r, err := d.Deploy(t.Context(), deploy.Request{Device: target, Plan: plan, Review: review})
+			r, err := d.Deploy(t.Context(), deploy.Request{Device: target, Plan: plan, Review: review, Confirm: review.Digest()})
 			if tt.name == "active" {
 				if err != nil || dev.saves != 1 || r.ReviewDigest != review.Digest() || r.Role != firemon.HARoleActive {
 					t.Fatalf("approved active device: %+v, %v", r, err)
@@ -454,7 +534,7 @@ func TestDeployer_HoldsLeaseDuringSave(t *testing.T) {
 		}
 	}}
 	d := deploy.New(dev.open, deploy.Options{Guard: guard, Journal: &journal{}, Writer: fixed(cmds), Now: func() time.Time { return now }})
-	req := deploy.Request{Plan: plan, Device: labDevice}
+	req := approved(t, plan, labDevice, fixed(cmds))
 	done := make(chan error, 1)
 	go func() { _, err := d.Deploy(t.Context(), req); done <- err }()
 	select {
@@ -512,7 +592,7 @@ func TestDeployer_JournalFailureBeforeFirstWrite(t *testing.T) {
 	dev := &device{text: text}
 	j := &journal{failFirstIntent: true}
 	d := deploy.New(dev.open, deploy.Options{Writer: fixed(cmds), Journal: j, Guard: testGuard(t), Now: func() time.Time { return now }})
-	req := deploy.Request{Plan: p, Device: labDevice}
+	req := approved(t, p, labDevice, fixed(cmds))
 	r, err := d.Deploy(t.Context(), req)
 	if err == nil || r.Writes != deploy.Skipped || r.Record.Sent() || dev.saves != 0 || len(dev.writes) != 0 {
 		t.Fatalf("first attempt %+v, writes %d, error %v", r, len(dev.writes), err)
@@ -529,7 +609,7 @@ func TestDeployer_LiveHARequiresActive(t *testing.T) {
 	plan, cmds := planFor(t, text)
 	dev := &device{text: text}
 	d := deploy.New(dev.open, deploy.Options{Writer: fixed(cmds), Journal: &journal{}, Guard: testGuard(t), Now: func() time.Time { return now }})
-	_, err := d.Deploy(t.Context(), deploy.Request{Plan: plan, Device: labDevice})
+	_, err := d.Deploy(t.Context(), approved(t, plan, labDevice, fixed(cmds)))
 	if err == nil || len(dev.writes) != 0 || dev.saves != 0 {
 		t.Fatalf("unconfirmed HA member: %d writes, %d saves, %v", len(dev.writes), dev.saves, err)
 	}
@@ -541,7 +621,7 @@ func TestDeployer_HAFailoverBeforeSave(t *testing.T) {
 	plan, cmds := planFor(t, text)
 	dev := &device{text: text, role: firemon.HARoleActive, readbackRole: firemon.HARoleStandby}
 	d := deploy.New(dev.open, deploy.Options{Writer: fixed(cmds), Journal: &journal{}, Guard: testGuard(t)})
-	req := deploy.Request{Plan: plan, Device: labDevice}
+	req := approved(t, plan, labDevice, fixed(cmds))
 	r, err := d.Deploy(t.Context(), req)
 	if err == nil || dev.saves != 0 || r.Role != firemon.HARoleStandby || r.Readback != deploy.Confirmed || r.Persistence != deploy.Skipped {
 		t.Fatalf("lost role before save: role %s, readback %s, persistence %s, saves %d, error %v", r.Role, r.Readback, r.Persistence, dev.saves, err)
@@ -560,74 +640,104 @@ func TestDeployer_ChecksPlatformOfTheReadback(t *testing.T) {
 	target.Platform = firemon.VendorPaloAlto.PlatformKey()
 	dev := &device{text: text, identity: target}
 	d := deploy.New(dev.open, deploy.Options{Writer: fixed(cmds), Journal: &journal{}, Guard: testGuard(t)})
-	r, err := d.Deploy(t.Context(), deploy.Request{Plan: plan, Device: target})
+	r, err := d.Deploy(t.Context(), approved(t, plan, target, fixed(cmds)))
 	if err == nil || r.Record.Sent() || len(dev.writes) != 0 || dev.saves != 0 {
 		t.Errorf("sent StoneOS instructions to a session claiming PAN-OS: writes %d, saves %d, error %v", len(dev.writes), dev.saves, err)
 	}
 }
 
-// A candidate session buffers every logical write until the last one.
+// The second physical read and role check occur immediately before the only commit.
 type changedCandidate struct {
-	*device
-	buffered int
-	total    int
-	drift    bool
+	*candidateBatch
+	reads int
+	drift bool
 }
 
-func (s *changedCandidate) Read(ctx context.Context) (*firemon.Config, error) {
-	cfg, err := s.device.Read(ctx)
-	if err == nil && s.drift && s.buffered > 0 {
+func (s *changedCandidate) Read(ctx context.Context) (*firemon.Firewall, error) {
+	s.reads++
+	fw, err := s.candidateBatch.Read(ctx)
+	if err == nil && s.drift && s.reads == 2 {
+		cfg := fw.Config()
 		cfg.Hostname = "independent-change"
+		return firemon.Compile(cfg)
 	}
-	return cfg, err
+	return fw, err
 }
-
-func (s *changedCandidate) Write(context.Context, change.Command) error {
-	s.buffered++
-	return nil
-}
-
-func (s *changedCandidate) CommitState() (bool, bool, bool) {
-	sent := s.buffered == s.total
-	return true, sent, sent
-}
-
 func (s *changedCandidate) Role(context.Context) (firemon.HARole, error) {
-	if !s.drift && s.buffered != 0 {
+	if !s.drift && s.reads == 2 {
 		return firemon.HARoleStandby, nil
 	}
 	return firemon.HARoleActive, nil
 }
-
 func TestDeployer_RechecksBeforeCandidateSubmission(t *testing.T) {
 	t.Parallel()
-	text := fixture(t)
-	plan, cmds := planFor(t, text)
-	_, review := sealedAccess(t, text, plan, labDevice, false)
-	for _, tt := range []struct {
-		name  string
-		role  firemon.HARole
-		drift bool
-	}{{"failover", firemon.HARoleStandby, false}, {"external configuration change", firemon.HARoleActive, true}} {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			s := &changedCandidate{device: &device{text: text}, total: len(cmds), drift: tt.drift}
-			open := func(ctx context.Context, run func(context.Context, deploy.Session) error) (error, error) {
+	for _, drift := range []bool{false, true} {
+		root := t.TempDir()
+		p, dev := nativeFixture(t, root)
+		s := &changedCandidate{candidateBatch: dev, drift: drift}
+		guard := testGuard(t)
+		connect := func(bootstrap.Platform) (deploy.Opener, deploy.Guard, *deploy.Publication, error) {
+			return func(ctx context.Context, run func(context.Context, deploy.Session) error) (error, error) {
 				return run(ctx, s), nil
-			}
-			history, err := filestore.OpenExecutions(t.TempDir())
-			if err != nil {
-				t.Fatal(err)
-			}
-			d := deploy.New(open, deploy.Options{Guard: testGuard(t), Journal: history, Writer: fixed(cmds)})
-			r, err := d.Deploy(t.Context(), deploy.Request{Plan: plan, Device: labDevice, Review: review})
-			if err == nil || errors.Is(err, deploy.ErrDrift) != tt.drift ||
-				r.Role != tt.role || s.buffered != len(cmds)-1 || r.MayHaveWritten() {
-				t.Errorf("candidate changed: role %s, buffered %d/%d, writes %s, error %v", r.Role, s.buffered, s.total, r.Writes, err)
-			}
-			if _, found, err := deploy.PreviousReview(t.Context(), history, review); err != nil || found {
-				t.Errorf("local buffering was treated as a physical attempt: found %t, error %v", found, err)
-			}
-		})
+			}, guard, nil, nil
+		}
+		r, err := workflow.RunChange(t.Context(), root, p, "", p.Document.Digest(), connect, func() time.Time { return now })
+		if !r.CandidateBatch || err == nil || errors.Is(err, deploy.ErrDrift) != drift || s.reads != 2 || s.calls != 0 || r.MayHaveWritten() || r.Record.Acked != 0 {
+			t.Fatalf("drift %t, reads %d, commits %d, receipt %+v, error %v", drift, s.reads, s.calls, r, err)
+		}
+		history, err := filestore.OpenExecutions(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, found, err := deploy.PreviousReview(t.Context(), history, p.Document); found || err != nil {
+			t.Fatalf("unsent candidate reported as a write: %t %v", found, err)
+		}
 	}
 }
+
+// A site-supplied writer can produce a script even when the platform's
+// renderer refuses it. Precheck must independently protect the live scope.
+func TestDeployerChecksPolicyNamespace(t *testing.T) {
+	t.Parallel()
+	cfg, err := paloalto.New(paloalto.Options{}).ParseContext(t.Context(), "set vsys vsys2 zone inside network layer3 ethernet1/1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fw, err := firemon.Compile(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := design.Intent{}
+	in.Dst, _ = traffic.ParseAddressSet("192.0.2.20")
+	in.Service, _ = traffic.ParseServiceSet("tcp/22")
+	bp, err := design.New(fw, design.Options{Now: func() time.Time { return now }, Naming: paloalto.Naming(), Capabilities: paloalto.Capabilities()}).PlanBlock(in)
+	if err != nil || !bp.Ready() || bp.VirtualSystem != "vsys2" {
+		t.Fatalf("expected a change for vsys2: %v", err)
+	}
+	target := labDevice
+	target.Platform = fw.Vendor().PlatformKey()
+	s := &runningConfigSession{device: &device{identity: target}, running: fw}
+	open := func(ctx context.Context, f func(context.Context, deploy.Session) error) (error, error) {
+		return f(ctx, s), nil
+	}
+	writer := fixed([]string{"set address web ip-netmask 192.0.2.20", "commit"})
+	d := deploy.New(open, deploy.Options{Writer: writer, Journal: &journal{}, Guard: testGuard(t)})
+	r, err := d.Deploy(t.Context(), approved(t, bp.Plan, target, writer))
+	if err == nil || !strings.Contains(err.Error(), "default virtual system") || r.Record.Sent() || len(s.writes) != 0 || s.saves != 0 {
+		t.Fatalf("non-default scope reached device changes: writes %d, saves %d, error %v", len(s.writes), s.saves, err)
+	}
+}
+
+type runningConfigSession struct {
+	*device
+	running *firemon.Firewall
+}
+
+func (s *runningConfigSession) Read(context.Context) (*firemon.Firewall, error) {
+	return s.running, nil
+}
+
+func (s *runningConfigSession) Commit(context.Context, []string) error {
+	return errors.New("unexpected candidate commit")
+}
+func (s *runningConfigSession) CommitState() (bool, bool, bool) { return true, false, false }

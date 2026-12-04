@@ -12,7 +12,7 @@ import (
 // An HA peer can reuse a rule ID for a different match or intercept that
 // rule's traffic at an earlier position.
 func (s Snapshot) CountersFor(member, reviewed *firemon.Firewall) []Counter {
-	if len(s.Counters) == 0 || member == nil || reviewed == nil || member.Vendor() != reviewed.Vendor() || !s.MatchesConfig(member.Vendor(), member.Fingerprint()) {
+	if len(s.Counters) == 0 || member == nil || reviewed == nil || member.Vendor() != reviewed.Vendor() || member.VirtualSystem() != reviewed.VirtualSystem() || !s.MatchesVirtualSystem(member.VirtualSystem()) || !s.MatchesConfig(member.Vendor(), member.Fingerprint()) {
 		return nil
 	}
 	before := member.Rules()

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/gatework/firemon/hits"
+	"github.com/gatework/netops/store/disk"
 )
 
 const (
@@ -20,9 +21,28 @@ const (
 	hitSecond = "20060102T150405Z"
 )
 
+// ReadLatestHits reads an existing counter archive without creating a store.
+// A missing root has the same meaning as a missing member within it.
+func ReadLatestHits(ctx context.Context, root, member string, files Files) (hits.Snapshot, error) {
+	if files == nil {
+		return hits.Snapshot{}, errors.New("filestore: file operations required")
+	}
+	if err := disk.CheckPrivate(root); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return hits.Snapshot{}, fmt.Errorf("%w: hits of %s", ErrNotFound, member)
+		}
+		return hits.Snapshot{}, err
+	}
+	s := Store{root: root, files: files}
+	return s.LatestHits(ctx, member)
+}
+
 // BindHits attributes an observation to this named snapshot. A declared
 // historical fingerprint or a verified live fingerprint always takes precedence.
 func (s Snapshot) BindHits(observation hits.Snapshot) (hits.Snapshot, error) {
+	if s.Config != nil && (observation.Fingerprint == "" || observation.Fingerprint == s.Fingerprint) && !observation.MatchesVirtualSystem(s.Config.VirtualSystem) {
+		return hits.Snapshot{}, fmt.Errorf("%w: hit counters belong to a different virtual system", ErrChanged)
+	}
 	bound, ok := observation.Bind(s.Device, s.Vendor, s.Fingerprint)
 	if !ok {
 		return hits.Snapshot{}, fmt.Errorf("%w: hit counters belong to a different member or vendor", ErrChanged)
@@ -39,7 +59,7 @@ func (s Snapshot) BindHits(observation hits.Snapshot) (hits.Snapshot, error) {
 // identical retry preserves the original receipt. Conflicting evidence
 // for the same instant returns ErrChanged.
 func (s *Store) SaveHits(ctx context.Context, device string, snap hits.Snapshot) (err error) {
-	if err := validName(device); err != nil {
+	if err := ValidateName(device); err != nil {
 		return err
 	}
 	dir := filepath.Join(s.root, device, hitsDir)
@@ -62,6 +82,12 @@ func (s *Store) SaveHits(ctx context.Context, device string, snap hits.Snapshot)
 	member, err := s.meta(ctx, device)
 	if err != nil && !errors.Is(err, ErrNotFound) {
 		return err
+	}
+	if snap.VirtualSystem != nil && snap.Fingerprint == "" && member.Fingerprint != "" {
+		member.Snapshot, err = s.Load(ctx, device)
+		if err != nil {
+			return err
+		}
 	}
 	member.Device = device
 	snap, err = member.BindHits(snap)
@@ -129,12 +155,12 @@ func (s *Store) hitObservationExists(ctx context.Context, snap hits.Snapshot, le
 func sameHitObservation(a, b hits.Snapshot) bool {
 	_, hostErr := BindHost(a.Host, b.Host)
 	return hostErr == nil && (a.Firewall == "" || a.Firewall == b.Firewall) &&
-		a.Fingerprint == b.Fingerprint && a.MatchesConfig(cmp.Or(b.Vendor, a.Vendor), b.Fingerprint) && a.SameCounters(b)
+		a.Fingerprint == b.Fingerprint && a.CompatiblePolicy(b) && a.SameCounters(b)
 }
 
 // LatestHits returns the most recent hit counters of a device.
 func (s *Store) LatestHits(ctx context.Context, device string) (hits.Snapshot, error) {
-	if err := validName(device); err != nil {
+	if err := ValidateName(device); err != nil {
 		return hits.Snapshot{}, err
 	}
 	dir := filepath.Join(s.root, device, hitsDir)

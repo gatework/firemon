@@ -1,6 +1,7 @@
 package converge
 
 import (
+	"context"
 	"fmt"
 	"slices"
 	"time"
@@ -17,7 +18,7 @@ import (
 // rules' traffic up to the first rule's position changes no decision: no
 // rule in between with different treatment, or that cannot be evaluated, may
 // match it.
-func mergeable(fw *firemon.Firewall, flagged map[string]bool, at time.Time, budget int) (out []Finding, incomplete []string) {
+func mergeable(ctx context.Context, fw *firemon.Firewall, flagged map[string]bool, at time.Time, budget int) (out []Finding, incomplete []string) {
 	rules := fw.Rules()
 	buckets := map[mergeClass][]*firemon.Rule{}
 	var keys []mergeClass
@@ -32,7 +33,10 @@ func mergeable(fw *firemon.Firewall, flagged map[string]bool, at time.Time, budg
 		buckets[k] = append(buckets[k], r)
 	}
 	for _, k := range keys {
-		f, cut := mergeBucket(rules, buckets[k], budget)
+		if ctx.Err() != nil {
+			return nil, nil
+		}
+		f, cut := mergeBucket(ctx, rules, buckets[k], budget)
 		out, incomplete = append(out, f...), append(incomplete, cut...)
 	}
 	return out, incomplete
@@ -84,7 +88,7 @@ func sortedNames(names []string) string {
 
 // mergeBucket groups the rules of one bucket, each with the earliest rule
 // it can join.
-func mergeBucket(all, bucket []*firemon.Rule, budget int) (out []Finding, incomplete []string) {
+func mergeBucket(ctx context.Context, all, bucket []*firemon.Rule, budget int) (out []Finding, incomplete []string) {
 	used := map[string]bool{}
 	for i, first := range bucket {
 		if used[first.ID()] {
@@ -93,6 +97,9 @@ func mergeBucket(all, bucket []*firemon.Rule, budget int) (out []Finding, incomp
 		var field design.Field
 		var later []string
 		for _, l := range bucket[i+1:] {
+			if ctx.Err() != nil {
+				return nil, nil
+			}
 			if used[l.ID()] {
 				continue
 			}

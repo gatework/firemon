@@ -15,20 +15,27 @@ import (
 // with the device line by line.
 type RuleDetail struct {
 	Rule string `json:"rule"`
-	Name string `json:"name,omitempty"`
+	// MatchedRequests are the client packets this rule decided in a search.
+	MatchedRequests []AccessScope `json:"matched_requests,omitempty"`
+	// ConfigLines are the rule statements recorded in the configuration snapshot.
+	ConfigLines []string `json:"configuration_lines,omitempty"`
+	Name        string   `json:"name,omitempty"`
 	// Position is the one-based place in the rule list: rules match in
 	// order, the first that matches decides.
-	Position     int            `json:"position"`
-	Action       firemon.Action `json:"action"`
-	From         []string       `json:"from,omitempty"`
-	To           []string       `json:"to,omitempty"`
-	Source       []Object       `json:"source,omitempty"`
-	Destination  []Object       `json:"destination,omitempty"`
-	NegateSource bool           `json:"negate_source,omitempty"`
-	NegateDest   bool           `json:"negate_destination,omitempty"`
-	Services     []Object       `json:"services,omitempty"`
-	Applications []string       `json:"applications,omitempty"`
-	Schedule     *Object        `json:"schedule,omitempty"`
+	Position     int                 `json:"position"`
+	Action       firemon.Action      `json:"action"`
+	Scope        firemon.ZoneScope   `json:"zone_scope,omitzero"`
+	From         []string            `json:"from,omitempty"`
+	To           []string            `json:"to,omitempty"`
+	Source       []Object            `json:"source,omitempty"`
+	Destination  []Object            `json:"destination,omitempty"`
+	NegateSource bool                `json:"negate_source,omitempty"`
+	NegateDest   bool                `json:"negate_destination,omitempty"`
+	Services     []Object            `json:"services,omitempty"`
+	Applications []string            `json:"applications,omitempty"`
+	Conditions   []firemon.Condition `json:"conditions,omitempty"`
+	Incomplete   string              `json:"incomplete,omitempty"`
+	Schedule     *Object             `json:"schedule,omitempty"`
 	// Window is the rule's own validity period, when it has one.
 	Window   string          `json:"window,omitempty"`
 	Disabled bool            `json:"disabled,omitempty"`
@@ -45,11 +52,20 @@ type Object struct {
 	Name    string   `json:"name,omitempty"`
 	Values  []string `json:"values,omitempty"`
 	Members []Object `json:"members,omitempty"`
+	// Group also identifies empty groups and groups containing only inline entries.
+	Group bool `json:"-"`
 	// Missing reports a name the configuration does not define.
 	Missing bool `json:"missing,omitempty"`
+	// Reference is "cycle" for a membership cycle or "previous" for a group already expanded within this root object.
+	Reference string `json:"reference,omitempty"`
 	// Matched reports that the object holds part of the request: the one
 	// to look at among many.
 	Matched bool `json:"matched,omitempty"`
+}
+
+// RuleDefinitions returns configured rules in device order with expanded objects.
+func RuleDefinitions(fw *firemon.Firewall, ids []string) []RuleDetail {
+	return details(fw, ids, nil)
 }
 
 // details returns the definitions of the rules with the given IDs, in
@@ -59,7 +75,8 @@ func details(fw *firemon.Firewall, ids []string, decided map[string]traffic.Spac
 	if fw == nil || len(ids) == 0 {
 		return nil
 	}
-	x := newExpander(fw.Config())
+	cfg := fw.Config()
+	x := newExpander(fw, cfg)
 	var out []RuleDetail
 	for _, r := range fw.Rules() {
 		if !slices.Contains(ids, r.ID()) {
@@ -67,23 +84,28 @@ func details(fw *firemon.Firewall, ids []string, decided map[string]traffic.Spac
 		}
 		s := r.Spec()
 		d := RuleDetail{
-			Rule: s.ID, Name: s.Name, Position: r.Position() + 1, Action: s.Action,
-			From: s.From, To: s.To, NegateSource: s.NegateSource, NegateDest: s.NegateDestination,
+			Rule: s.ID, ConfigLines: cfg.Source[firemon.SourceKey(firemon.SourceRule, s.ID)], Name: s.Name, Position: r.Position() + 1, Action: s.Action,
+			From: s.From, To: s.To, Scope: s.Scope, Incomplete: s.Incomplete, NegateSource: s.NegateSource, NegateDest: s.NegateDestination,
 			Applications: s.Applications(), Inspection: s.Inspection, Disabled: s.Disabled, Description: s.Description, Log: s.Log,
+		}
+		for _, cond := range s.Conditions {
+			if cond.Kind != firemon.ConditionApplication {
+				d.Conditions = append(d.Conditions, cond)
+			}
 		}
 		hit := decided[s.ID]
 		for _, a := range s.Source {
-			o, set := x.address(a, 0)
+			o, set := x.address(a)
 			o.Matched = set.Overlaps(hit.Src)
 			d.Source = append(d.Source, o)
 		}
 		for _, a := range s.Destination {
-			o, set := x.address(a, 0)
+			o, set := x.address(a)
 			o.Matched = set.Overlaps(hit.Dst)
 			d.Destination = append(d.Destination, o)
 		}
 		for _, n := range s.Services {
-			o, set := x.service(n, 0)
+			o, set := x.service(n, map[string]bool{})
 			o.Matched = set.Overlaps(hit.Service)
 			d.Services = append(d.Services, o)
 		}
@@ -105,11 +127,8 @@ func details(fw *firemon.Firewall, ids []string, decided map[string]traffic.Spac
 	return out
 }
 
-// maxDepth bounds group expansion; configurations do not nest deeper and
-// a cycle stops there.
-const maxDepth = 8
-
 type expander struct {
+	fw        *firemon.Firewall
 	addrs     map[string]firemon.Address
 	addrGrps  map[string]firemon.AddressGroup
 	svcs      map[string]firemon.Service
@@ -117,8 +136,8 @@ type expander struct {
 	schedules map[string]firemon.Schedule
 }
 
-func newExpander(cfg *firemon.Config) expander {
-	x := expander{
+func newExpander(fw *firemon.Firewall, cfg *firemon.Config) expander {
+	x := expander{fw: fw,
 		addrs: map[string]firemon.Address{}, addrGrps: map[string]firemon.AddressGroup{},
 		svcs: map[string]firemon.Service{}, svcGrps: map[string]firemon.ServiceGroup{}, schedules: map[string]firemon.Schedule{},
 	}
@@ -142,15 +161,15 @@ func newExpander(cfg *firemon.Config) expander {
 
 // address expands an address reference and returns the addresses it
 // resolves to; names that do not resolve (domains, filters) add none.
-func (x expander) address(ref firemon.AddressRef, depth int) (Object, traffic.AddressSet) {
+func (x expander) address(ref firemon.AddressRef) (Object, traffic.AddressSet) {
 	if ref.IsInline() {
 		set, _ := ref.Entry.Set()
 		return Object{Values: []string{ref.Entry.String()}}, set
 	}
-	return x.addressName(ref.Name, depth)
+	return x.addressName(ref.Name, map[string]bool{})
 }
 
-func (x expander) addressName(name string, depth int) (Object, traffic.AddressSet) {
+func (x expander) addressName(name string, seen map[string]bool) (Object, traffic.AddressSet) {
 	o := Object{Name: name}
 	var set traffic.AddressSet
 	a, isAddr := x.addrs[name]
@@ -161,22 +180,40 @@ func (x expander) addressName(name string, depth int) (Object, traffic.AddressSe
 		o.Values = append(o.Values, a.Invalid...)
 		set = entriesSet(a.Entries)
 	case isGroup:
+		o.Group = true
+		if reference := groupReference(name, seen); reference != "" {
+			o.Reference = reference
+			set, _ = x.fw.Address(name)
+			return o, set
+		}
 		o.Values = entryTexts(g.Entries)
 		set = entriesSet(g.Entries)
 		if g.Filter != "" {
 			o.Values = append(o.Values, "filter "+g.Filter)
 		}
-		if depth < maxDepth {
-			for _, m := range g.Members {
-				mo, ms := x.addressName(m, depth+1)
-				o.Members = append(o.Members, mo)
-				set = set.Union(ms)
-			}
+		for _, m := range g.Members {
+			mo, ms := x.addressName(m, seen)
+			o.Members = append(o.Members, mo)
+			set = set.Union(ms)
 		}
+		seen[name] = false
 	default:
 		o.Missing = true
 	}
 	return o, set
+}
+
+// groupReference bounds expansion by the number of distinct groups. Active
+// ancestors indicate a cycle; completed groups have already shown their values.
+func groupReference(name string, seen map[string]bool) string {
+	if active, ok := seen[name]; ok {
+		if active {
+			return "cycle"
+		}
+		return "previous"
+	}
+	seen[name] = true
+	return ""
 }
 
 // entriesSet is the addresses of entries, exclusions removed.
@@ -195,7 +232,7 @@ func entriesSet(es []firemon.AddressEntry) traffic.AddressSet {
 	return in.Subtract(out)
 }
 
-func (x expander) service(name string, depth int) (Object, traffic.ServiceSet) {
+func (x expander) service(name string, seen map[string]bool) (Object, traffic.ServiceSet) {
 	o := Object{Name: name}
 	var set traffic.ServiceSet
 	s, isSvc := x.svcs[name]
@@ -208,13 +245,18 @@ func (x expander) service(name string, depth int) (Object, traffic.ServiceSet) {
 		}
 		o.Values = append(o.Values, s.Invalid...)
 	case isGroup:
-		if depth < maxDepth {
-			for _, m := range g.Members {
-				mo, ms := x.service(m, depth+1)
-				o.Members = append(o.Members, mo)
-				set = set.Union(ms)
-			}
+		o.Group = true
+		if reference := groupReference(name, seen); reference != "" {
+			o.Reference = reference
+			set, _ = x.fw.Service(name)
+			return o, set
 		}
+		for _, m := range g.Members {
+			mo, ms := x.service(m, seen)
+			o.Members = append(o.Members, mo)
+			set = set.Union(ms)
+		}
+		seen[name] = false
 	default:
 		o.Missing = true
 	}

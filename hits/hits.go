@@ -29,10 +29,16 @@ type Snapshot struct {
 	Vendor   firemon.Vendor `json:"vendor,omitzero"`
 	// Host is the physical management address observed live or selected for an import.
 	Host string `json:"host,omitempty"`
+	// VirtualSystem records the observed policy namespace using Config's
+	// convention. Empty means the default; nil means the source omitted it.
+	VirtualSystem *string `json:"virtual_system,omitempty"`
 	// Fingerprint identifies the configuration observed during a live
 	// collection or selected for an import. Older exports may omit it.
 	Fingerprint string    `json:"fingerprint,omitempty"`
 	Taken       time.Time `json:"taken,omitzero"`
+	// LatestTaken is the latest contributing member observation when it
+	// differs from the end of the common HA window in Taken.
+	LatestTaken time.Time `json:"latest_taken,omitzero"`
 	// ImportedAt dates the receipt of a file. It never extends a rule's
 	// observation window.
 	ImportedAt time.Time `json:"imported_at,omitzero"`
@@ -45,6 +51,8 @@ type Snapshot struct {
 	ExpectedMembers []string `json:"expected_members,omitempty"`
 	// MissingMembers lists expected HA members without attributable evidence.
 	MissingMembers []string `json:"missing_members,omitempty"`
+	// FutureMembers lists members with observations beyond the review time.
+	FutureMembers []string `json:"future_members,omitempty"`
 	// RosterIncomplete means the available member list omits an unidentified HA peer.
 	RosterIncomplete bool `json:"roster_incomplete,omitempty"`
 }
@@ -69,14 +77,31 @@ func (s Snapshot) MatchesConfig(vendor firemon.Vendor, fingerprint string) bool 
 	return (s.Vendor == firemon.VendorUnset || s.Vendor == vendor) && (s.Fingerprint == "" || s.Fingerprint == fingerprint)
 }
 
+// MatchesVirtualSystem checks a counter export against the policy namespace under review.
+func (s Snapshot) MatchesVirtualSystem(scope string) bool {
+	return s.VirtualSystem == nil || *s.VirtualSystem == scope
+}
+
+// CompatiblePolicy reports whether both observations can refer to the same
+// vendor, configuration and virtual system given the fields they recorded.
+func (s Snapshot) CompatiblePolicy(other Snapshot) bool {
+	return s.MatchesConfig(cmp.Or(other.Vendor, s.Vendor), cmp.Or(other.Fingerprint, s.Fingerprint)) &&
+		(other.VirtualSystem == nil || s.MatchesVirtualSystem(*other.VirtualSystem))
+}
+
+// ObservedAfter reports whether this collection includes evidence later than at.
+func (s Snapshot) ObservedAfter(at time.Time) bool {
+	return s.Taken.After(at) || s.LatestTaken.After(at)
+}
+
 // SameCounters compares the observation time, windows, roster and counter
 // rows. Row order, receipt time, and time-zone spelling carry no evidence.
 func (s Snapshot) SameCounters(other Snapshot) bool {
-	if !s.Taken.Equal(other.Taken) || !s.Since.Equal(other.Since) || s.RosterIncomplete != other.RosterIncomplete || len(s.Counters) != len(other.Counters) {
+	if !s.Taken.Equal(other.Taken) || !s.LatestTaken.Equal(other.LatestTaken) || !s.Since.Equal(other.Since) || s.RosterIncomplete != other.RosterIncomplete || len(s.Counters) != len(other.Counters) {
 		return false
 	}
 	sorted := func(names []string) []string { return slices.Sorted(slices.Values(names)) }
-	if !slices.Equal(sorted(s.ExpectedMembers), sorted(other.ExpectedMembers)) || !slices.Equal(sorted(s.MissingMembers), sorted(other.MissingMembers)) {
+	if !slices.Equal(sorted(s.ExpectedMembers), sorted(other.ExpectedMembers)) || !slices.Equal(sorted(s.MissingMembers), sorted(other.MissingMembers)) || !slices.Equal(sorted(s.FutureMembers), sorted(other.FutureMembers)) {
 		return false
 	}
 	utc := func(c Counter) Counter {
@@ -156,16 +181,28 @@ func (s Snapshot) Judge(rule string, minWindow time.Duration) Verdict {
 // Any observed use is evidence. A zero requires that every member observed
 // that rule over a shared window. A foreign snapshot cannot supply evidence.
 func Merge(firewall string, members []string, snaps ...Snapshot) Snapshot {
+	return MergeAt(time.Now(), firewall, members, snaps...)
+}
+
+// MergeAt combines member observations available at the review instant.
+// A future observation is excluded before choosing the latest usable one
+// for its member, so it cannot extend another member's observation window.
+func MergeAt(at time.Time, firewall string, members []string, snaps ...Snapshot) Snapshot {
 	out := Snapshot{Firewall: firewall, ExpectedMembers: slices.Clone(members)}
 	observed := make(map[string]Snapshot, len(snaps))
 	ambiguous := make(map[string]bool)
+	future := make(map[string]bool)
 	for _, s := range snaps {
+		if s.ObservedAfter(at) {
+			future[s.Firewall] = true
+			continue
+		}
 		old, ok := observed[s.Firewall]
 		switch {
 		case !ok || s.Taken.After(old.Taken):
 			observed[s.Firewall] = s
 			delete(ambiguous, s.Firewall)
-		case s.Taken.Equal(old.Taken) && !old.MatchesConfig(cmp.Or(s.Vendor, old.Vendor), cmp.Or(s.Fingerprint, old.Fingerprint)):
+		case s.Taken.Equal(old.Taken) && !old.CompatiblePolicy(s):
 			ambiguous[s.Firewall] = true
 		case s.Taken.Equal(old.Taken) && !old.SameCounters(s):
 			// Conflicting observations for one physical member at the
@@ -180,6 +217,9 @@ func Merge(firewall string, members []string, snaps ...Snapshot) Snapshot {
 	merged := memberCounters{byRule: make(map[string]*ruleTotal)}
 	allSince := true
 	for _, member := range members {
+		if future[member] {
+			out.FutureMembers = append(out.FutureMembers, member)
+		}
 		s, ok := observed[member]
 		if !ok || ambiguous[member] || member == "" || len(s.ExpectedMembers) > 1 || (s.Vendor != firemon.VendorUnset && out.Vendor != firemon.VendorUnset && s.Vendor != out.Vendor) {
 			out.MissingMembers = append(out.MissingMembers, member)
@@ -189,9 +229,10 @@ func Merge(firewall string, members []string, snaps ...Snapshot) Snapshot {
 		delete(observed, member)
 		out.Vendor = cmp.Or(out.Vendor, s.Vendor)
 		if len(members) == 1 {
-			out.Fingerprint = s.Fingerprint
+			out.Fingerprint, out.VirtualSystem = s.Fingerprint, s.VirtualSystem
 		}
 		out.RosterIncomplete = out.RosterIncomplete || s.RosterIncomplete
+		out.LatestTaken = latest(out.LatestTaken, latest(s.LatestTaken, s.Taken))
 		if out.Taken.IsZero() || s.Taken.Before(out.Taken) {
 			out.Taken = s.Taken
 		}
@@ -201,6 +242,9 @@ func Merge(firewall string, members []string, snaps ...Snapshot) Snapshot {
 	}
 	if !allSince {
 		out.Since = time.Time{}
+	}
+	if out.LatestTaken.Equal(out.Taken) {
+		out.LatestTaken = time.Time{}
 	}
 	for _, r := range merged.order {
 		m := merged.byRule[r]

@@ -61,4 +61,4 @@
 | Ineffective rule | 不生效策略 | A rule that never decides traffic: redundant, shadowed, disabled, expired, incomplete or never matching. |
 | Conditional rule | 按条件匹配的策略 | A rule unresolved only by application, user, URL category or domain criteria, which a query settles under premises (`Rule.Conditional`). |
 
-Use `--inventory FILE` for topology and `--backup-dir DIR` for configuration backups. Existing scripts may still use `--inventory DIR`, `--snapshot NAME` and `--store DIR`.
+Use `--inventory FILE` for topology and `--backup-dir DIR` for configuration backups. Use `--snapshot-name NAME` to select a saved baseline and `--snapshot-store DIR` to select its store.

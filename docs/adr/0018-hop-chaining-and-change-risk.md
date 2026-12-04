@@ -2,6 +2,8 @@
 
 Status: accepted (2026-11-21). Builds on 0006 (locating), 0010 (report and candidates) and 0017 (premises).
 
+CLI update (2026-12-03). Text and Markdown show matched rules in device order. Each rule lists the client source, destination and service it decided before its original configuration. The proposed changes and rollback commands follow. Terminal command blocks are indented under their captions and retain native nesting. Use `--no-design` for the current access result per flow and `-v` for referenced objects, configuration evidence and parsed fields. The current verbosity levels are documented in the [operations guide](../operations-lifecycle.md#策略查询).
+
 ## Context
 
 A review of the reports on production backups found four gaps:
@@ -27,8 +29,8 @@ A review of the reports on production backups found four gaps:
   5. Without NAT the result is unchanged.
 - **Change risk** (`Plan.Risks`) grades what each new or extended permit opens: any address, a network wider than /16, any service, more than 100 ports, or a sensitive service across zones (`design.SensitiveServices`). It also grades each deny the plan bypasses: high when the deny isolates a network for every service, medium otherwise. Risks inform; they never block a plan or change the exit code.
 - **Temporary access** (`Intent.Until`, `--until`): a validity window on vendors whose rules carry one (`Capabilities.RuleWindows`), otherwise a one-time schedule created with the plan. It is verified as a scheduled access.
-- **Batch tickets** (`--file`): each CSV row is designed on the inventory after the preceding verified plans. A ticket that extends a previous change, matches traffic it newly permits, or uses its NAT records the prerequisite in `depends_on`. The summary and ticket detail identify which changes must run first. An unresolved ticket leaves the simulated inventory at the last verified state. The exit status is the worst one.
-- **`--format markdown`** renders the same report for a ticket: conclusion, premises, flow table, and per firewall the rules in full, the risks, the commands and the rollback.
+- **Batch tickets** (`--file`): each CSV row is designed on the inventory after the preceding verified plans. A ticket that extends a previous change, matches traffic it newly permits, or uses its NAT records the prerequisite in `depends_on`. The summary and ticket detail identify which changes must run first. A ticket with unresolved flows advances the simulated inventory only for independently verified member changes. Each member replays the ordered changes once against its original baseline. The combined script identifies the contributing CSV lines. A ticket requiring review receives no whole-ticket order. Invalid input returns 2. A valid batch returns 4 if any ticket requires review, 3 if a change is needed, and 0 otherwise.
+- **`--format markdown`** uses the same views as terminal output. The default includes the ticket conclusion, outstanding scopes, matched rule configuration, verified changes, risks and literal change and rollback scripts. `--no-design` and `--at` show current access per flow. `-v` adds rule evidence and `-vv` adds hop and NAT details.
 
 ## Consequences
 

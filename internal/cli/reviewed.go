@@ -2,15 +2,22 @@ package cli
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"path/filepath"
+	"strings"
 
 	"github.com/spf13/cobra"
 
 	"github.com/gatework/netops/change"
+	"github.com/gatework/netops/device"
+	roster "github.com/gatework/netops/inventory"
 	"github.com/gatework/netops/store/disk"
 
+	"github.com/gatework/firemon"
 	"github.com/gatework/firemon/adapter/netconnector"
+	"github.com/gatework/firemon/deploy"
 	"github.com/gatework/firemon/design"
 	"github.com/gatework/firemon/internal/bootstrap"
 	"github.com/gatework/firemon/internal/workflow"
@@ -19,6 +26,9 @@ import (
 )
 
 func (o *options) exportPlan(cmd *cobra.Command, dir string, t fleetCluster, plan *design.Plan) (string, error) {
+	if err := cmd.Context().Err(); err != nil {
+		return "", err
+	}
 	if dir == "" || !plan.Ready() {
 		return "", nil
 	}
@@ -28,15 +38,18 @@ func (o *options) exportPlan(cmd *cobra.Command, dir string, t fleetCluster, pla
 	member := t.Devices[0]
 	target, err := netconnector.Target(t.Platform.Vendor, member.Host)
 	if err != nil {
-		return "", &usageError{fmt.Errorf("%s 缺少有效管理地址，请在库存中填写，或为本地配置指定 --host：%w", member.Name, err)}
+		return "", &usageError{fmt.Errorf("%s 缺少有效管理地址，请在设备清单中填写，或为本地配置指定 --host：%w", member.Name, err)}
 	}
 	target.Name = member.Name
-	e, err := planfile.Seal(t.Firewall, t.Platform, plan, target, change.Meta{Created: o.deps.Now().UTC(), Ticket: plan.Intent.Name}, member.HA || len(t.Devices) > 1)
+	e, err := o.sealReview(cmd, t, plan, target)
 	if err != nil {
 		return "", fmt.Errorf("%s 方案导出：%w", member.Name, err)
 	}
 	b, err := json.MarshalIndent(e, "", "  ")
 	if err != nil {
+		return "", err
+	}
+	if err := cmd.Context().Err(); err != nil {
 		return "", err
 	}
 	if err := disk.PrepareDir(dir); err != nil {
@@ -50,13 +63,64 @@ func (o *options) exportPlan(cmd *cobra.Command, dir string, t fleetCluster, pla
 	return path, nil
 }
 
+// sealReview records the inventory identity and acquisition settings of the evaluated
+// physical member. A standalone configuration can only bind the management endpoint.
+func (o *options) sealReview(cmd *cobra.Command, t fleetCluster, plan *design.Plan, target device.Device) (change.Envelope, error) {
+	member := t.Devices[0]
+	meta := change.Meta{Created: o.deps.Now().UTC(), Ticket: plan.Intent.Name}
+	active := member.HA || len(t.Devices) > 1
+	if o.fixedSet == nil && o.profile == nil {
+		return planfile.SealWithSource(cmd.Context(), t.Firewall, t.Platform, plan, target, meta, active, planfile.Source{Snapshot: member.Evidence.Snapshot})
+	}
+	b, err := o.reviewBinding(cmd, target)
+	if err != nil {
+		return change.Envelope{}, err
+	}
+	if err := o.bindSource(cmd, &b, t.Firewall, t.Platform); err != nil {
+		return change.Envelope{}, err
+	}
+	return planfile.SealBoundContext(cmd.Context(), t.Firewall, t.Platform, plan, meta, active, b)
+}
+
+func (o *options) reviewBinding(cmd *cobra.Command, target device.Device) (planfile.Binding, error) {
+	var b planfile.Binding
+	if set := o.fixedSet; set != nil {
+		for _, m := range set.Manifest.Members {
+			if m.Device.Mgmt == target.Mgmt && m.Device.Platform == target.Platform && m.Status == "available" {
+				return planfile.Binding{Target: m.Device, Environment: set.Manifest.Environment, Snapshot: set.ID}, nil
+			}
+		}
+		return b, errors.New("快照中缺少已评估的物理设备")
+	}
+	inv, err := roster.ReadFile(cmd.Context(), o.profile.Inventory)
+	if err != nil {
+		return b, err
+	}
+	d, ok := inv.ByAddr(target.Mgmt)
+	if !ok || d.Platform != target.Platform {
+		return b, errors.New("设备清单与已评估的物理设备不符")
+	}
+	observed := o.evidence
+	for i := range o.fleetEvidence {
+		if o.fleetEvidence[i].Device == d.ID {
+			observed = &o.fleetEvidence[i]
+			break
+		}
+	}
+	if observed == nil || observed.Receipt == nil || observed.Environment != o.profile.Name || observed.Device != d.ID ||
+		observed.Receipt.Device.Mgmt != d.Mgmt || observed.Receipt.Device.Platform != d.Platform || observed.View != d.Labels["view"] {
+		return b, errors.New("设备身份、环境或视图与采集回执不一致")
+	}
+	return planfile.Binding{Target: d, Environment: o.profile.Name}, nil
+}
+
 func reviewTarget(inv *inventory.Inventory, platforms map[string]bootstrap.Platform, cluster string) fleetCluster {
 	return fleetCluster{Name: cluster, Firewall: inv.Firewall(cluster), Platform: platforms[inv.Primary(cluster)], Devices: inv.Devices(cluster)}
 }
 
 // readReview binds the CLI to the envelope before opening a transport.
 func (o *options) readReview(cmd *cobra.Command, path string) (*planfile.Document, error) {
-	for _, flag := range []string{"src", "dst", "service", "from-zone", "to-zone", "virtual-router", "at", "name", "description", "schedule", "no-log", "nat", "nat-ip", "nat-port", "egress"} {
+	for flag := range strings.FieldsSeq(intentOptions) {
 		if cmd.Flags().Changed(flag) {
 			return nil, &usageError{fmt.Errorf("--plan-file 已固定变更范围，不能同时指定 --%s", flag)}
 		}
@@ -66,8 +130,11 @@ func (o *options) readReview(cmd *cobra.Command, path string) (*planfile.Documen
 		return nil, &usageError{err}
 	}
 	doc, err := planfile.Decode(b)
+	if errors.Is(err, planfile.ErrModelVersion) {
+		return nil, &usageError{fmt.Errorf("方案文件 %s 使用了不同版本的策略模型。请用当前版本从配置重新生成并复核方案：%w", path, err)}
+	}
 	if err != nil {
-		return nil, &usageError{err}
+		return nil, &usageError{fmt.Errorf("方案文件 %s 无法通过校验。请使用 --plan-out 导出的单设备 JSON 方案：%w", path, err)}
 	}
 	if o.vendor != "" {
 		v, err := vendor("--vendor", o.vendor)
@@ -76,45 +143,86 @@ func (o *options) readReview(cmd *cobra.Command, path string) (*planfile.Documen
 		}
 	}
 	to := doc.Target()
+	if env := doc.ObservationSource().Environment; env != "" && o.read.Environment != "" && o.read.Environment != env {
+		return nil, &usageError{fmt.Errorf("方案来自环境 %s，与 --environment %s 不一致", env, o.read.Environment)}
+	}
 	if o.device.host == "" {
 		o.device.host = to.Mgmt.String()
 	}
 	target, err := netconnector.Target(doc.Vendor(), o.device.host)
 	if err != nil || target.ID != to.ID || target.Mgmt != to.Mgmt || target.Platform != to.Platform {
-		return nil, &usageError{fmt.Errorf("方案绑定设备 %s，实际目标不一致", to.Label())}
+		return nil, &usageError{fmt.Errorf("方案绑定设备 %s，--host 指向 %s。请核对工单目标或重新导出该设备的方案", to.Label(), o.device.host)}
 	}
 	o.vendor = doc.Vendor().String()
 	return doc, nil
 }
 
-func previewReview(cmd *cobra.Command, asJSON bool, d *planfile.Document) error {
+func previewReview(cmd *cobra.Command, asJSON bool, verbosity int, d *planfile.Document) error {
 	script := d.Script()
 	if asJSON {
-		return writeJSON(cmd, map[string]any{
-			"target": d.Target(), "vendor": d.Vendor(), "baseline": d.Baseline(), "digest": d.Digest(), "require_active": d.RequireActive(), "script": script,
-		})
+		result := map[string]any{
+			"target": d.Target(), "vendor": d.Vendor(), "baseline": d.Baseline(), "digest": d.Digest(), "require_active": d.RequireActive(), "expected": d.Expected(), "script": script,
+		}
+		if src := d.ObservationSource(); src != (planfile.Source{}) {
+			result["source"] = src
+		}
+		return writeJSON(cmd, result)
 	}
 	p := &printer{w: cmd.OutOrStdout()}
-	p.f("方案设备 %s\n方案摘要 %s\n配置基线 %s\n要求 HA 活动成员 %s\n\n下发命令\n", d.Target().Label(), d.Digest(), d.Baseline(), yesNo(d.RequireActive()))
-	for _, c := range script.Commands {
-		p.f("%s\n", c.Display())
+	p.f("离线预览：目标设备 %s（%s），下发 %d 条，回退 %d 条。\n", d.Target().Label(), d.Vendor(), len(script.Commands), len(script.Rollback))
+	if d.RequireActive() {
+		p.f("下发前须确认目标为 HA 活动成员。\n")
 	}
-	p.f("\n回退命令\n")
-	for _, c := range script.Rollback {
-		p.f("%s\n", c.Display())
+	p.f("方案摘要 %s\n", d.Digest())
+	if verbosity > 0 {
+		p.f("配置基线 %s\n预期配置指纹 %s\n", d.Baseline(), d.Expected())
+		if src := d.ObservationSource(); src.Environment != "" {
+			p.f("方案来源：环境 %s，成员 %s", src.Environment, src.Member)
+			if src.View != "" {
+				p.f("，视图 %s", src.View)
+			}
+			p.f("\n")
+		} else if src.Snapshot != "" {
+			p.f("方案来源：快照 %s\n", src.Snapshot)
+		}
 	}
+	printCommands(p, "下发命令", script.Commands)
+	printCommands(p, "回退命令", script.Rollback)
 	return p.err
 }
 
-func (o *options) deployProposal(in intentFlags, loaded workflow.Loaded, platform bootstrap.Platform, doc *planfile.Document) (workflow.Proposal, error) {
+func (o *options) proposedChange(cmd *cobra.Command, in intentFlags, loaded workflow.Loaded, platform bootstrap.Platform, doc *planfile.Document) (*design.Plan, error) {
 	if doc != nil {
-		plan, s, err := doc.Replay(loaded.Firewall, platform, o.deps.Now())
-		return workflow.Proposal{Plan: plan, Script: s, Review: doc}, err
+		plan, _, err := doc.ReplayContext(cmd.Context(), loaded.Firewall, platform, o.deps.Now())
+		if errors.Is(err, planfile.ErrReview) {
+			return nil, fmt.Errorf("设备 %s 的当前配置或验证结果与已审阅方案不一致，请基于最新配置重新导出方案：%w", doc.Target().Label(), err)
+		}
+		return plan, err
 	}
 	in.logSetting = o.logSetting
-	intent, err := in.intent(platform.Services)
-	if err != nil {
-		return workflow.Proposal{}, err
+	opts := intakeOptions(map[string]bootstrap.Platform{loaded.Host: platform}, map[string]*firemon.Firewall{loaded.Host: loaded.Firewall})
+	notes := cmd.ErrOrStderr()
+	if o.json {
+		notes = io.Discard
 	}
-	return workflow.Propose(loaded.Firewall, platform, intent, o.deps.Now)
+	intent, err := in.intent(&printer{w: notes}, opts)
+	if err != nil {
+		return nil, err
+	}
+	return design.New(loaded.Firewall, design.Options{Now: o.deps.Now, Naming: platform.Naming, Capabilities: platform.Capabilities}).PlanContext(cmd.Context(), intent)
+}
+
+func printCommands(p *printer, label string, commands []change.Command) {
+	if len(commands) == 0 {
+		return
+	}
+	p.f("\n%s（%d 条）\n", label, len(commands))
+	for _, c := range commands {
+		p.f("%s\n", c.Display())
+	}
+}
+
+var deploymentPhaseText = map[deploy.Phase]string{
+	deploy.Skipped: "未执行", deploy.Pending: "待确认", deploy.Partial: "已部分写入",
+	deploy.Confirmed: "已确认", deploy.Unconfirmed: "结果未确认", deploy.Failed: "失败",
 }

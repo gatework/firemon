@@ -2,6 +2,7 @@ package paloalto
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -13,6 +14,9 @@ import (
 
 // DefaultVirtualRouter is the PAN-OS virtual router present on every device.
 const DefaultVirtualRouter = "default"
+
+// ErrMultipleVirtualSystems reports a backup that needs a separate policy export per virtual system.
+var ErrMultipleVirtualSystems = errors.New("paloalto: multiple virtual systems require separate configuration exports")
 
 // Options configures a Parser. The zero value parses with UTC schedules
 // and the default input limits.
@@ -80,7 +84,12 @@ func New(opts Options) *Parser {
 
 // Parse converts the set-format configuration text.
 func (p *Parser) Parse(text string) (*firemon.Config, error) {
-	content, err := parse.New(context.Background(), text, p.opts.Limits)
+	return p.ParseContext(context.Background(), text)
+}
+
+// ParseContext parses the configuration until completion or cancellation.
+func (p *Parser) ParseContext(ctx context.Context, text string) (*firemon.Config, error) {
+	content, err := parse.New(ctx, text, p.opts.Limits)
 	if err != nil {
 		return nil, fmt.Errorf("paloalto: %w", err)
 	}
@@ -93,9 +102,25 @@ func (p *Parser) Parse(text string) (*firemon.Config, error) {
 	if p.opts.Services != nil {
 		s.book = p.opts.Services
 	}
-	stmts, strays := statements(content)
+	stmts, strays, err := statements(ctx, content)
+	if err != nil {
+		return nil, err
+	}
+	var vsys string
 	for _, st := range stmts {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if name := st.virtualSystem(); name != "" {
+			if vsys != "" && vsys != name {
+				return nil, ErrMultipleVirtualSystems
+			}
+			vsys = name
+		}
 		s.dispatch(st)
+	}
+	if vsys != "vsys1" {
+		s.cfg.VirtualSystem = vsys
 	}
 	for _, l := range strays {
 		// "show system info" saved with the configuration: "key: value"
@@ -111,6 +136,9 @@ func (p *Parser) Parse(text string) (*firemon.Config, error) {
 	cfg := s.finish()
 	cfg.Applications = p.applications()
 	recordSource(cfg, content, stmts)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	return cfg, nil
 }
 
@@ -138,6 +166,8 @@ func recordSource(cfg *firemon.Config, content *parse.Content, stmts []statement
 			kind, name = kinds[w[0].text], w[1].text
 		case len(w) >= 4 && w[0].text == "rulebase" && w[1].text == "security" && w[2].text == "rules":
 			kind, name = firemon.SourceRule, w[3].text
+		case len(w) >= 4 && w[0].text == "rulebase" && w[1].text == "nat" && w[2].text == "rules":
+			kind, name = firemon.SourceNAT, w[3].text
 		}
 		if kind == "" || name == "" {
 			continue
@@ -178,13 +208,15 @@ type state struct {
 	schedules    map[string]int
 	zones        map[string]int
 	ifaces       map[string]int
-	routes       map[string]*firemon.Route // vr + "/" + name
-	routeKeys    []string
-	routeRefs    map[string]routeRef
+	routes       map[routeKey]*firemon.Route
+	routeKeys    []routeKey
+	routeRefs    map[routeKey]routeRef
 	ifaceVR      map[string]string
 	ifaceRefs    map[string][]string // interface -> address object names used as its IP
+	ipv6Enabled  map[string]bool
+	ipv6Addrs    map[string][]ipv6Address
 	hostBits     map[string]string   // address object -> unmasked ip-netmask value
-	routeDrop    map[string]string   // static route key -> why it does not forward
+	routeDrop    map[routeKey]string // static route key -> why it does not forward
 	external     map[string]string   // external list or region name -> its kind
 	security     *rulebook
 	nat          *rulebook
@@ -192,7 +224,6 @@ type state struct {
 	others       map[string]*rulebook // qos, dos: only their object references matter
 	scope        string               // "shared" or "vsys" for the statement being read
 	owners       map[string]string    // kind:name -> scope that defined it
-	vsysNames    map[string]bool
 	book         firemon.ServiceBook
 }
 
@@ -210,6 +241,9 @@ func newState(loc *time.Location) *state {
 				StaticRouteDistance:  10,
 				NATOrder:             firemon.NATOrderSingle,
 				PortServicesOnly:     true,
+				IPv4InIPv6Selectors:  true,
+				KnownUser:            "known-user",
+				UnknownUser:          "unknown",
 			},
 		},
 		loc:          loc,
@@ -221,19 +255,20 @@ func newState(loc *time.Location) *state {
 		schedules:    map[string]int{},
 		zones:        map[string]int{},
 		ifaces:       map[string]int{},
-		routes:       map[string]*firemon.Route{},
-		routeRefs:    map[string]routeRef{},
+		routes:       map[routeKey]*firemon.Route{},
+		routeRefs:    map[routeKey]routeRef{},
 		ifaceVR:      map[string]string{},
 		ifaceRefs:    map[string][]string{},
+		ipv6Enabled:  map[string]bool{},
+		ipv6Addrs:    map[string][]ipv6Address{},
 		hostBits:     map[string]string{},
-		routeDrop:    map[string]string{},
+		routeDrop:    map[routeKey]string{},
 		external:     map[string]string{},
 		security:     newRulebook(),
 		nat:          newRulebook(),
 		pbf:          newRulebook(),
 		others:       map[string]*rulebook{},
 		owners:       map[string]string{},
-		vsysNames:    map[string]bool{},
 	}
 }
 
@@ -260,7 +295,7 @@ func (s *state) claim(kind, name string) (apply, reset bool) {
 
 // dispatch routes one statement by its leading path. Objects under
 // "shared" are visible to the vsys; a vsys object of the same name shadows
-// the shared one. Configurations with several vsys are merged and reported.
+// the shared one.
 func (s *state) dispatch(st statement) {
 	if len(st.words) < 3 {
 		return // empty containers such as "set shared service"
@@ -273,13 +308,7 @@ func (s *state) dispatch(st statement) {
 		s.scope = "shared"
 		head = p.next()
 	case "vsys":
-		name := p.next()
-		if !s.vsysNames[name] {
-			s.vsysNames[name] = true
-			if len(s.vsysNames) == 2 {
-				s.diagnose(st, "several vsys are merged into one policy")
-			}
-		}
+		p.next() // the parser checked this is a single virtual system
 		head = p.next()
 	}
 	switch head {

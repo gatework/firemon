@@ -4,19 +4,101 @@ All notable changes are documented here, following [Keep a Changelog](https://ke
 
 ## [Unreleased]
 
-- Search reports the same decision in the terminal, Markdown, JSON and batch tickets. Unresolved paths request confirmation (exit 4, `needs_review: true`). Brief reports name all premise kinds.
-- Zone suggestions count distinct policies per zone and network, check overlapping outside prefixes and preserve explicitly declared HA roles.
-- Health accepts one configuration or snapshot and identifies the physical members, assessed targets and rule count. Priority commands carry the assessment's source and settings.
-- Migration opens with a short fidelity and readback summary. Use `-v` for item differences, `-vv` for the script and `--out` to save both complete files.
-- `search`, `block` and safe `converge --plan` export one reviewed JSON artifact per device with `--plan-out`. `deploy --plan-file` previews it offline and `--apply` replays its original proof and command sequences against the target baseline.
-- Device leases and persistent execution receipts cover writes, readback, PAN-OS commit or StoneOS save, and local snapshot refresh. Snapshot publication now binds raw and parsed content atomically. Model version 10 reparses older snapshots from their original text. Export a new review document after upgrading.
-- Query and design preserve operator selectors. Application blocks keep their application restriction, and merged or time-limited plans recheck all recorded intents. Reports trace NAT handoffs by service and identify conflicts between inventory bindings and known routing outcomes.
-- New port forwards are restricted to the requested clients. Scheduled access that requires permanent NAT, or a one-to-one mapping that exposes additional traffic, requires review.
-- Migration verifies the exported target script, reports unrepresented constructs, and checks both directions of bidirectional NAT. HA hit evidence now tracks the expected members and their shared observation window.
-- PAN-OS services preserve source and destination port lists across separate set statements. Domain queries apply address-group exclusions to DNS answers and retain possible first matches for partially overlapping wildcards. Explicit application defaults are verified during access and block planning, including ICMP.
-- Deployment shares receipts across aliases of the same physical member and rechecks the member before commit or save. Migration verifies routing-policy bindings by ingress and keeps management interfaces out of forwarding. Cleanup checks inspection and logging across rule merges and verifies per-member hit evidence against the reviewed policy.
-- Shared environment reads use stored configurations and hit counters until requested with `--live` or `collect`. File, environment and direct device reads use the configured PAN-OS time zone for schedules and policy fingerprints. An explicit `--timezone` takes precedence.
-- When a runtime counter read fails, `hits --json` returns the device receipt and any readable rows with a nonzero exit status. An unconfirmed observation cannot replace known-good counters or be reimported for convergence.
+## v0.22.0（2026-12-04）
+
+- 修正操作目录中原生命令不接受的参数。文件交接、导出和机器态错误复用共享契约，保留防火墙操作的工件大小和数量边界。
+
+## v0.21.0（2026-12-03）
+
+- MCP 操作支持绑定环境、输入工件和控制器目标。策略核查、方案设计及复核分别声明权限，设备变更返回人工执行命令。
+
+## v0.20.1（2026-12-03）
+
+- 指定独立运行环境时，计划与执行索引使用该环境传入的 HOME。显式目录和 Getenv 的优先级保持一致。
+
+## v0.20.0（2026-12-03）
+
+- 批量采集将成功、失败和中断回执写入环境数据库。计划及执行记录可按 ID 查找所属模块。
+- 发布策略查询与变更审阅的操作目录。默认查询使用已采集证据，显式采集保留在线读取。
+- 云策略计划和执行回执可按 ID 审阅与复核。显式使用的日志目录保存在私有环境库中。
+
+## v0.19.0（2026-12-03）
+
+- 支持按环境批量采集防火墙快照、查看匹配请求以及导出已验证的策略变更。
+
+## v0.18.1（2026-12-03）
+
+- 单台防火墙健康报告中的复核命令保留管理地址、设备筛选和排除条件。使用环境采集结果时，复核从该环境离线读取；使用固定快照时，复核沿用原快照 ID。
+- 用 `change --show 执行ID` 查看部分写入的设备回执时，可看到已确认的命令数和待核对的命令。PAN-OS 按候选批次显示提交状态。回执有原下发 ID 时给出带日志目录的 `change --verify` 命令，已确认的配置回读显示观测时间和指纹。
+
+## v0.18.0（2026-12-03）
+
+- 防火墙设备与阿里云策略表统一使用 `change --plan`、`--show REF`、`--apply PLAN_ID --confirm PLAN_ID` 和 `--verify ATTEMPT`。脚本继续按原动作的 JSON schema 读取结果。
+- 云端每次执行及复核都有独立执行 ID。重复下发返回原始操作的回执，复核记录本次回读的配置和流量证据。v0.17 的历史云回执仍可按原摘要复核。
+
+## v0.17.0（2026-12-02）
+
+- 接入阿里云云防火墙。按账号、地域和边界核查互联网、VPC 和 NAT 访问控制策略，显示首次命中的策略 UUID。NAT 网关支持只读查询 SNAT 和 DNAT 映射。
+- 云策略使用可编辑的 Firemon `.fw` 脚本。查询列出命中策略、变更位置与回退脚本。编辑后按原申请范围重新验证，正式执行须确认审批摘要。
+- 云端写入后立即回读，更新本地观测与解析缓存。回退按官方回执中的 UUID 执行。工单分别记录控制面配置和数据面流量证据。
+- 云观测支持导出、导入及固定快照查询。离线与固定输入核查只读使用解析缓存，混合路径按设备出口和受保护公网地址核对。
+
+## v0.16.1（2026-12-02）
+
+- 离线解析、指定设备配置及固定快照查询可读取已有解析缓存。在新目录、缓存缺项或内容损坏时，直接在内存中解析原文，保留配置指纹。
+- 工单复核只读访问运行配置回执。
+
+## v0.16.0（2026-12-02）
+
+- `nat` 可按转换前源、目的及虚拟路由器复核映射，`--verbose` 显示原生规则、配置来源及未决的区域或首匹配条件。单台导出配置可直接交给 `search`、`nat`、`usage` 等命令的 `--device-config`。
+- `search --flow-page N` 每页展示最多 64 个源目组合，保留整单的匹配、变更方案和退出码。
+- `search --plan-out` 导出整单文件。`order verify FILE` 离线核对参与成员、访问首匹配、NAT 和前序依赖；缺少 StoneOS 保存或 PAN-OS 提交回执时返回 4。
+- 沿用 v0.15.0 模型 13 的整单、成员方案与物理执行回执。模型 12 的工单和设备方案须从配置原文重新审阅。将 `verify --order FILE` 迁移为 `order verify FILE`，JSON 保留原审计字段，可用 `--journal DIR` 复用原执行目录。
+- 帮助按运维任务分组，设备方案的审阅入口为 `change show FILE`。命中历史和变更记录随所选环境保存在 `tools/firemon/`，可用两个共享根目录变量运行迁移副本。
+
+## v0.15.0（2026-12-02）
+
+- 策略查询按 PAN-OS 地址族、用户身份及 HIP 条件复核首条策略。已知两端二层区域的透明设备可在无路由表时查询。解析模型升至 13，旧方案需重新生成。
+- NAT 查询保留首条豁免的原生规则、顺序和范围。部分豁免的流量可与后续 PAT 并列核查。
+- 变更后按物理成员发布实际回读的配置。整单复核采用更新的同成员观测；已放通的工单也能导出并核验。
+- 收敛保留部分覆盖的相反动作，接受可核对来源的命中统计导出。跨厂商迁移核查首选和等价路由，以及两端地址条件的实际覆盖范围。
+- 双厂商转发模式验收扩展至 28 笔工单，备份回放可按指定二进制核对摘要。
+
+## v0.14.0（2026-12-02）
+
+- NAT 反查支持虚拟路由器、透明区域绑定、双侧端口与原文复核。StoneOS 跨虚拟路由器复用 NAT 编号时按各自规则表定位插入。解析模型升级至 12，旧快照从原文恢复，旧方案须重新审阅。
+- 逐跳访问报告保留无法确定的 NAT 实际影响的流量。大工单可用 `--flow-page` 分页逐对核查。
+- 访问申请可随设备方案导出整单文件，通过 `verify --order` 根据成员回执及运行配置快照复核原申请和前序依赖。
+- 从 NAT 反查转入访问复核时保留原配置来源和离线环境，在设备群中沿客户端的实际路由上下文核查上游策略。只在未绑定的非默认虚拟路由器找到网段时，提示补充区域归属。
+- 静态 NAT 的回程以去程实际出口为入口，独立检查回程各路径的源转换。
+- 整单复核在原申请下列出成员、区域、转换前后流量和决定策略。PAN-OS 的执行与历史回执区分已提交、拒绝和待核实。
+- 增加 `make pilot` 本地验收，覆盖三层、透明及混合部署的放通、显式拒绝、默认拒绝和应用未知，以及方案预览和回退。
+
+## v0.13.0（2026-12-02）
+
+- 用 `cache import DIR` 导入备份、`--snapshot ID` 复核固定证据。设备清单选择与防火墙 HA 拓扑分别由 `--environment`、`--topology` 指定。单文件解析使用 `parse --device-config FILE`。
+- `change show` 审阅导出的方案，`change plan --plan-file FILE` 校验目标并保存。`change apply DIGEST --confirm DIGEST` 返回独立执行 ID，供 `change verify` 复核。
+- 查询的 JSON 使用统一结果文档。设备筛选一律使用 `--select`，收敛计划使用 `--finding` 选择检查结果。策略命中计数按物理成员及其观测时间归档。
+
+## v0.12.0（2026-12-02）
+
+- 访问工单按流量列出现状，再按防火墙展示命中的策略定义。修改方案包含修改前的字段、新增成员和修改后的定义，新策略标明插入位置。默认文本和 Markdown 工单直接列出评估设备、命中规则的厂商配置，以及已验证方案的变更和回退命令。
+- 封堵报告列出拒绝策略或拟新增策略；地址引用标明策略顺序和禁用状态。NAT 查询显示区域、映射方向和遮蔽状态。收敛列出清理项，迁移报告列出需复核的策略和 NAT。
+- 支持按保护区域网段定位路由、透明和混合防火墙。按物理成员核对命中计数与配置，区分查询时刻、计数采集时刻及观察窗口。
+- `search`、`block`、`converge plan` 可用 `--plan-out` 导出已验证方案。`deploy --plan-file` 默认预演，执行前核对目标、配置基线和审阅命令。批量访问工单保留前置变更次序。
+- 命令行有不兼容调整：设备登录名使用 `--ssh-user`，`search --user` 表示访问者。常规本地查询直接输出 JSON 结果，共享环境读取及显式离线读取保留来源回执。访问核查退出码 0 表示无需变更，3 表示需变更，4 表示需复核。
+
+## v0.11.2（2026-12-02）
+
+- 更新 NetOps v0.17.0 与 Net Connector v0.16.2，共用缓存读取、设备会话与多步配置校验。
+
+## v0.11.1（2026-12-02）
+
+- 更新 Net Connector v0.16.1，PAN-OS 多步读取失败后保留之前成功的原始配置。
+
+## v0.11.0（2026-12-01）
+
+- 策略和命中计数查询支持统一的环境、联机与离线读取。回执保留当前成功项、原始时间和失败原因，固定文件与命名快照可独立回放。
 
 ## v0.10.0（2026-12-01）
 

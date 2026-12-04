@@ -2,6 +2,7 @@ package converge
 
 import (
 	"cmp"
+	"context"
 	"slices"
 	"strings"
 	"time"
@@ -39,6 +40,8 @@ type Report struct {
 	HitsTaken time.Time `json:"hits_taken,omitzero"`
 	// MissingHitMembers are expected members without attributable counters.
 	MissingHitMembers []string `json:"missing_hit_members,omitempty"`
+	// FutureHitMembers lists members whose evidence was collected after the review.
+	FutureHitMembers []string `json:"future_hit_members,omitempty"`
 	// HitRosterIncomplete means HA is known but a peer has not been identified.
 	HitRosterIncomplete bool `json:"hit_roster_incomplete,omitempty"`
 	// Baseline is the fingerprint of the configuration reviewed; Plan
@@ -71,15 +74,25 @@ func (r Report) Find(id string) (Finding, bool) {
 
 // Analyze reviews fw.
 func Analyze(fw *firemon.Firewall, opts Options) Report {
+	r, _ := AnalyzeContext(context.Background(), fw, opts)
+	return r
+}
+
+// AnalyzeContext reviews fw and returns no partial report on cancellation.
+func AnalyzeContext(ctx context.Context, fw *firemon.Firewall, opts Options) (Report, error) {
 	now := opts.Now
 	if now == nil {
 		now = time.Now
 	}
 	minWindow := cmp.Or(opts.MinWindow, DefaultMinWindow)
 	budget := cmp.Or(opts.MaxSpaces, audit.DefaultMaxSpaces)
-	a := audit.Run(fw, audit.Options{Now: now, MaxSpaces: budget})
+	at := now()
+	a, err := audit.RunContext(ctx, fw, audit.Options{Now: func() time.Time { return at }, MaxSpaces: budget})
+	if err != nil {
+		return Report{}, err
+	}
 	r := Report{Incomplete: a.Incomplete, Baseline: fw.Fingerprint(), DuplicateRuleIDs: duplicateIDs(fw)}
-	counters := hitCounters(&r, opts.Hits, fw)
+	counters := hitCounters(&r, opts.Hits, fw, at)
 	flagged := map[string]bool{} // rules already found ineffective
 	for _, f := range a.Findings {
 		if g, ok := fromAudit(f); ok {
@@ -91,8 +104,10 @@ func Analyze(fw *firemon.Firewall, opts Options) Report {
 	}
 	cfg := fw.Config()
 	demoteUnrestorable(cfg, r.Findings)
-	at := now()
-	merges, cut := mergeable(fw, flagged, at, budget)
+	merges, cut := mergeable(ctx, fw, flagged, at, budget)
+	if err := ctx.Err(); err != nil {
+		return Report{}, err
+	}
 	r.Findings = append(r.Findings, merges...)
 	r.Incomplete = append(r.Incomplete, cut...)
 	r.Findings = append(r.Findings, broad(fw, flagged, counters, minWindow)...)
@@ -106,10 +121,13 @@ func Analyze(fw *firemon.Firewall, opts Options) Report {
 	slices.SortStableFunc(r.Findings, func(x, y Finding) int {
 		return cmp.Or(cmp.Compare(x.Category, y.Category), cmp.Compare(firstPosition(x, position), firstPosition(y, position)))
 	})
-	return r
+	if err := ctx.Err(); err != nil {
+		return Report{}, err
+	}
+	return r, nil
 }
 
-func hitCounters(r *Report, s *hits.Snapshot, fw *firemon.Firewall) *hits.Index {
+func hitCounters(r *Report, s *hits.Snapshot, fw *firemon.Firewall, at time.Time) *hits.Index {
 	if s == nil || !s.MatchesConfig(fw.Vendor(), fw.Fingerprint()) {
 		r.HitRosterIncomplete = fw.HAEnabled()
 		return nil
@@ -118,7 +136,12 @@ func hitCounters(r *Report, s *hits.Snapshot, fw *firemon.Firewall) *hits.Index 
 	snapshot.RosterIncomplete = snapshot.RosterIncomplete || (fw.HAEnabled() && len(snapshot.ExpectedMembers) < 2)
 	r.HitsTaken = snapshot.Taken
 	r.MissingHitMembers = slices.Clone(snapshot.MissingMembers)
+	r.FutureHitMembers = slices.Clone(snapshot.FutureMembers)
 	r.HitRosterIncomplete = snapshot.RosterIncomplete
+	if snapshot.ObservedAfter(at) {
+		r.FutureHitMembers = append(r.FutureHitMembers, cmp.Or(snapshot.Firewall, fw.Hostname(), "firewall"))
+		return nil
+	}
 	if len(r.DuplicateRuleIDs) > 0 {
 		snapshot.Counters = slices.DeleteFunc(slices.Clone(snapshot.Counters), func(c hits.Counter) bool {
 			return slices.Contains(r.DuplicateRuleIDs, c.Rule)

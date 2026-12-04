@@ -1,6 +1,8 @@
 package planfile_test
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -119,7 +121,13 @@ func TestReviewedChanges(t *testing.T) {
 							t.Fatalf("unexpected physical target accepted: %v", err)
 						}
 					}
-					e, err := planfile.Seal(fw, pl, tc.plan, d, change.Meta{Created: at}, true)
+					canceled, cancel := context.WithCancel(t.Context())
+					cancel()
+					if _, err := planfile.SealContext(canceled, fw, pl, tc.plan, d, change.Meta{Created: at}, true); !errors.Is(err, context.Canceled) {
+						t.Fatalf("canceled seal: %v", err)
+					}
+					source := planfile.Source{Environment: "lab", Member: "edge-12", View: "inside"}
+					e, err := planfile.SealWithSource(t.Context(), fw, pl, tc.plan, d, change.Meta{Created: at}, true, source)
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -131,8 +139,14 @@ func TestReviewedChanges(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					if doc.Digest() != e.Digest || doc.Target().Mgmt != d.Mgmt || !doc.RequireActive() {
+					if doc.Digest() != e.Digest || doc.Target().Mgmt != d.Mgmt || !doc.RequireActive() || doc.ObservationSource() != source {
 						t.Fatal("review identity changed")
+					}
+					if _, err := planfile.Decode(bytes.ReplaceAll(wire, []byte(`"edge-12"`), []byte(`"edge-99"`))); err == nil {
+						t.Fatal("accepted modified environment member")
+					}
+					if p, _, err := doc.ReplayContext(canceled, fw, pl, at); !errors.Is(err, context.Canceled) || p != nil {
+						t.Fatalf("canceled replay: plan %v, error %v", p, err)
 					}
 					proved, script, err := doc.Replay(fw, pl, at.Add(time.Hour))
 					if err != nil || !proved.Verified {

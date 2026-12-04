@@ -1,6 +1,7 @@
 package workflow
 
 import (
+	"context"
 	"time"
 
 	"github.com/gatework/firemon"
@@ -37,13 +38,22 @@ func FromConfig(cfg *firemon.Config) (Loaded, error) {
 }
 
 // Parse compiles the text and records the origin of this particular read.
-func (src Source) Parse(text string) (Loaded, error) {
-	cfg, err := src.Platform.Parse(text)
+func (src Source) Parse(ctx context.Context, text string) (Loaded, error) {
+	cfg, err := src.Platform.ParseContext(ctx, text)
 	if err != nil {
 		return Loaded{}, err
 	}
+	return src.LoadParsed(ctx, text, cfg)
+}
+
+// LoadParsed compiles a decoded configuration and associates this observation
+// with it. Cached syntax never supplies the source, member or observation time.
+func (src Source) LoadParsed(ctx context.Context, text string, cfg *firemon.Config) (Loaded, error) {
 	loaded, err := FromConfig(cfg)
 	if err != nil {
+		return Loaded{}, err
+	}
+	if err := ctx.Err(); err != nil {
 		return Loaded{}, err
 	}
 	loaded.Raw, loaded.Host = text, src.Host

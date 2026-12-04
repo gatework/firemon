@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"time"
 
 	ncboot "github.com/gatework/net-connector/bootstrap"
 	nboot "github.com/gatework/netops/bootstrap"
@@ -19,42 +18,34 @@ import (
 	"github.com/gatework/netops/store/snapshot"
 )
 
-// CounterFreshness distinguishes the selected observation from the latest
-// device attempt, which may have collected a different command.
-type CounterFreshness struct {
-	cache.Freshness
-	LastAttempt time.Time    `json:"last_attempt,omitzero"`
-	LastSuccess time.Time    `json:"last_success,omitzero"`
-	LastFailure failure.Code `json:"last_failure,omitempty"`
-}
-
 // ReadCounterOutput selects the requested observation from the environment's
-// runtime evidence. A device error can accompany an output and its receipt.
+// runtime evidence. Credentials are read only when collection is required.
 func ReadCounterOutput(ctx context.Context, env nboot.Env, profile nboot.Environment, inv *device.Inventory, d device.Device, mode cache.Mode, command string) (capture.Output, cache.Freshness, error) {
-	output, f, err := ReadCounterEvidence(ctx, env, profile, inv, d, mode, command)
-	return output, f.Freshness, err
-}
-
-// ReadCounterEvidence returns the command outcome and the stored device history.
-// Credentials are read only when collection is required.
-func ReadCounterEvidence(ctx context.Context, env nboot.Env, profile nboot.Environment, inv *device.Inventory, d device.Device, mode cache.Mode, command string) (capture.Output, CounterFreshness, error) {
 	const dim evidence.Dimension = "policy_hits"
 	fleet := snapshot.NewFleet(profile.CacheDir, inv)
-	req := ops.RefreshRequest{Devices: []device.Device{d}, Dimensions: []evidence.Dimension{dim}, Probes: ops.ProbeTable{dim: command}, Snapshots: fleet, Policy: cache.Policy{Mode: mode, DefaultTTL: profile.RuntimeTTL}}
-	if mode != cache.ModeLive {
-		out, err := ops.Refresh(ctx, req)
-		if err != nil || mode != cache.ModeAuto || len(out.Freshness) == 0 || len(out.Freshness[0].Stale) == 0 {
-			return counterEvidence(ctx, req, command, out, err)
-		}
+	req := ops.RefreshRequest{
+		Devices: []device.Device{d}, Dimensions: []evidence.Dimension{dim},
+		Probes: ops.ProbeTable{dim: command}, Snapshots: fleet,
+		Policy: cache.Policy{Mode: mode, DefaultTTL: profile.RuntimeTTL},
 	}
-	dialer, err := ncboot.FromEnvironment(ctx, env, profile)
-	if err != nil {
-		return capture.Output{}, CounterFreshness{}, err
+	if mode != cache.ModeOffline {
+		// A complete answer may precede a failed session close. Preserve the
+		// answer in the receipt but never replace a confirmed cached observation.
+		run := &counterCollection{Fleet: fleet, Dialer: ncboot.EnvironmentPort(env, profile)}
+		req.Dialer, req.Snapshots = run, run
 	}
-	session := &counterCollection{Fleet: fleet, Dialer: dialer.Port()}
-	req.Snapshots, req.Dialer = session, session
 	out, err := ops.Refresh(ctx, req)
-	return counterEvidence(ctx, req, command, out, err)
+	var f cache.Freshness
+	if len(out.Freshness) > 0 {
+		f = out.Freshness[0]
+	} else {
+		receipt := ops.Receipt(d, req.Probes, req.Dimensions, capture.Capture{}, cache.SourceUnavailable, err)
+		f = cache.Freshness{Device: d, Receipt: &receipt, Failure: receipt.Failure}
+	}
+	if ctx.Err() != nil {
+		return capture.Output{}, f, errors.Join(ctx.Err(), err)
+	}
+	return chosenCounter(d, command, out.Captures, f, err)
 }
 
 // counterCollection handles exactly one device in a refresh. The original
@@ -72,70 +63,31 @@ func (c *counterCollection) Open(ctx context.Context, d device.Device, run func(
 	return opErr, closeErr
 }
 
-func (c *counterCollection) Merge(ctx context.Context, fresh capture.Capture) (capture.Capture, error) {
+func (c *counterCollection) MergeCommands(ctx context.Context, fresh capture.Capture) error {
 	if c.terminal != failure.CodeUnset {
 		fresh.Outputs = slices.Clone(fresh.Outputs)
 		for i := range fresh.Outputs {
 			fresh.Outputs[i].Failure = cmp.Or(fresh.Outputs[i].Failure, c.terminal)
 		}
 	}
-	return c.Fleet.Merge(ctx, fresh)
+	return c.Fleet.MergeCommands(ctx, fresh)
 }
 
-func counterEvidence(ctx context.Context, req ops.RefreshRequest, command string, out ops.Refreshed, runErr error) (capture.Output, CounterFreshness, error) {
-	if len(out.Freshness) == 0 {
-		if runErr == nil {
-			runErr = failure.New(failure.CodeIncomplete, "命中计数缺少设备回执")
-		}
-		return capture.Output{}, CounterFreshness{}, runErr
-	}
-	f := CounterFreshness{Freshness: out.Freshness[0]}
-	var output capture.Output
-	if len(out.Captures) > 0 {
-		output, _ = out.Captures[0].Output(command)
-	}
-	history, ok, err := req.Snapshots.Status(ctx, f.Device.Mgmt)
-	if ok {
-		f.LastAttempt, f.LastSuccess, f.LastFailure = history.LastAttempt, history.LastSuccess, history.Failure
-		// Older writers may have kept a successful command without recording a
-		// later session failure in its sidecar. Match the actual observation.
-		if req.Policy.Mode != cache.ModeLive && failedObservation(history, output) {
-			f.Failure = cmp.Or(f.Failure, history.Failure)
-		}
-	}
-	runErr = errors.Join(runErr, err)
-	code := cmp.Or(f.Failure, output.Failure, failure.Primary(runErr))
-	if output.Command == "" || output.RecordedAt.IsZero() {
-		code = cmp.Or(code, failure.CodeIncomplete)
-	}
-	if code != failure.CodeUnset {
-		f.Failure = code
-		if f.Receipt != nil {
-			f.Receipt.Failure = cmp.Or(f.Receipt.Failure, code)
-		}
-		if runErr == nil {
-			runErr = failure.New(code, fmt.Sprintf("设备 %s 命中计数", f.Device.Label()))
-		}
-	}
-	return output, f, runErr
-}
-
-func failedObservation(status cache.Status, output capture.Output) bool {
-	if !status.Failed() || status.Receipt == nil || output.Command == "" || output.RecordedAt.IsZero() {
-		return false
-	}
-	var matched, failureElsewhere bool
-	for _, dim := range status.Receipt.Dimensions {
-		for _, cmd := range dim.Commands {
-			if cmd.Command == output.Command && cmd.ObservedAt.Equal(output.RecordedAt) {
-				if cmd.Failure != failure.CodeUnset {
-					return true
-				}
-				matched = true
-			} else if cmd.Failure == status.Failure {
-				failureElsewhere = true
+// A failed session close or storage operation may accompany a complete counter.
+func chosenCounter(d device.Device, command string, captures []capture.Capture, f cache.Freshness, err error) (capture.Output, cache.Freshness, error) {
+	if f.Receipt != nil && len(f.Receipt.Dimensions) == 1 && f.Receipt.Dimensions[0].Status == evidence.StatusComplete && len(captures) == 1 {
+		if o, ok := captures[0].Answer(command); ok && !o.RecordedAt.IsZero() {
+			if err == nil && f.Receipt.Source == cache.SourceCollected && f.Failure != failure.CodeUnset {
+				err = failure.New(f.Failure, "policy hit collection")
 			}
+			return o, f, err
 		}
 	}
-	return matched && !failureElsewhere
+	if f.Failure == failure.CodeUnset {
+		f.Failure = failure.CodeIncomplete
+		if f.Receipt != nil {
+			f.Receipt.Failure = f.Failure
+		}
+	}
+	return capture.Output{}, f, errors.Join(err, failure.New(f.Failure, fmt.Sprintf("设备 %s 缺少完整命中计数回显", d.Label())))
 }

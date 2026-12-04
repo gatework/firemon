@@ -1,6 +1,8 @@
 package migrate
 
 import (
+	"context"
+
 	"github.com/gatework/firemon"
 	"github.com/gatework/firemon/design"
 )
@@ -146,6 +148,8 @@ type Target struct {
 	// it renders; nil when the caller does not provide them.
 	Render func(plan *design.Plan) (design.Script, error)
 	Parse  func(text string) (*firemon.Config, error)
+	// ParseContext is preferred by TranslateContext when the target supports cancellation.
+	ParseContext func(context.Context, string) (*firemon.Config, error)
 }
 
 // Result is a translation.
@@ -167,6 +171,13 @@ type Result struct {
 	// traffic they blocked is not blocked by them on the target, and the
 	// migration is not safe to apply until they are fixed.
 	DisabledDenies []string `json:"disabled_denies,omitempty"`
+	// DisabledNATs lists active source translations the target omits or keeps disabled.
+	DisabledNATs []string `json:"disabled_nats,omitempty"`
+}
+
+// NeedsReview reports whether the generated commands require operator intervention before cutover.
+func (r Result) NeedsReview() bool {
+	return len(r.DisabledDenies) != 0 || len(r.DisabledNATs) != 0 || r.ReadbackIssue != ""
 }
 
 // Count returns the number of items of a fidelity.

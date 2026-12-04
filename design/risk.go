@@ -107,13 +107,16 @@ func (p *Plan) Risks(fw *firemon.Firewall) []Risk {
 	if p == nil || fw == nil || len(p.Changes) == 0 {
 		return nil
 	}
-	cfg := fw.Config()
-	if Apply(cfg, p.Changes) != nil {
-		return nil
-	}
-	after, err := firemon.Compile(cfg)
+	_, risks, _ := p.Preview(fw)
+	return risks
+}
+
+// Preview applies the plan locally and assesses its risks using the same
+// resulting configuration. VerifyBefore checks the reviewed baseline separately.
+func (p *Plan) Preview(fw *firemon.Firewall) (*firemon.Firewall, []Risk, error) {
+	after, err := p.ApplyTo(fw)
 	if err != nil {
-		return nil
+		return nil, nil, err
 	}
 	var out []Risk
 	for _, c := range p.Changes {
@@ -136,7 +139,7 @@ func (p *Plan) Risks(fw *firemon.Firewall) []Risk {
 		}
 	}
 	slices.SortStableFunc(out, func(a, b Risk) int { return cmp.Compare(b.Level, a.Level) })
-	return out
+	return after, out, nil
 }
 
 // permitRisks grades what a permit rule opens.

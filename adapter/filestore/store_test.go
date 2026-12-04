@@ -150,6 +150,19 @@ func TestStore_StaleModel(t *testing.T) {
 	if svc, ok := snap.ServiceBook.Lookup("MODEL-SVC"); !ok || svc.String() != "tcp/9443" {
 		t.Fatalf("stale generation lost its predefined object: %s, %t", svc, ok)
 	}
+	// Losing the archived bytes invalidates even a previously recovered model.
+	snap.Config = cfg
+	s.RememberRecovery(t.Context(), snap)
+	files, err := filepath.Glob(filepath.Join(root, "fw1", "*.raw.txt"))
+	if err != nil || len(files) != 1 {
+		t.Fatalf("expected one archived source: %v %v", files, err)
+	}
+	if err := os.Remove(files[0]); err != nil {
+		t.Fatal(err)
+	}
+	if unusable, err := s.Load(t.Context(), "fw1"); !errors.Is(err, filestore.ErrMissingRaw) || unusable.Config != nil {
+		t.Fatalf("missing evidence returned a model: %v", err)
+	}
 	newer := filestore.Snapshot{Device: "fw1", Config: cfg, Raw: "new collection", CollectedAt: time.Unix(2, 0)}
 	if _, err := s.Save(t.Context(), newer); err != nil {
 		t.Fatal(err)

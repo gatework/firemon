@@ -12,8 +12,40 @@ import (
 // does not have.
 var ErrUnknownRule = errors.New("design: unknown rule")
 
-// Apply performs changes on cfg in order.
+// Apply performs changes on cfg in order. An error leaves cfg unchanged.
 func Apply(cfg *firemon.Config, changes []Change) error {
+	if len(changes) == 0 {
+		return nil
+	}
+	if cfg == nil {
+		return errors.New("design: configuration required")
+	}
+	if len(changes) == 1 {
+		return apply(cfg, changes[0])
+	}
+	next := cfg.Clone()
+	if err := applyChanges(next, changes); err != nil {
+		return err
+	}
+	*cfg = *next
+	return nil
+}
+
+// ApplyTo compiles the result of applying the plan to an independent copy of fw.
+// Call VerifyBefore to check that fw is the reviewed baseline.
+func (p *Plan) ApplyTo(fw *firemon.Firewall) (*firemon.Firewall, error) {
+	if fw == nil || p == nil || fw.VirtualSystem() != p.VirtualSystem {
+		return nil, ErrPlanChanged
+	}
+	cfg := fw.Config()
+	if err := applyChanges(cfg, p.Changes); err != nil {
+		return nil, err
+	}
+	return firemon.Compile(cfg)
+}
+
+// applyChanges works on a private configuration discarded on error.
+func applyChanges(cfg *firemon.Config, changes []Change) error {
 	for _, ch := range changes {
 		if err := apply(cfg, ch); err != nil {
 			return err
@@ -60,12 +92,16 @@ func apply(cfg *firemon.Config, ch Change) error {
 		case FieldService:
 			r.Services = append(r.Services, c.Names...)
 		case FieldUnset:
-			return fmt.Errorf("design: extend rule %q: field unset", c.RuleID)
+			fallthrough
+		default:
+			return fmt.Errorf("design: extend rule %q: invalid field %v", c.RuleID, c.Field)
 		}
+		// A simulated field change has no corresponding line in the device snapshot.
+		delete(cfg.Source, firemon.SourceKey(firemon.SourceRule, c.RuleID))
 	case AddNAT:
 		return applyNAT(cfg, c)
 	case AddStaticNAT:
-		cfg.StaticNATs = append(cfg.StaticNATs, c.Mapping)
+		return applyStaticNAT(cfg, c.Mapping)
 	case AddRule:
 		at := len(cfg.Rules)
 		if c.Before != "" {
@@ -101,14 +137,29 @@ func extendsAny(r *firemon.SecurityRule, f Field) bool {
 // configuration does not have.
 var ErrUnknownNAT = errors.New("design: unknown NAT rule")
 
+func applyStaticNAT(cfg *firemon.Config, m firemon.StaticNAT) error {
+	if slices.ContainsFunc(cfg.StaticNATs, func(o firemon.StaticNAT) bool {
+		return o.ID == m.ID && cfg.Semantics.NATTableRouter(o.VirtualRouter) == cfg.Semantics.NATTableRouter(m.VirtualRouter)
+	}) {
+		return fmt.Errorf("design: duplicate static NAT rule %q", m.ID)
+	}
+	cfg.StaticNATs = append(cfg.StaticNATs, m)
+	return nil
+}
+
 // applyNAT inserts c.Rule into its NAT list and, on single-order vendors,
 // renumbers the precedences to the new order.
 func applyNAT(cfg *firemon.Config, c AddNAT) error {
 	single := cfg.Semantics.NATOrder == firemon.NATOrderSingle
+	if slices.ContainsFunc(cfg.DynamicNATs, func(n firemon.DynamicNAT) bool {
+		return n.ID == c.Rule.ID && cfg.Semantics.SameNATTable(n, c.Rule)
+	}) {
+		return fmt.Errorf("design: duplicate NAT rule %q", c.Rule.ID)
+	}
 	at := len(cfg.DynamicNATs)
 	if c.Before != "" {
 		at = slices.IndexFunc(cfg.DynamicNATs, func(n firemon.DynamicNAT) bool {
-			return n.ID == c.Before && (single || NATSide(n) == NATSide(c.Rule))
+			return n.ID == c.Before && cfg.Semantics.SameNATTable(n, c.Rule)
 		})
 		if at < 0 {
 			return fmt.Errorf("%w %q", ErrUnknownNAT, c.Before)
@@ -141,14 +192,4 @@ func renumber(cfg *firemon.Config) {
 			cfg.StaticNATs[i].Precedence = p
 		}
 	}
-}
-
-// NATSide returns the list a dynamic NAT rule belongs to on
-// separate-order vendors: destination when it translates destinations,
-// source otherwise.
-func NATSide(n firemon.DynamicNAT) firemon.NATKind {
-	if m := n.TranslatedDestination.Mode; m != firemon.TranslationModeUnset && m != firemon.TranslationModeNone {
-		return firemon.NATKindDestination
-	}
-	return firemon.NATKindSource
 }

@@ -1,7 +1,6 @@
 package inventory_test
 
 import (
-	"errors"
 	"net/netip"
 	"testing"
 	"time"
@@ -196,7 +195,7 @@ func threeZoneBridge(t *testing.T) *firemon.Firewall {
 		},
 		Interfaces: []firemon.Interface{
 			{Name: "x24", Zone: "l2-trust"}, {Name: "x25", Zone: "l2-untrust"}, {Name: "x26", Zone: "l2-dmz"},
-			{Name: "MGT0", Zone: "mgt", VirtualRouter: "mgt-vr", Addresses: []netip.Prefix{netip.MustParsePrefix("10.51.8.203/24")}},
+			{Name: "MGT0", Zone: "mgt", VirtualRouter: "mgt-vr", Addresses: []netip.Prefix{netip.MustParsePrefix("192.0.2.203/24")}},
 		},
 		Rules: []firemon.SecurityRule{
 			{ID: "1", Action: firemon.ActionPermit, From: []string{"l2-trust"}, To: []string{"l2-dmz"}},
@@ -315,15 +314,109 @@ func TestInventory_AmbiguousOnlyWhenShared(t *testing.T) {
 	}
 }
 
-func TestNew_rejectsVirtualRouterBindings(t *testing.T) {
+func TestNew_RejectsBindingForUnknownFirewall(t *testing.T) {
 	t.Parallel()
 	opts := []inventory.Options{
 		{Zones: []inventory.ZoneBinding{{Firewall: "fw1", VirtualRouter: "trust-vr", Zone: "trust"}}},
 		{Protections: []inventory.Protection{{Firewall: "fw1", VirtualRouter: "trust-vr"}}},
 	}
 	for _, o := range opts {
-		if _, err := inventory.New(nil, o); !errors.Is(err, inventory.ErrUnsupported) {
-			t.Errorf("err = %v, want ErrUnsupported", err)
+		if _, err := inventory.New(nil, o); err == nil {
+			t.Errorf("err = %v, want unknown firewall", err)
+		}
+	}
+}
+
+func TestLocate_EqualRankBindingsKeepCleanRemainder(t *testing.T) {
+	t.Parallel()
+	members := []inventory.Member{{Name: "bridge", Firewall: threeZoneBridge(t)}}
+	prefixes := func(s string) []netip.Prefix { return []netip.Prefix{netip.MustParsePrefix(s)} }
+	a := inventory.ZoneBinding{Firewall: "bridge", Zone: "l2-untrust", Networks: prefixes("192.0.2.0/24"), Exclude: prefixes("192.0.2.0/25")}
+	b := inventory.ZoneBinding{Firewall: "bridge", Zone: "l2-dmz", Networks: prefixes("192.0.2.0/24")}
+	trust := inventory.ZoneBinding{Firewall: "bridge", Zone: "l2-trust", Protected: true, Networks: prefixes("10.0.0.0/24")}
+	for _, zones := range [][]inventory.ZoneBinding{{a, b, trust}, {trust, b, a}} {
+		inv, err := inventory.New(members, inventory.Options{Zones: zones})
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := request("10.0.0.6", "192.0.2.6,192.0.2.135", "tcp/443")
+		tr, err := inv.Locate(req)
+		if err != nil || len(tr.Crossings) != 1 || tr.Verdict != query.VerdictIndeterminate {
+			t.Fatalf("%v %+v", err, tr)
+		}
+		c := tr.Crossings[0]
+		if len(c.ZoneConflicts) != 1 || c.ZoneConflicts[0].OtherBoundZone == "" || c.ZoneConflicts[0].Space.Dst.String() != "192.0.2.135" ||
+			len(c.Crossed) != 1 || c.Crossed[0].Dst.String() != "192.0.2.6" || c.Paths[0].Verdict != query.VerdictAllowed {
+			t.Fatalf("order-dependent or overbroad conflict: %+v", c)
+		}
+	}
+}
+
+func TestLocate_VirtualRouterOwnership(t *testing.T) {
+	t.Parallel()
+	cfg := firewall(t, []link{{"a", "red-in", "10.0.0.1/24"}, {"b", "red-out", "192.0.2.1/24"}, {"c", "blue-in", "10.0.0.1/24"}, {"d", "blue-out", "192.0.2.1/24"}}, nil,
+		firemon.SecurityRule{ID: "red", From: []string{"red-in"}, To: []string{"red-out"}, Action: firemon.ActionPermit}).Config()
+	cfg.Semantics.DefaultVirtualRouter = "red"
+	cfg.VirtualRouters = []firemon.VirtualRouter{{Name: "red"}, {Name: "blue"}}
+	for i := range cfg.Interfaces {
+		cfg.Interfaces[i].VirtualRouter = []string{"red", "red", "blue", "blue"}[i]
+	}
+	fw, err := firemon.Compile(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var bindings []inventory.ZoneBinding
+	for _, vr := range []string{"red", "blue"} {
+		bindings = append(bindings, inventory.ZoneBinding{Firewall: "fw", VirtualRouter: vr, Zone: vr + "-in", Protected: true, Networks: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/24")}})
+	}
+	inv, err := inventory.New([]inventory.Member{{Name: "fw", Firewall: fw}}, inventory.Options{Zones: bindings})
+	if err != nil {
+		t.Fatal(err)
+	}
+	unknown := request("10.0.0.100", "192.0.2.90", "tcp/443")
+	unknown.VirtualRouter = "typo"
+	if _, err := inv.Locate(unknown); err == nil {
+		t.Fatal("unknown source VR was accepted")
+	}
+	for _, tc := range []struct {
+		vr      string
+		verdict query.Verdict
+	}{{"red", query.VerdictAllowed}, {"blue", query.VerdictDenied}, {"", query.VerdictIndeterminate}} {
+		req := request("10.0.0.100", "192.0.2.90", "tcp/443")
+		req.VirtualRouter = tc.vr
+		tr, err := inv.Locate(req)
+		if err != nil || tr.Verdict != tc.verdict || len(tr.Crossings) != 1 {
+			t.Fatalf("VR %q: %+v %v", tc.vr, tr, err)
+		}
+		c := tr.Crossings[0]
+		if tc.vr == "" {
+			if len(c.Crossed) > 0 || len(c.ZoneConflicts) == 0 || c.ZoneConflicts[0].OtherVirtualRouter == "" {
+				t.Fatalf("missing VR conflict: %+v", c)
+			}
+		} else if len(c.Paths) != 1 || c.Paths[0].VirtualRouter != tc.vr || c.Paths[0].From != tc.vr+"-in" {
+			t.Fatalf("VR scope: %+v", c.Paths)
+		}
+	}
+}
+
+func TestLocate_UnknownZoneNeverEstablishesIntrazonePermit(t *testing.T) {
+	t.Parallel()
+	fw := firewall(t, []link{{"in", "inside", "192.0.2.1/24"}}, nil)
+	req := request("10.0.0.1", "198.51.100.1", "tcp/443")
+	req.FromZone, req.ToZone = "typo", "typo"
+	inv, err := inventory.New([]inventory.Member{{Name: "fw", Firewall: fw}}, inventory.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, strict := range []bool{false, true} {
+		req.Strict = strict
+		q, err := query.New(fw, query.Options{}).Query(req)
+		if err != nil || q.Verdict != query.VerdictIndeterminate || len(q.UnknownZones) != 1 {
+			t.Fatalf("query: %+v, %v", q, err)
+		}
+		tr, err := inv.Locate(req)
+		if err != nil || tr.Verdict != query.VerdictIndeterminate || len(tr.Crossings) != 1 || len(tr.Crossings[0].Crossed) != 0 || !tr.Crossings[0].ZoneConflicts[0].UnknownZone {
+			t.Fatalf("inventory: %+v, %v", tr, err)
 		}
 	}
 }

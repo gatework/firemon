@@ -12,16 +12,16 @@ import (
 
 func TestZonesSuggest_InventoryYAML(t *testing.T) {
 	t.Parallel()
-	const base = "LAB #bridge"
-	const first = base + "-FW01-192.0.2.1"
-	const second = base + "-FW02-192.0.2.2"
+	const base = "LAB"
+	const first = base + "-FW01"
+	const second = base + "-FW02"
 	const cluster = "lab: #bridge\npeer group"
 	const zone = "inside, edge: #1"
 	raw := fmt.Sprintf("set deviceconfig system hostname lab\nset deviceconfig high-availability enabled yes\n"+
 		"set zone %q network layer2 ethernet1/1\nset zone outside network layer2 ethernet1/2\n", zone)
 	dir := t.TempDir()
-	for _, name := range []string{first, second} {
-		if err := os.WriteFile(filepath.Join(dir, name+".txt"), []byte(raw), 0o600); err != nil {
+	for i, name := range []string{first, second} {
+		if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("%s-192.0.2.%d.txt", name, i+1)), []byte(raw), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -36,27 +36,21 @@ func TestZonesSuggest_InventoryYAML(t *testing.T) {
 	standby := fmt.Sprintf("  - name: %q\n    cluster: %q\n    role: backup\n", first, cluster)
 	active := fmt.Sprintf("  - name: %q\n    cluster: %q\n    role: active\n", second, cluster)
 	pair := topology(active + standby)
-	store := t.TempDir()
-	for _, name := range []string{first, second} {
-		code, _, diag := run(t, "", "collect", "--config", filepath.Join(dir, name+".txt"), "--name", name, "--store", store)
-		if code != cli.ExitOK {
-			t.Fatalf("collect: exit %d: %s", code, diag)
-		}
-	}
+	env, id := importFirewallDir(t, dir)
 	for _, tc := range []struct {
 		name    string
 		args    []string
 		cluster string
 		roles   []string
 	}{
-		{"filename pair", []string{"--backup-dir", dir}, base, []string{"", ""}},
-		{"backup with inventory", []string{"--backup-dir", dir, "--inventory", pair}, cluster, []string{"backup", "active"}},
-		{"stored snapshots", []string{"--store", store, "--inventory", pair}, cluster, []string{"backup", "active"}},
-		{"only the standby is present", []string{"--store", store, "--inventory", topology(standby)}, cluster, []string{"backup"}},
+		{"filename pair", []string{"--snapshot", id}, base, []string{"", ""}},
+		{"backup with inventory", []string{"--snapshot", id, "--topology", pair}, cluster, []string{"backup", "active"}},
+		{"stored snapshots", []string{"--offline", "--topology", pair}, cluster, []string{"backup", "active"}},
+		{"only the standby is present", []string{"--snapshot", id, "--topology", topology(standby), "--select", first}, cluster, []string{"backup"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			code, out, diag := run(t, "", append([]string{"zones", "suggest"}, tc.args...)...)
+			code, out, diag := runEnv(t, env, "", append([]string{"zones", "suggest"}, tc.args...)...)
 			if code != cli.ExitOK {
 				t.Fatalf("exit %d: %s", code, diag)
 			}

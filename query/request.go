@@ -26,8 +26,8 @@ type Request struct {
 	// (layer-2) deployments and for asking about one zone pair.
 	FromZone string
 	ToZone   string
-	// ingressInterface retains the binding for interface-specific policy routes.
-	ingressInterface string
+	// IngressInterface identifies the physical data-plane arrival when known.
+	IngressInterface string
 	// DstDomains are destination domain names. Rules match them by their
 	// domain patterns; rules written with addresses only match them through
 	// Resolved, or are possible matches when the name is not resolved.
@@ -62,7 +62,7 @@ type Request struct {
 // ForScope evaluates the operator's complete match criteria.
 func ForScope(s firemon.Scope) Request {
 	return Request{Src: s.Src, Dst: s.Dst, Service: s.Service, FromZone: s.FromZone, ToZone: s.ToZone,
-		VirtualRouter: s.VirtualRouter, DstDomains: s.DstDomains, Applications: s.Applications, Users: s.Users, URLCategories: s.URLCategories}
+		VirtualRouter: s.VirtualRouter, IngressInterface: s.IngressInterface, DstDomains: s.DstDomains, Applications: s.Applications, Users: s.Users, URLCategories: s.URLCategories}
 }
 
 // Space returns the request as one traffic space.

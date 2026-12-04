@@ -14,7 +14,7 @@ import (
 // verifyMappingScope checks where a new NAT rule actually takes effect.
 func (n natPlan) verifyMappingScope(before, after *firemon.Firewall, id string, at time.Time) error {
 	static := n.intent.NAT.Mode == NATModeStatic
-	if !static && n.intent.FromZone == "" && n.intent.ToZone == "" && (n.postRouting || len(after.VirtualRouters()) <= 1) {
+	if !static && n.intent.IngressInterface == "" && n.intent.FromZone == "" && n.intent.ToZone == "" && (n.postRouting || len(after.VirtualRouters()) <= 1) {
 		return nil
 	}
 	names := n.ingresses(after)
@@ -42,23 +42,36 @@ func (n natPlan) verifyMappingScope(before, after *firemon.Firewall, id string, 
 }
 
 func (n natPlan) mayTranslate(p query.Path, id string) bool {
-	if slices.ContainsFunc(p.NATUncertain, func(r query.NATRef) bool { return r.ID() == id }) {
+	matches := func(rule *firemon.NATRule) bool {
+		if rule == nil || rule.Spec().ID != id {
+			return false
+		}
+		if !n.postRouting {
+			return true // A single NAT list has one ID namespace.
+		}
+		side := firemon.NATKindDestination
+		if n.intent.NAT.Mode == NATModeSource {
+			side = firemon.NATKindSource
+		}
+		return rule.InVirtualRouter(n.req.VirtualRouter) && rule.Spec().TableSide() == side
+	}
+	if slices.ContainsFunc(p.NATUncertain, func(r query.NATRef) bool { return matches(r.Rule) }) {
 		return true
 	}
 	if n.intent.NAT.Mode == NATModeSource {
-		return slices.ContainsFunc(p.SourceNAT, func(h query.NATHit) bool { return h.Rule != nil && h.Rule.Spec().ID == id })
+		return slices.ContainsFunc(p.SourceNAT, func(h query.NATHit) bool { return matches(h.Rule) })
 	}
-	return p.DestinationNAT != nil && p.DestinationNAT.Rule != nil && p.DestinationNAT.Rule.Spec().ID == id
+	return p.DestinationNAT != nil && matches(p.DestinationNAT.Rule)
 }
 
 func (n natPlan) onRequestedPath(p query.Path) bool {
-	return p.VirtualRouter == n.req.VirtualRouter &&
+	return p.VirtualRouter == n.req.VirtualRouter && (n.intent.IngressInterface == "" || n.intent.IngressInterface == p.Ingress) &&
 		(n.intent.FromZone == "" || n.intent.FromZone == p.From) && (n.intent.ToZone == "" || n.intent.ToZone == p.To)
 }
 
 func (n natPlan) ingresses(fw *firemon.Firewall) []string {
 	var names []string
-	for _, iface := range fw.Config().Interfaces {
+	for _, iface := range fw.Interfaces() {
 		if iface.Management || iface.Zone == "" && len(iface.Addresses) == 0 {
 			continue
 		}

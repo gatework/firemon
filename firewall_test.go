@@ -169,3 +169,38 @@ func TestConfig_CloneIsDeep(t *testing.T) {
 		t.Fatal("clone shares memory with the original")
 	}
 }
+
+func TestNATNativeTablePositions(t *testing.T) {
+	t.Parallel()
+	cfg := sampleConfig()
+	translation := firemon.Translation{Mode: firemon.TranslationModeAddress, Addresses: []firemon.AddressRef{firemon.NamedAddress("web")}}
+	cfg.DynamicNATs = []firemon.DynamicNAT{
+		{ID: "pair", Precedence: 40, VirtualRouter: "a", TranslatedSource: translation},
+		{ID: "disabled", Precedence: 10, VirtualRouter: "b", TranslatedSource: translation, Disabled: true},
+		{ID: "publish", Precedence: 25, VirtualRouter: "a", TranslatedDestination: translation},
+		{ID: "egress", Precedence: 50, VirtualRouter: "a", TranslatedSource: translation},
+	}
+	m := cfg.StaticNATs[0]
+	m.ID, m.Precedence, m.VirtualRouter = "standalone", 20, "a"
+	reverse := m
+	reverse.ID, reverse.Precedence, reverse.InboundOnly = "pair", 40, true
+	cfg.StaticNATs = []firemon.StaticNAT{m, reverse}
+	for _, test := range []struct {
+		order     firemon.NATOrder
+		positions [6]int // four dynamic, two static, in their declaration order
+	}{
+		{firemon.NATOrderSeparate, [6]int{0, 0, 0, 1, 0, 1}},
+		{firemon.NATOrderSingle, [6]int{3, 0, 2, 4, 1, 3}},
+	} {
+		cfg.Semantics.NATOrder = test.order
+		fw, err := firemon.Compile(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d, s := fw.NATRules(), fw.StaticNATs()
+		got := [6]int{d[0].Position(), d[1].Position(), d[2].Position(), d[3].Position(), s[0].Position(), s[1].Position()}
+		if got != test.positions {
+			t.Errorf("%s physical positions %v, want %v", test.order, got, test.positions)
+		}
+	}
+}

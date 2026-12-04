@@ -22,9 +22,9 @@ A self-review on the configuration backups (22 firewalls, 13 clusters) found fou
   - Priorities rank each firewall's costliest factor by points × log10(1 + items affected), so a share of a large rulebase outranks the same share of a handful of rules. Each priority supplies the command to reproduce its assessment with the same source, settings and service definitions.
 - **`converge` and `audit` answer with a summary** per firewall: rules that never take effect by reason, objects, mergeable rules, what needs review, and what a verified cleanup can remove.
   - `-v` lists the findings with their selectors.
-  - `--plan --out DIR` writes `<device>-cleanup.txt` and `<device>-rollback.txt`. Ordinary ASCII device names retain their spelling. Other names use a reversible Base32 encoding with a reserved `@` prefix. Long encodings use subdirectories. Case-only conflicts with a selected or existing filename stop the export before any script is replaced.
+  - `converge plan --out DIR` writes `<device>-cleanup.txt` and `<device>-rollback.txt`. Ordinary ASCII device names retain their spelling. Other names use a reversible Base32 encoding with a reserved `@` prefix. Long encodings use subdirectories. Case-only conflicts with a selected or existing filename stop the export before any script is replaced.
   - Each device's rollback and command files are staged together. During replacement, the command file becomes available after its matching rollback file is durable. If publication stops between files, the CLI reports the recovery directory.
-  - `--cluster` narrows the fleet. `converge --inventory` accepts a backup directory.
+  - `--cluster` narrows the fleet. `converge --backup-dir` reads device backups and `--inventory` supplies zone and HA bindings.
 - **Application-aware coverage.** A rule whose only unresolved part is its applications takes part in coverage analysis.
   - An earlier rule covers it when it covers its five-tuple and either matches any application or admits every application it names (groups expanded).
   - A rule for any application is never covered by one restricted to applications.
@@ -37,4 +37,4 @@ A self-review on the configuration backups (22 firewalls, 13 clusters) found fou
 
 ## Consequences
 
-On the corpus, coverage analysis now completes on every firewall (it was cut short on ten rules). Redundant and shadowed findings grew where application rules are involved (LAB9-IN: 115 redundant, 51 shadowed). The fleet health review takes about one second. The wide query fell from 1.7 s to 0.76 s once report building gathers spaces instead of merging regions piece by piece. Verified cleanup plans take about one second, most of it the per-rule verification, which is kept exhaustive.
+On the corpus, coverage analysis now completes on every firewall (it was cut short on ten rules). Redundant and shadowed findings grew where application rules are involved (one firewall had 115 redundant and 51 shadowed findings). The fleet health review takes about one second. The wide query fell from 1.7 s to 0.76 s once report building gathers spaces instead of merging regions piece by piece. Verified cleanup plans take about one second, most of it the per-rule verification, which is kept exhaustive.

@@ -52,14 +52,16 @@ func (e *search) pathsFromIngress(req Request, in hop, table *firemon.RoutingTab
 			outs, lost := e.routedEgress(req, table, rt, unknownDst)
 			unrouted = unrouted.Union(lost)
 			for _, out := range outs {
-				if !e.admit() {
-					return paths, unrouted, true
-				}
 				path := e.routedPath(in, out, rt)
 				if unknownDst && pc.dstHit == nil {
 					path.checkDomainSourceNAT()
 				}
-				paths = append(paths, path)
+				for part := range path.sourceParts(e.fw.Semantics().PolicyDestination) {
+					if !e.admit() {
+						return paths, unrouted, true
+					}
+					paths = append(paths, part)
+				}
 			}
 		}
 	}
@@ -103,6 +105,9 @@ func (e *Engine) path(in, out hop, pc natPiece) Path {
 		Original: original, Policy: policy, Translated: translated, NATUncertain: slices.Clone(pc.uncertain),
 		NATSkipped: slices.Clone(pc.skipped),
 	}
+	if pc.exempt != nil {
+		p.Exemptions = []NATHit{exemptHit(pc.exempt, traffic.NewRegion(original))}
+	}
 	if pc.dstHit != nil {
 		hit := *pc.dstHit
 		hit.Space, hit.Translated = traffic.NewRegion(original), translated.Dst
@@ -114,15 +119,9 @@ func (e *Engine) path(in, out hop, pc natPiece) Path {
 		if hit.Static != nil {
 			hit.Translated = hit.Static.ToMapped(original.Src)
 		}
-		if hit.Translated.IsEmpty() && hit.Rule != nil {
-			hit.Translated = e.interfaceAddresses(out.iface)
-			if hit.Translated.IsEmpty() {
-				p.NATUncertain = append(p.NATUncertain, NATRef{Rule: hit.Rule})
-			}
-		}
-		p.SourceNAT = []NATHit{hit}
+		e.recordSourceNAT(&p, hit, original.Src, out.iface)
 	}
-	if e.fw.Semantics().NATOrder != firemon.NATOrderSingle {
+	if pc.srcHit == nil && e.fw.Semantics().NATOrder != firemon.NATOrderSingle {
 		e.sourceNAT(&p, translated, in, out)
 	}
 	return p
@@ -135,7 +134,14 @@ func (e *Engine) routedEgress(req Request, table *firemon.RoutingTable, rt route
 		if unknownDst && req.ToZone != "" && rt.piece.dstHit == nil {
 			table = nil // no DNS answer selects an interface of the declared zone
 		}
-		return e.egress(req, table, rt.piece.translated.Dst)
+		outs, lost := e.egress(req, table, rt.piece.translated.Dst)
+		if !lost.IsEmpty() && rt.piece.uncertainDestination {
+			// An unresolved destination translation may select a different
+			// route. Keep its evidence on the path with an unknown egress.
+			outs = append(outs, hop{vr: req.VirtualRouter, prefixLen: -1, addrs: lost})
+			return outs, traffic.AddressSet{}
+		}
+		return outs, lost
 	}
 	if rt.out.iface == "" {
 		return nil, rt.piece.translated.Dst // next hop unreachable: dropped
@@ -159,8 +165,8 @@ func (e *Engine) routedPath(in, out hop, rt routed) Path {
 // ingress partitions the sources by the interface that routes back to them.
 func (e *Engine) ingress(req Request, table *firemon.RoutingTable) []hop {
 	if req.FromZone != "" {
-		if req.ingressInterface != "" {
-			return []hop{{vr: req.VirtualRouter, zone: req.FromZone, iface: req.ingressInterface, prefixLen: -1, addrs: req.Src}}
+		if req.IngressInterface != "" {
+			return []hop{{vr: req.VirtualRouter, zone: req.FromZone, iface: req.IngressInterface, prefixLen: -1, addrs: req.Src}}
 		}
 		return e.zoneHops(table, req.VirtualRouter, req.FromZone, req.Src, true)
 	}

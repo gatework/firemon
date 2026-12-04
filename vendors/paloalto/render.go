@@ -16,8 +16,14 @@ import (
 // Renderer writes design plans as PAN-OS set commands.
 type Renderer struct{}
 
+// ErrChangeVirtualSystem reports an unqualified change outside the default policy namespace.
+var ErrChangeVirtualSystem = errors.New("paloalto: change commands require the default virtual system")
+
 // Render returns the commands of plan's changes and their rollback.
 func (Renderer) Render(plan *design.Plan) (design.Script, error) {
+	if plan.VirtualSystem != "" && len(plan.Changes) != 0 {
+		return design.Script{}, fmt.Errorf("%w: %q", ErrChangeVirtualSystem, plan.VirtualSystem)
+	}
 	var s design.Script
 	var rollback [][]string
 	for _, ch := range plan.Changes {
@@ -272,7 +278,7 @@ func portListText(ports traffic.PortSet) string {
 }
 
 // DeployCommands returns the rendered set commands followed by
-// CommitCommand: the deployment session collects the set commands and
+// CommitCommand: the deployment session submits the set commands and
 // commits them atomically as one candidate batch.
 func DeployCommands(s design.Script) []string {
 	if len(s.Commands) == 0 {
@@ -281,8 +287,8 @@ func DeployCommands(s design.Script) []string {
 	return append(slices.Clone(s.Commands), CommitCommand)
 }
 
-// CommitCommand ends a deployment: the session commits the set commands
-// before it as one candidate batch.
+// CommitCommand ends a deployment: the session sends the preceding commands
+// as one native candidate batch.
 const CommitCommand = "commit"
 
 // maxNameLength is the PAN-OS limit for object and rule names.

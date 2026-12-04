@@ -7,8 +7,11 @@ import (
 	"regexp"
 
 	"github.com/gatework/firemon"
-	"github.com/gatework/firemon/adapter/filestore"
+
 	"github.com/gatework/firemon/intake"
+	"github.com/gatework/firemon/internal/bootstrap"
+	"github.com/gatework/netops/config"
+	"github.com/gatework/netops/term"
 )
 
 // vendor parses a vendor flag with a Chinese error that says what to set.
@@ -26,18 +29,10 @@ func vendor(flag, value string) (firemon.Vendor, error) {
 	}
 }
 
-// snapshotError explains a snapshot that cannot be loaded.
-func snapshotError(err error, name, store string) error {
-	if errors.Is(err, filestore.ErrNotFound) {
-		return &usageError{fmt.Errorf("快照 %s 不存在（快照目录 %s）：先用 firemon collect --name %s 保存，或用 --snapshot-store 指定快照目录", name, store, name)}
-	}
-	return fmt.Errorf("读取快照 %s 失败：%w", name, err)
-}
-
 // inventoryError explains an inventory file that cannot be read.
 func inventoryError(err error, path string) error {
 	if errors.Is(err, fs.ErrNotExist) {
-		return &usageError{fmt.Errorf("找不到设备清单文件 %s：用 --inventory 指定，或设置环境变量 FIREMON_INVENTORY", path)}
+		return &usageError{fmt.Errorf("找不到设备清单文件 %s：用 --topology 指定，或设置环境变量 FIREMON_TOPOLOGY", path)}
 	}
 	return &usageError{fmt.Errorf("设备清单文件 %s 有误：%w", path, err)}
 }
@@ -52,7 +47,8 @@ var cobraErrors = []struct {
 	{regexp.MustCompile(`unknown flag: (\S+)`), "未知参数：$1"},
 	{regexp.MustCompile(`unknown shorthand flag: '(.)' in (\S+)`), "未知参数：-$1（$2）"},
 	{regexp.MustCompile(`flag needs an argument: (\S+)`), "参数 $1 需要一个值"},
-	{regexp.MustCompile(`invalid argument "([^"]*)" for "([^"]*)" flag: .*`), "参数 $2 的值 \"$1\" 无效"},
+	{regexp.MustCompile(`invalid argument "([^"]*)" for "([^"]*)" flag: [^（]*`), "参数 $2 的值 \"$1\" 无效"},
+	{regexp.MustCompile(`accepts 1 arg\(s\), received \d+`), "需要一个位置参数，请按命令帮助填写"},
 	{regexp.MustCompile(`accepts 0 arg\(s\), received \d+`), "不接受位置参数，请用 --参数名 值 的形式输入"},
 	{regexp.MustCompile(`accepts at most (\d+) arg\(s\), received (\d+)`), "最多接受 $1 个位置参数，实际给了 $2 个"},
 }
@@ -60,7 +56,14 @@ var cobraErrors = []struct {
 // localizeError writes an error for the operator: cobra's argument errors
 // and file errors in Chinese, everything else as it is.
 func localizeError(err error) string {
+	if read, ok := errors.AsType[*evidenceReadError](err); ok && errors.Is(err, config.ErrNotArchived) {
+		return fmt.Sprintf("尚未采集设备 %s 的配置，请先运行 firemon collect", term.SingleLine(read.freshness.Device))
+	}
 	switch {
+	case errors.Is(err, bootstrap.ErrMultipleVirtualSystems):
+		return "配置包含多个虚拟系统，请分别提供各虚拟系统的配置再核对策略"
+	case errors.Is(err, bootstrap.ErrChangeVirtualSystem):
+		return "当前策略属于非默认虚拟系统，变更命令需要在该虚拟系统内单独审阅"
 	case errors.Is(err, intake.ErrFamilyMismatch):
 		return "源和目的的地址族不同（IPv4 与 IPv6）：没有报文会从一端到另一端，请检查输入"
 	case errors.Is(err, intake.ErrAmbiguousService):

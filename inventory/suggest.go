@@ -27,9 +27,11 @@ type ZoneSuggestion struct {
 
 // Suggestion is the proposal for one firewall.
 type Suggestion struct {
-	Cluster string           `json:"cluster"`
-	Members []string         `json:"members"`
-	Zones   []ZoneSuggestion `json:"zones,omitempty"`
+	Cluster string   `json:"cluster"`
+	Members []string `json:"members"`
+	// EvaluatedMember identifies the configuration from which the suggestions were inferred.
+	EvaluatedMember string           `json:"evaluated_member"`
+	Zones           []ZoneSuggestion `json:"zones,omitempty"`
 	// DeclaredActive contains only members whose inventory role was stated.
 	// True means active, false means backup.
 	DeclaredActive map[string]bool `json:"-"`
@@ -53,7 +55,7 @@ const (
 // SuggestZones proposes zone bindings for the clusters that bridge traffic
 // and declare no networks, in cluster order.
 func (inv *Inventory) SuggestZones() []Suggestion {
-	var out []Suggestion
+	out := []Suggestion{}
 	for _, cluster := range inv.Clusters() {
 		m := inv.primary(cluster)
 		if m == nil || !m.fw.Bridges() || inv.declared(cluster) {
@@ -61,6 +63,7 @@ func (inv *Inventory) SuggestZones() []Suggestion {
 		}
 		s := suggestFor(m.fw)
 		s.Cluster = cluster
+		s.EvaluatedMember = m.name
 		s.DeclaredActive = make(map[string]bool)
 		for _, peer := range inv.members {
 			if peer.cluster != cluster {
@@ -100,7 +103,7 @@ func suggestFor(fw *firemon.Firewall) Suggestion {
 // bridgeZones are the layer-2 zones with interfaces.
 func bridgeZones(fw *firemon.Firewall) []string {
 	var zones []string
-	for _, z := range fw.Config().Zones {
+	for _, z := range fw.Zones() {
 		if z.Mode == firemon.ZoneModeLayer2 && fw.ZoneInterfaceCount(z.Name) > 0 {
 			zones = append(zones, z.Name)
 		}

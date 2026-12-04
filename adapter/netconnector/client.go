@@ -15,6 +15,7 @@ import (
 	"github.com/gatework/net-connector/transport/ssh"
 	"github.com/gatework/net-connector/vendors"
 
+	nboot "github.com/gatework/netops/bootstrap"
 	"github.com/gatework/netops/change"
 	"github.com/gatework/netops/credential"
 	"github.com/gatework/netops/device"
@@ -39,18 +40,42 @@ const CommitCommand = "commit"
 // ParseFunc converts running-configuration text.
 type ParseFunc func(text string) (*firemon.Config, error)
 
+// ContextParser parses within the device operation's deadline. Its vendor,
+// time zone and predefined service book are fixed for that operation.
+type ContextParser func(ctx context.Context, text string) (*firemon.Config, error)
+
+func (f ParseFunc) contextual() ContextParser {
+	if f == nil {
+		return nil
+	}
+	return func(ctx context.Context, raw string) (*firemon.Config, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, fmt.Errorf("netconnector: parse configuration: %w", err)
+		}
+		cfg, err := f(raw)
+		if err != nil {
+			return nil, err
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, fmt.Errorf("netconnector: parse configuration: %w", err)
+		}
+		return cfg, nil
+	}
+}
+
 // Client talks to one device.
 type Client struct {
 	d           *connector.Dialer
 	dev         device.Device
 	vendor      firemon.Vendor
-	parse       ParseFunc
+	parse       ContextParser
 	roleCommand string
 	readRole    func(string, string) firemon.HARole
 }
 
 // SSHConfig contains the SSH settings accepted by the operator interface.
 type SSHConfig struct {
+	SSH                                      nboot.SSHSettings
 	Recorder                                 *record.Recorder
 	Host, Username, Password, EnablePassword string
 	IdentityFile, KeyPassphrase              string
@@ -78,12 +103,17 @@ func (s *SSHConfig) SetRecorderFromEnv(environ map[string]string) error {
 // Host keys are checked strictly against KnownHosts (default
 // ~/.ssh/known_hosts).
 func NewSSH(vendor firemon.Vendor, s SSHConfig, parse ParseFunc) (*Client, error) {
-	sd, err := ssh.New(ssh.Options{KnownHosts: s.KnownHosts})
+	return NewSSHWithParser(vendor, s, parse.contextual())
+}
+
+// NewSSHWithParser passes the live operation context to the configuration parser.
+func NewSSHWithParser(vendor firemon.Vendor, s SSHConfig, parse ContextParser) (*Client, error) {
+	sd, err := ssh.New(ssh.Options{KnownHosts: s.KnownHosts, HostKeys: ssh.Strict, Jump: s.SSH.Jump, Timeout: s.SSH.LoginTimeout, Legacy: s.SSH.Legacy})
 	if err != nil {
 		return nil, fmt.Errorf("netconnector: %w", err)
 	}
 	creds := credential.Static{IdentityFile: s.IdentityFile, KeyPassphrase: secret.New(s.KeyPassphrase), Username: s.Username, Password: secret.New(s.Password), EnablePassword: secret.New(s.EnablePassword)}
-	c, err := newClient(vendor, s.Host, sd, creds, s.Port, s.CommandTimeout, parse, s.Recorder)
+	c, err := newClient(vendor, s.Host, transport.Retrying{Dialer: sd, Retries: s.SSH.ConnectRetries}, creds, s.Port, s.CommandTimeout, parse, s.Recorder)
 	if err != nil {
 		return nil, err
 	}
@@ -94,34 +124,31 @@ func NewSSH(vendor firemon.Vendor, s SSHConfig, parse ParseFunc) (*Client, error
 // New returns a client for the device at host, reached through t. parse
 // converts the running configuration of vendor.
 func New(vendor firemon.Vendor, host string, t transport.Dialer, creds credential.Provider, port int, timeout time.Duration, parse ParseFunc) (*Client, error) {
+	return NewWithParser(vendor, host, t, creds, port, timeout, parse.contextual())
+}
+
+// NewWithParser constructs a transport client whose parser can stop during a read.
+func NewWithParser(vendor firemon.Vendor, host string, t transport.Dialer, creds credential.Provider, port int, timeout time.Duration, parse ContextParser) (*Client, error) {
 	return newClient(vendor, host, t, creds, port, timeout, parse, nil)
 }
 
-func newClient(vendor firemon.Vendor, host string, t transport.Dialer, creds credential.Provider, port int, timeout time.Duration, parse ParseFunc, recorder *record.Recorder) (*Client, error) {
+func newClient(vendor firemon.Vendor, host string, t transport.Dialer, creds credential.Provider, port int, timeout time.Duration, parse ContextParser, recorder *record.Recorder) (*Client, error) {
 	dev, err := Target(vendor, host)
 	if err != nil {
 		return nil, err
 	}
-	d, err := connector.NewDialer(connector.Options{Recorder: recorder, Registry: vendors.Builtin(), Credentials: creds, Transport: t, Port: port, Timeout: timeout})
+	d, err := connector.NewDialer(connector.Options{Identity: connector.IdentityEnforce, Recorder: recorder, Registry: vendors.Builtin(), Credentials: creds, Transport: t, Port: port, Timeout: timeout})
 	if err != nil {
 		return nil, fmt.Errorf("netconnector: %w", err)
 	}
 	return &Client{d: d, dev: dev, vendor: vendor, parse: parse}, nil
 }
 
-// PlatformKey returns the connector platform used for device credentials.
-func PlatformKey(v firemon.Vendor) (string, error) {
-	if platform := v.PlatformKey(); platform != "" {
-		return platform, nil
-	}
-	return "", ErrUnsupportedVendor
-}
-
 // Target returns the physical device identity used by collection, review and deployment.
 func Target(vendor firemon.Vendor, host string) (device.Device, error) {
-	platform, err := PlatformKey(vendor)
-	if err != nil {
-		return device.Device{}, err
+	platform := vendor.PlatformKey()
+	if platform == "" {
+		return device.Device{}, ErrUnsupportedVendor
 	}
 	addr, err := netip.ParseAddr(host)
 	if err != nil {
@@ -147,33 +174,39 @@ func (c *Client) Show(ctx context.Context, command string) (string, error) {
 }
 
 // ReadHits reads counters between two configuration observations on one
-// connection. Only a stable configuration can identify the observed rules.
-func (c *Client) ReadHits(ctx context.Context, command string, parse func(string) (hits.Snapshot, error)) (hits.Snapshot, error) {
-	if c.parse == nil || parse == nil {
+// connection. The observed policy namespace determines the command and parser.
+// Only a stable configuration can identify the observed rules.
+func (c *Client) ReadHits(ctx context.Context, command func(virtualSystem string) (string, error), parse func(virtualSystem, output string) (hits.Snapshot, error)) (hits.Snapshot, error) {
+	if c.parse == nil || parse == nil || command == nil {
 		return hits.Snapshot{}, errors.New("netconnector: configuration and counter parsers required")
 	}
 	var snap hits.Snapshot
 	err := c.with(ctx, func(ctx context.Context, s *connector.Session) error {
-		before, err := c.runningFingerprint(ctx, s)
+		capture := &session{s: s, vendor: c.vendor, parse: c.parse}
+		before, err := capture.Read(ctx)
 		if err != nil {
 			return err
 		}
-		out, err := s.Show(ctx, command)
+		line, err := command(before.VirtualSystem())
 		if err != nil {
 			return err
 		}
-		snap, err = parse(out)
+		out, err := s.Show(ctx, line)
 		if err != nil {
 			return err
 		}
-		after, err := c.runningFingerprint(ctx, s)
+		snap, err = parse(before.VirtualSystem(), out)
 		if err != nil {
 			return err
 		}
-		if after != before {
+		after, err := capture.Read(ctx)
+		if err != nil {
+			return err
+		}
+		if after.Fingerprint() != before.Fingerprint() {
 			return ErrHitsDrift
 		}
-		snap.Host, snap.Vendor, snap.Fingerprint = c.dev.Mgmt.String(), c.vendor, before
+		snap.Host, snap.Vendor, snap.Fingerprint = c.dev.Mgmt.String(), c.vendor, before.Fingerprint()
 		return nil
 	})
 	if err != nil {
@@ -229,9 +262,20 @@ func WithVersion(text, info string) string {
 // Open lends one session for a deployment and reports the operation and
 // close errors separately, as apply.Settle needs.
 func (c *Client) Open(ctx context.Context, run func(context.Context, deploy.Session) error) (opErr, closeErr error) {
-	return c.d.Open(ctx, c.dev, func(ctx context.Context, s *connector.Session) error {
-		return run(ctx, &session{s: s, vendor: c.vendor, parse: c.parse, roleCommand: c.roleCommand, readRole: c.readRole})
-	})
+	return c.OpenTarget(c.dev)(ctx, run)
+}
+
+// OpenTarget uses the inventory identity for login checks and authorization.
+func (c *Client) OpenTarget(target device.Device) deploy.Opener {
+	target = target.Clone()
+	return func(ctx context.Context, run func(context.Context, deploy.Session) error) (error, error) {
+		if target.Mgmt.Unmap() != c.dev.Mgmt || target.Platform != c.dev.Platform {
+			return errors.New("netconnector: reviewed target differs from endpoint"), nil
+		}
+		return c.d.Open(ctx, target, func(ctx context.Context, s *connector.Session) error {
+			return run(ctx, &session{s: s, vendor: c.vendor, parse: c.parse, roleCommand: c.roleCommand, readRole: c.readRole})
+		})
+	}
 }
 
 func (c *Client) with(ctx context.Context, run func(context.Context, *connector.Session) error) error {
@@ -239,67 +283,65 @@ func (c *Client) with(ctx context.Context, run func(context.Context, *connector.
 	return errors.Join(opErr, closeErr)
 }
 
-func (c *Client) runningFingerprint(ctx context.Context, s configSource) (string, error) {
-	raw, err := readConfig(ctx, s, c.vendor)
-	if err != nil {
-		return "", err
-	}
-	cfg, err := c.parse(raw)
-	if err != nil {
-		return "", err
-	}
-	fw, err := firemon.Compile(cfg)
-	if err != nil {
-		return "", err
-	}
-	if fw.Vendor() != c.vendor {
-		return "", errors.New("netconnector: configuration vendor differs from counter target")
-	}
-	return fw.Fingerprint(), nil
-}
-
 // session adapts one connector session to apply.Session.
 type session struct {
 	s                                *connector.Session
 	vendor                           firemon.Vendor
-	parse                            ParseFunc
+	parse                            ContextParser
 	roleCommand                      string
 	readRole                         func(string, string) firemon.HARole
 	raw                              string
-	config                           *firemon.Config
+	firewall                         *firemon.Firewall
+	observedAt                       time.Time
 	commitAttempted, commitConfirmed bool
-	pending                          []string // PAN-OS set commands awaiting the commit
 }
 
-// Read reads and parses the running configuration.
-func (s *session) Read(ctx context.Context) (*firemon.Config, error) {
+// Read observes the device on every call. Identical bytes on this session
+// share the immutable model while retaining the new observation time.
+func (s *session) Read(ctx context.Context) (*firemon.Firewall, error) {
+	if s.parse == nil {
+		return nil, errors.New("netconnector: configuration parser required")
+	}
 	text, err := readConfig(ctx, s.s, s.vendor)
 	if err != nil {
 		return nil, err
 	}
-	cfg, err := s.parse(text)
-	if err == nil {
-		s.raw, s.config = text, cfg
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("netconnector: observing running configuration: %w", err)
 	}
-	return cfg, err
+	at := time.Now().UTC()
+	if s.firewall != nil && s.raw == text {
+		s.observedAt = at
+		return s.firewall, nil
+	}
+	cfg, err := s.parse(ctx, text)
+	if err != nil {
+		return nil, err
+	}
+	fw, err := firemon.Compile(cfg)
+	if err != nil {
+		return nil, err
+	}
+	if fw.Vendor() != s.vendor {
+		return nil, errors.New("netconnector: configuration vendor differs from the target")
+	}
+	s.raw, s.firewall, s.observedAt = text, fw, at
+	return fw, nil
 }
 
-// Write sends one deployment write. Hillstone lines go to the device one at
-// a time. PAN-OS set commands are collected and sent with CommitCommand as
-// one candidate batch whose commit the device must confirm.
+// Write sends a running-configuration command. Candidate changes require the full batch.
 func (s *session) Write(ctx context.Context, cmd change.Command) error {
-	if s.vendor != firemon.VendorPaloAlto {
-		return s.s.Write(ctx, cmd)
+	if s.vendor == firemon.VendorPaloAlto {
+		return failure.New(failure.CodeInvalid, "netconnector: candidate batch required")
 	}
-	if cmd.Text != CommitCommand {
-		s.pending = append(s.pending, cmd.Text)
-		return nil
+	return s.s.Write(ctx, cmd)
+}
+
+// Commit submits one candidate transaction and returns its device acknowledgement.
+func (s *session) Commit(ctx context.Context, body []string) error {
+	if s.vendor != firemon.VendorPaloAlto || len(body) == 0 {
+		return failure.New(failure.CodeInvalid, "netconnector: invalid candidate batch")
 	}
-	if len(s.pending) == 0 {
-		return failure.New(failure.CodeInvalid, "netconnector: empty commit")
-	}
-	body := s.pending
-	s.pending = nil
 	s.commitAttempted = true
 	_, err := s.s.Commit(ctx, body, driver.CommitOptions{})
 	s.commitConfirmed = err == nil
@@ -355,4 +397,6 @@ func (s *session) CommitState() (bool, bool, bool) {
 }
 
 // Readback returns the last configuration read on this connection.
-func (s *session) Readback() (*firemon.Config, string) { return s.config, s.raw }
+func (s *session) Readback() (*firemon.Firewall, string, time.Time) {
+	return s.firewall, s.raw, s.observedAt
+}

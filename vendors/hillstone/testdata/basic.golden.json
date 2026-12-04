@@ -1825,6 +1825,18 @@
       "  description \"dmz web farm\"",
       "exit"
     ],
+    "nat:\"trust-vr\"/destination/1": [
+      "  dnatrule id 1 from address-book \"Any\" to ip 198.51.100.80/32 service \"HTTP\" trans-to ip 172.16.0.10 port 8080 "
+    ],
+    "nat:\"trust-vr\"/source/1": [
+      "  snatrule id 1 from address-book \"lan\" to address-book \"Any\" service \"Any\" eif ethernet0/0 trans-to eif-ip mode dynamicport log "
+    ],
+    "nat:\"trust-vr\"/source/2": [
+      "  snatrule id 2 from ip 10.1.0.0/16 to address-book \"Any\" service \"Any\" eif ethernet0/0 trans-to ip 198.51.100.7 mode dynamicport sticky disable "
+    ],
+    "nat:\"trust-vr\"/unset/1": [
+      "  bnatrule id 1 virtual ip 198.51.100.10/32 real ip 172.16.0.11/32 "
+    ],
     "rule:1": [
       "rule id 1",
       "  action permit",

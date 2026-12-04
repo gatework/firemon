@@ -13,10 +13,6 @@ import (
 	"github.com/gatework/firemon/query"
 )
 
-// ErrUnsupported reports an inventory feature locating does not honour
-// yet, rejected rather than ignored.
-var ErrUnsupported = errors.New("inventory: not supported yet")
-
 // ErrDuplicate reports two members with the same name.
 var ErrDuplicate = errors.New("inventory: duplicate firewall name")
 
@@ -52,8 +48,7 @@ type Member struct {
 // of its zones (the protected networks of an operator inventory).
 type Protection struct {
 	Firewall string
-	// VirtualRouter would restrict the protection to one routing context;
-	// New rejects it until locating honours routing contexts.
+	// VirtualRouter selects the protected routing context. Empty selects the device default.
 	VirtualRouter string
 	Zone          string
 	Networks      []netip.Prefix
@@ -67,8 +62,7 @@ type Protection struct {
 // untrust = 0.0.0.0/0.
 type ZoneBinding struct {
 	Firewall string
-	// VirtualRouter would restrict the binding to one routing context; New
-	// rejects it until locating honours routing contexts.
+	// VirtualRouter scopes the binding to one routing context. Empty selects the device default.
 	VirtualRouter string
 	Zone          string
 	Networks      []netip.Prefix
@@ -91,13 +85,28 @@ type Options struct {
 type Inventory struct {
 	members []member
 	claims  []claim
+	// unselectedClaims indexes only non-default, undeclared routing contexts.
+	unselectedClaims []int
 	// bindings are each cluster's zone bindings, longest prefix first.
-	bindings  map[string][]binding
-	byAddress map[netip.Addr][]string // interface address -> clusters
+	bindings  map[routingContext][]binding
+	byAddress map[netip.Addr][]gateway // data-plane address -> receiving interfaces
 	now       func() time.Time
 	// opts and given are what New was called with, for Applied.
 	opts  Options
 	given []Member
+}
+
+type routingContext struct {
+	cluster, vr string
+}
+
+type gateway struct {
+	routingContext
+	iface, zone string
+}
+
+func (m *member) context(vr string) routingContext {
+	return routingContext{m.cluster, cmp.Or(vr, m.fw.Semantics().DefaultVirtualRouter)}
 }
 
 type member struct {
@@ -120,17 +129,7 @@ func New(members []Member, opts Options) (*Inventory, error) {
 	if now == nil {
 		now = time.Now
 	}
-	for _, p := range opts.Protections {
-		if p.VirtualRouter != "" {
-			return nil, fmt.Errorf("%w: %s: protected networks per virtual router (%s)", ErrUnsupported, p.Firewall, p.VirtualRouter)
-		}
-	}
-	for _, z := range opts.Zones {
-		if z.VirtualRouter != "" {
-			return nil, fmt.Errorf("%w: %s: zone %s bound per virtual router (%s)", ErrUnsupported, z.Firewall, z.Zone, z.VirtualRouter)
-		}
-	}
-	inv := &Inventory{now: now, byAddress: map[netip.Addr][]string{}, opts: opts, given: slices.Clone(members)}
+	inv := &Inventory{now: now, byAddress: map[netip.Addr][]gateway{}, opts: opts, given: slices.Clone(members)}
 	for _, m := range members {
 		if slices.ContainsFunc(inv.members, func(x member) bool { return x.name == m.Name }) {
 			return nil, fmt.Errorf("%w: %q", ErrDuplicate, m.Name)
@@ -149,10 +148,17 @@ func New(members []Member, opts Options) (*Inventory, error) {
 	}
 	slices.SortFunc(inv.members, func(a, b member) int { return cmp.Compare(a.name, b.name) })
 	for _, m := range inv.members {
-		for _, ifc := range m.fw.Config().Interfaces {
+		if inv.primary(m.cluster).name != m.name {
+			continue
+		}
+		for _, ifc := range m.fw.Interfaces() {
+			if ifc.Management || ifc.Zone == "" {
+				continue
+			}
+			next := gateway{routingContext: m.context(ifc.VirtualRouter), iface: ifc.Name, zone: ifc.Zone}
 			for _, p := range ifc.Addresses {
-				if !slices.Contains(inv.byAddress[p.Addr()], m.cluster) {
-					inv.byAddress[p.Addr()] = append(inv.byAddress[p.Addr()], m.cluster)
+				if !slices.Contains(inv.byAddress[p.Addr()], next) {
+					inv.byAddress[p.Addr()] = append(inv.byAddress[p.Addr()], next)
 				}
 			}
 		}
@@ -160,7 +166,7 @@ func New(members []Member, opts Options) (*Inventory, error) {
 	protections := slices.Clone(opts.Protections)
 	for _, z := range opts.Zones {
 		if z.Protected {
-			protections = append(protections, Protection{Firewall: z.Firewall, Zone: z.Zone, Networks: z.Networks, Exclude: z.Exclude})
+			protections = append(protections, Protection{Firewall: z.Firewall, VirtualRouter: z.VirtualRouter, Zone: z.Zone, Networks: z.Networks, Exclude: z.Exclude})
 		}
 	}
 	claims, err := inv.buildClaims(protections)
@@ -168,6 +174,7 @@ func New(members []Member, opts Options) (*Inventory, error) {
 		return nil, err
 	}
 	inv.claims = claims
+	inv.unselectedClaims = unselectedClaimIndices(claims)
 	if inv.bindings, err = inv.buildBindings(protections, opts.Zones); err != nil {
 		return nil, err
 	}
@@ -242,4 +249,16 @@ func (inv *Inventory) clusterMembers(cluster string) []string {
 		}
 	}
 	return out
+}
+
+func (inv *Inventory) contextOf(name, vr string) (routingContext, error) {
+	m := inv.memberNamed(name)
+	if m == nil {
+		return routingContext{}, fmt.Errorf("inventory: binding for unknown firewall %q", name)
+	}
+	m = inv.primary(m.cluster)
+	if _, ok := m.fw.RoutingTable(vr); vr != "" && !ok {
+		return routingContext{}, fmt.Errorf("inventory: %s: unknown virtual router %q", name, vr)
+	}
+	return m.context(vr), nil
 }

@@ -1,7 +1,9 @@
 package design
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"time"
 
@@ -29,17 +31,28 @@ type BlockPlan struct {
 // matches only that traffic. When every zone pair already denies all of
 // it, the plan has no change and BlockedBy names the rules that do.
 func (p *Planner) PlanBlock(intent Intent) (*BlockPlan, error) {
+	return p.PlanBlockContext(context.Background(), intent)
+}
+
+// PlanBlockContext checks cancellation between zone pairs and before returning the proof.
+func (p *Planner) PlanBlockContext(ctx context.Context, intent Intent) (*BlockPlan, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	intent = cloneIntent(intent)
 	if why := p.selectorLimit(intent); why != "" {
 		return &BlockPlan{Plan: p.unsettled(intent, why)}, nil
 	}
-	if !intent.Until.IsZero() || intent.NAT != nil || intent.FromZone != "" || intent.ToZone != "" || intent.VirtualRouter != "" {
+	if !intent.Until.IsZero() || intent.NAT != nil || intent.FromZone != "" || intent.ToZone != "" || intent.VirtualRouter != "" || intent.IngressInterface != "" {
 		return &BlockPlan{Plan: p.unsettled(intent, "a block with an expiry, NAT or routing restriction needs review")}, nil
 	}
 	space := p.blockSpace(intent)
 	at := p.now()
-	plan := &Plan{Kind: PlanKindAccess, Intent: intent, Baseline: p.fw.Fingerprint()}
-	open, by, proofErr := blocked(p.fw, space, at, intent)
+	plan := &Plan{Kind: PlanKindAccess, Intent: intent, Baseline: p.fw.Fingerprint(), VirtualSystem: p.fw.VirtualSystem()}
+	open, by, proofErr := blocked(ctx, p.fw, space, at, intent)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if proofErr != nil && intent.Schedule != "" {
 		plan.Status, plan.VerifyError = StatusIndeterminate, proofErr.Error()
 		return &BlockPlan{Plan: plan}, nil
@@ -50,11 +63,37 @@ func (p *Planner) PlanBlock(intent Intent) (*BlockPlan, error) {
 			return nil, err
 		}
 		plan.parts[0].block = &space
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		return &BlockPlan{Plan: plan, BlockedBy: by}, nil
 	}
 	if p.fw.Semantics().PortServicesOnly && !space.Service.IsAny() && !portProtocols.ContainsSet(space.Service) && !p.applicationDefault(intent, space.Service) {
 		return &BlockPlan{Plan: p.unsettled(intent, "the requested block needs a service the device cannot express")}, nil
 	}
+	space, plan.Changes = p.blockChanges(intent, space, at)
+	plan.Status = StatusChange
+	// A plan that fails verification is returned with the reason, not as
+	// an error: the caller reports it and prints no commands.
+	verr := p.verifyBlock(ctx, plan.Changes, space, intent, at)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	plan.Verified = verr == nil
+	if verr != nil {
+		plan.VerifyError = verr.Error()
+	}
+	if err := plan.recordPart(p, intent, at); err != nil {
+		return nil, err
+	}
+	plan.parts[0].block = &space
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return &BlockPlan{Plan: plan}, nil
+}
+
+func (p *Planner) blockChanges(intent Intent, space traffic.Space, at time.Time) (traffic.Space, []Change) {
 	cat := newCatalog(p.fw, p.naming)
 	cat.threshold = p.threshold
 	space.Src, space.Dst = cat.anyFor(space.Src, space.Dst), cat.anyFor(space.Dst, space.Src)
@@ -77,20 +116,7 @@ func (p *Planner) PlanBlock(intent Intent) (*BlockPlan, error) {
 	if first := firstOverlapping(p.fw, space); first != nil {
 		add.Before = first.ID()
 	}
-	plan.Changes = append(slices.Clone(cat.created), add)
-	plan.Status = StatusChange
-	// A plan that fails verification is returned with the reason, not as
-	// an error: the caller reports it and prints no commands.
-	verr := p.verifyBlock(plan.Changes, space, intent, at)
-	plan.Verified = verr == nil
-	if verr != nil {
-		plan.VerifyError = verr.Error()
-	}
-	if err := plan.recordPart(p, intent, at); err != nil {
-		return nil, err
-	}
-	plan.parts[0].block = &space
-	return &BlockPlan{Plan: plan}, nil
+	return space, append(slices.Clone(cat.created), add)
 }
 
 // blockSpace follows the query contract for the default ports of a named application.
@@ -129,7 +155,7 @@ func firstOverlapping(fw *firemon.Firewall, s traffic.Space) *firemon.Rule {
 // blocked checks for an explicit deny on every zone pair throughout the
 // requested schedule. A permanent rule covering the whole space ends the
 // search for relevant schedules, since later rules cannot decide a packet.
-func blocked(fw *firemon.Firewall, s traffic.Space, at time.Time, intent Intent) (bool, []string, error) {
+func blocked(ctx context.Context, fw *firemon.Firewall, s traffic.Space, at time.Time, intent Intent) (bool, []string, error) {
 	var timed []*firemon.Rule
 	for _, r := range fw.Rules() {
 		if r.Ignored() || !r.Bound().Overlaps(s) {
@@ -156,7 +182,10 @@ func blocked(fw *firemon.Firewall, s traffic.Space, at time.Time, intent Intent)
 		if len(intent.Applications) > 0 {
 			app = intent.Applications[0]
 		}
-		open, by := blockedAt(e, zones, s, app, instant)
+		open, by, err := blockedAt(ctx, e, zones, s, app, instant)
+		if err != nil {
+			return true, nil, err
+		}
 		if open {
 			return true, nil, nil
 		}
@@ -169,55 +198,46 @@ func blocked(fw *firemon.Firewall, s traffic.Space, at time.Time, intent Intent)
 	return false, rules, nil
 }
 
-func blockedAt(e *query.Engine, zones []string, s traffic.Space, app string, at time.Time) (open bool, by []string) {
-	// Zone pairs are independent: each keeps only its outcome, read back
-	// in order so the result does not depend on scheduling.
-	type pair struct {
-		open bool
-		by   []string
-	}
-	pairs := make([]pair, len(zones)*len(zones))
-	query.Each(len(pairs), func(i int) {
-		path := e.EvaluateApplication(zones[i/len(zones)], zones[i%len(zones)], s, app, at)
-		if path.Incomplete {
-			pairs[i].open = true
-			return
-		}
-		for _, d := range path.Decisions {
-			switch {
-			case d.Outcome != query.OutcomeDeny:
-				// Permitted, possibly permitted, or denied only by the
-				// default: a block needs a rule of its own, which a permit
-				// added later cannot get around.
-				pairs[i].open = true
-			case !slices.Contains(pairs[i].by, d.Rule.ID()):
-				pairs[i].by = append(pairs[i].by, d.Rule.ID())
+func blockedAt(ctx context.Context, e *query.Engine, zones []string, s traffic.Space, app string, at time.Time) (bool, []string, error) {
+	var by []string
+	for _, from := range zones {
+		for _, to := range zones {
+			if err := ctx.Err(); err != nil {
+				return true, nil, err
 			}
-		}
-	})
-	for _, p := range pairs {
-		open = open || p.open
-		for _, id := range p.by {
-			if !slices.Contains(by, id) {
-				by = append(by, id)
+			path := e.EvaluateApplication(from, to, s, app, at)
+			if path.Incomplete {
+				return true, nil, nil
+			}
+			for _, d := range path.Decisions {
+				// The default is insufficient: a future permit could override it.
+				if d.Outcome != query.OutcomeDeny {
+					return true, nil, nil
+				}
+				if !slices.Contains(by, d.Rule.ID()) {
+					by = append(by, d.Rule.ID())
+				}
 			}
 		}
 	}
-	return open, by
+	return false, by, nil
 }
 
 // verifyBlock applies the changes to a copy and checks that the space is
 // denied on every zone pair.
-func (p *Planner) verifyBlock(changes []Change, s traffic.Space, intent Intent, at time.Time) error {
+func (p *Planner) verifyBlock(ctx context.Context, changes []Change, s traffic.Space, intent Intent, at time.Time) error {
 	cfg := p.fw.Config()
-	if err := Apply(cfg, changes); err != nil {
+	if err := applyChanges(cfg, changes); err != nil {
 		return err
 	}
 	fw, err := firemon.Compile(cfg)
 	if err != nil {
 		return err
 	}
-	open, _, err := blocked(fw, s, at, intent)
+	if p.selectorWidensIPv4(s) {
+		return fmt.Errorf("%w: the block would also match IPv4 traffic outside the request", ErrOutsideIntent)
+	}
+	open, _, err := blocked(ctx, fw, s, at, intent)
 	if err != nil {
 		return err
 	}
@@ -231,7 +251,7 @@ func (p *Planner) verifyBlock(changes []Change, s traffic.Space, intent Intent, 
 // evaluated on one unnamed pair.
 func zoneNames(fw *firemon.Firewall) []string {
 	var out []string
-	for _, z := range fw.Config().Zones {
+	for _, z := range fw.Zones() {
 		out = append(out, z.Name)
 	}
 	if len(out) == 0 {

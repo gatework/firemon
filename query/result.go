@@ -108,14 +108,14 @@ type Decision struct {
 type NATHit struct {
 	Rule   *firemon.NATRule       // nil for static NAT
 	Static *firemon.StaticMapping // nil for dynamic NAT
-	// Side is the rewritten side: source or destination.
+	// Side identifies the source or destination NAT table entry.
 	Side firemon.NATKind
 	// Translated is the rewritten address set.
 	Translated traffic.AddressSet
 	// Position is the rule's place in its NAT list (zero-based): NAT is
-	// first-match in order, like security rules. Static mappings report -1.
+	// first-match in order, like security rules.
 	Position int
-	// Space is the traffic this rule translates on the path.
+	// Space is the traffic this rule translates or exempts on the path.
 	Space traffic.Region
 }
 
@@ -147,6 +147,8 @@ type Path struct {
 	// DestinationNAT and SourceNAT are the translations applied, if any.
 	DestinationNAT *NATHit
 	SourceNAT      []NATHit
+	// Exemptions records first matches that keep the packet unchanged.
+	Exemptions []NATHit
 	// Domain and Application name the target of this path when the request
 	// asked by domain or by application; DomainResolved reports that the
 	// domain's addresses were known.
@@ -177,6 +179,8 @@ type Path struct {
 	// be decided (unknown zones or unresolvable objects); the path's
 	// decisions are then unknown.
 	NATUncertain []NATRef
+	// pendingSource holds post-DNAT packet bounds until path discovery splits them.
+	pendingSource []NATHit
 	// NATSkipped names disabled NAT rules that would otherwise have matched
 	// before the one that applied.
 	NATSkipped []NATRef
@@ -195,7 +199,11 @@ type Path struct {
 
 // Leaving bounds the traffic as it leaves the firewall. Translations maps
 // the exact source, destination and service combinations between devices.
+// The empty set signals that NAT could not establish an outgoing tuple.
 func (p *Path) Leaving() traffic.Space {
+	if len(p.NATUncertain) != 0 {
+		return traffic.Space{}
+	}
 	unchanged := traffic.NewRegion(p.Original)
 	var out traffic.Region
 	for _, t := range p.Translations() {
@@ -224,8 +232,10 @@ func (p *Path) Region(o Outcome) traffic.Region {
 
 // Result is the evaluation of one request.
 type Result struct {
-	Request Request
-	Paths   []Path
+	// UnknownZones lists requested zones absent from this configuration.
+	UnknownZones []string
+	Request      Request
+	Paths        []Path
 	// Unrouted is the destination part no route forwards.
 	Unrouted traffic.AddressSet
 	Verdict  Verdict

@@ -162,6 +162,8 @@ func (tr *translator) route(r firemon.Route) {
 		return
 	}
 	out := r
+	// Named routing tables must keep parallel routes distinct after rendering.
+	out.Name = tr.names.fresh(nsRoute, cmp.Or(r.Name, "route-"+r.Destination.String()))
 	out.VirtualRouter = tr.vr(r.VirtualRouter)
 	out.Objects = nil
 	if r.NextVirtualRouter != "" {
@@ -169,10 +171,6 @@ func (tr *translator) route(r firemon.Route) {
 	}
 	if r.Interface != "" {
 		out.Interface = tr.iface(r.Interface)
-	}
-	if d := tr.src.Semantics.StaticRouteDistance; d != 0 && out.Distance == d && tr.t.Semantics.StaticRouteDistance != 0 {
-		// The source's default stays the default on the target.
-		out.Distance = tr.t.Semantics.StaticRouteDistance
 	}
 	tr.out.Routes = append(tr.out.Routes, out)
 	tr.changes.network = append(tr.changes.network, design.AddRoute{Route: out})

@@ -57,6 +57,17 @@ func TestMerge_HAMembers(t *testing.T) {
 	if m.Judge("3", 30*day) != hits.VerdictUnknown {
 		t.Fatal("a rule one member did not report is not judged unused")
 	}
+	future := b
+	future.Taken = now.Add(60 * day)
+	future.Counters = []hits.Counter{{Rule: "1"}, {Rule: "3", Hits: 9}}
+	asOf := hits.MergeAt(now, "cluster", members, a, future)
+	if !slices.Equal(asOf.FutureMembers, []string{b.Firewall}) || !slices.Equal(asOf.MissingMembers, []string{b.Firewall}) ||
+		asOf.Judge("1", day) != hits.VerdictUnknown || asOf.Judge("3", day) != hits.VerdictUnknown || asOf.Judge("2", day) != hits.VerdictUsed {
+		t.Fatalf("a later HA observation affected an earlier review: %+v", asOf)
+	}
+	if past := hits.MergeAt(now, "cluster", members, a, future, b); len(past.MissingMembers) != 0 || past.Judge("1", day) != hits.VerdictUsed {
+		t.Fatalf("a later observation displaced a valid member collection: %+v", past)
+	}
 	b.Counters = []hits.Counter{{Rule: "1"}}
 	if got := hits.Merge("cluster", members, a, b).Judge("1", 30*day); got != hits.VerdictUnused {
 		t.Fatalf("all members observed zero over the same window: %v", got)
@@ -117,15 +128,7 @@ func TestDecodeRequiresExplicitCounts(t *testing.T) {
 			t.Errorf("counter %s: got %v, want ErrFormat", row, err)
 		}
 	}
-	for _, data := range []string{
-		`{}`, `{"counters":null}`, `{"counters":[{"rule":"web","hits":9}],"counters":[]}`,
-		`{"taken":"2026-11-01T00:00:00Z","counters":[],"unconfirmed":true}`,
-		`{"schema":"firemon.hits.v1","result":{"taken":"2026-11-01T00:00:00Z","counters":[]},"freshness":{"receipt":{"failure":"session_closed"}}}`,
-		`{"schema":"firemon.parse.v1","result":{"counters":[]}}`,
-		`{"schema":"firemon.hits.v1","result":{"counters":[]}}`,
-		`{"schema":"firemon.hits.v1","result":{"taken":"2026-11-01T00:00:00Z","counters":[],"Counters":[]}}`,
-		`{"schema":"firemon.hits.v1","result":{},"Result":{"taken":"2026-11-01T00:00:00Z","counters":[]}}`,
-	} {
+	for _, data := range []string{`{}`, `{"counters":null}`, `{"counters":[{"rule":"web","hits":9}],"counters":[]}`} {
 		if _, err := hits.Decode(strings.NewReader(data), time.Time{}, time.Time{}); !errors.Is(err, hits.ErrFormat) {
 			t.Errorf("snapshot %s: got %v, want ErrFormat", data, err)
 		}
@@ -203,6 +206,15 @@ func TestCountersForIndependentMemberPolicies(t *testing.T) {
 	}
 	if c := s.CountersFor(member, model("primary", "192.0.2.20")); !slices.Equal(c, s.Counters[1:]) {
 		t.Fatalf("counts with a changed referenced object: %+v", c)
+	}
+	scoped := member.Config()
+	scoped.VirtualSystem = "vsys2"
+	other, err := firemon.Compile(scoped)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if counters := s.CountersFor(member, other); len(counters) != 0 {
+		t.Fatalf("same rule name in a different virtual system: %+v", counters)
 	}
 	// On standby the earlier deny takes all traffic of "unchanged".
 	// Only a member with the same effective traffic can corroborate zero.

@@ -1,5 +1,7 @@
 package firemon
 
+import "cmp"
+
 // NATKind tells which address a dynamic NAT rule rewrites.
 type NATKind uint8
 
@@ -100,6 +102,28 @@ type DynamicNAT struct {
 	// ingress interface or a translation the model does not hold; the rule
 	// is then undecidable.
 	Conditions []Condition `json:"conditions,omitempty"`
+}
+
+// TableSide identifies the physical table on platforms with separate NAT lists.
+func (n DynamicNAT) TableSide() NATKind {
+	if n.TranslatedDestination.Mode != TranslationModeUnset {
+		return NATKindDestination
+	}
+	return NATKindSource
+}
+
+// NATTableRouter returns the owner of a NAT table. A shared rulebase has no router owner.
+func (s Semantics) NATTableRouter(vr string) string {
+	if s.NATOrder == NATOrderSingle {
+		return ""
+	}
+	return cmp.Or(vr, s.DefaultVirtualRouter)
+}
+
+// SameNATTable reports whether two rules share a physical insertion order and ID namespace.
+func (s Semantics) SameNATTable(a, b DynamicNAT) bool {
+	return s.NATOrder == NATOrderSingle || a.TableSide() == b.TableSide() &&
+		s.NATTableRouter(a.VirtualRouter) == s.NATTableRouter(b.VirtualRouter)
 }
 
 // StaticNAT is a one-to-one bidirectional mapping between real (internal)

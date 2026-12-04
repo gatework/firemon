@@ -133,7 +133,7 @@ var categoryText = map[converge.Category]string{
 }
 
 var tierText = map[converge.Tier]string{
-	converge.TierSafe:   "可安全清理",
+	converge.TierSafe:   "可纳入清理方案验证",
 	converge.TierReview: "需人工确认",
 }
 
@@ -151,7 +151,7 @@ var convergeReasonText = map[converge.Reason]string{
 	converge.ReasonWideSource:      "源含 /16 及以上网段",
 	converge.ReasonWideDestination: "目的含 /16 及以上网段",
 	converge.ReasonVeryWide:        "含 /8 及以上网段",
-	converge.ReasonNoHits:          "观察期内零命中，建议删除",
+	converge.ReasonNoHits:          "观察期内零命中，需复核业务用途",
 	converge.ReasonHits:            "有命中，收窄需结合流量日志",
 	converge.ReasonCountersReset:   "计数观察期不足",
 }

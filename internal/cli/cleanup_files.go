@@ -47,7 +47,7 @@ func writeCleanups(ctx context.Context, dir string, reviews []review) (err error
 	var paths []string
 	for i := range reviews {
 		r := &reviews[i]
-		if r.Script == nil || len(r.Script.Commands) == 0 {
+		if r.Script == nil && r.Plan == nil {
 			continue
 		}
 		name := r.Cluster
@@ -74,6 +74,13 @@ func writeCleanups(ctx context.Context, dir string, reviews []review) (err error
 		return err
 	}
 	for _, e := range exports {
+		if e.owner.Script == nil || len(e.owner.Script.Commands) == 0 {
+			e.owner.PreviousExport, err = retireCleanup(e.script, e.rollback)
+			if err != nil {
+				return err
+			}
+			continue
+		}
 		if err := os.MkdirAll(filepath.Dir(e.script), 0o750); err != nil {
 			return err
 		}
@@ -84,6 +91,34 @@ func writeCleanups(ctx context.Context, dir string, reviews []review) (err error
 		e.owner.Files = append(e.owner.Files, e.script, e.rollback)
 	}
 	return nil
+}
+
+// retireCleanup withdraws the previous pair when this review produced no
+// current commands. The operator can still retrieve it from the archive.
+func retireCleanup(script, rollback string) (string, error) {
+	dir := filepath.Dir(script)
+	var archive string
+	for _, path := range []string{script, rollback} {
+		if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+			continue
+		} else if err != nil {
+			return archive, err
+		}
+		if archive == "" {
+			var err error
+			archive, err = os.MkdirTemp(dir, ".firemon-previous-")
+			if err != nil {
+				return "", err
+			}
+		}
+		if err := os.Rename(path, filepath.Join(archive, filepath.Base(path))); err != nil {
+			return archive, fmt.Errorf("归档旧脚本至 %s 失败：%w", archive, err)
+		}
+		if err := errors.Join(disk.SyncDir(archive), disk.SyncDir(dir)); err != nil {
+			return archive, fmt.Errorf("同步旧脚本归档 %s 失败：%w", archive, err)
+		}
+	}
+	return archive, nil
 }
 
 // Case-only aliases have the same ordinary path on a case-insensitive

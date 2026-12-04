@@ -1,6 +1,7 @@
 package design
 
 import (
+	"context"
 	"errors"
 	"slices"
 	"strconv"
@@ -56,37 +57,42 @@ type need struct {
 // translate it. The NAT part comes first: access is then designed on the
 // configuration with the NAT change, for the traffic as it arrives.
 func (p *Planner) Plan(intent Intent) (*Plan, error) {
+	return p.PlanContext(context.Background(), intent)
+}
+
+// PlanContext designs an access change, checking cancellation between candidate proofs.
+func (p *Planner) PlanContext(ctx context.Context, intent Intent) (*Plan, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	intent = cloneIntent(intent)
 	at := p.now()
 	frozen := *p
 	frozen.now = func() time.Time { return at }
-	plan, err := frozen.plan(intent)
+	plan, err := frozen.plan(ctx, intent)
 	if err != nil {
 		return nil, err
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	plan.Intent = cloneIntent(intent)
+	plan.VirtualSystem = p.fw.VirtualSystem()
 	if err := plan.recordPart(p, intent, at); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	return plan, nil
 }
 
-func (p *Planner) plan(intent Intent) (*Plan, error) {
-	if !intent.Until.IsZero() {
-		if !p.now().Before(intent.Until) {
-			return p.unsettled(intent, "the requested access has expired"), nil
-		}
-		precision := time.Minute
-		if p.caps.RuleWindows {
-			precision = time.Second
-		}
-		if !intent.Until.Equal(intent.Until.Truncate(precision)) {
-			return p.unsettled(intent, "the device cannot represent the exact expiry"), nil
-		}
-		intent.Until = intent.Until.In(p.fw.Location())
+func (p *Planner) plan(ctx context.Context, intent Intent) (*Plan, error) {
+	if why := p.normalizeExpiry(&intent, p.now()); why != "" {
+		return p.unsettled(intent, why), nil
 	}
 	if intent.NAT == nil || intent.NAT.Mode == NATModeUnset {
-		return p.planAccess(intent)
+		return p.planAccess(ctx, intent)
 	}
 	if len(intent.Applications)+len(intent.DstDomains)+len(intent.Users)+len(intent.URLCategories) != 0 {
 		return p.unsettled(intent, "cannot prove NAT for this conditional request"), nil
@@ -103,7 +109,7 @@ func (p *Planner) plan(intent Intent) (*Plan, error) {
 		plan.Status = StatusConflict
 		return plan, nil
 	case NATStatusSatisfied:
-		ap, err := p.planAccess(access)
+		ap, err := p.planAccess(ctx, access)
 		if err != nil {
 			return nil, err
 		}
@@ -112,7 +118,7 @@ func (p *Planner) plan(intent Intent) (*Plan, error) {
 	case NATStatusAdded, NATStatusUnset:
 	}
 	cfg := p.fw.Config()
-	if err := Apply(cfg, changes); err != nil {
+	if err := applyChanges(cfg, changes); err != nil {
 		return nil, err
 	}
 	withNAT, err := firemon.Compile(cfg)
@@ -120,7 +126,7 @@ func (p *Planner) plan(intent Intent) (*Plan, error) {
 		return nil, err
 	}
 	sub := &Planner{fw: withNAT, naming: p.naming, now: func() time.Time { return at }, threshold: p.threshold, caps: p.caps}
-	ap, err := sub.planAccess(access)
+	ap, err := sub.planAccess(ctx, access)
 	if err != nil {
 		return nil, err
 	}
@@ -133,7 +139,7 @@ func (p *Planner) plan(intent Intent) (*Plan, error) {
 }
 
 // planAccess designs the security rule changes that permit intent.
-func (p *Planner) planAccess(intent Intent) (*Plan, error) {
+func (p *Planner) planAccess(ctx context.Context, intent Intent) (*Plan, error) {
 	at := p.now()
 	intent, until, why := p.temporary(intent, at)
 	if why != "" {
@@ -144,6 +150,9 @@ func (p *Planner) planAccess(intent Intent) (*Plan, error) {
 		return nil, err
 	}
 	plan := &Plan{Kind: PlanKindAccess, Intent: intent, Baseline: p.fw.Fingerprint()}
+	if len(res.UnknownZones) > 0 {
+		return p.unsettled(intent, "unknown security zone: "+strings.Join(res.UnknownZones, ", ")), nil
+	}
 	if res.Incomplete {
 		return p.unsettled(intent, "the evaluation budget did not cover the entire request"), nil
 	}
@@ -169,7 +178,10 @@ func (p *Planner) planAccess(intent Intent) (*Plan, error) {
 	var ruleChanges []Change
 	var opened []need
 	for _, n := range needs {
-		changes, err := p.open(n, intent, cat, at, plan)
+		changes, err := p.open(ctx, n, intent, cat, at, plan)
+		if cancelErr := ctx.Err(); cancelErr != nil {
+			return nil, cancelErr
+		}
 		if err != nil {
 			// One zone pair that cannot be opened safely does not hide the
 			// plan for the others.
@@ -178,14 +190,7 @@ func (p *Planner) planAccess(intent Intent) (*Plan, error) {
 		}
 		ruleChanges = append(ruleChanges, changes...)
 		opened = append(opened, n)
-		plan.bypassed(n, changes)
-		for _, c := range changes {
-			if x, ok := c.(ExtendRule); ok {
-				if r, ok := p.fw.Rule(x.RuleID); ok && !r.Spec().Log.Enabled() {
-					plan.Warnings = append(plan.Warnings, "rule "+x.RuleID+" does not log its sessions; consider enabling logging")
-				}
-			}
-		}
+		plan.recordRuleEffects(p.fw, n, changes)
 	}
 	plan.Status = StatusChange
 	if len(plan.Conflicts) > 0 || len(plan.Unknown) > 0 {
@@ -200,6 +205,25 @@ func (p *Planner) planAccess(intent Intent) (*Plan, error) {
 		}
 	}
 	return plan, nil
+}
+
+// normalizeExpiry checks the remaining window against the device's precision.
+func (p *Planner) normalizeExpiry(intent *Intent, at time.Time) string {
+	if intent.Until.IsZero() {
+		return ""
+	}
+	if !at.Before(intent.Until) {
+		return "the requested access has expired"
+	}
+	precision := time.Minute
+	if p.caps.RuleWindows {
+		precision = time.Second
+	}
+	if !intent.Until.Equal(intent.Until.Truncate(precision)) {
+		return "the device cannot represent the exact expiry"
+	}
+	intent.Until = intent.Until.In(p.fw.Location())
+	return ""
 }
 
 // temporary picks the device representation of an expiry while keeping the original intent intact.

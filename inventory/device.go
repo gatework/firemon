@@ -12,6 +12,8 @@ import (
 // Evidence identifies the configuration used to evaluate a device. A file
 // import has an import time; only a device observation has a collection time.
 type Evidence struct {
+	SnapshotID  string    `json:"snapshot_id,omitempty"`
+	Persistence string    `json:"persistence,omitempty"`
 	Source      string    `json:"source"`
 	Snapshot    string    `json:"snapshot,omitempty"`
 	File        string    `json:"file,omitempty"`
@@ -47,7 +49,7 @@ type Device struct {
 	Evidence  Evidence `json:"evidence,omitzero"`
 }
 
-// Label writes "LAB9-IN-FW01(10.51.8.203)": the name without a trailing
+// Label writes "LAB-EDGE-FW01(192.0.2.10)": the name without a trailing
 // "-<address>" (backup file names carry it) and the address in brackets.
 func (d Device) Label() string {
 	host := d.Host

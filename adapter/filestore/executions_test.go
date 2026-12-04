@@ -1,6 +1,7 @@
 package filestore_test
 
 import (
+	"errors"
 	"net/netip"
 	"testing"
 	"time"
@@ -12,6 +13,7 @@ import (
 	"github.com/gatework/netops/store/journal"
 
 	"github.com/gatework/firemon/adapter/filestore"
+	"github.com/gatework/firemon/deploy"
 )
 
 func TestExecutions_ReadsSentCommandJournals(t *testing.T) {
@@ -69,8 +71,8 @@ func TestExecutions_ReadsSentCommandJournals(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			got, found, err := j.LegacyExecution(t.Context(), id)
-			if err != nil || found == tc.other || (found && (!got.Sent() || got.Status != apply.StatusUncertain || got.Identity.PlanID != tc.key)) {
+			got, found, err := j.Receipt(t.Context(), id)
+			if found == tc.other || !found && err != nil || found && (!errors.Is(err, deploy.ErrUnconfirmedExecution) || !got.Previous || !got.Record.Sent() || got.Record.Status != apply.StatusUncertain || got.Record.Identity.PlanID != tc.key) {
 				t.Fatalf("historical record %+v, found %t, %v", got, found, err)
 			}
 		})

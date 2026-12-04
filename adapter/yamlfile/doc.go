@@ -5,11 +5,11 @@
 // the same data from a database instead.
 //
 //	firewalls:
-//	  - name: SZX9-FW01
-//	    cluster: SZX9-FW
-//	    snapshot: SZX9-FW01
+//	  - name: LAB-EDGE01
+//	    cluster: LAB-EDGE
+//	    snapshot: LAB-EDGE01
 //	    protected:
 //	      - zone: INSIDE
-//	        networks: [10.250.0.0/16]
-//	        exclude: [10.250.255.0/24]
+//	        networks: [10.50.0.0/16]
+//	        exclude: [10.50.255.0/24]
 package yamlfile

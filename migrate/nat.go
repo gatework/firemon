@@ -1,6 +1,8 @@
 package migrate
 
 import (
+	"cmp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -15,6 +17,10 @@ import (
 // them keeps each list's order, puts destination NAT first, and states
 // where a flow could meet a rule of each kind.
 func (tr *translator) nat() {
+	if len(tr.src.DynamicNATs)+len(tr.src.StaticNATs) == 0 {
+		return
+	}
+	tr.routers = tr.fw.VirtualRouters()
 	var dnat, snat []firemon.DynamicNAT
 	reverse := make(map[string]firemon.StaticNAT)
 	for _, m := range tr.src.StaticNATs {
@@ -73,14 +79,14 @@ func (tr *translator) staticMappings(reverse map[string]firemon.StaticNAT) {
 		if !m.InboundOnly {
 			tr.staticNAT(m, "static "+m.ID, "")
 		} else if _, ok := reverse[m.ID]; ok {
-			tr.item(ItemKindNAT, m.ID, FidelityUntranslatable, "the inbound mapping has no corresponding translated outbound rule")
+			tr.natItem(m.ID, m.Disabled, FidelityUntranslatable, "the inbound mapping has no corresponding translated outbound rule")
 		}
 	}
 }
 
 func (tr *translator) dynamicNAT(n firemon.DynamicNAT, both bool) {
 	if tr.managementPort(n.Egress) || tr.managementPort(n.TranslatedSource.Interface) || tr.managementPort(n.TranslatedDestination.Interface) {
-		tr.item(ItemKindNAT, n.ID, FidelityUntranslatable, "the translation uses the out-of-band management port")
+		tr.natItem(n.ID, n.Disabled, FidelityUntranslatable, "the translation uses the out-of-band management port")
 		return
 	}
 	res := ruleResult{fidelity: FidelityExact}
@@ -88,16 +94,10 @@ func (tr *translator) dynamicNAT(n firemon.DynamicNAT, both bool) {
 		Name: n.Name, Description: n.Description, From: tr.zones(n.From), To: tr.zones(n.To), Disabled: n.Disabled,
 		VirtualRouter: tr.vr(n.VirtualRouter),
 	}
-	if !tr.caps.NATZones && len(n.From)+len(n.To) > 0 {
-		res.untranslatable("the target NAT rule cannot preserve source and destination zone restrictions")
-		out.From, out.To = nil, nil
-	}
-	if tr.t.Semantics.NATOrder == firemon.NATOrderSingle {
-		out.VirtualRouter = ""
-	}
+	tr.scopeNAT(n, &out, &res)
 	if n.Egress != "" {
 		out.Egress = tr.iface(n.Egress)
-		if len(out.To) == 0 {
+		if tr.caps.NATZones && len(out.To) == 0 {
 			out.To = tr.zoneOfInterface(n.Egress)
 		}
 	}
@@ -128,7 +128,7 @@ func (tr *translator) dynamicNAT(n firemon.DynamicNAT, both bool) {
 		out.Disabled = true
 		out.Description = "[migrate] " + out.Description
 	}
-	out.ID = tr.natID(n, design.NATSide(out))
+	out.ID = tr.natID(n, out.TableSide())
 	if !tr.t.Semantics.NumericRuleIDs {
 		out.Name = out.ID
 	}
@@ -137,21 +137,146 @@ func (tr *translator) dynamicNAT(n firemon.DynamicNAT, both bool) {
 	}
 	tr.out.DynamicNATs = append(tr.out.DynamicNATs, out)
 	tr.changes.nat = append(tr.changes.nat, design.AddNAT{Rule: out})
-	tr.item(ItemKindNAT, n.ID, res.fidelity, joinNotes(res.notes), out.ID)
+	tr.natItem(n.ID, n.Disabled, res.fidelity, joinNotes(res.notes), out.ID)
+}
+
+// scopeNAT converts between zone and routing-table boundaries. Where the
+// target cannot address the same ingress traffic, keep the rule disabled.
+func (tr *translator) scopeNAT(n firemon.DynamicNAT, out *firemon.DynamicNAT, res *ruleResult) {
+	if !tr.caps.NATZones && len(n.From)+len(n.To) > 0 {
+		out.From, out.To = nil, nil
+		if vr, ok := tr.routerForZones(n.From); ok && len(n.To) == 0 && n.VirtualRouter == "" {
+			out.VirtualRouter = vr
+			return
+		}
+		res.untranslatable("the target NAT rule cannot preserve source and destination zone restrictions")
+	}
+	switch {
+	case tr.t.Semantics.NATOrder == firemon.NATOrderSingle:
+		out.VirtualRouter = ""
+		if tr.needsNATZones(n.VirtualRouter) {
+			if zones, ok := tr.natIngressZones(n.VirtualRouter, n.From); ok && tr.caps.NATZones {
+				out.From = zones
+			} else {
+				res.untranslatable("the target cannot isolate every ingress of source virtual router " + n.VirtualRouter)
+			}
+		}
+	case n.VirtualRouter == "":
+		vr, ok := tr.globalNATRouter()
+		out.VirtualRouter = vr
+		if !ok {
+			res.untranslatable("the source NAT spans multiple target routing tables")
+		}
+	}
+}
+
+// needsNATZones reports when making a per-table NAT global could expose another routing context.
+func (tr *translator) needsNATZones(vr string) bool {
+	return vr != "" && (vr != tr.src.Semantics.DefaultVirtualRouter || len(tr.routers) > 1)
+}
+
+// natIngressZones finds the zones that uniquely identify the physical inputs of vr on the target.
+// An unattached or shared zone cannot prove a scoped NAT. Address overlap alone says nothing about its routing table.
+func (tr *translator) natIngressZones(vr string, from []string) ([]string, bool) {
+	var zones, outside []string
+	for _, in := range tr.src.Interfaces {
+		if in.Management || in.Zone == "" && len(in.Addresses) == 0 {
+			continue
+		}
+		z := tr.zone(in.Zone)
+		if cmp.Or(in.VirtualRouter, tr.src.Semantics.DefaultVirtualRouter) != vr {
+			outside = append(outside, z)
+			continue
+		}
+		if len(from) != 0 && !slices.Contains(from, in.Zone) {
+			continue
+		}
+		zone, exists := tr.fw.Zone(in.Zone)
+		if !exists || zone.Mode != firemon.ZoneModeLayer3 || z == "" {
+			return nil, false
+		}
+		if !slices.Contains(zones, z) {
+			zones = append(zones, z)
+		}
+	}
+	return zones, len(zones) > 0 && !slices.ContainsFunc(zones, func(z string) bool { return slices.Contains(outside, z) })
+}
+
+// routerForZones proves that a source-zone list selects every physical ingress of
+// one target table and no others. Moving it into that table preserves the match.
+func (tr *translator) routerForZones(from []string) (string, bool) {
+	if len(from) == 0 || len(tr.zoneAliases) != 0 {
+		return "", false
+	}
+	first, ok := tr.fw.Zone(from[0])
+	if !ok || first.VirtualRouter == "" {
+		return "", false
+	}
+	vr := first.VirtualRouter
+	all, ok := tr.natIngressZones(vr, nil)
+	if !ok || !slices.Equal(sortedZones(all), sortedZones(tr.zones(from))) {
+		return "", false
+	}
+	target := tr.vr(vr)
+	if slices.ContainsFunc(tr.routers, func(other string) bool { return other != vr && tr.vr(other) == target }) {
+		return "", false
+	}
+	return target, true
+}
+
+func sortedZones(zones []string) []string {
+	slices.Sort(zones)
+	return slices.Compact(zones)
+}
+
+// globalNATRouter gives the one target table on which a global source rule can be represented.
+func (tr *translator) globalNATRouter() (string, bool) {
+	routers := tr.routers
+	if len(routers) == 0 {
+		return tr.t.Semantics.DefaultVirtualRouter, true
+	}
+	vr := tr.vr(cmp.Or(routers[0], tr.src.Semantics.DefaultVirtualRouter))
+	return vr, !slices.ContainsFunc(routers[1:], func(name string) bool {
+		return tr.vr(cmp.Or(name, tr.src.Semantics.DefaultVirtualRouter)) != vr
+	})
+}
+
+func (tr *translator) natItem(source string, disabled bool, fidelity Fidelity, reason string, targets ...string) {
+	tr.item(ItemKindNAT, source, fidelity, reason, targets...)
+	if !disabled && fidelity == FidelityUntranslatable && !slices.Contains(tr.disabledNATs, source) {
+		tr.disabledNATs = append(tr.disabledNATs, source)
+	}
 }
 
 // staticNAT translates a one-to-one mapping: StoneOS bnatrule, PAN-OS a
 // bi-directional static-ip rule.
 func (tr *translator) staticNAT(m firemon.StaticNAT, source, unsupported string) {
 	res := ruleResult{fidelity: FidelityExact}
+	wasDisabled := m.Disabled
+	vr := tr.vr(cmpVR(m.VirtualRouter, tr.src.Semantics.DefaultVirtualRouter))
+	if tr.t.Semantics.NATOrder == firemon.NATOrderSingle && tr.needsNATZones(m.VirtualRouter) {
+		res.untranslatable("the target cannot isolate both directions of this bidirectional NAT in source virtual router " + m.VirtualRouter)
+		m.Disabled = true
+	} else if tr.t.Semantics.NATOrder == firemon.NATOrderSeparate && m.VirtualRouter == "" {
+		var ok bool
+		if vr, ok = tr.globalNATRouter(); !ok {
+			res.untranslatable("the source bidirectional NAT spans multiple target routing tables")
+			m.Disabled = true
+		}
+	}
 	if unsupported != "" {
 		res.untranslatable(unsupported)
 		m.Disabled = true
 	}
-	realRef := tr.operands(&res, []firemon.AddressRef{m.Real}, false, nil, "real", m.ID)
-	mappedRef := tr.operands(&res, []firemon.AddressRef{m.Mapped}, false, nil, "mapped", m.ID)
+	inside, mapped := []firemon.AddressRef{m.Real}, []firemon.AddressRef{m.Mapped}
+	if !tr.familyDifference(inside).IsEmpty() || !tr.familyDifference(mapped).IsEmpty() {
+		res.untranslatable("the bidirectional mapping has different IPv4 selector scope on the target")
+		m.Disabled = true
+	}
+	realRef := tr.addressOperands(&res, inside)
+	mappedRef := tr.addressOperands(&res, mapped)
 	if len(realRef) != 1 || len(mappedRef) != 1 {
-		tr.item(ItemKindNAT, source, FidelityUntranslatable, "the mapping's addresses cannot be translated")
+		tr.natItem(source, wasDisabled, FidelityUntranslatable, "the mapping's addresses cannot be translated")
 		return
 	}
 	if tr.t.Semantics.NATOrder == firemon.NATOrderSingle {
@@ -165,13 +290,13 @@ func (tr *translator) staticNAT(m firemon.StaticNAT, source, unsupported string)
 		tr.out.DynamicNATs = append(tr.out.DynamicNATs, r)
 		tr.out.StaticNATs = append(tr.out.StaticNATs, firemon.StaticNAT{ID: r.ID, Name: r.ID, Real: realRef[0], Mapped: mappedRef[0], Zones: r.To, Disabled: r.Disabled, InboundOnly: true, Precedence: len(tr.out.DynamicNATs)})
 		tr.changes.nat = append(tr.changes.nat, design.AddNAT{Rule: r, Bidirectional: true})
-		tr.item(ItemKindNAT, source, res.fidelity, joinNotes(res.notes), r.ID)
+		tr.natItem(source, wasDisabled, res.fidelity, joinNotes(res.notes), r.ID)
 		return
 	}
-	out := firemon.StaticNAT{ID: tr.staticID(), VirtualRouter: tr.vr(cmpVR(m.VirtualRouter, tr.src.Semantics.DefaultVirtualRouter)), Real: realRef[0], Mapped: mappedRef[0], Disabled: m.Disabled}
+	out := firemon.StaticNAT{ID: tr.staticID(), VirtualRouter: vr, Real: realRef[0], Mapped: mappedRef[0], Disabled: m.Disabled}
 	tr.out.StaticNATs = append(tr.out.StaticNATs, out)
 	tr.changes.nat = append(tr.changes.nat, design.AddStaticNAT{Mapping: out})
-	tr.item(ItemKindNAT, source, res.fidelity, joinNotes(res.notes), out.ID)
+	tr.natItem(source, wasDisabled, res.fidelity, joinNotes(res.notes), out.ID)
 }
 
 // translation maps a translated address or interface.
@@ -181,7 +306,7 @@ func (tr *translator) translation(res *ruleResult, t firemon.Translation) firemo
 	case firemon.TranslationModeInterface:
 		out.Interface = tr.iface(t.Interface)
 	case firemon.TranslationModeAddress:
-		out.Addresses = tr.single(tr.operands(res, t.Addresses, false, nil, "translated address", ""), "nat-translated")
+		out.Addresses = tr.single(tr.addressOperands(res, t.Addresses), "nat-translated")
 	case firemon.TranslationModeUnset, firemon.TranslationModeNone:
 	}
 	return out
@@ -194,7 +319,7 @@ func (tr *translator) natID(n firemon.DynamicNAT, side firemon.NATKind) string {
 	}
 	count := 0
 	for _, o := range tr.out.DynamicNATs {
-		if design.NATSide(o) == side {
+		if o.TableSide() == side {
 			count++
 		}
 	}
