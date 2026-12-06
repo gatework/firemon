@@ -22,5 +22,5 @@ func main() {
 }
 
 func run(ctx context.Context) int {
-	return cli.Run(ctx, os.Args[1:], cli.Deps{Interactive: term.IsTerminal(int(os.Stdin.Fd())), Environ: bootstrap.Environ(os.Environ()), Stdin: os.Stdin, Stdout: os.Stdout, Stderr: os.Stderr, Getenv: os.Getenv, Now: time.Now})
+	return cli.Run(ctx, os.Args[1:], cli.Deps{Program: os.Args[0], Interactive: term.IsTerminal(int(os.Stdin.Fd())), Environ: bootstrap.Environ(os.Environ()), Stdin: os.Stdin, Stdout: os.Stdout, Stderr: os.Stderr, Getenv: os.Getenv, Now: time.Now})
 }

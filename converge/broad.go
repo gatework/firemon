@@ -51,7 +51,7 @@ func broad(fw *firemon.Firewall, flagged map[string]bool, counters *hits.Index, 
 	return out
 }
 
-func breadth(r *firemon.Rule) []Reason {
+func breadth(r *firemon.SecurityRule) []Reason {
 	m := r.Match()
 	var out []Reason
 	srcAny, dstAny := allOf(m.Src), allOf(m.Dst)

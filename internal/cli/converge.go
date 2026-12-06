@@ -42,8 +42,8 @@ func newConvergeCmd(o *options) *cobra.Command {
 		if cmd.Flags().Changed("hits") && f.hitsFile == "" {
 			return errors.New("--hits 需要计数文件路径")
 		}
-		if cmd.Flags().Changed("out") && f.out == "" || cmd.Flags().Changed("plan-out") && f.planOut == "" {
-			return errors.New("--out 和 --plan-out 需要指定输出目录")
+		if cmd.Flags().Changed("output") && f.out == "" || cmd.Flags().Changed("plan-out") && f.planOut == "" {
+			return errors.New("--output 和 --plan-out 需要指定输出目录")
 		}
 		if f.minWindow < 0 {
 			return errors.New("--min-window 不能为负数")
@@ -55,7 +55,7 @@ func newConvergeCmd(o *options) *cobra.Command {
 		Short: "审查无效策略、闲置对象、可合并规则和策略风险",
 		Long: "按设备顺序分析策略覆盖关系，检查重复或闲置的对象，并列出过宽放通、未记录日志等人工复核项。默认按防火墙汇总，-v 列出每项发现的编号与依据。\n" +
 			"命中计数用于判断观察期内的使用情况。HA 集群需要逐个核对成员计数与配置，零命中策略列入人工复核。",
-		Example: "  firemon converge --environment lab --snapshot ID --select id=edge-a -v\n  firemon converge --environment lab --snapshot ID --topology fleet.yml --cluster edge",
+		Example: "  firemon audit --candidates --environment lab --snapshot ID --select id=edge-a -v\n  firemon audit --candidates --environment lab --snapshot ID --topology fleet.yml --cluster edge",
 		Args:    args,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if o.cloudInput() {
@@ -71,20 +71,21 @@ func newConvergeCmd(o *options) *cobra.Command {
 	fl.CountVarP(&f.verbosity, "verbose", "v", "逐项列出收敛发现的编号和判定依据")
 	plan := &cobra.Command{
 		Use: "plan", Short: "为可安全清理项生成并验证变更与回退方案",
-		Long:    "在当前配置上验证清理前后的访问判定一致。默认处理所有可安全清理的发现，也可用 --finding 指定 converge -v 报告中的编号。默认按评估的物理成员列出将变更的策略、对象、设备命令和回退命令。可用 --out 保存两份脚本。",
-		Example: "  firemon converge plan --environment lab --snapshot ID --select id=edge-a --out ./cleanup\n  firemon converge plan --environment lab --snapshot ID --select id=edge-a --plan-out ./plans",
+		Long:    "在当前配置上验证清理前后的访问判定一致。默认处理所有可安全清理的发现，也可用 --finding 指定 audit --candidates -v 报告中的编号。默认按评估的物理成员列出将变更的策略、对象、设备命令和回退命令。可用 --output 保存两份脚本。",
+		Example: "  firemon audit --plan --environment lab --snapshot ID --select id=edge-a --output ./cleanup\n  firemon audit --plan --environment lab --snapshot ID --select id=edge-a --plan-out ./plans",
 		Args:    args,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			f.plan = true
 			return o.converge(cmd, f)
 		},
 	}
-	plan.Flags().StringSliceVar(&f.selection, "finding", nil, "选择本次清理的发现编号（逗号分隔，与 converge -v 对应）")
+	plan.Flags().StringSliceVar(&f.selection, "finding", nil, "选择本次清理的发现编号（逗号分隔，与 audit --candidates -v 对应）")
 	plan.Flags().StringVar(&f.planOut, "plan-out", "", "将可执行的已验证方案按评估成员导出为 JSON，供 firemon change --show FILE 审阅")
-	plan.Flags().StringVar(&f.out, "out", "", "按评估成员写入清理与回退脚本的目录")
+	plan.Flags().SetNormalizeFunc(outputFlagName)
+	plan.Flags().StringVarP(&f.out, "output", "o", "", "按评估成员写入清理与回退脚本的目录")
 	cmd.SetFlagErrorFunc(func(c *cobra.Command, err error) error {
 		if c == cmd {
-			return &usageError{fmt.Errorf("%w（审查参数见 firemon converge --help，清理方案参数见 firemon converge plan --help）", err)}
+			return &usageError{fmt.Errorf("%w（审查参数见 firemon audit --candidates --help，清理方案参数见 firemon audit --plan --help）", err)}
 		}
 		return &usageError{fmt.Errorf("%w（查看 %s --help）", err, c.CommandPath())}
 	})
@@ -131,7 +132,7 @@ func (o *options) converge(cmd *cobra.Command, f convergeFlags) error {
 	}
 	if !f.plan {
 		for i, r := range reviews {
-			if safeCount(r.Report) > 0 {
+			if len(r.Devices) > 0 && r.Devices[0].Evaluated && safeCount(r.Report) > 0 {
 				reviews[i].NextCommand = o.cleanupCommand(cmd, r)
 			}
 		}
@@ -354,6 +355,10 @@ func reviewOne(ctx context.Context, t fleetCluster, counters *hits.Snapshot, f c
 	if !f.plan {
 		return r, nil
 	}
+	if len(t.Devices) == 0 || !t.Devices[0].Evaluated {
+		r.ReviewReason = missingActiveText
+		return r, nil
+	}
 	plan, err := converge.PlanContext(ctx, t.Firewall, rep, converge.Selection{IDs: f.selection}, converge.PlanOptions{Now: now, Naming: t.Platform.Naming, Workers: workers})
 	if err != nil {
 		return r, &usageError{fmt.Errorf("%s：%w", t.Label(), err)}
@@ -428,7 +433,7 @@ func printReview(p *printer, r review, f convergeFlags) {
 // cleanupCommand preserves credentials, source and observation window while
 // limiting the next review to the same physical member or HA cluster.
 func (o *options) cleanupCommand(cmd *cobra.Command, r review) string {
-	args := o.reviewSourceArgs([]string{"firemon", "converge", "plan"}, false, r.Cluster, r.Devices[0])
+	args := o.reviewSourceArgs([]string{"firemon", "audit", "--plan"}, false, r.Cluster, r.Devices[0])
 	for _, name := range []string{"hits", "min-window", "env-file", "ssh-user", "port", "known-hosts", "command-timeout"} {
 		if f := cmd.Flags().Lookup(name); f != nil && f.Changed {
 			args = append(args, "--"+name, quoteArgument(f.Value.String()))

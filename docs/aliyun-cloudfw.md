@@ -48,7 +48,7 @@ firemon change --apply 回退摘要 --confirm 回退摘要
 
 下发和复核各自返回独立的 32 位执行 ID。用下发返回的 ID 发起复核，用任一次执行 ID 查看该次回执。v0.17 存量云下发回执缺少执行 ID，仍可用当时的 64 位方案摘要复核。
 
-正式执行前检查 STS 账号、策略表、保护状态及配置基线。每次写入后重新采集云配置，供后续查询使用。控制面回读确认配置已存在。数据面确认还需要可绑定到本次请求、UUID、动作及执行后时间窗的实际流量日志。目前可由日志确认的申请须限定到单一源 IP、目的 IP、协议端口及一条决定策略。网段或多端口申请保留数据面待核实。可以用 `order verify FILE.cloudplan` 离线检查已保存的证据，待核实时返回 4。部分成功时按已确认的步骤编制回退，缺少新增 UUID 的响应需要人工核对云端执行记录。
+正式执行前检查 STS 账号、策略表、保护状态及配置基线。每次写入后重新采集云配置，供后续查询使用。控制面回读确认配置已存在。数据面确认还需要可绑定到本次请求、UUID、动作及执行后时间窗的实际流量日志。目前可由日志确认的申请须限定到单一源 IP、目的 IP、协议端口及一条决定策略。网段或多端口申请保留数据面待核实。可以用 `order --verify FILE.cloudplan` 离线检查已保存的证据，待核实时返回 4。部分成功时按已确认的步骤编制回退，缺少新增 UUID 的响应需要人工核对云端执行记录。
 
 ## 观测、查询与审计
 
@@ -56,10 +56,10 @@ firemon change --apply 回退摘要 --confirm 回退摘要
 
 ```sh
 firemon collect --topology fleet.yaml --cloud-target prod-in --snapshot-out prod-in.json
-firemon cache import prod-in.json --topology fleet.yaml --cloud-target prod-in
-firemon snapshot list --topology fleet.yaml --cloud-target prod-in
+firemon cache --import prod-in.json --topology fleet.yaml --cloud-target prod-in
+firemon snapshot --list --topology fleet.yaml --cloud-target prod-in
 firemon audit --cloud-snapshot prod-in.json -v
-firemon hits collect --cloud-snapshot prod-in.json -v
+firemon hits --collect --cloud-snapshot prod-in.json -v
 firemon nat --cloud-snapshot testdata/cloudfw/nat.json --ip 10.0.0.80 --service tcp/8443
 ```
 

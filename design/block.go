@@ -102,7 +102,7 @@ func (p *Planner) blockChanges(intent Intent, space traffic.Space, at time.Time)
 	if intent.Name == "" {
 		name = cat.dated("B", at) // B-20261118-001: a block of the day
 	}
-	r := firemon.SecurityRule{Name: cat.unique(name), Description: intent.Description, Action: firemon.ActionDeny, Schedule: intent.Schedule,
+	r := firemon.SecurityRuleSpec{Name: cat.unique(name), Description: intent.Description, Action: firemon.ActionDeny, Schedule: intent.Schedule,
 		Conditions: firemon.WithApplications(nil, intent.Applications)}
 	if r.Description == "" {
 		r.Description = r.Name + "-By-Firemon"
@@ -143,7 +143,7 @@ func orAny(s traffic.AddressSet) traffic.AddressSet {
 
 // firstOverlapping is the first rule, in force or not decidable, that may
 // match some of the space on any zone pair.
-func firstOverlapping(fw *firemon.Firewall, s traffic.Space) *firemon.Rule {
+func firstOverlapping(fw *firemon.Firewall, s traffic.Space) *firemon.SecurityRule {
 	for _, r := range fw.Rules() {
 		if !r.Ignored() && r.Bound().Overlaps(s) {
 			return r
@@ -156,7 +156,7 @@ func firstOverlapping(fw *firemon.Firewall, s traffic.Space) *firemon.Rule {
 // requested schedule. A permanent rule covering the whole space ends the
 // search for relevant schedules, since later rules cannot decide a packet.
 func blocked(ctx context.Context, fw *firemon.Firewall, s traffic.Space, at time.Time, intent Intent) (bool, []string, error) {
-	var timed []*firemon.Rule
+	var timed []*firemon.SecurityRule
 	for _, r := range fw.Rules() {
 		if r.Ignored() || !r.Bound().Overlaps(s) {
 			continue

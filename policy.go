@@ -7,23 +7,23 @@ import (
 	"github.com/gatework/firemon/traffic"
 )
 
-// Rule is a compiled security rule: its match space resolved to exact sets
+// SecurityRule is a compiled security rule: its match space resolved to exact sets
 // and every reason the match is not exact recorded in Issues. A rule with
 // issues is undecidable: evaluation must treat it as a possible match and
 // never as a definite one.
 //
 // Rule values are immutable; Spec shares memory with the Firewall and must
 // not be modified.
-type Rule struct {
+type SecurityRule struct {
 	destinationDomains
 
-	position int
-	spec     SecurityRule
-	match    traffic.Space
-	bound    traffic.Space
-	issues   []Issue  // every reason the match is inexact
-	apps     []string // normalized application names
-	appSet   []string // apps with the members of the groups they name, sorted
+	ruleIndex int
+	spec      SecurityRuleSpec
+	match     traffic.Space
+	bound     traffic.Space
+	issues    []Issue  // every reason the match is inexact
+	apps      []string // normalized application names
+	appSet    []string // apps with the members of the groups they name, sorted
 	// certain is set when Match is certainly matched even though the rule
 	// is undecidable: its unresolved parts can only add to the match.
 	certain  bool
@@ -31,51 +31,51 @@ type Rule struct {
 	loc      *time.Location
 }
 
-// Position returns the zero-based evaluation order of the rule.
-func (r *Rule) Position() int { return r.position }
+// RuleNumber returns the one-based ordinal in the native rule table.
+func (r *SecurityRule) RuleNumber() int { return r.ruleIndex + 1 }
 
 // ID returns the device identifier of the rule.
-func (r *Rule) ID() string { return r.spec.ID }
+func (r *SecurityRule) ID() string { return r.spec.ID }
 
 // Spec returns the declarative rule. Its slices are shared and read-only.
-func (r *Rule) Spec() SecurityRule { return r.spec }
+func (r *SecurityRule) Spec() SecurityRuleSpec { return r.spec }
 
 // Action returns the rule action.
-func (r *Rule) Action() Action { return r.spec.Action }
+func (r *SecurityRule) Action() Action { return r.spec.Action }
 
 // Zones returns the source and destination zones; empty means any. The
 // slices are shared and read-only.
-func (r *Rule) Zones() (from, to []string) { return r.spec.From, r.spec.To }
+func (r *SecurityRule) Zones() (from, to []string) { return r.spec.From, r.spec.To }
 
 // Scope returns the zone-pair scope (PAN-OS rule-type).
-func (r *Rule) Scope() ZoneScope { return r.spec.Scope }
+func (r *SecurityRule) Scope() ZoneScope { return r.spec.Scope }
 
 // DefaultPorts reports whether the services are the applications'
 // standard ports.
-func (r *Rule) DefaultPorts() bool { return r.spec.DefaultPorts }
+func (r *SecurityRule) DefaultPorts() bool { return r.spec.DefaultPorts }
 
 // Match returns the exact match space. When Issues is non-empty it is the
 // part of the match that could be resolved.
-func (r *Rule) Match() traffic.Space { return r.match }
+func (r *SecurityRule) Match() traffic.Space { return r.match }
 
 // Bound returns a space that certainly contains every packet the rule can
 // match. For a decidable rule it equals Match; a dimension that could not
 // be resolved exactly (unknown objects, domain names, dynamic groups) is
 // widened to any, while criteria that only narrow the match (applications,
 // users, URL categories) leave it unchanged.
-func (r *Rule) Bound() traffic.Space { return r.bound }
+func (r *SecurityRule) Bound() traffic.Space { return r.bound }
 
 // Issues returns why the match space is not exact.
-func (r *Rule) Issues() []Issue { return slices.Clone(r.issues) }
+func (r *SecurityRule) Issues() []Issue { return slices.Clone(r.issues) }
 
 // Decidable reports whether the match space is exact.
-func (r *Rule) Decidable() bool { return len(r.issues) == 0 }
+func (r *SecurityRule) Decidable() bool { return len(r.issues) == 0 }
 
 // Certain returns the space the rule certainly matches: Match when the
 // rule is decidable, or when every unresolved part (an unknown service in
 // a list, a domain among addresses) can only add to it. An undecidable
 // rule matches Certain for sure and Bound possibly.
-func (r *Rule) Certain() (traffic.Space, bool) {
+func (r *SecurityRule) Certain() (traffic.Space, bool) {
 	if r.Decidable() || r.certain {
 		return r.match, true
 	}
@@ -85,7 +85,7 @@ func (r *Rule) Certain() (traffic.Space, bool) {
 // DecidableFor reports whether the rule is exact for a target that names
 // its destination domain (domains) or its application (apps): those
 // dimensions are then matched by name instead of being unknown.
-func (r *Rule) DecidableFor(domains, apps bool) bool {
+func (r *SecurityRule) DecidableFor(domains, apps bool) bool {
 	for _, is := range r.issues {
 		switch {
 		case domains && is.Kind == IssueKindDestinationDomain:
@@ -105,11 +105,13 @@ var ConditionKinds = []IssueKind{IssueKindApplication, IssueKindUser, IssueKindU
 // Conditional reports a rule whose only unresolved parts are criteria a
 // query settles (ConditionKinds): it is not exact, but neither is it
 // undecidable.
-func (r *Rule) Conditional() bool { return !r.Decidable() && r.DecidableWithout(ConditionKinds...) }
+func (r *SecurityRule) Conditional() bool {
+	return !r.Decidable() && r.DecidableWithout(ConditionKinds...)
+}
 
 // DecidableWithout reports whether every issue of the rule is of one of
 // kinds: the rule is exact once those criteria are settled.
-func (r *Rule) DecidableWithout(kinds ...IssueKind) bool {
+func (r *SecurityRule) DecidableWithout(kinds ...IssueKind) bool {
 	for _, is := range r.issues {
 		if !slices.Contains(kinds, is.Kind) {
 			return false
@@ -120,29 +122,29 @@ func (r *Rule) DecidableWithout(kinds ...IssueKind) bool {
 
 // Applications returns the lowercase application names the rule matches;
 // empty means any application.
-func (r *Rule) Applications() []string { return slices.Clone(r.apps) }
+func (r *SecurityRule) Applications() []string { return slices.Clone(r.apps) }
 
 // MatchesApplication reports whether the rule admits application app.
-func (r *Rule) MatchesApplication(app string) bool {
+func (r *SecurityRule) MatchesApplication(app string) bool {
 	return r.MatchesAnyApplication([]string{app})
 }
 
 // Scheduled reports whether a schedule or validity window restricts the rule.
-func (r *Rule) Scheduled() bool { return r.schedule != nil || r.spec.Window != (TimeWindow{}) }
+func (r *SecurityRule) Scheduled() bool { return r.schedule != nil || r.spec.Window != (TimeWindow{}) }
 
 // Applies reports whether the rule is written for traffic from zone from to
 // zone to. Empty zone lists match every zone.
-func (r *Rule) Applies(from, to string) bool {
+func (r *SecurityRule) Applies(from, to string) bool {
 	return zoneMatches(r.spec.From, from) && zoneMatches(r.spec.To, to) && r.spec.Scope.Allows(from, to)
 }
 
 // Ignored reports whether the rule never matches regardless of time: it is
 // disabled, or incomplete.
-func (r *Rule) Ignored() bool { return r.spec.Disabled || r.spec.Incomplete != "" }
+func (r *SecurityRule) Ignored() bool { return r.spec.Disabled || r.spec.Incomplete != "" }
 
 // ActiveAt reports whether the rule is enabled and its schedule and window
 // allow instant t.
-func (r *Rule) ActiveAt(t time.Time) bool {
+func (r *SecurityRule) ActiveAt(t time.Time) bool {
 	if r.Ignored() {
 		return false
 	}
@@ -156,7 +158,7 @@ func (r *Rule) ActiveAt(t time.Time) bool {
 // InactiveAt reports whether the rule certainly cannot match at instant t:
 // it is disabled, outside its validity window, or outside a schedule the
 // compiler could model. Unlike !ActiveAt it is safe for undecidable rules.
-func (r *Rule) InactiveAt(t time.Time) bool {
+func (r *SecurityRule) InactiveAt(t time.Time) bool {
 	if r.Ignored() {
 		return true
 	}
@@ -170,7 +172,7 @@ func (r *Rule) InactiveAt(t time.Time) bool {
 // ExpiredAt reports whether the rule can never become active again after
 // instant t: its validity window has ended, or its schedule has only
 // absolute windows that all ended.
-func (r *Rule) ExpiredAt(t time.Time) bool {
+func (r *SecurityRule) ExpiredAt(t time.Time) bool {
 	local := t.In(r.loc)
 	if end := r.spec.Window.End; !end.IsZero() && !local.Before(end) {
 		return true
@@ -178,21 +180,22 @@ func (r *Rule) ExpiredAt(t time.Time) bool {
 	return r.schedule != nil && r.schedule.Unsupported == "" && r.schedule.ExpiredAt(local)
 }
 
-// NATRule is a compiled dynamic NAT rule.
+// NATRule is a compiled ordered translation or exemption.
 type NATRule struct {
-	position int
-	spec     DynamicNAT
-	match    traffic.Space
-	bound    traffic.Space
-	src, dst traffic.AddressSet // translated addresses per side
-	issues   []string
+	ruleIndex      int
+	spec           NATRuleSpec
+	match          traffic.Space
+	bound          traffic.Space
+	src, dst       traffic.AddressSet // translated addresses per side
+	srcMap, dstMap *StaticMapping
+	issues         []string
 }
 
-// Position returns the zero-based position in the physical NAT table.
-func (n *NATRule) Position() int { return n.position }
+// RuleNumber returns the one-based ordinal in the native rule table.
+func (n *NATRule) RuleNumber() int { return n.ruleIndex + 1 }
 
 // Spec returns the declarative rule. Its slices are shared and read-only.
-func (n *NATRule) Spec() DynamicNAT { return n.spec }
+func (n *NATRule) Spec() NATRuleSpec { return n.spec }
 
 // Match returns the original packets the rule applies to.
 func (n *NATRule) Match() traffic.Space { return n.match }
@@ -224,6 +227,15 @@ func (n *NATRule) Translated(side NATKind) traffic.AddressSet {
 		return n.src
 	}
 	return n.dst
+}
+
+// OffsetMapping returns the fixed host-offset correspondence, when this
+// side uses a static translation. Real is the internal side in both directions.
+func (n *NATRule) OffsetMapping(side NATKind) *StaticMapping {
+	if side == NATKindSource {
+		return n.srcMap
+	}
+	return n.dstMap
 }
 
 // Issues returns why the match or translation is not exact.
@@ -262,19 +274,19 @@ func (n *NATRule) translation(side NATKind) Translation {
 
 // StaticMapping is a compiled one-to-one static NAT.
 type StaticMapping struct {
-	position                   int
-	spec                       StaticNAT
+	ruleIndex                  int
+	spec                       StaticMappingSpec
 	real                       traffic.AddressSet
 	mapped                     traffic.AddressSet
 	realUnknown, mappedUnknown bool
 	issues                     []string
 }
 
-// Position returns the zero-based position in the physical NAT table.
-func (m *StaticMapping) Position() int { return m.position }
+// RuleNumber returns the one-based ordinal in the native rule table.
+func (m *StaticMapping) RuleNumber() int { return m.ruleIndex + 1 }
 
 // Spec returns the declarative mapping.
-func (m *StaticMapping) Spec() StaticNAT { return m.spec }
+func (m *StaticMapping) Spec() StaticMappingSpec { return m.spec }
 
 // Real returns the internal addresses.
 func (m *StaticMapping) Real() traffic.AddressSet { return m.real }

@@ -99,18 +99,23 @@ func (s NATState) MarshalText() ([]byte, error) { return []byte(s.String()), nil
 type NATUse struct {
 	Rule   *firemon.NATRule       `json:"-"`
 	Static *firemon.StaticMapping `json:"-"`
-	ID     string                 `json:"id"`
+	RuleID string                 `json:"rule_id"`
 	Role   NATRole                `json:"role"`
 	Side   firemon.NATKind        `json:"side"`
 	// The rule's configured routing and zone constraints. For a static entry,
 	// From is its internal source zone list and MappedZones its public side.
-	VirtualRouter string   `json:"virtual_router,omitempty"`
-	Egress        string   `json:"egress,omitempty"`
-	From          []string `json:"from_zones,omitempty"`
-	To            []string `json:"to_zones,omitempty"`
-	MappedZones   []string `json:"mapped_zones,omitempty"`
+	VirtualRouter   string   `json:"virtual_router,omitempty"`
+	EgressInterface string   `json:"egress_interface,omitempty"`
+	From            []string `json:"from_zones,omitempty"`
+	To              []string `json:"to_zones,omitempty"`
+	MappedZones     []string `json:"mapped_zones,omitempty"`
 	// Mode identifies the dynamic translation even when its pool cannot be resolved.
-	Mode firemon.TranslationMode `json:"translation_mode,omitzero"`
+	FixedAddress        bool                    `json:"fixed_address,omitempty"`
+	PortTranslation     bool                    `json:"port_translation,omitempty"`
+	Bidirectional       bool                    `json:"bidirectional,omitempty"`
+	RewritesSource      bool                    `json:"rewrites_source,omitempty"`
+	RewritesDestination bool                    `json:"rewrites_destination,omitempty"`
+	Mode                firemon.TranslationMode `json:"translation_mode,omitzero"`
 	// Match is what the entry matches before translation: the public
 	// address and port of a destination translation, the sources of a
 	// source translation.
@@ -120,11 +125,14 @@ type NATUse struct {
 	// fixed address.
 	Translated traffic.AddressSet `json:"translated"`
 	Interface  string             `json:"interface,omitempty"`
+	// FirstMatches contains only traffic actually decided by this entry on a
+	// resolved path. Match and Query above describe the broader rule selectors.
+	FirstMatches []NATMatch `json:"first_matches,omitempty"`
 	// Service is the destination service after translation (the internal
 	// port of a published server).
 	Service traffic.ServiceSet `json:"service"`
-	// Position is the one-based position in the physical NAT table.
-	Position   int      `json:"position,omitempty"`
+	// RuleNumber is the one-based position in the physical NAT table.
+	RuleNumber int      `json:"rule_number,omitempty"`
 	State      NATState `json:"state"`
 	ShadowedBy string   `json:"shadowed_by,omitempty"`
 	// Query is the matching pre-NAT traffic. QueryServiceAfter is the same service
@@ -133,9 +141,35 @@ type NATUse struct {
 	ConfirmedMatch    bool               `json:"confirmed_match,omitempty"`
 	QueryServiceAfter traffic.ServiceSet `json:"query_service_after"`
 	SourceLines       []string           `json:"rule_configuration,omitempty"`
+	ObjectLines       []string           `json:"referenced_objects,omitempty"`
 	Review            []string           `json:"review,omitempty"`
 	// LookupSide distinguishes the two address operands of a NAT exemption.
 	LookupSide firemon.NATKind `json:"exempt_lookup_side,omitzero"`
+}
+
+// ForMatch narrows a configuration entry to one path proven by the first-match evaluator.
+func (u NATUse) ForMatch(match NATMatch) NATUse {
+	u.State, u.ConfirmedMatch = NATStateActive, true
+	u.Query, u.Translated, u.QueryServiceAfter = match.Before, match.Address, match.ServiceAfter
+	u.FirstMatches = []NATMatch{match}
+	u.ShadowedBy, u.Review = "", nil
+	return u
+}
+
+// NATMatch pairs the original packet scope with its translation on one exit.
+// A dynamic pool retains all eligible addresses. A static mapping preserves
+// the offset of the matched hosts. Exemptions leave Address empty.
+type NATMatch struct {
+	Before       traffic.Space      `json:"before"`
+	After        traffic.Space      `json:"after"`
+	Address      traffic.AddressSet `json:"address"`
+	ServiceAfter traffic.ServiceSet `json:"service_after"`
+	// SourcePortDynamic indicates source PAT on this path. A transport
+	// source port in After is allocated by the device for each session.
+	SourcePortDynamic bool   `json:"source_port_dynamic,omitempty"`
+	EgressInterface   string `json:"egress_interface,omitempty"`
+	EgressZone        string `json:"egress_zone,omitempty"`
+	PolicyRouteID     string `json:"policy_route_id,omitempty"`
 }
 
 // NATLookupOptions narrows a reverse lookup to one routing context and
@@ -145,7 +179,20 @@ type NATLookupOptions struct {
 	VirtualRouter       string
 	Source, Destination traffic.AddressSet
 	AddressZones        []string
-	Bind                func(Request) (requests []Request, conflicted bool)
+	// Origins restrict source-side lookups to traffic that can arrive at
+	// this firewall. A nil slice leaves standalone device lookups unrestricted.
+	Origins []NATArrival
+	// WildcardDestinations places inbound traffic when the rule itself
+	// identifies no VIP. Explicit publications can be found on any edge.
+	WildcardDestinations []NATArrival
+	Bind                 func(Request) (requests []Request, conflicted bool)
+}
+
+// NATArrival is traffic placed at one firewall. Ambiguous ownership still
+// supplies a candidate but cannot establish a first match on that device.
+type NATArrival struct {
+	Request
+	Ambiguous bool
 }
 
 // NATLookupRouters lists the contexts a NAT lookup checks. A policy-only
@@ -181,6 +228,9 @@ func (e *Engine) NATLookupIn(addr traffic.AddressSet, svc traffic.ServiceSet, op
 	if opts.AddressZones == nil {
 		opts.AddressZones = e.addressZones(vr, addr)
 	}
+	interfaceAddress := slices.ContainsFunc(e.fw.Interfaces(), func(i firemon.Interface) bool {
+		return !i.Management && i.HostAddresses().Overlaps(addr)
+	})
 	var out []NATUse
 	add := func(u NATUse) {
 		if hit, ok := e.lookupUse(u, addr, svc, opts); ok {
@@ -192,12 +242,12 @@ func (e *Engine) NATLookupIn(addr traffic.AddressSet, svc traffic.ServiceSet, op
 			if !r.InVirtualRouter(vr) {
 				continue
 			}
-			for _, u := range ruleUses(r, i, list, addr, svc) {
+			for _, u := range ruleUses(r, i, list, addr, svc, interfaceAddress) {
 				add(u)
 			}
 		}
 	}
-	for _, m := range e.fw.StaticNATs() {
+	for _, m := range e.fw.StaticMappings() {
 		if !m.InVirtualRouter(vr) {
 			continue
 		}
@@ -206,7 +256,7 @@ func (e *Engine) NATLookupIn(addr traffic.AddressSet, svc traffic.ServiceSet, op
 		}
 	}
 	if e.fw.Semantics().NATOrder == firemon.NATOrderSingle {
-		slices.SortStableFunc(out, func(a, b NATUse) int { return cmp.Compare(a.Position, b.Position) })
+		slices.SortStableFunc(out, func(a, b NATUse) int { return cmp.Compare(a.RuleNumber, b.RuleNumber) })
 	}
 	return slices.DeleteFunc(out, func(u NATUse) bool { return poolAsSource(u, out) })
 }
@@ -226,6 +276,16 @@ func (e *Engine) lookupUse(u NATUse, addr traffic.AddressSet, svc traffic.Servic
 	if req.empty() {
 		return NATUse{}, false
 	}
+	requests := []Request{req}
+	if arrivals := opts.arrivals(u); arrivals != nil {
+		var ambiguous bool
+		requests, ambiguous = natArrivals(req, arrivals)
+		if ambiguous {
+			u.Review = append(u.Review, "address ownership unresolved")
+		} else if len(requests) == 0 {
+			return NATUse{}, false
+		}
+	}
 	u.Query = traffic.Space{Src: req.Src, Dst: req.Dst, Service: req.Service}
 	u.QueryServiceAfter = req.Service
 	if u.Rule != nil {
@@ -235,9 +295,77 @@ func (e *Engine) lookupUse(u NATUse, addr traffic.AddressSet, svc traffic.Servic
 			u.QueryServiceAfter = req.Service.WithDestinationPort(n.TranslatedDestination.Port)
 		}
 	} else {
-		u.SourceLines = e.fw.NATSource(u.Static.Spec().VirtualRouter, firemon.NATKindUnset, u.ID)
+		u.SourceLines = e.fw.NATSource(u.Static.Spec().VirtualRouter, firemon.NATKindUnset, u.RuleID)
 	}
-	return e.natEffect(u, req, opts.Bind), true
+	e.describeTranslation(&u, opts.VirtualRouter)
+	u = e.natEffect(u, requests, opts.Bind)
+	u.FirstMatches = slices.DeleteFunc(u.FirstMatches, func(m NATMatch) bool {
+		return (u.Role == NATRolePool || u.Role == NATRolePublished) && !m.Address.Overlaps(addr)
+	})
+	u.ConfirmedMatch = len(u.FirstMatches) > 0
+	if u.Mode == firemon.TranslationModeInterface && u.Side == firemon.NATKindSource {
+		if u.Translated.IsEmpty() {
+			for _, m := range u.FirstMatches {
+				u.Translated = u.Translated.Union(m.Address)
+			}
+		}
+		u.Translated = familyOf(u.Translated, req.Src)
+		if u.Role == NATRolePool {
+			u.Translated = u.Translated.Intersect(addr)
+			if u.Translated.IsEmpty() {
+				return NATUse{}, false
+			}
+		}
+	}
+	return u, true
+}
+
+func (e *Engine) describeTranslation(u *NATUse, vr string) {
+	if u.Rule != nil {
+		translation := u.Rule.Translation(u.Side)
+		spec := u.Rule.Spec()
+		u.FixedAddress, u.PortTranslation = translation.StaticIP, translation.PortTranslation
+		if u.FixedAddress && u.Side == firemon.NATKindSource {
+			u.Bidirectional = slices.ContainsFunc(e.fw.StaticMappings(), func(m *firemon.StaticMapping) bool {
+				reverse := m.Spec()
+				return reverse.InboundOnly && reverse.ID == spec.ID && reverse.Precedence == spec.Precedence && m.InVirtualRouter(vr)
+			})
+		}
+		u.RewritesSource = spec.TranslatedSource.Mode > firemon.TranslationModeNone
+		u.RewritesDestination = spec.TranslatedDestination.Mode > firemon.TranslationModeNone
+	} else {
+		u.FixedAddress = true
+		u.Bidirectional = true
+		u.RewritesSource, u.RewritesDestination = u.Side == firemon.NATKindSource, u.Side == firemon.NATKindDestination
+	}
+}
+
+func (opts NATLookupOptions) arrivals(u NATUse) []NATArrival {
+	if u.Role == NATRoleOutbound || u.Role == NATRoleExempt && u.LookupSide == firemon.NATKindSource {
+		return opts.Origins
+	}
+	if isAny(u.lookupBound().Dst) && (u.Role == NATRoleInbound || u.Role == NATRoleExempt) {
+		return opts.WildcardDestinations
+	}
+	return nil
+}
+
+func natArrivals(req Request, origins []NATArrival) (out []Request, ambiguous bool) {
+	for _, origin := range origins {
+		r := req
+		r.Src, r.Dst = r.Src.Intersect(origin.Src), r.Dst.Intersect(origin.Dst)
+		r.Service = r.Service.Intersect(origin.Service)
+		if r.empty() {
+			continue
+		}
+		if origin.Ambiguous {
+			ambiguous = true
+			continue
+		}
+		r.FromZone, r.IngressInterface = origin.FromZone, origin.IngressInterface
+		out = append(out, r)
+	}
+	return out, ambiguous
 }
 
 // A global rule can receive traffic only from interfaces of this router.
@@ -290,7 +418,7 @@ func (e *Engine) natLists() [][]*firemon.NATRule {
 	return [][]*firemon.NATRule{dst, src}
 }
 
-func ruleUses(r *firemon.NATRule, i int, list []*firemon.NATRule, addr traffic.AddressSet, svc traffic.ServiceSet) []NATUse {
+func ruleUses(r *firemon.NATRule, i int, list []*firemon.NATRule, addr traffic.AddressSet, svc traffic.ServiceSet, interfaceAddress bool) []NATUse {
 	m := r.Bound()
 	internal := m.Service // the destination service after translation
 	if port := r.Spec().TranslatedDestination.Port; port != 0 {
@@ -300,8 +428,8 @@ func ruleUses(r *firemon.NATRule, i int, list []*firemon.NATRule, addr traffic.A
 		return nil
 	}
 	spec := r.Spec()
-	base := NATUse{Rule: r, ID: spec.ID, Match: r.Match(), Position: r.Position() + 1,
-		VirtualRouter: spec.VirtualRouter, Egress: spec.Egress, From: slices.Clone(spec.From), To: slices.Clone(spec.To)}
+	base := NATUse{Rule: r, RuleID: spec.ID, Match: r.Match(), RuleNumber: r.RuleNumber(),
+		VirtualRouter: spec.VirtualRouter, EgressInterface: spec.Egress, From: slices.Clone(spec.From), To: slices.Clone(spec.To)}
 	base.State, base.ShadowedBy = ruleState(r, list[:i])
 	var out []NATUse
 	add := func(role NATRole, side firemon.NATKind) {
@@ -341,7 +469,8 @@ func ruleUses(r *firemon.NATRule, i int, list []*firemon.NATRule, addr traffic.A
 		if m.Src.Overlaps(addr) {
 			add(NATRoleOutbound, firemon.NATKindSource)
 		}
-		if r.Translated(firemon.NATKindSource).Overlaps(addr) {
+		pool := r.Translated(firemon.NATKindSource)
+		if pool.Overlaps(addr) || (pool.IsEmpty() && interfaceAddress && r.Translation(firemon.NATKindSource).Mode == firemon.TranslationModeInterface) {
 			add(NATRolePool, firemon.NATKindSource)
 		}
 	}
@@ -397,7 +526,7 @@ func (e *Engine) staticUses(m *firemon.StaticMapping, addr traffic.AddressSet) [
 		state = NATStatePossible
 	}
 	spec := m.Spec()
-	base := NATUse{Static: m, ID: spec.ID, Position: m.Position() + 1, State: state, Service: traffic.AnyService(),
+	base := NATUse{Static: m, RuleID: spec.ID, RuleNumber: m.RuleNumber(), State: state, Service: traffic.AnyService(),
 		VirtualRouter: spec.VirtualRouter, From: slices.Clone(spec.From), MappedZones: slices.Clone(spec.Zones)}
 	var out []NATUse
 	if inside := m.Real().Intersect(addr); !inside.IsEmpty() {
@@ -479,25 +608,28 @@ func lookupSide(side, addr traffic.AddressSet, allowed, zones []string) bool {
 // is the one that translates it: an earlier rule of the list that takes
 // the traffic first makes it shadowed, whatever the static comparison
 // said. Entries the evaluation cannot settle keep their state.
-func (e *Engine) natEffect(u NATUse, req Request, bind func(Request) ([]Request, bool)) NATUse {
+func (e *Engine) natEffect(u NATUse, arrivals []Request, bind func(Request) ([]Request, bool)) NATUse {
 	if u.State == NATStateDisabled {
 		return u
 	}
 	if u.State == NATStatePossible {
 		if u.Rule != nil {
-			u.Review = u.Rule.Issues()
+			u.Review = append(u.Review, u.Rule.Issues()...)
 		} else {
-			u.Review = u.Static.Issues()
+			u.Review = append(u.Review, u.Static.Issues()...)
 		}
 		return u
 	}
-	requests := []Request{req}
-	var conflicts bool
+	requests := arrivals
 	if bind != nil {
-		requests, conflicts = bind(req)
-	}
-	if conflicts {
-		u.Review = append(u.Review, "zone binding could not be verified")
+		requests = nil
+		for _, req := range arrivals {
+			parts, conflict := bind(req)
+			requests = append(requests, parts...)
+			if conflict {
+				u.Review = append(u.Review, "zone binding could not be verified")
+			}
+		}
 	}
 	cov := natCoverage{allShadowed: true, review: u.Review}
 	for _, r := range requests {
@@ -512,15 +644,16 @@ func (e *Engine) natEffect(u NATUse, req Request, bind func(Request) ([]Request,
 		e.recordNATPaths(&cov, u, r, res.Paths)
 	}
 	u.Review = cov.review
+	u.FirstMatches = cov.matches
 	slices.Sort(u.Review)
 	u.Review = slices.Compact(u.Review)
 	switch {
 	case len(u.Review) > 0:
-		u.ConfirmedMatch = cov.matched
+		u.ConfirmedMatch = len(cov.matches) > 0
 		u.State, u.ShadowedBy = NATStatePossible, ""
-	case cov.matched && len(cov.others) > 0:
+	case len(cov.matches) > 0 && len(cov.others) > 0:
 		u.State, u.ShadowedBy = NATStatePartiallyShadowed, strings.Join(cov.others, ",")
-	case cov.matched:
+	case len(cov.matches) > 0:
 		u.State, u.ShadowedBy = NATStateActive, ""
 	case cov.allShadowed && len(cov.others) > 0:
 		u.State, u.ShadowedBy = NATStateShadowed, strings.Join(cov.others, ",")
@@ -532,12 +665,12 @@ func (e *Engine) natEffect(u NATUse, req Request, bind func(Request) ([]Request,
 }
 
 type natCoverage struct {
-	matched, allShadowed bool
-	others, review       []string
+	allShadowed    bool
+	others, review []string
+	matches        []NATMatch
 }
 
 func (e *Engine) recordNATPaths(cov *natCoverage, u NATUse, r Request, paths []Path) {
-	candidate := NATRef{Rule: u.Rule, Static: u.Static}
 	for _, p := range paths {
 		eligible, maybe := e.lookupPathSpace(u, p, r)
 		if maybe {
@@ -550,25 +683,7 @@ func (e *Engine) recordNATPaths(cov *natCoverage, u NATUse, r Request, paths []P
 			cov.review = append(cov.review, "conditional forwarding or NAT")
 			continue
 		}
-		missing := eligible
-		for _, h := range e.lookupPathHits(p, u.Side) {
-			if !slices.ContainsFunc(h.Space.Spaces(), eligible.Overlaps) {
-				continue
-			}
-			hit := NATRef{Rule: h.Rule, Static: h.Static}
-			if hit == candidate {
-				cov.matched = true
-				missing = missing.SubtractRegion(h.Space)
-				continue
-			}
-			if !e.natPrecedes(h, u) {
-				continue
-			}
-			missing = missing.SubtractRegion(h.Space)
-			if id := hit.ID(); id != "" && !slices.Contains(cov.others, id) {
-				cov.others = append(cov.others, id)
-			}
-		}
+		missing := e.recordFirstMatches(cov, u, p, eligible)
 		if !missing.IsEmpty() {
 			cov.allShadowed = false
 			if u.State != NATStateShadowed {
@@ -578,11 +693,101 @@ func (e *Engine) recordNATPaths(cov *natCoverage, u NATUse, r Request, paths []P
 	}
 }
 
+func (e *Engine) recordFirstMatches(cov *natCoverage, u NATUse, p Path, eligible traffic.Region) traffic.Region {
+	missing := eligible
+	for _, h := range e.lookupPathHits(p, u.Side) {
+		for _, space := range h.Space.Spaces() {
+			covered := eligible.Intersect(space)
+			if covered.IsEmpty() {
+				continue
+			}
+			switch {
+			case h.Rule == u.Rule && h.Static == u.Static && h.Side == u.Side:
+				for _, part := range covered.Spaces() {
+					before := part
+					if u.Side == firemon.NATKindSource && e.fw.Semantics().NATOrder != firemon.NATOrderSingle {
+						before = p.destinationTranslation().Before(part)
+					}
+					cov.recordTranslation(p, h, before)
+				}
+			case e.natPrecedes(h, u):
+				ref := NATRef{Rule: h.Rule, Static: h.Static}
+				if id := ref.ID(); id != "" && !slices.Contains(cov.others, id) {
+					cov.others = append(cov.others, id)
+				}
+			default:
+				continue
+			}
+			missing = missing.Subtract(space)
+		}
+	}
+	return missing
+}
+
+// recordTranslation preserves both endpoints when one rule rewrites them
+// together or when a destination translation is followed by separate source NAT.
+func (cov *natCoverage) recordTranslation(p Path, h NATHit, before traffic.Space) {
+	remaining := traffic.NewRegion(before)
+	record := func(original, after traffic.Space, dynamicSourcePort bool) {
+		m := NATMatch{Before: original, After: after, Address: h.Translated, ServiceAfter: after.Service, SourcePortDynamic: dynamicSourcePort,
+			EgressInterface: p.Egress, EgressZone: p.To, PolicyRouteID: p.PolicyRoute}
+		if !m.Address.IsEmpty() {
+			if h.Side == firemon.NATKindSource {
+				m.Address = after.Src
+			} else {
+				m.Address = after.Dst
+			}
+		}
+		cov.addMatch(m)
+	}
+	for _, translation := range p.Translations() {
+		for _, part := range remaining.Intersect(translation.Original).Spaces() {
+			record(part, translation.Forward(part), translation.dynamicSourcePort)
+		}
+		remaining = remaining.Subtract(translation.Original)
+	}
+	for _, part := range remaining.Spaces() {
+		record(part, part, false)
+	}
+}
+
+// Address projections may merge along a single axis when it passes through
+// unchanged or has one common translated range for both original ranges.
+func mergeProjection(a, b, afterA, afterB traffic.AddressSet) bool {
+	return afterA.Equal(afterB) || a.Equal(afterA) && b.Equal(afterB)
+}
+
+// Merge only one varying address dimension. Combining both would invent
+// source/destination pairs that the device never translated.
+func (cov *natCoverage) addMatch(m NATMatch) {
+	if m.Before.IsEmpty() {
+		return
+	}
+	for i := range cov.matches {
+		prior := &cov.matches[i]
+		if prior.EgressInterface != m.EgressInterface || prior.EgressZone != m.EgressZone || prior.PolicyRouteID != m.PolicyRouteID || !prior.Address.Equal(m.Address) ||
+			prior.SourcePortDynamic != m.SourcePortDynamic || !prior.Before.Service.Equal(m.Before.Service) || !prior.ServiceAfter.Equal(m.ServiceAfter) {
+			continue
+		}
+		if prior.Before.Src.Equal(m.Before.Src) && prior.After.Src.Equal(m.After.Src) && mergeProjection(prior.Before.Dst, m.Before.Dst, prior.After.Dst, m.After.Dst) {
+			prior.After.Dst = prior.After.Dst.Union(m.After.Dst)
+			prior.Before.Dst = prior.Before.Dst.Union(m.Before.Dst)
+			return
+		}
+		if prior.Before.Dst.Equal(m.Before.Dst) && prior.After.Dst.Equal(m.After.Dst) && mergeProjection(prior.Before.Src, m.Before.Src, prior.After.Src, m.After.Src) {
+			prior.After.Src = prior.After.Src.Union(m.After.Src)
+			prior.Before.Src = prior.Before.Src.Union(m.Before.Src)
+			return
+		}
+	}
+	cov.matches = append(cov.matches, m)
+}
+
 // An overlapping later translation indicates that the candidate did not
 // apply on this path, not that the later rule shadowed it.
 func (e *Engine) natPrecedes(hit NATHit, u NATUse) bool {
 	if e.fw.Semantics().NATOrder == firemon.NATOrderSingle || (u.Static == nil) == (hit.Static == nil) {
-		return hit.Position+1 < u.Position
+		return hit.RuleNumber < u.RuleNumber
 	}
 	return (hit.Static != nil) == e.fw.Semantics().StaticNATFirst
 }
@@ -605,6 +810,11 @@ func (u NATUse) lookupRequest(addr traffic.AddressSet, svc traffic.ServiceSet) R
 	case NATRoleInbound:
 		req.Dst = m.Dst.Intersect(addr)
 	case NATRolePublished:
+		if u.Rule != nil {
+			if mapping := u.Rule.OffsetMapping(u.Side); mapping != nil {
+				req.Dst = req.Dst.Intersect(mapping.ToMapped(addr))
+			}
+		}
 		if u.Rule != nil && u.Rule.Translation(firemon.NATKindDestination).Port != 0 {
 			// The lookup names the backend port. Recover its possible public
 			// ports while retaining the requested protocol and source ports.
@@ -616,7 +826,13 @@ func (u NATUse) lookupRequest(addr traffic.AddressSet, svc traffic.ServiceSet) R
 		} else {
 			req.Src = m.Src.Intersect(addr)
 		}
-	case NATRolePool, NATRoleUnset:
+	case NATRolePool:
+		if u.Rule != nil {
+			if mapping := u.Rule.OffsetMapping(u.Side); mapping != nil {
+				req.Src = req.Src.Intersect(mapping.ToReal(addr))
+			}
+		}
+	case NATRoleUnset:
 	}
 	return req
 }
@@ -626,6 +842,7 @@ func (u NATUse) lookupRequest(addr traffic.AddressSet, svc traffic.ServiceSet) R
 // post-routing SNAT instead compares the egress of the translated destination.
 func (e *Engine) lookupPathSpace(u NATUse, p Path, r Request) (traffic.Region, bool) {
 	if e.fw.Semantics().NATOrder == firemon.NATOrderSingle || u.Side == firemon.NATKindDestination {
+		r.natExit = p.natExit
 		table, _ := e.fw.RoutingTable(r.VirtualRouter)
 		entry := natEntry{rule: u.Rule, static: u.Static, inbound: u.Static != nil && u.Side == firemon.NATKindDestination}
 		in := hop{vr: r.VirtualRouter, zone: p.From, iface: p.Ingress}
@@ -637,7 +854,7 @@ func (e *Engine) lookupPathSpace(u NATUse, p Path, r Request) (traffic.Region, b
 		to = u.MappedZones
 	}
 	zones := zoneApplies(from, to, p.From, p.To)
-	iface := e.egressFits(u.Egress, hop{vr: p.EgressVirtualRouter, zone: p.To, iface: p.Egress})
+	iface := e.egressFits(u.EgressInterface, hop{vr: p.EgressVirtualRouter, zone: p.To, iface: p.Egress})
 	if zones == appliesNo || iface == appliesNo {
 		return traffic.Region{}, false
 	}

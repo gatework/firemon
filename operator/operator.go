@@ -41,6 +41,7 @@ func tasks() []task {
 		{path: "search", effect: "read", flags: selectors + query, files: sources + " file", fixed: []string{"--no-design"}, description: "离线核查访问、规则和路径。提供源、目的、服务，或 CSV 工单 file。"},
 		{path: "search", action: "plan", effect: "plan", flags: selectors + query + design + "until", files: sources + " file", fixed: []string{"--offline"}, description: "设计单条访问或批量 CSV 工单，可导出已验证的变更及整单文件。"},
 		{path: "search", action: "live", effect: "collect", flags: "src dst service from-zone to-zone virtual-router strict user url-category cloud-target require-explicit resolve", fixed: []string{"--live", "--no-design"}, required: "src dst service", description: "在所选环境中在线核查访问，支持实时解析域名。"},
+		{path: "objects", effect: "read", flags: deviceScope + "kind name address service vsys offset limit", files: "device-config predefined-service topology", fixed: []string{"--offline"}},
 		{path: "parse", effect: "read", flags: selectors + "dump", files: sources},
 		{path: "zones.suggest", effect: "read", flags: deviceScope, files: sources},
 		{path: "converge", effect: "read", flags: selectors + "cluster min-window", files: sources + " hits hits-dir"},
@@ -119,16 +120,43 @@ func catalog(s scope) []op.Operation {
 	}, routes)
 	for i := range ops {
 		t, ok := definitions[ops[i].ID]
-		if !ok {
-			continue
+		if ok {
+			cmd, _, _ := root.Find(strings.Split(t.path, "."))
+			configure(&ops[i], t, cmd, s)
 		}
-		cmd, _, _ := root.Find(strings.Split(t.path, "."))
-		configure(&ops[i], t, cmd, s)
+		schema := operationSchema(ops[i].ID, t)
+		invoke := ops[i].Invoke
+		ops[i].Invoke = func(ctx context.Context, args map[string]any) (map[string]any, error) {
+			doc, err := invoke(ctx, args)
+			if doc != nil {
+				doc["schema"] = schema
+			}
+			return doc, err
+		}
 	}
 	if s.bound {
 		return managedAccess(ops)
 	}
 	return ops
+}
+
+// An operator may expose distinct read and plan operations backed by one CLI
+// command. All outcomes carry the command's machine contract.
+func operationSchema(id string, t task) string {
+	if t.path == "" {
+		return id + ".v2"
+	}
+	if t.path != "change" {
+		return "firemon." + t.path + ".v2"
+	}
+	action := t.action
+	switch action {
+	case "show_file":
+		action = "show"
+	case "cloud_review", "cloud_rollback":
+		action = "plan"
+	}
+	return "firemon.change." + action + ".v2"
 }
 
 func configure(item *op.Operation, t task, cmd *cobra.Command, s scope) {
@@ -145,7 +173,6 @@ func configure(item *op.Operation, t task, cmd *cobra.Command, s scope) {
 	}
 	fileFlags := declare(item, t, cmd, fields)
 	invoke := item.Invoke
-	id := item.ID
 	item.Invoke = func(ctx context.Context, in map[string]any) (map[string]any, error) {
 		args := maps.Clone(in)
 		if args == nil {
@@ -153,12 +180,12 @@ func configure(item *op.Operation, t task, cmd *cobra.Command, s scope) {
 		}
 		for k := range strings.FieldsSeq(t.required) {
 			if args[k] == nil {
-				return invalid(id), nil
+				return invalid(), nil
 			}
 		}
 		for k := range args {
 			if _, ok := fields[k]; !ok {
-				return invalid(id), nil
+				return invalid(), nil
 			}
 		}
 		call, err := s.invocation(ctx, t, args, fileFlags)
@@ -166,7 +193,7 @@ func configure(item *op.Operation, t task, cmd *cobra.Command, s scope) {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
-			return invalid(id), nil
+			return invalid(), nil
 		}
 		defer call.close()
 		doc, err := invoke(context.WithValue(ctx, invocationKey{}, call), args)
@@ -263,6 +290,6 @@ func (t task) exportable() bool {
 	return t.path == "collect" || t.path == "block" || t.path == "converge.plan" || t.path == "migrate" || t.path == "search" && t.action == "plan"
 }
 
-func invalid(id string) map[string]any {
-	return map[string]any{"schema": id + ".error.v1", "status": "invalid", "result": nil, "evidence": []any{}, "issues": []any{map[string]string{"code": "invalid_arguments"}}, "next_actions": []any{}}
+func invalid() map[string]any {
+	return map[string]any{"status": "invalid", "result": nil, "evidence": []any{}, "issues": []any{map[string]string{"code": "invalid_arguments"}}, "next_actions": []any{}}
 }

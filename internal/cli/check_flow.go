@@ -7,24 +7,24 @@ import (
 	"time"
 
 	"github.com/gatework/firemon"
+	"github.com/gatework/firemon/access"
 	"github.com/gatework/firemon/design"
 	"github.com/gatework/firemon/intake"
 	"github.com/gatework/firemon/inventory"
 	"github.com/gatework/firemon/query"
-	"github.com/gatework/firemon/report"
 )
 
 // flowStatusText names a flow's answer.
-var flowStatusText = map[report.FlowStatus]string{
-	report.FlowAllowed:       "已放通",
-	report.FlowNoFirewall:    "同侧，无需策略",
-	report.FlowNeedChange:    "未放通",
-	report.FlowIndeterminate: "需确认",
-	report.FlowUnlocated:     "需确认（未定位到防火墙）",
+var flowStatusText = map[access.FlowStatus]string{
+	access.FlowAllowed:       "已放通",
+	access.FlowNoFirewall:    "同侧，无需策略",
+	access.FlowNeedChange:    "未放通",
+	access.FlowIndeterminate: "需确认",
+	access.FlowUnlocated:     "需确认（未定位到防火墙）",
 }
 
 // publicationLines names the client-facing request and its real server once.
-func publicationLines(flows []report.Flow) []string {
+func publicationLines(flows []access.Flow) []string {
 	var lines []string
 	for _, f := range flows {
 		if f.Publication == nil {
@@ -39,30 +39,30 @@ func publicationLines(flows []report.Flow) []string {
 	return lines
 }
 
-func publicationAction(f report.Flow) string {
-	if f.Publication.PlanStatus == design.NATStatusAdded && f.Status == report.FlowNeedChange {
+func publicationAction(f access.Flow) string {
+	if f.Publication.PlanStatus == design.NATStatusAdded && f.Status == access.FlowNeedChange {
 		return "待新增 NAT 发布"
 	}
 	return "NAT 发布需确认"
 }
 
 // flowSummary counts the flows by answer, for the conclusion line.
-func flowSummary(flows []report.Flow) string {
+func flowSummary(flows []access.Flow) string {
 	if len(flows) < 2 {
 		return ""
 	}
-	counts := map[report.FlowStatus]int{}
+	counts := map[access.FlowStatus]int{}
 	for _, f := range flows {
 		counts[f.Status]++
 	}
 	var parts []string
-	for _, s := range []report.FlowStatus{report.FlowNeedChange, report.FlowAllowed, report.FlowNoFirewall, report.FlowIndeterminate, report.FlowUnlocated} {
+	for _, s := range []access.FlowStatus{access.FlowNeedChange, access.FlowAllowed, access.FlowNoFirewall, access.FlowIndeterminate, access.FlowUnlocated} {
 		if counts[s] == 0 {
 			continue
 		}
-		label := map[report.FlowStatus]string{
-			report.FlowNeedChange: "需变更", report.FlowAllowed: "已放通", report.FlowNoFirewall: "不经过防火墙",
-			report.FlowIndeterminate: "需确认", report.FlowUnlocated: "未定位到防火墙",
+		label := map[access.FlowStatus]string{
+			access.FlowNeedChange: "需变更", access.FlowAllowed: "已放通", access.FlowNoFirewall: "不经过防火墙",
+			access.FlowIndeterminate: "需确认", access.FlowUnlocated: "未定位到防火墙",
 		}[s]
 		parts = append(parts, itoa(counts[s])+" 条"+label)
 	}
@@ -86,7 +86,7 @@ func cut(s string, verbose bool) string {
 }
 
 // printPremises states what the result assumes (ADR 0017).
-func printPremises(p *printer, rep report.Report, labels map[string]string, verbose bool) {
+func printPremises(p *printer, rep access.Assessment, labels map[string]string, verbose bool) {
 	if len(rep.Premises) == 0 {
 		return
 	}
@@ -104,16 +104,19 @@ func printPremises(p *printer, rep report.Report, labels map[string]string, verb
 }
 
 // deciderText names the rules that decide a premise's traffic now.
-func deciderText(ids string) string {
-	parts := strings.Split(ids, ",")
-	for i, id := range parts {
-		parts[i] = hitLabel(id, "")
+func deciderText(decisions []access.RuleDecision) string {
+	parts := make([]string, len(decisions))
+	for i, d := range decisions {
+		parts[i] = hitLabel(d.RuleID, "")
+		if d.RuleID == "" {
+			parts[i] = decisionLabel(access.HopDecision{Outcome: d.Outcome})
+		}
 	}
 	return capped(parts, 3, "条策略")
 }
 
-func premiseText(pr report.Premise, labels map[string]string, verbose bool) string {
-	if len(pr.Kinds) == 1 && pr.Kinds[0] == report.PremiseApplication {
+func premiseText(pr access.Premise, labels map[string]string, verbose bool) string {
+	if len(pr.Kinds) == 1 && pr.Kinds[0] == access.PremiseApplication {
 		const how = "（实际应用不同请用 --service app:名称 指定，或加 --strict 保守判定）"
 		if len(pr.Applications) == 0 {
 			return "应用识别：" + trafficText(pr.Service) + " 不是任何标准应用的端口，按未识别应用处理，按应用匹配的策略都不命中" + how
@@ -127,19 +130,19 @@ func premiseText(pr report.Premise, labels map[string]string, verbose bool) stri
 		}
 		return "应用识别：" + trafficText(pr.Service) + " 按标准端口识别为 " + strings.Join(pr.Applications, "、") + "，应用列表不含它的策略不命中" + how
 	}
-	if len(pr.Kinds) == 1 && pr.Kinds[0] == report.PremiseBridge {
+	if len(pr.Kinds) == 1 && pr.Kinds[0] == access.PremiseBridge {
 		return cmp.Or(labels[pr.Cluster], pr.Cluster) + " 还有透明（二层）网段，设备清单未绑定其区域网段：按三层路由判定，假设该流量不经过透明网段（如经过，用 firemon zones suggest 生成绑定，或加 --strict）"
 	}
 	var cond []string
 	for _, k := range pr.Kinds {
 		switch k {
-		case report.PremiseUser:
+		case access.PremiseUser:
 			cond = append(cond, "按用户匹配，未给出 --user 视为不命中")
-		case report.PremiseURLCategory:
+		case access.PremiseURLCategory:
 			cond = append(cond, "按 URL 分类匹配，未给出 --url-category 视为不命中")
-		case report.PremiseSchedule:
+		case access.PremiseSchedule:
 			cond = append(cond, "受时间限制，查询时刻不生效")
-		case report.PremiseDomain:
+		case access.PremiseDomain:
 			cond = append(cond, "按域名匹配，目的地址视为不属于这些域名的解析结果（如属于，请用 --dst 域名 查询）")
 		}
 	}
@@ -152,8 +155,8 @@ func premiseText(pr report.Premise, labels map[string]string, verbose bool) stri
 		outcome = "放通"
 	}
 	where := cmp.Or(labels[pr.Cluster], pr.Cluster)
-	return where + " " + hitLabel(pr.Rule, pr.Name) + criteria + strings.Join(cond, "；") +
-		"；若命中，" + trafficText(pr.Traffic) + " 将被它" + outcome + "（现由" + deciderText(pr.Decider) + "决定）"
+	return where + " " + hitLabel(pr.RuleID, pr.Name) + criteria + strings.Join(cond, "；") +
+		"；若命中，" + trafficText(pr.Traffic) + " 将被它" + outcome + "（现由" + deciderText(pr.Decisions) + "决定）"
 }
 
 // capped lists the first n items and how many there are in all.
@@ -166,7 +169,7 @@ func capped(items []string, n int, unit string) string {
 
 // printFlowTable lists each flow and, firewall by firewall in the order it
 // crosses them, the rules deciding it with what they match.
-func printFlowTable(p *printer, rep report.Report) {
+func printFlowTable(p *printer, rep access.Assessment) {
 	if len(rep.Flows) == 0 {
 		return
 	}
@@ -196,8 +199,8 @@ func printFlowTable(p *printer, rep report.Report) {
 
 // printHop writes one firewall on a flow's way: how the flow reaches it,
 // and the rules deciding it there with what they match.
-func printHop(p *printer, rep report.Report, mark string, h report.Hop) {
-	p.f("      %s %s", mark, h.Device.Label())
+func printHop(p *printer, rep access.Assessment, mark string, h access.Hop) {
+	p.f("      %s %s", mark, h.EvaluatedMember.Label())
 	if pair := zonePair(h.From, h.To); pair != "" {
 		p.f("  %s", pair)
 	}
@@ -228,7 +231,7 @@ func anyAddrText(s string) string {
 }
 
 // printZonePairs summarizes a wide request by zone pair on each firewall.
-func printZonePairs(p *printer, rep report.Report) {
+func printZonePairs(p *printer, rep access.Assessment) {
 	if !wide(rep) {
 		return
 	}
@@ -256,7 +259,7 @@ func printZonePairs(p *printer, rep report.Report) {
 
 // wide reports a request decided by many rules: its zone-pair summary
 // comes before the flows.
-func wide(rep report.Report) bool {
+func wide(rep access.Assessment) bool {
 	n := 0
 	for _, f := range rep.Firewalls {
 		for _, zp := range f.ZonePairs {
@@ -266,7 +269,7 @@ func wide(rep report.Report) bool {
 	return n > 6
 }
 
-func flowNumber(rep report.Report, index int) int {
+func flowNumber(rep access.Assessment, index int) int {
 	if m := rep.FlowMatrix; m != nil && m.First > 0 {
 		return m.First + index
 	}
@@ -275,7 +278,7 @@ func flowNumber(rep report.Report, index int) int {
 
 // flowTable reports whether the report lists its flows: several flows, or
 // one through several firewalls or zone pairs on the same firewall.
-func flowTable(rep report.Report) bool {
+func flowTable(rep access.Assessment) bool {
 	if rep.SameEndpoint() {
 		return true
 	}
@@ -304,8 +307,8 @@ func outcomeMark(o query.Outcome) string {
 	}
 }
 
-func decisionLabel(d report.HopDecision) string {
-	if d.Rule == "" || d.Rule == "(default)" {
+func decisionLabel(d access.HopDecision) string {
+	if d.RuleID == "" {
 		switch d.Outcome {
 		case query.OutcomePermit:
 			return "默认动作放通"
@@ -316,11 +319,11 @@ func decisionLabel(d report.HopDecision) string {
 		}
 	}
 
-	return hitLabel(d.Rule, d.Name) + "（第 " + itoa(d.Position) + " 条）"
+	return hitLabel(d.RuleID, d.Name) + "（第 " + itoa(d.RuleNumber) + " 条）"
 }
 
 // deviceLabels names each cluster by its evaluated member.
-func deviceLabels(rep report.Report) map[string]string {
+func deviceLabels(rep access.Assessment) map[string]string {
 	out := map[string]string{}
 	for _, f := range rep.Firewalls {
 		out[f.Cluster] = firewallLabel(f)
@@ -329,11 +332,8 @@ func deviceLabels(rep report.Report) map[string]string {
 }
 
 // firewallLabel is the evaluated member as "NAME(IP)".
-func firewallLabel(f report.Firewall) string {
-	if len(f.Devices) > 0 {
-		return f.Devices[0].Label()
-	}
-	return inventory.Device{Name: cmp.Or(f.Firewall, f.Cluster)}.Label()
+func firewallLabel(f access.Firewall) string {
+	return access.Device(f).Label()
 }
 
 func configurationEvidence(e inventory.Evidence) string {
@@ -369,7 +369,7 @@ func runningSaveWarning(e inventory.Evidence) string {
 }
 
 // haLine lists the peers registered with the member identified in the device heading.
-func haLine(f report.Firewall) string {
+func haLine(f access.Firewall) string {
 	if len(f.Devices) < 2 {
 		return ""
 	}
@@ -381,7 +381,7 @@ func haLine(f report.Firewall) string {
 }
 
 // printPlannedRule puts new objects before their first use, then shows the change.
-func (v reportView) printPlannedRule(p *printer, n int, pr report.PlannedRule) {
+func (v reportView) printPlannedRule(p *printer, n int, pr access.PlannedRule) {
 	r := pr.Rule
 	if v.detail {
 		v.objects.printBefore(p, "    ", r, true)
@@ -392,10 +392,10 @@ func (v reportView) printPlannedRule(p *printer, n int, pr report.PlannedRule) {
 		if pr.Before != "" {
 			anchor = "置于策略 " + pr.Before + " 之前"
 		}
-		p.f("\n    %d. 新增策略 %s（%s）", n, cmp.Or(r.Name, r.Rule), anchor)
+		p.f("\n    %d. 新增策略 %s（%s）", n, cmp.Or(r.Name, r.RuleID), anchor)
 		if !v.detail {
-			if r.Rule != "" && r.Name != "" && r.Rule != r.Name {
-				p.f("  ID %s", r.Rule)
+			if r.RuleID != "" && r.Name != "" && r.RuleID != r.Name {
+				p.f("  ID %s", r.RuleID)
 			}
 			p.f("  %s\n", actionName(r.Action))
 			if r.Description != "" {
@@ -405,7 +405,7 @@ func (v reportView) printPlannedRule(p *printer, n int, pr report.PlannedRule) {
 		}
 		p.f("\n")
 	} else {
-		p.f("\n    %d. 修改%s\n", n, hitLabel(r.Rule, r.Name))
+		p.f("\n    %d. 修改%s\n", n, hitLabel(r.RuleID, r.Name))
 		if before := pr.Original; before != nil {
 			for _, field := range pr.Fields {
 				label := map[string]string{"source": "源地址", "destination": "目的地址", "service": "服务"}[field]
@@ -423,7 +423,7 @@ func (v reportView) printPlannedRule(p *printer, n int, pr report.PlannedRule) {
 		p.f("\n      修改后策略定义\n")
 		indent += "  "
 	}
-	p.f("%sID：%s  顺序：第 %d 条\n", indent, r.Rule, r.Position)
+	p.f("%sID：%s  顺序：第 %d 条\n", indent, r.RuleID, r.RuleNumber)
 	printRuleFields(p, indent, r)
 }
 
@@ -453,7 +453,7 @@ func anyTraffic(part string) string {
 }
 
 // flowVerdict is a firewall's verdict in flows, matching the flow table.
-func flowVerdict(f report.Firewall) string {
+func flowVerdict(f access.Firewall) string {
 	c := f.FlowCounts
 	unit := " 条流"
 	if c.Aggregated {
@@ -481,8 +481,8 @@ const maxRejected = 2
 // printRejected says, when a plan adds rules and modifies none, which
 // existing rules came closest and why they were not modified: the
 // operator asked for the best rule to be modified when one partly fits.
-func printRejected(p *printer, f report.Firewall, planned []report.PlannedRule) {
-	if slices.ContainsFunc(planned, func(pr report.PlannedRule) bool { return pr.Kind != "add" }) || len(planned) == 0 {
+func printRejected(p *printer, f access.Firewall, planned []access.PlannedRule) {
+	if slices.ContainsFunc(planned, func(pr access.PlannedRule) bool { return pr.Kind != "add" }) || len(planned) == 0 {
 		return
 	}
 	n := 0
@@ -498,7 +498,7 @@ func printRejected(p *printer, f report.Firewall, planned []report.PlannedRule) 
 		for i, r := range c.Reasons {
 			reasons[i] = text(reasonText, r, string(r))
 		}
-		p.f("    未选择修改%s：源%s，目的%s，服务%s；%s\n", hitLabel(c.Rule, c.Name), text(relationText, c.Src, c.Src.String()),
+		p.f("    未选择修改%s：源%s，目的%s，服务%s；%s\n", hitLabel(c.RuleID, c.Name), text(relationText, c.Src, c.Src.String()),
 			text(relationText, c.Dst, c.Dst.String()), text(relationText, c.Service, c.Service.String()), strings.Join(reasons, "；"))
 	}
 	if n == 0 {

@@ -108,11 +108,11 @@ func (s Snapshot) checkReceipt(schema string, raw json.RawMessage) error {
 	}
 	var source string
 	switch schema {
-	case "firemon.hits.collect.v1":
+	case "firemon.hits.collect.v1", "firemon.hits.collect.v2":
 		source = "collected"
-	case "firemon.hits.import.v1":
+	case "firemon.hits.import.v1", "firemon.hits.import.v2":
 		source = "file"
-	case "firemon.hits.show.v1":
+	case "firemon.hits.show.v1", "firemon.hits.show.v2":
 		source = "stored"
 	default:
 		return errors.New("unexpected counter result schema")

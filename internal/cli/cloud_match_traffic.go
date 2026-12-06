@@ -3,8 +3,8 @@ package cli
 import (
 	"strings"
 
+	"github.com/gatework/firemon/access"
 	"github.com/gatework/firemon/query"
-	"github.com/gatework/firemon/report"
 	"github.com/gatework/firemon/traffic"
 )
 
@@ -70,9 +70,9 @@ func (h hybridHandoff) originalMatches(scope cloudMatchTraffic, permitted traffi
 }
 
 func (o *options) printCloudMatchTraffic(p *printer, view reportView, match cloudMatchTraffic) {
-	scopes := make([]report.AccessScope, 0, len(match.Original))
+	scopes := make([]access.Scope, 0, len(match.Original))
 	for _, span := range match.Original {
-		scopes = append(scopes, report.AccessScope{Src: span.Src.String(), Dst: span.Dst.String(), Service: span.Service.String()})
+		scopes = append(scopes, access.Scope{Src: span.Src.String(), Dst: span.Dst.String(), Service: span.Service.String()})
 	}
 	view.matchedRequests(p, "  ", scopes)
 	if match.Review != "" {

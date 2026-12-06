@@ -89,7 +89,7 @@ func TestPortlessApplicationChanges(t *testing.T) {
 		cfg.Applications = firemon.ServiceBook{"ping": firemon.ServiceEntries(ping), "other": firemon.ServiceEntries(ping)}
 		before, after := query.VerdictDenied, query.VerdictAllowed
 		if block {
-			cfg.Rules = []firemon.SecurityRule{rule("1", firemon.ActionPermit, "", "", nil, nil)}
+			cfg.Rules = []firemon.SecurityRuleSpec{rule("1", firemon.ActionPermit, "", "", nil, nil)}
 			before, after = after, before
 		}
 		in := intent(t, "10.0.1.5", "172.16.0.10", "any")

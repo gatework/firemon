@@ -13,7 +13,7 @@ import (
 
 // bridge builds a transparent firewall: two layer-2 zones with one port
 // each, management routing only, and rules between the zones.
-func bridge(t *testing.T, rules ...firemon.SecurityRule) *firemon.Firewall {
+func bridge(t *testing.T, rules ...firemon.SecurityRuleSpec) *firemon.Firewall {
 	t.Helper()
 	cfg := &firemon.Config{
 		Vendor:         firemon.VendorHillstone,
@@ -39,12 +39,12 @@ func bridge(t *testing.T, rules ...firemon.SecurityRule) *firemon.Firewall {
 
 func TestTransparentClusters_ProtectedZonesLocateBothSides(t *testing.T) {
 	t.Parallel()
-	permit := firemon.SecurityRule{ID: "1", Action: firemon.ActionPermit, From: []string{"l2-untrust"}, To: []string{"l2-trust"}}
-	out := firemon.SecurityRule{ID: "2", Action: firemon.ActionPermit, From: []string{"l2-trust"}, To: []string{"l2-untrust"}}
+	permit := firemon.SecurityRuleSpec{ID: "1", Action: firemon.ActionPermit, From: []string{"l2-untrust"}, To: []string{"l2-trust"}}
+	out := firemon.SecurityRuleSpec{ID: "2", Action: firemon.ActionPermit, From: []string{"l2-trust"}, To: []string{"l2-untrust"}}
 	members := []inventory.Member{
 		{Name: "lab-b-fw02", Cluster: "LAB-B", Firewall: bridge(t)}, // backup: no rules
-		{Name: "lab-b-fw01", Cluster: "LAB-B", Firewall: bridge(t, permit, out), Active: true},
-		{Name: "lab-a-fw01", Cluster: "LAB-A", Firewall: bridge(t, permit, out), Active: true},
+		{Name: "lab-b-fw01", Cluster: "LAB-B", Firewall: bridge(t, permit, out), DeclaredRole: inventory.RoleActive},
+		{Name: "lab-a-fw01", Cluster: "LAB-A", Firewall: bridge(t, permit, out), DeclaredRole: inventory.RoleActive},
 		{Name: "lab-a-fw02", Cluster: "LAB-A", Firewall: bridge(t)},
 	}
 	prot := func(fw string, nets ...string) inventory.Protection {
@@ -96,8 +96,8 @@ func TestTransparentClusters_ProtectedZonesLocateBothSides(t *testing.T) {
 func TestInventory_PlanOnlyCrossedParts(t *testing.T) {
 	t.Parallel()
 	members := []inventory.Member{
-		{Name: "lab-b-fw01", Cluster: "LAB-B", Firewall: bridge(t), Active: true},
-		{Name: "lab-a-fw01", Cluster: "LAB-A", Firewall: bridge(t), Active: true},
+		{Name: "lab-b-fw01", Cluster: "LAB-B", Firewall: bridge(t), DeclaredRole: inventory.RoleActive},
+		{Name: "lab-a-fw01", Cluster: "LAB-A", Firewall: bridge(t), DeclaredRole: inventory.RoleActive},
 	}
 	inv, err := inventory.New(members, inventory.Options{
 		Now: func() time.Time { return now },
@@ -133,7 +133,7 @@ func TestNATLookupUsesTransparentBindings(t *testing.T) {
 	t.Parallel()
 	cfg := bridge(t).Config()
 	cfg.Semantics.NATOrder = firemon.NATOrderSeparate
-	cfg.DynamicNATs = []firemon.DynamicNAT{{ID: "source", From: []string{"l2-trust"}, To: []string{"l2-untrust"}, TranslatedSource: firemon.Translation{Mode: firemon.TranslationModeAddress, Addresses: []firemon.AddressRef{firemon.InlineAddress(firemon.HostEntry(netip.MustParseAddr("192.0.2.5")))}}}}
+	cfg.NATRules = []firemon.NATRuleSpec{{ID: "source", From: []string{"l2-trust"}, To: []string{"l2-untrust"}, TranslatedSource: firemon.Translation{Mode: firemon.TranslationModeAddress, Addresses: []firemon.AddressRef{firemon.InlineAddress(firemon.HostEntry(netip.MustParseAddr("192.0.2.5")))}}}}
 	fw, err := firemon.Compile(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -153,11 +153,17 @@ func TestNATLookupUsesTransparentBindings(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		got := inv.NATLookup("bridge", req.Src, req)
+		lookup := inventory.NATQuery{Address: req.Src, Source: req.Src, Destination: req.Dst, Service: req.Service, ClusterID: "bridge", IncludeRules: true}
+		result, err := inv.LookupNAT(t.Context(), lookup)
+		if err != nil || len(result.RuleEvidence) != 1 {
+			t.Fatalf("lookup: %+v, %v", result, err)
+		}
+		got := result.RuleEvidence[0].Entries
 		if len(got) != 1 || got[0].State != test.want || got[0].VirtualRouter != "mgt-vr" {
 			t.Errorf("conflict=%v: %+v", test.conflict, got)
 		}
-		if got := inv.NATLookup("bridge", req.Dst, req); len(got) != 0 {
+		lookup.Address = req.Dst
+		if got, err := inv.LookupNAT(t.Context(), lookup); err != nil || len(got.RuleEvidence) != 0 {
 			t.Errorf("remote address cannot satisfy the source zone: %+v", got)
 		}
 	}

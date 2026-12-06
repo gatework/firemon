@@ -16,7 +16,7 @@ func newServicesCmd(o *options) *cobra.Command {
 		Use:     "predefined-service",
 		Short:   "核对分析使用的预定义服务及协议端口",
 		Long:    "按厂商或配置文件查看分析引擎采用的服务名与协议端口映射。设备型号和版本可能影响预定义服务，可用 --predefined-service 提供已核对的服务表。选择快照时显示建立该配置基线时记录的定义。",
-		Example: "  firemon predefined-service --vendor hillstone --format json\n  firemon predefined-service --environment lab --snapshot ID --select id=edge-a",
+		Example: "  firemon config --services --vendor hillstone --format json\n  firemon config --services --environment lab --snapshot ID --select id=edge-a",
 		Args:    usageArgs(cobra.NoArgs),
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if o.fixedSet == nil && o.vendor == "" && o.file == "" {

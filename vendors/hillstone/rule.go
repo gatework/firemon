@@ -73,7 +73,7 @@ func (s *state) ruleIn(b block, head *words, from, to []string) {
 	if head.next() != "id" {
 		return
 	}
-	r := firemon.SecurityRule{ID: head.next()}
+	r := firemon.SecurityRuleSpec{ID: head.next()}
 	s.recordSource(b, firemon.SourceRule, r.ID)
 	if _, isGroup := s.ruleGroup[r.ID]; isGroup {
 		// A later block for a rule-group header changes the header; it
@@ -141,7 +141,7 @@ func (s *state) ruleIn(b block, head *words, from, to []string) {
 
 // ruleAttribute handles non-operand rule lines and reports whether kw was
 // recognized.
-func (s *state) ruleAttribute(r *firemon.SecurityRule, kw string, w *words) bool {
+func (s *state) ruleAttribute(r *firemon.SecurityRuleSpec, kw string, w *words) bool {
 	switch kw {
 	case "action":
 		r.Action = ruleAction(w.next())
@@ -201,7 +201,7 @@ func (s *state) ruleAttribute(r *firemon.SecurityRule, kw string, w *words) bool
 	return true
 }
 
-func (s *state) ruleOperand(r *firemon.SecurityRule, kw string, w *words) bool {
+func (s *state) ruleOperand(r *firemon.SecurityRuleSpec, kw string, w *words) bool {
 	side, kind, _ := strings.Cut(kw, "-")
 	switch kind {
 	case "zone":
@@ -257,7 +257,7 @@ func anyZones(zones []string) []string {
 // enforces a rule that has an action, a source, a destination and a
 // service or application; the running configuration still lists rules
 // created without them.
-func incomplete(r firemon.SecurityRule) string {
+func incomplete(r firemon.SecurityRuleSpec) string {
 	var missing []string
 	criteria := firemon.Criteria(r.Conditions)
 	if r.Action == firemon.ActionUnset && !slices.ContainsFunc(criteria, func(u string) bool { return strings.HasPrefix(u, "action ") }) {
@@ -284,7 +284,7 @@ func incomplete(r firemon.SecurityRule) string {
 
 // insertRule adds a rule at its placement ("top", "before ID", "after ID"),
 // which only commands carry; a running configuration lists rules in order.
-func (s *state) insertRule(r firemon.SecurityRule, place string) {
+func (s *state) insertRule(r firemon.SecurityRuleSpec, place string) {
 	at := len(s.cfg.Rules)
 	kw, ref, _ := strings.Cut(place, " ")
 	switch kw {
@@ -309,7 +309,7 @@ func (s *state) insertRule(r firemon.SecurityRule, place string) {
 }
 
 // removeAttribute applies a "no KEYWORD VALUE" line of a rule block.
-func removeAttribute(r *firemon.SecurityRule, w *words) {
+func removeAttribute(r *firemon.SecurityRuleSpec, w *words) {
 	kw, value := w.next(), w.next()
 	named := func(ref firemon.AddressRef) bool { return !ref.IsInline() && ref.Name == value }
 	switch kw {
@@ -339,7 +339,7 @@ func removeAttribute(r *firemon.SecurityRule, w *words) {
 
 // becomeGroup records a rule-group header; a rule turned into one is no
 // longer a rule.
-func (s *state) becomeGroup(r firemon.SecurityRule, wasRule bool) {
+func (s *state) becomeGroup(r firemon.SecurityRuleSpec, wasRule bool) {
 	if wasRule {
 		s.dropRule(r.ID)
 	}

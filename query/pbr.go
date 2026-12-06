@@ -13,6 +13,7 @@ import (
 type routed struct {
 	piece      natPiece
 	out        *hop
+	natExit    *hop   // original exit to retain when DNAT triggers another route lookup
 	policy     string // policy route that chose out
 	conditions []Condition
 }
@@ -72,6 +73,9 @@ func fold(parts []routed) []routed {
 			}
 			merged := b.restrict(both)
 			merged.conditions = slices.Clip(a.conditions[:n-1])
+			if a.policy != b.policy {
+				merged.policy = ""
+			}
 			var rest []routed
 			rest = append(rest, a.restrictAll(a.piece.translated.Subtract(both))...)
 			rest = append(rest, b.restrictAll(b.piece.translated.Subtract(both))...)
@@ -113,6 +117,22 @@ func (e *Engine) applyPolicyRoute(r *firemon.PBRRule, w routed, domain string, r
 		maybe := s.Intersect(bound)
 		if maybe.IsEmpty() {
 			return nil, []routed{w}
+		}
+		// A literal IP selector still constrains the unknown DNS answer.
+		// Keep complementary address sets on the two routing branches so
+		// later security rules cannot match an impossible destination.
+		if domain != "" && !resolved && r.DecidableFor(false) {
+			hit, misses := maybe.Partition(r.Match(), nil)
+			if hit.IsEmpty() {
+				return nil, []routed{w}
+			}
+			yes := w.restrict(hit)
+			yes.conditions = append(slices.Clip(w.conditions), Condition{PolicyRoute: id, Matches: true})
+			rest := w.restrictAll(misses)
+			for i := range rest {
+				rest[i].conditions = append(slices.Clip(w.conditions), Condition{PolicyRoute: id})
+			}
+			return forward(yes), append(rest, w.restrictAll(s.Subtract(bound))...)
 		}
 		yes := w.restrict(maybe)
 		yes.conditions = append(slices.Clip(w.conditions), Condition{PolicyRoute: id, Matches: true})

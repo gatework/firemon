@@ -13,9 +13,10 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/gatework/firemon/configuration"
 	nbootstrap "github.com/gatework/netops/bootstrap"
 	ncli "github.com/gatework/netops/cli"
-	"github.com/gatework/netops/cli/cachecmd"
+	"github.com/gatework/netops/store/snapshot"
 
 	"github.com/gatework/firemon/adapter/yamlfile"
 	"github.com/gatework/firemon/internal/bootstrap"
@@ -61,15 +62,26 @@ func (o *options) resolveDefaults(cmd *cobra.Command) error {
 		return err
 	}
 	o.applySearchReadDefault(cmd)
-	if local, err := o.localCloudDefaults(cmd, path, settings, getenv); local || err != nil {
-		return err
+	physicalPinned := cmd.Flags().Lookup("snapshot") != nil && (o.snapshotID != "" || settings.Snapshot != "") && !o.cloudInput() && o.file == "" && !o.read.Live
+	if !physicalPinned {
+		if local, err := o.localCloudDefaults(cmd, path, settings, getenv); local || err != nil {
+			return err
+		}
 	}
 	if cmd.Name() == "change" && changeAction(cmd) != "plan" {
 		// Resolve credentials only after the execution and target have been checked.
 		return o.applyFileDefaults(cmd, path, settings, getenv)
 	}
 	if cmd.Parent() != nil && (cmd.Parent().Name() == "snapshot" || cmd.Parent().Name() == "cache") {
+		if cmd.Parent().Name() == "snapshot" && (o.environmentName != "" || o.deps.operatorEnvironment != "") {
+			name := cmp.Or(o.environmentName, o.deps.operatorEnvironment)
+			o.profile = &nbootstrap.Environment{Name: name, CacheDir: filepath.Join(layout.EnvironmentDir(name), "cache")}
+			return nil
+		}
 		o.profile, err = o.readEnvironment(cmd.Context(), layout, settings.Environment)
+		if err == nil && cmd.CommandPath() == "firemon cache import" {
+			err = o.applyFileDefaults(cmd, path, settings, getenv)
+		}
 		return err
 	}
 	if cmd.CommandPath() == "firemon order verify" {
@@ -78,13 +90,18 @@ func (o *options) resolveDefaults(cmd *cobra.Command) error {
 		}
 		return o.applyFileDefaults(cmd, path, settings, getenv)
 	}
+	return o.resolveReadDefaults(cmd, layout, settings)
+}
+
+func (o *options) resolveReadDefaults(cmd *cobra.Command, layout nbootstrap.Env, settings yamlfile.Settings) error {
+	path, getenv := o.settings, o.deps.Getenv
 	if err := o.resolveSnapshot(cmd, layout, settings); err != nil {
 		return err
 	}
 	envFile, _ := cmd.Flags().GetString("env-file")
 
 	pinned := o.file != "" || o.fixedSet != nil || localSnapshotInput(cmd)
-	fleetQuery := cmd.Name() == "search" || cmd.Name() == "nat" || cmd.Name() == "usage"
+	fleetQuery := isFleetLookup(cmd) || cmd.Name() == "usage" || cmd.Name() == "objects"
 
 	if err := o.resolveEnvironment(cmd, layout, settings, pinned); err != nil {
 		return err
@@ -153,7 +170,15 @@ func (o *options) resolveSnapshot(cmd *cobra.Command, layout nbootstrap.Env, set
 			return &usageError{fmt.Errorf("--snapshot 与其他输入冲突")}
 		}
 
-		set, err := cachecmd.Pinned(cmd.Context(), layout, o.read.Environment, settings.Environment, o.snapshotID)
+		if err := ncli.ValidateSnapshotID(o.snapshotID); err != nil {
+			return err
+		}
+		env := cmp.Or(o.environmentName, "default")
+		cacheDir := filepath.Join(layout.EnvironmentDir(env), "cache")
+		set, err := snapshot.OpenSet(cmd.Context(), cacheDir, o.snapshotID)
+		if errors.Is(err, os.ErrNotExist) {
+			return &usageError{fmt.Errorf("环境 %s 中找不到固定快照 %s", env, o.snapshotID)}
+		}
 		if err != nil {
 			return err
 		}
@@ -163,7 +188,12 @@ func (o *options) resolveSnapshot(cmd *cobra.Command, layout nbootstrap.Env, set
 		if set.Manifest.Kind != "configuration" {
 			return &usageError{fmt.Errorf("firemon 需要配置备份快照")}
 		}
-		o.fixedSet = set
+		pinned, err := (configuration.Archive{CacheDir: cacheDir, Environment: env}).OpenSnapshotSet(cmd.Context(), o.snapshotID)
+		if err != nil {
+			return err
+		}
+		o.fixedSet, o.pinned = set, pinned
+		o.topology, o.inventoryFile = &pinned.Topology, ""
 
 		o.read.Offline = true
 	}
@@ -172,17 +202,37 @@ func (o *options) resolveSnapshot(cmd *cobra.Command, layout nbootstrap.Env, set
 
 // applyFileDefaults resolves local paths relative to the settings file.
 func (o *options) applyFileDefaults(cmd *cobra.Command, path string, settings yamlfile.Settings, getenv func(string) string) error {
+	if o.pinned != nil {
+		if cmd.Flags().Changed("timezone") {
+			if _, err := time.LoadLocation(o.timezone); err != nil || o.timezone == "" {
+				return &usageError{fmt.Errorf("时区 %q 无效，请用 --timezone 指定 IANA 名称", o.timezone)}
+			}
+		}
+		o.topology = &o.pinned.Topology
+		o.inventoryFile = ""
+		o.store = cmp.Or(o.hitsDirectory, filepath.Join(o.toolDir, "hits"))
+		// A pinned member carries its effective book and schedule location.
+		o.timezoneExplicit = cmd.Flags().Changed("timezone")
+		if !o.timezoneExplicit {
+			o.timezone = "UTC"
+		}
+		o.timezoneDefault = false
+		return nil
+	}
 	home := o.deps.layout().Home
 	settings.Topology = nbootstrap.ResolvePath(settings.Topology, filepath.Dir(path), home)
 
 	o.logSetting = settings.LogSetting
 	flags := cmd.Flags()
 	inventoryDefault := nbootstrap.ResolvePath(cmp.Or(getenv(envInventory), settings.Topology), "", home)
-	if !flags.Changed("topology") {
+	o.inlineTopology = settings.HasTopology() && !flags.Changed("topology") && getenv(envInventory) == ""
+	if o.inlineTopology {
+		o.inventoryFile, o.topology = path, &settings.File
+	} else if !flags.Changed("topology") {
 		o.inventoryFile = inventoryDefault
 	}
 	if isDir(o.inventoryFile) {
-		return &usageError{fmt.Errorf("--topology 需要拓扑 YAML，请用 cache import 导入备份目录")}
+		return &usageError{fmt.Errorf("--topology 需要拓扑 YAML，请用 cache --import 导入备份目录")}
 	}
 	o.timezoneExplicit = flags.Changed("timezone")
 	if !o.timezoneExplicit {
@@ -226,14 +276,14 @@ func (o *options) resolveEnvironment(cmd *cobra.Command, layout nbootstrap.Env, 
 		return o.validateCollectEnvironment(cmd, layout.ConfigDir())
 	}
 	if (len(o.read.Select) > 0 || len(o.read.Exclude) > 0) && o.fleetProfile() == nil && o.fixedSet == nil {
-		if !o.canSearchArchive(cmd) {
+		if !o.canLookupArchive(cmd) {
 			return &usageError{fmt.Errorf("--select/--exclude 需要设备环境或固定快照")}
 		}
 		if _, _, err := o.firewallSelection(); err != nil {
 			return err
 		}
 	}
-	localFleet := (cmd.Name() == "search" || cmd.Name() == "nat") && o.fleetProfile() == nil && o.device.host == ""
+	localFleet := (isFleetLookup(cmd) || cmd.Name() == "objects") && o.fleetProfile() == nil && o.device.host == ""
 	if o.read.Live && localFleet {
 		return &usageError{fmt.Errorf("--live 需要设备环境或在线设备")}
 	}
@@ -250,7 +300,7 @@ func (o *options) readProfile(cmd *cobra.Command, layout nbootstrap.Env, setting
 	if err != nil {
 		return &usageError{err}
 	}
-	if o.deps.operatorEnvironment != "" || o.profile != nil || o.noSettings || o.single() || (cmd.CommandPath() != "firemon collect" && cmd.CommandPath() != "firemon search") {
+	if o.deps.operatorEnvironment != "" || o.profile != nil || o.noSettings || o.single() || (cmd.CommandPath() != "firemon collect" && cmd.Name() != "objects" && !isFleetLookup(cmd)) {
 		return nil
 	}
 	if err := o.applyFileDefaults(cmd, o.settings, settings, o.deps.Getenv); err != nil {

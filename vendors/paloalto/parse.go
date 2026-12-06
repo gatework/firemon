@@ -1,6 +1,7 @@
 package paloalto
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -87,37 +88,106 @@ func (p *Parser) Parse(text string) (*firemon.Config, error) {
 	return p.ParseContext(context.Background(), text)
 }
 
-// ParseContext parses the configuration until completion or cancellation.
+// ParseContext parses one policy view. A multi-vsys backup has no single
+// rule order or effective namespace and requires explicit view selection.
 func (p *Parser) ParseContext(ctx context.Context, text string) (*firemon.Config, error) {
+	views, err := p.parseViews(ctx, text, true)
+	if err != nil {
+		return nil, err
+	}
+	return views[0], nil
+}
+
+// ParseViewsContext returns independent read-only views of a backup in virtual
+// system order. Each view sees the device-wide network and shared objects,
+// with its own local declarations, security rules, NAT and zone bindings.
+func (p *Parser) ParseViewsContext(ctx context.Context, text string) ([]*firemon.Config, error) {
+	return p.parseViews(ctx, text, false)
+}
+
+func (p *Parser) parseViews(ctx context.Context, text string, single bool) ([]*firemon.Config, error) {
 	content, err := parse.New(ctx, text, p.opts.Limits)
 	if err != nil {
 		return nil, fmt.Errorf("paloalto: %w", err)
-	}
-	loc := time.UTC
-	if p.opts.Location != nil {
-		loc = p.opts.Location
-	}
-	s := newState(loc)
-	s.book = DefaultServices()
-	if p.opts.Services != nil {
-		s.book = p.opts.Services
 	}
 	stmts, strays, err := statements(ctx, content)
 	if err != nil {
 		return nil, err
 	}
-	var vsys string
+	// A statement's source line belongs to the original unfiltered export.
+	// Record all local names first so shared/local precedence is independent of order.
+	locals := map[string]map[firemon.ObjectRef]bool{}
+	var systems []string
 	for _, st := range stmts {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if name := st.virtualSystem(); name != "" {
-			if vsys != "" && vsys != name {
+		name := st.virtualSystem()
+		if name == "" {
+			continue
+		}
+		if locals[name] == nil {
+			if single && len(systems) > 0 {
 				return nil, ErrMultipleVirtualSystems
 			}
-			vsys = name
+			locals[name] = make(map[firemon.ObjectRef]bool)
+			systems = append(systems, name)
+		}
+		if ref, _, shared := st.object(); ref.Name != "" && !shared {
+			locals[name][namespace(ref)] = true
+		}
+	}
+	if len(systems) == 0 {
+		systems = []string{"vsys1"}
+	}
+	slices.Sort(systems)
+	book := p.opts.Services
+	if book == nil {
+		book = DefaultServices()
+	}
+	apps := p.applications()
+	views := make([]*firemon.Config, 0, len(systems))
+	for _, name := range systems {
+		s := newState(cmp.Or(p.opts.Location, time.UTC))
+		s.content, s.book = content, book
+		cfg, err := s.parseView(ctx, name, locals[name], stmts, strays)
+		if err != nil {
+			return nil, err
+		}
+		cfg.Applications = apps.With(nil)
+		views = append(views, cfg)
+	}
+	return views, nil
+}
+
+func (s *state) parseView(ctx context.Context, vsys string, local map[firemon.ObjectRef]bool, stmts []statement, strays []parse.Line) (*firemon.Config, error) {
+	s.cfg.Declarations = &firemon.Declarations{VirtualSystem: cmp.Or(vsys, "vsys1")}
+	shared := make(map[firemon.ObjectRef]int)
+	ports := make(map[string]servicePorts)
+	badService := make(map[string]bool)
+	for _, st := range stmts {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if name := st.virtualSystem(); name != "" && name != vsys {
+			continue
+		}
+		ref, attrs, inherited := st.object()
+		if inherited && ref.Name != "" {
+			shadowed := local[namespace(ref)]
+			s.recordShared(shared, ports, badService, ref, attrs, st, shadowed)
+			if shadowed {
+				continue
+			}
 		}
 		s.dispatch(st)
+		s.recordSource(st, ref)
+	}
+	for i := range s.cfg.Declarations.Shared {
+		d := &s.cfg.Declarations.Shared[i]
+		if sp, ok := ports[d.Name]; ok && d.Kind == firemon.ObjectKindService && !badService[d.Name] && !sp.dst.IsEmpty() {
+			d.ServiceEntries = sp.entries()
+		}
 	}
 	if vsys != "vsys1" {
 		s.cfg.VirtualSystem = vsys
@@ -134,50 +204,10 @@ func (p *Parser) ParseContext(ctx context.Context, text string) (*firemon.Config
 		s.cfg.Diagnostics = append(s.cfg.Diagnostics, firemon.Diagnostic{Line: l.Number, Text: strings.TrimSpace(l.Text), Reason: "not a set statement"})
 	}
 	cfg := s.finish()
-	cfg.Applications = p.applications()
-	recordSource(cfg, content, stmts)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	return cfg, nil
-}
-
-// recordSource keeps the set statements that define addresses, services,
-// schedules and security rules, as the device wrote them.
-func recordSource(cfg *firemon.Config, content *parse.Content, stmts []statement) {
-	raw := map[int]string{}
-	for _, l := range content.Lines() {
-		raw[l.Number] = strings.TrimRight(l.Raw, "\r\n")
-	}
-	kinds := map[string]string{
-		"address": firemon.SourceAddress, "address-group": firemon.SourceAddressGroup, "service": firemon.SourceService,
-		"service-group": firemon.SourceServiceGroup, "schedule": firemon.SourceSchedule,
-	}
-	for _, st := range stmts {
-		w := st.words
-		if len(w) > 0 && w[0].text == "shared" {
-			w = w[1:]
-		} else if len(w) > 1 && w[0].text == "vsys" {
-			w = w[2:]
-		}
-		kind, name := "", ""
-		switch {
-		case len(w) >= 2 && kinds[w[0].text] != "":
-			kind, name = kinds[w[0].text], w[1].text
-		case len(w) >= 4 && w[0].text == "rulebase" && w[1].text == "security" && w[2].text == "rules":
-			kind, name = firemon.SourceRule, w[3].text
-		case len(w) >= 4 && w[0].text == "rulebase" && w[1].text == "nat" && w[2].text == "rules":
-			kind, name = firemon.SourceNAT, w[3].text
-		}
-		if kind == "" || name == "" {
-			continue
-		}
-		for n := st.first; n <= st.last; n++ {
-			if text, ok := raw[n]; ok {
-				cfg.AddSource(kind, name, text)
-			}
-		}
-	}
 }
 
 // systemInfo reads a "key: value" line of "show system info".
@@ -198,6 +228,8 @@ type draft struct {
 
 // state accumulates one parse.
 type state struct {
+	content      *parse.Content
+	routeLines   map[routeKey][]string
 	cfg          *firemon.Config
 	loc          *time.Location
 	addresses    map[string]int // name -> index in cfg.Addresses
@@ -222,8 +254,6 @@ type state struct {
 	nat          *rulebook
 	pbf          *rulebook
 	others       map[string]*rulebook // qos, dos: only their object references matter
-	scope        string               // "shared" or "vsys" for the statement being read
-	owners       map[string]string    // kind:name -> scope that defined it
 	book         firemon.ServiceBook
 }
 
@@ -268,28 +298,7 @@ func newState(loc *time.Location) *state {
 		nat:          newRulebook(),
 		pbf:          newRulebook(),
 		others:       map[string]*rulebook{},
-		owners:       map[string]string{},
-	}
-}
-
-// claim decides whether a statement about object kind:name from the current
-// scope applies. A vsys object shadows a shared object of the same name:
-// the first vsys statement reports that the shared definition must be
-// discarded, and later shared statements are ignored.
-func (s *state) claim(kind, name string) (apply, reset bool) {
-	key := kind + ":" + name
-	owner, ok := s.owners[key]
-	switch {
-	case !ok:
-		s.owners[key] = s.scope
-		return true, false
-	case owner == s.scope:
-		return true, false
-	case owner == "shared": // vsys shadows shared
-		s.owners[key] = s.scope
-		return true, true
-	default: // shared statement for a name the vsys defines
-		return false, false
+		routeLines:   map[routeKey][]string{},
 	}
 }
 
@@ -302,10 +311,8 @@ func (s *state) dispatch(st statement) {
 	}
 	p := &path{words: st.words}
 	head := p.next()
-	s.scope = "vsys"
 	switch head {
 	case "shared":
-		s.scope = "shared"
 		head = p.next()
 	case "vsys":
 		p.next() // the parser checked this is a single virtual system
@@ -323,7 +330,7 @@ func (s *state) dispatch(st statement) {
 	case "schedule":
 		s.schedule(p, st)
 	case "zone":
-		s.zone(p)
+		s.zone(p, st)
 	case "network":
 		s.network(p, st)
 	case "rulebase":

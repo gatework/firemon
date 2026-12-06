@@ -69,17 +69,22 @@ type Translation struct {
 	Mode      TranslationMode `json:"mode"`
 	Addresses []AddressRef    `json:"addresses,omitempty"`
 	Interface string          `json:"interface,omitempty"`
+	// InterfaceAddressObject is the native object supplying the interface
+	// host address. Addresses retains the host even if the object has a mask.
+	InterfaceAddressObject string `json:"interface_address_object,omitempty"`
 	// Port is the translated destination port; zero keeps the original.
 	Port uint16 `json:"port,omitempty"`
 	// PortTranslation reports source port rewriting (PAT, dynamic-ip-and-port).
 	PortTranslation bool `json:"port_translation,omitempty"`
+	// StaticIP selects a fixed one-to-one translation instead of pool allocation.
+	StaticIP bool `json:"static_ip,omitempty"`
 }
 
-// DynamicNAT is an ordered NAT rule (Hillstone snatrule and dnatrule,
+// NATRuleSpec is an ordered NAT rule (Hillstone snatrule and dnatrule,
 // PAN-OS NAT rulebase). It may translate the source, the destination or
 // both; a rule whose translations are TranslationModeNone exempts traffic
 // from later NAT rules. Empty lists mean "any".
-type DynamicNAT struct {
+type NATRuleSpec struct {
 	ID            string       `json:"id"`
 	Name          string       `json:"name,omitempty"`
 	Description   string       `json:"description,omitempty"`
@@ -105,7 +110,7 @@ type DynamicNAT struct {
 }
 
 // TableSide identifies the physical table on platforms with separate NAT lists.
-func (n DynamicNAT) TableSide() NATKind {
+func (n NATRuleSpec) TableSide() NATKind {
 	if n.TranslatedDestination.Mode != TranslationModeUnset {
 		return NATKindDestination
 	}
@@ -121,17 +126,17 @@ func (s Semantics) NATTableRouter(vr string) string {
 }
 
 // SameNATTable reports whether two rules share a physical insertion order and ID namespace.
-func (s Semantics) SameNATTable(a, b DynamicNAT) bool {
+func (s Semantics) SameNATTable(a, b NATRuleSpec) bool {
 	return s.NATOrder == NATOrderSingle || a.TableSide() == b.TableSide() &&
 		s.NATTableRouter(a.VirtualRouter) == s.NATTableRouter(b.VirtualRouter)
 }
 
-// StaticNAT is a one-to-one bidirectional mapping between real (internal)
+// StaticMappingSpec is a one-to-one bidirectional mapping between real (internal)
 // and mapped (public) addresses (Hillstone bnatrule, PAN-OS static-ip
 // bi-directional). Both sides must hold the same number of addresses.
 // Outbound traffic from Real gets the Mapped source; inbound traffic to
 // Mapped gets the Real destination.
-type StaticNAT struct {
+type StaticMappingSpec struct {
 	ID            string     `json:"id"`
 	Name          string     `json:"name,omitempty"`
 	VirtualRouter string     `json:"virtual_router,omitempty"`
@@ -145,6 +150,6 @@ type StaticNAT struct {
 	Disabled   bool     `json:"disabled,omitempty"`
 	Precedence int      `json:"precedence,omitempty"`
 	// InboundOnly marks the reverse half of a rule whose outbound half is a
-	// DynamicNAT (PAN-OS bi-directional static-ip).
+	// NATRuleSpec (PAN-OS bi-directional static-ip).
 	InboundOnly bool `json:"inbound_only,omitempty"`
 }

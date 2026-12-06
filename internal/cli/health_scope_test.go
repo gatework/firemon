@@ -51,7 +51,7 @@ func TestHealthOfflineSources(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	env, id := importFirewallDir(t, dir)
+	env, id := importFirewallDir(t, dir, "--predefined-service", book, "--timezone", "UTC")
 	badDefault := maps.Clone(env)
 	badDefault["FIREMON_TOPOLOGY"] = filepath.Join(dir, "absent.yaml")
 	var baseline health.Device
@@ -81,7 +81,7 @@ func TestHealthOfflineSources(t *testing.T) {
 			t.Errorf("%s: summary %+v, evaluated %+v", tc.source[0], r.Summary, d)
 		}
 		next := r.Priorities[0].Next
-		for _, want := range []string{"firemon converge", tc.source[0], tc.want, "--no-settings", "--timezone 'UTC'", `operator'\''s services.json'`, "--predefined-service"} {
+		for _, want := range []string{"firemon audit --candidates", tc.source[0], tc.want, "--no-settings", "--timezone 'UTC'", `operator'\''s services.json'`, "--predefined-service"} {
 			if !strings.Contains(next, want) {
 				t.Errorf("%s: follow-up missing %q: %s", tc.source[0], want, next)
 			}
@@ -120,7 +120,8 @@ func TestHealthOfflineSources(t *testing.T) {
 	if err := os.WriteFile(roster, []byte(inventory), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	fleet := []string{"health", "--topology", roster, "--snapshot", id, "--json"}
+	rosterID := importSnapshot(t, env, dir, "--topology", roster, "--predefined-service", book, "--timezone", "UTC")
+	fleet := []string{"health", "--snapshot", rosterID, "--json"}
 	code, out, diag := runEnv(t, env, "", fleet...)
 	var report healthScopeReport
 	if code != cli.ExitOK || json.Unmarshal(resultJSON(t, "health", out), &report) != nil || len(report.Priorities) != 2 {
@@ -185,7 +186,7 @@ func TestHealthShadowedRuleNeedsReview(t *testing.T) {
 		t.Fatalf("health: %d %s%s", code, out, diag)
 	}
 	next := followupArgs(t, report.Priorities[0].Next)
-	if slices.Contains(next, "plan") || slices.Contains(next, "--out") || !slices.Contains(next, "-v") {
+	if slices.Contains(next, "--plan") || slices.Contains(next, "--output") || !slices.Contains(next, "-v") {
 		t.Fatalf("expected a read-only policy review: %v", next)
 	}
 	code, out, diag = runEnv(t, env, "", next...)
@@ -227,7 +228,7 @@ set rulebase security rules incomplete-address action deny
 			t.Fatal(err)
 		}
 	}
-	env, id := importFirewallDir(t, dir)
+	env, id := importFirewallDir(t, dir, "--predefined-service", book, "--timezone", "UTC", "--topology", roster)
 	env["FIREMON_CONFIG"] = settings
 	for _, source := range [][]string{{"--snapshot", id, "--environment", "lab"}, {"--offline", "--environment", "lab", "--topology", roster}} {
 		args := append([]string{"health", "--predefined-service", book}, source...)
@@ -239,7 +240,7 @@ set rulebase security rules incomplete-address action deny
 		}
 		next := report.Priorities[0].Next
 		replay := followupArgs(t, next)
-		want := []string{"parse", "--settings", settings, "--timezone", "UTC", "--predefined-service", book, "--environment", "lab", "--offline"}
+		want := []string{"config", "--inspect", "--settings", settings, "--timezone", "UTC", "--predefined-service", book, "--environment", "lab", "--offline"}
 		if source[0] == "--snapshot" {
 			want = append(want, "--snapshot", id)
 		}

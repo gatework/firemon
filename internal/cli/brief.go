@@ -4,20 +4,27 @@ import (
 	"io"
 	"strings"
 
+	"github.com/gatework/firemon/access"
 	"github.com/gatework/firemon/query"
-	"github.com/gatework/firemon/report"
 )
 
 // printBrief renders the operator's change ticket or the business access check.
 func printBrief(w io.Writer, result searchReport, v reportView) error {
 	rep := result.displayedReport()
 	p := &printer{w: w}
+	summary, singleDomain, oneGap := briefSummary(&v, result, rep)
 	if v.markdown {
-		p.f("**结论**：%s\n\n", mdText(v.summary(result)))
+		p.f("**结论**：%s\n\n", mdText(summary))
 	} else {
-		p.f("结论：%s\n", v.summary(result))
+		p.f("结论：%s\n", summary)
 	}
 	deviceProse(p, v.markdown, func(out *printer) {
+		if singleDomain {
+			f := result.Flows[0]
+			out.f("查询：%s → %s  %s\n", f.Src, f.Dst, flowServiceText(f))
+		} else {
+			printSharedProtection(out, rep)
+		}
 		if len(rep.Premises) > 0 {
 			out.f("前提：%s（-v 查看说明）\n", premisesShort(rep.Premises))
 		}
@@ -28,7 +35,9 @@ func printBrief(w io.Writer, result searchReport, v reportView) error {
 			for _, line := range publicationLines(result.Flows) {
 				out.f("%s\n", line)
 			}
-			printPendingScopes(out, rep)
+			if !oneGap {
+				printPendingScopes(out, rep)
+			}
 		}
 	})
 	if v.access || rep.SameEndpoint() || rep.FlowMatrix != nil && rep.FlowMatrix.Page > 0 {
@@ -39,7 +48,11 @@ func printBrief(w io.Writer, result searchReport, v reportView) error {
 	}
 	v.partial = result.NeedsReview
 	for _, f := range rep.Firewalls {
-		label := firewallLabel(f) + "：" + firewallVerdict(f)
+		verdict := firewallVerdict(f)
+		if v.domain != "" && f.Status == access.StatusFullMatch && f.Plan == nil {
+			verdict = "已评估路径均允许此访问"
+		}
+		label := firewallLabel(f) + "：" + verdict
 		if v.markdown {
 			p.f("\n### %s\n\n", mdText(label))
 		} else {
@@ -47,21 +60,48 @@ func printBrief(w io.Writer, result searchReport, v reportView) error {
 		}
 		printDeviceWorkflow(p, f, v)
 	}
+	printBridgeChecks(p, result.BridgeChecks, v)
 	return p.err
 }
 
-func printPendingScopes(p *printer, rep report.Report) {
+func briefSummary(v *reportView, result searchReport, rep access.Assessment) (string, bool, bool) {
+	summary := v.summary(result)
+	singleDomain := !v.access && len(result.Flows) == 1 && result.Flows[0].Domain != "" && (rep.FlowMatrix == nil || rep.FlowMatrix.Page == 0)
+	oneGap := false
+	if singleDomain {
+		flow := result.Flows[0]
+		v.domain = flow.Domain
+		if len(rep.PendingScopes) == 1 {
+			scope := rep.PendingScopes[0]
+			queryScope := access.Scope{Src: flow.Src, Dst: flow.Dst, Domain: flow.Domain, Service: flow.Service}
+			oneGap = issueText(scope.ReviewIssue) == result.ReviewReason && accessScopeText(scope) == accessScopeText(queryScope)
+		}
+		if oneGap && len(rep.ZonesNeeded) != 0 && flow.Dst == flow.Domain && result.ReviewReason == strings.Join(rep.ZonesNeeded, "、")+"："+reviewBridge &&
+			len(v.dependsOn) == 0 && result.EvaluatedAt.IsZero() {
+			summary = "端到端待确认。请用客户端实际连接的目的 IP 核查 " + strings.Join(rep.ZonesNeeded, "、") + " 的策略。"
+		}
+	}
+	return summary, singleDomain, oneGap
+}
+
+func printSharedProtection(p *printer, rep access.Assessment) {
+	if len(rep.SharedProtection) > 0 {
+		p.f("共同保护范围：%s（按设备分别核查策略）\n", strings.Join(rep.SharedProtection, "、"))
+	}
+}
+
+func printPendingScopes(p *printer, rep access.Assessment) {
 	if len(rep.PendingScopes) == 0 {
 		return
 	}
 	p.f("\n待确认范围\n")
 	for _, scope := range rep.PendingScopes {
-		p.f("  %s  %s\n", accessScopeText(scope), scope.Reason)
+		p.f("  %s  %s\n", accessScopeText(scope), issueText(scope.ReviewIssue))
 	}
 }
 
-func accessScopeText(s report.AccessScope) string {
-	f := report.Flow{Service: s.Service, Applications: s.Applications, ExplicitApplications: len(s.Applications) > 0}
+func accessScopeText(s access.Scope) string {
+	f := access.Flow{Service: s.Service, Applications: s.Applications, ExplicitApplications: len(s.Applications) > 0}
 	dst := anyAddrText(s.Dst)
 	if s.Domain != "" && s.Domain != s.Dst {
 		dst = s.Domain + "（" + dst + "）"
@@ -83,7 +123,7 @@ func accessScopeText(s report.AccessScope) string {
 }
 
 // printAccessRows keeps the original endpoint items together, one decision per row.
-func printAccessRows(p *printer, rep report.Report, markdown bool) {
+func printAccessRows(p *printer, rep access.Assessment, markdown bool) {
 	if len(rep.Flows) == 0 {
 		return
 	}
@@ -103,11 +143,11 @@ func printAccessRows(p *printer, rep report.Report, markdown bool) {
 }
 
 // hopZoneRows presents alternative paths on the same physical device.
-func hopZoneRows(h report.Hop) []report.Hop {
+func hopZoneRows(h access.Hop) []access.Hop {
 	if len(h.Decisions) < 2 || h.From != "" || h.To != "" {
-		return []report.Hop{h}
+		return []access.Hop{h}
 	}
-	var rows []report.Hop
+	var rows []access.Hop
 	index := make(map[[2]string]int)
 	for _, d := range h.Decisions {
 		pair := [2]string{d.From, d.To}
@@ -124,7 +164,7 @@ func hopZoneRows(h report.Hop) []report.Hop {
 	return rows
 }
 
-func briefChange(p *printer, f report.Firewall, v reportView) {
+func briefChange(p *printer, f access.Firewall, v reportView) {
 	if f.Plan != nil && f.Plan.NAT != nil {
 		p.f("  NAT 设计：%s\n", natOutcomeText(f.Plan.NAT))
 	}
@@ -139,27 +179,27 @@ func briefChange(p *printer, f report.Firewall, v reportView) {
 }
 
 // premisesShort names each distinct assumption once, in report order.
-func premisesShort(premises []report.Premise) string {
+func premisesShort(premises []access.Premise) string {
 	var parts []string
 	seen := map[string]bool{}
 	for _, pr := range premises {
 		for _, kind := range pr.Kinds {
 			part := kind
 			switch kind {
-			case report.PremiseApplication:
+			case access.PremiseApplication:
 				part = "应用识别：" + trafficText(pr.Service) + " 按未识别应用判定"
 				if len(pr.Applications) > 0 {
 					part = "应用识别：" + trafficText(pr.Service) + " 按标准端口识别为 " + capped(pr.Applications, 3, "个应用")
 				}
-			case report.PremiseBridge:
+			case access.PremiseBridge:
 				part = "按三层路由判定，假设不经过透明网段"
-			case report.PremiseUser:
+			case access.PremiseUser:
 				part = "未指定用户，按用户条件不命中"
-			case report.PremiseURLCategory:
+			case access.PremiseURLCategory:
 				part = "未指定 URL 分类，按分类条件不命中"
-			case report.PremiseDomain:
+			case access.PremiseDomain:
 				part = "按目的地址不属于规则域名的解析结果判定"
-			case report.PremiseSchedule:
+			case access.PremiseSchedule:
 				part = "按时间计划在查询时刻不生效判定"
 			}
 			if !seen[part] {
@@ -172,7 +212,7 @@ func premisesShort(premises []report.Premise) string {
 }
 
 // flowServiceText writes a service, protocol numbers as ip/N.
-func flowServiceText(f report.Flow) string {
+func flowServiceText(f access.Flow) string {
 	service := strings.TrimPrefix(protocolNumbers("x -> x "+f.Service), "x -> x ")
 	if f.ExplicitApplications {
 		apps := "应用 " + strings.Join(f.Applications, "、")
@@ -195,21 +235,21 @@ func zonePair(from, to string) string {
 }
 
 // hopDecisions keeps each deciding rule next to its own outcome.
-func hopDecisions(h report.Hop) string {
+func hopDecisions(h access.Hop) string {
 	if len(h.Decisions) == 0 {
 		return "缺少策略命中依据"
 	}
 	parts := make([]string, len(h.Decisions))
 	for i, d := range h.Decisions {
 		parts[i] = decisionLabel(d)
-		if d.Rule != "" && d.Rule != "(default)" {
+		if d.RuleID != "" {
 			parts[i] = outcomeMark(d.Outcome) + " " + parts[i]
 		}
 	}
 	return strings.Join(parts, "、")
 }
 
-func currentFlow(f report.Flow) string {
+func currentFlow(f access.Flow) string {
 	switch f.InputIssue {
 	case "same_endpoint":
 		return "源和目的为同一主机"
@@ -219,7 +259,7 @@ func currentFlow(f report.Flow) string {
 	if f.Publication != nil {
 		return publicationAction(f)
 	}
-	if f.Status != report.FlowNeedChange {
+	if f.Status != access.FlowNeedChange {
 		return text(flowStatusText, f.Status, f.Status.String())
 	}
 	var permit, deny, fallback bool

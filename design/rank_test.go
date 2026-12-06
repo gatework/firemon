@@ -14,7 +14,7 @@ import (
 func TestPlanner_ElectsTheBestRuleToModify(t *testing.T) {
 	t.Parallel()
 	addr := func(s string) []firemon.AddressRef { return []firemon.AddressRef{inline(s)} }
-	withSSH := func(rules ...firemon.SecurityRule) *firemon.Config {
+	withSSH := func(rules ...firemon.SecurityRuleSpec) *firemon.Config {
 		c := lab(rules...)
 		c.Services = append(c.Services, firemon.Service{Name: "SSH22", Entries: []firemon.ServiceEntry{firemon.PortEntry(traffic.ProtocolTCP, traffic.Port(22))}})
 		return c

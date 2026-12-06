@@ -207,6 +207,20 @@ func (s ServiceSet) IsAny() bool { return len(s.p) == 1 && s.p.equal(anyService.
 // Equal reports whether s and o hold the same tuples.
 func (s ServiceSet) Equal(o ServiceSet) bool { return s.p.equal(o.p) }
 
+// WithAnySourcePort returns the same protocols and destinations with all
+// possible transport source ports. ICMP types and codes are preserved.
+func (s ServiceSet) WithAnySourcePort() ServiceSet {
+	out := s
+	for r := range s.All() {
+		if !r.Src.IsAny() {
+			for p := int(r.ProtocolLow); p <= int(r.ProtocolHigh); p++ {
+				out = out.Union(PortService(Protocol(p), r.Dst))
+			}
+		}
+	}
+	return out
+}
+
 // WithDestinationPort rewrites every port-carrying destination range of s to port;
 // other protocols keep their destination.
 func (s ServiceSet) WithDestinationPort(port uint16) ServiceSet {

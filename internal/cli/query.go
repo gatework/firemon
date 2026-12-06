@@ -8,9 +8,9 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/gatework/firemon"
+	"github.com/gatework/firemon/access"
 	"github.com/gatework/firemon/inventory"
 	"github.com/gatework/firemon/query"
-	"github.com/gatework/firemon/report"
 	"github.com/gatework/firemon/traffic"
 )
 
@@ -22,11 +22,11 @@ func newUsageCmd(o *options) *cobra.Command {
 		Use:     "usage --addr 地址",
 		Short:   "核对服务器下线或改址涉及的地址对象和策略",
 		Long:    "按配置中可解析的 IP 范围核对变更影响。列出相等、落在查询范围内或部分重叠的对象和策略，标明源端或目的端。较大网段默认汇总计数。-v 列出全部相关项，并在策略原文前展开引用对象。仅以域名定义的地址需要另行核对。",
-		Example: "  firemon usage --addr 172.16.0.10 --environment lab --select id=edge-a --offline\n  firemon usage --addr 172.16.0.0/24 --environment lab --topology fleet.yml -v",
+		Example: "  firemon config --ip 172.16.0.10 --environment lab --select id=edge-a --offline\n  firemon config --ip 172.16.0.0/24 --environment lab --topology fleet.yml -v",
 		Args:    usageArgs(cobra.NoArgs),
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if addr == "" {
-				return &usageError{errors.New("请用 --addr 指定需要核查影响的 IP、网段或范围")}
+				return &usageError{errors.New("请用 config --ip 指定需要核查影响的 IP、网段或范围")}
 			}
 			a, err := traffic.ParseAddressSet(addr)
 			if err != nil {
@@ -46,9 +46,9 @@ func newUsageCmd(o *options) *cobra.Command {
 					for _, ref := range uses[i].Rules {
 						ids = append(ids, ref.Rule.ID())
 					}
-					uses[i].details = make(map[string]report.RuleDetail, len(ids))
-					for _, d := range report.RuleDefinitions(t.Firewall, ids) {
-						uses[i].details[d.Rule] = d
+					uses[i].details = make(map[string]access.RuleDetail, len(ids))
+					for _, d := range access.RuleDefinitions(t.Firewall, ids) {
+						uses[i].details[d.RuleID] = d
 					}
 				}
 				return nil
@@ -76,7 +76,7 @@ type addressUse struct {
 	Device    string
 	Cluster   string
 	Evaluated inventory.Device
-	details   map[string]report.RuleDetail
+	details   map[string]access.RuleDetail
 }
 
 // precise reports a relation that a change of the searched addresses
@@ -161,7 +161,7 @@ func printDeviceUsage(p *printer, u addressUse, verbose bool) {
 }
 
 // configuredRule identifies a configuration reference even when the device skips it.
-func configuredRule(r *firemon.Rule) string {
+func configuredRule(r *firemon.SecurityRule) string {
 	s := r.Spec()
 	state := actionName(s.Action)
 	if s.Disabled {
@@ -178,7 +178,7 @@ func configuredRule(r *firemon.Rule) string {
 		zones += "（跨区域）"
 	case firemon.ZoneScopeAny:
 	}
-	return hitLabel(s.ID, s.Name) + "（第 " + itoa(r.Position()+1) + " 条，" + state + "，" + zones + "）"
+	return hitLabel(s.ID, s.Name) + "（第 " + itoa(r.RuleNumber()) + " 条，" + state + "，" + zones + "）"
 }
 
 func sidesText(r query.RuleUse) string {
@@ -210,14 +210,15 @@ func usageJSON(uses []addressUse) any {
 		Relation string `json:"relation"`
 	}
 	type ruleView struct {
-		Rule        string             `json:"rule"`
-		Position    int                `json:"position"`
+		RuleID      string             `json:"rule_id"`
+		Name        string             `json:"name,omitempty"`
+		RuleNumber  int                `json:"rule_number"`
 		Action      firemon.Action     `json:"action"`
 		Disabled    bool               `json:"disabled,omitempty"`
 		Incomplete  string             `json:"incomplete,omitempty"`
 		Source      string             `json:"source"`
 		Destination string             `json:"destination"`
-		Definition  *report.RuleDetail `json:"definition,omitempty"`
+		Definition  *access.RuleDetail `json:"definition,omitempty"`
 	}
 	type deviceView struct {
 		Device    string           `json:"device"`
@@ -235,7 +236,7 @@ func usageJSON(uses []addressUse) any {
 		for _, r := range u.Rules {
 			spec := r.Rule.Spec()
 			view := ruleView{
-				Rule: ruleLabel(r.Rule), Position: r.Rule.Position() + 1, Action: spec.Action, Disabled: spec.Disabled, Incomplete: spec.Incomplete,
+				RuleID: r.Rule.ID(), Name: spec.Name, RuleNumber: r.Rule.RuleNumber(), Action: spec.Action, Disabled: spec.Disabled, Incomplete: spec.Incomplete,
 				Source: usageRelation(r.Source), Destination: usageRelation(r.Destination),
 			}
 			if detail, ok := u.details[spec.ID]; ok {

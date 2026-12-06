@@ -9,9 +9,15 @@ import (
 
 	ncli "github.com/gatework/netops/cli"
 	"github.com/gatework/netops/term"
-
-	"github.com/gatework/firemon"
 )
+
+// Bind schemas before argument validation so failures also identify the wire contract.
+func bindResultSchemas(cmd *cobra.Command) {
+	ncli.SetResultSchema(cmd, strings.ReplaceAll(cmd.CommandPath(), " ", ".")+".v2")
+	for _, child := range cmd.Commands() {
+		bindResultSchemas(child)
+	}
+}
 
 func writeJSON(cmd *cobra.Command, v any) error {
 	return writeResult(cmd, v, nil)
@@ -19,7 +25,7 @@ func writeJSON(cmd *cobra.Command, v any) error {
 
 func writeResult(cmd *cobra.Command, v, freshness any) error {
 	if action := changeAction(cmd); action != "" {
-		return ncli.WriteResult(cmd.OutOrStdout(), "firemon.change."+action+".v1", v, freshness)
+		return ncli.WriteResult(cmd.OutOrStdout(), "firemon.change."+action+".v2", v, freshness)
 	}
 	return ncli.WriteCommandResult(cmd, v, freshness)
 }
@@ -63,14 +69,4 @@ func (p *printer) table(header string, rows [][]string) {
 		table.Add(row...)
 	}
 	_, p.err = table.Render(p.w, 0)
-}
-
-func ruleLabel(r *firemon.Rule) string {
-	if r == nil {
-		return "(default)"
-	}
-	if name := r.Spec().Name; name != "" && name != r.ID() {
-		return r.ID() + " " + name
-	}
-	return r.ID()
 }

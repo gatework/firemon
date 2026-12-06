@@ -11,7 +11,7 @@ import (
 
 func domainLab() *firemon.Config {
 	cfg := lab(firemon.AddressStageOriginal,
-		firemon.SecurityRule{ID: "web", Action: firemon.ActionPermit, Services: []string{"https"},
+		firemon.SecurityRuleSpec{ID: "web", Action: firemon.ActionPermit, Services: []string{"https"},
 			Destination: []firemon.AddressRef{firemon.InlineAddress(firemon.FQDNEntry("*.example.com"))}},
 		deny("block", "", "", "", "198.51.100.7/32"),
 		permit("rest", "", "", "", ""))
@@ -59,7 +59,7 @@ func TestDomainTarget_RoutesAndTranslatesBeforePolicy(t *testing.T) {
 			t.Parallel()
 			cfg := lab(firemon.AddressStageOriginal, permit("outside", "trust", "untrust", "", ""))
 			if tc.natDst != "" {
-				cfg.DynamicNATs = []firemon.DynamicNAT{{ID: "redirect", To: []string{"untrust"}, Destination: []firemon.AddressRef{inline(tc.natDst)},
+				cfg.NATRules = []firemon.NATRuleSpec{{ID: "redirect", To: []string{"untrust"}, Destination: []firemon.AddressRef{inline(tc.natDst)},
 					TranslatedDestination: firemon.Translation{Mode: firemon.TranslationModeAddress, Addresses: []firemon.AddressRef{inline("172.16.0.8/32")}}}}
 			}
 			if tc.twoExits {
@@ -92,7 +92,7 @@ func TestDomainTarget_ObjectMembership(t *testing.T) {
 	excluded.Exclude = true
 	cfg.Addresses = append(cfg.Addresses, firemon.Address{Name: "sites", Entries: []firemon.AddressEntry{firemon.FQDNEntry("*.example.com")}})
 	cfg.AddressGroups = append(cfg.AddressGroups, firemon.AddressGroup{Name: "filtered", Members: []string{"sites"}, Entries: []firemon.AddressEntry{excluded}})
-	cfg.Rules = []firemon.SecurityRule{
+	cfg.Rules = []firemon.SecurityRuleSpec{
 		{ID: "filtered", Action: firemon.ActionDeny, Destination: []firemon.AddressRef{firemon.NamedAddress("filtered")}},
 		permit("rest", "", "", "", ""),
 	}
@@ -125,7 +125,7 @@ func TestDomainTarget_ObjectMembership(t *testing.T) {
 func TestApplicationTarget(t *testing.T) {
 	t.Parallel()
 	cfg := lab(firemon.AddressStageOriginal,
-		firemon.SecurityRule{ID: "ssh", Action: firemon.ActionPermit, Conditions: []firemon.Condition{firemon.ApplicationCondition("SSH")}, DefaultPorts: true})
+		firemon.SecurityRuleSpec{ID: "ssh", Action: firemon.ActionPermit, Conditions: []firemon.Condition{firemon.ApplicationCondition("SSH")}, DefaultPorts: true})
 	cfg.Applications = firemon.ServiceBook{"ssh": {firemon.PortEntry(6, portOf(22))}}
 	tests := []struct {
 		name string
@@ -150,7 +150,7 @@ func TestApplicationTarget(t *testing.T) {
 
 func TestApplicationDefaultWithUserAndExplicitService(t *testing.T) {
 	t.Parallel()
-	r := firemon.SecurityRule{ID: "app-user", Action: firemon.ActionPermit, DefaultPorts: true, Services: []string{"https"},
+	r := firemon.SecurityRuleSpec{ID: "app-user", Action: firemon.ActionPermit, DefaultPorts: true, Services: []string{"https"},
 		Conditions: []firemon.Condition{firemon.ApplicationCondition("ssh", "uncatalogued"), firemon.Criterion(firemon.ConditionUser, "source-user ops", "ops")}}
 	cfg := lab(firemon.AddressStageOriginal, r, deny("rest", "", "", "", ""))
 	cfg.Applications = firemon.ServiceBook{"ssh": {firemon.PortEntry(6, portOf(22))}}
@@ -204,11 +204,11 @@ func TestApplicationRule_StandardPorts(t *testing.T) {
 		{"inferred: an unknown application does not claim a standard port", []string{"unknown-app", "no-ssh"}, "tcp/22", query.VerdictDenied, false, false},
 	}
 	all := lab(firemon.AddressStageOriginal,
-		firemon.SecurityRule{ID: "no-ssh", Action: firemon.ActionDeny, Conditions: []firemon.Condition{firemon.ApplicationCondition("SSH")}},
-		firemon.SecurityRule{ID: "default-ssh", Action: firemon.ActionDeny, Conditions: []firemon.Condition{firemon.ApplicationCondition("SSH")}, DefaultPorts: true},
-		firemon.SecurityRule{ID: "some-unknown", Action: firemon.ActionDeny, Conditions: []firemon.Condition{firemon.ApplicationCondition("SSH", "Acme")}, DefaultPorts: true},
-		firemon.SecurityRule{ID: "web-8080", Action: firemon.ActionDeny, Conditions: []firemon.Condition{firemon.ApplicationCondition("HTTP")}, Services: []string{"tcp-8080"}},
-		firemon.SecurityRule{ID: "unknown-app", Action: firemon.ActionPermit, Conditions: []firemon.Condition{firemon.ApplicationCondition("Acme")}},
+		firemon.SecurityRuleSpec{ID: "no-ssh", Action: firemon.ActionDeny, Conditions: []firemon.Condition{firemon.ApplicationCondition("SSH")}},
+		firemon.SecurityRuleSpec{ID: "default-ssh", Action: firemon.ActionDeny, Conditions: []firemon.Condition{firemon.ApplicationCondition("SSH")}, DefaultPorts: true},
+		firemon.SecurityRuleSpec{ID: "some-unknown", Action: firemon.ActionDeny, Conditions: []firemon.Condition{firemon.ApplicationCondition("SSH", "Acme")}, DefaultPorts: true},
+		firemon.SecurityRuleSpec{ID: "web-8080", Action: firemon.ActionDeny, Conditions: []firemon.Condition{firemon.ApplicationCondition("HTTP")}, Services: []string{"tcp-8080"}},
+		firemon.SecurityRuleSpec{ID: "unknown-app", Action: firemon.ActionPermit, Conditions: []firemon.Condition{firemon.ApplicationCondition("Acme")}},
 		permit("rest", "", "", "", ""))
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -234,5 +234,54 @@ func TestApplicationRule_StandardPorts(t *testing.T) {
 				t.Fatalf("assumption recorded %v, want %v", noted, tt.noted)
 			}
 		})
+	}
+}
+
+func TestDomainExcludesUnrelatedRuleBeforeIdentityPremise(t *testing.T) {
+	cfg := domainLab()
+	other := cfg.Rules[0]
+	other.ID, other.Action = "other", firemon.ActionDeny
+	other.Destination = []firemon.AddressRef{firemon.InlineAddress(firemon.FQDNEntry("other.invalid"))}
+	other.Conditions = []firemon.Condition{firemon.Criterion(firemon.ConditionUser, "user ops", "ops")}
+	cfg.Rules = append([]firemon.SecurityRuleSpec{other}, cfg.Rules...)
+	req := query.Request{Src: addrs(t, "10.0.0.9"), DstDomains: []string{"a.example.com"}, Service: svc(t, "tcp/443")}
+	res := queryOne(t, cfg, req)
+	for _, p := range res.Paths {
+		for _, d := range p.Decisions {
+			if d.Rule == nil || d.Rule.ID() != "web" || len(d.Assumed)+len(d.Possible) > 0 {
+				t.Fatalf("unrelated domain affected first match: %+v", d)
+			}
+		}
+	}
+}
+
+func TestEarlierDenyWinsOverExplicitDomainPermit(t *testing.T) {
+	t.Parallel()
+	cfg := domainLab()
+	cfg.Rules = append([]firemon.SecurityRuleSpec{deny("first", "", "", "", "")}, cfg.Rules...)
+	req := query.Request{Src: addrs(t, "10.0.0.9"), DstDomains: []string{"a.example.com"}, Service: svc(t, "tcp/443")}
+	res := queryOne(t, cfg, req)
+	if res.Verdict != query.VerdictDenied || len(res.Paths) != 1 || len(res.Paths[0].Decisions) != 1 || res.Paths[0].Decisions[0].Rule.ID() != "first" {
+		t.Fatalf("earlier deny was bypassed: %+v", res)
+	}
+}
+
+func TestDomainPermitAfterUserDenyNeedsIdentity(t *testing.T) {
+	cfg := domainLab()
+	before := deny("restricted", "", "", "", "")
+	before.Conditions = []firemon.Condition{firemon.Criterion(firemon.ConditionUser, "user ops", "ops")}
+	cfg.Rules = append([]firemon.SecurityRuleSpec{before}, cfg.Rules...)
+	req := query.Request{Src: addrs(t, "10.0.0.9"), DstDomains: []string{"a.example.com"}, Service: svc(t, "tcp/443")}
+	res := queryOne(t, cfg, req)
+	if res.Verdict != query.VerdictIndeterminate || len(res.Paths[0].Decisions[0].Deciders()) != 1 {
+		t.Fatalf("preceding user deny requires identity, got %v", res.Verdict)
+	}
+	req.Users = []string{"ops"}
+	if res := queryOne(t, cfg, req); res.Verdict != query.VerdictDenied {
+		t.Fatalf("expected deny, got %v", res.Verdict)
+	}
+	req.Users = []string{"other"}
+	if res := queryOne(t, cfg, req); res.Verdict != query.VerdictAllowed {
+		t.Fatalf("expected permit, got %v", res.Verdict)
 	}
 }

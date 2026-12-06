@@ -11,7 +11,7 @@ import (
 func ExampleRun() {
 	cfg := &firemon.Config{
 		Vendor: firemon.VendorPaloAlto,
-		Rules: []firemon.SecurityRule{
+		Rules: []firemon.SecurityRuleSpec{
 			{ID: "broad", Action: firemon.ActionPermit, Source: inline("10.0.0.0/8")},
 			{ID: "narrow", Action: firemon.ActionPermit, Source: inline("10.1.0.0/16")},
 		},

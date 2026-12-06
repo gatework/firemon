@@ -18,7 +18,7 @@ func newParseCmd(o *options) *cobra.Command {
 		Use:     "parse",
 		Short:   "核对配置指纹、对象数量及影响离线分析的问题",
 		Long:    "检查配置备份、快照或设备运行配置是否可用于策略分析。报告标识配置基线，汇总安全区域、接口、路由、对象、策略、NAT 和诊断。用 -v 定位原始行或受影响的策略。",
-		Example: "  firemon parse --device-config edge.conf -v\n  firemon parse --environment lab --snapshot ID --select id=edge-a --format json",
+		Example: "  firemon config --inspect --device-config edge.conf -v\n  firemon config --inspect --environment lab --snapshot ID --select id=edge-a --format json",
 		Args:    usageArgs(cobra.NoArgs),
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if full && cmd.Flags().Changed("format") && !o.json {
@@ -118,7 +118,7 @@ func summarize(loaded workflow.Loaded) summary {
 			"zones": len(cfg.Zones), "interfaces": len(cfg.Interfaces), "routes": len(cfg.Routes),
 			"addresses": len(cfg.Addresses), "address_groups": len(cfg.AddressGroups), "services": len(cfg.Services),
 			"service_groups": len(cfg.ServiceGroups), "schedules": len(cfg.Schedules), "rules": len(cfg.Rules),
-			"conditional_rules": conditional, "undecidable_rules": undecidable, "static_nats": len(cfg.StaticNATs), "dynamic_nats": len(cfg.DynamicNATs),
+			"conditional_rules": conditional, "undecidable_rules": undecidable, "static_nats": len(cfg.StaticMappings), "dynamic_nats": len(cfg.NATRules),
 		},
 		Diagnostics: append([]firemon.Diagnostic{}, cfg.Diagnostics...),
 		Issues:      issues,

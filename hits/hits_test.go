@@ -187,7 +187,7 @@ func TestCountersForIndependentMemberPolicies(t *testing.T) {
 		fw, err := firemon.Compile(&firemon.Config{
 			Vendor: firemon.VendorPaloAlto, Hostname: host,
 			Addresses: []firemon.Address{{Name: "server", Entries: []firemon.AddressEntry{firemon.HostEntry(netip.MustParseAddr(addr))}}},
-			Rules: []firemon.SecurityRule{
+			Rules: []firemon.SecurityRuleSpec{
 				{ID: "changed", Action: firemon.ActionDeny, Destination: []firemon.AddressRef{firemon.NamedAddress("server")}},
 				{ID: "unchanged", Action: firemon.ActionPermit, Destination: []firemon.AddressRef{
 					firemon.InlineAddress(firemon.HostEntry(netip.MustParseAddr("192.0.2.30"))),

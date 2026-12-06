@@ -164,6 +164,61 @@ func TestEnvironmentEvidence(t *testing.T) {
 	}
 	seen := time.Now().UTC()
 	checkEvidence(t, []string{"search", "--offline", "--src", "198.51.100.9", "--dst", "172.16.0.10", "--service", "tcp/443"}, 0, cache.SourceStored, false)
+	t.Run("search with missing member", func(t *testing.T) {
+		path := filepath.Join(dir, "devices.yml")
+		original, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := os.WriteFile(path, original, 0600); err != nil {
+				t.Error(err)
+			}
+		})
+		if err := os.WriteFile(path, append(original, []byte("  - {id: missing, mgmt: 127.0.0.2, platform: hillstone}\n")...), 0600); err != nil {
+			t.Fatal(err)
+		}
+		args := []string{"search", "--src", "198.51.100.9", "--dst", "172.16.0.10", "--service", "443"}
+		code, body, diag := run(t, "", append(args, "--json")...)
+		var doc struct {
+			Result struct {
+				NeedsReview bool `json:"needs_review"`
+				Firewalls   []struct {
+					Cluster         string                `json:"cluster_id"`
+					EvaluatedMember struct{ Name string } `json:"evaluated_member"`
+				}
+			}
+			Freshness []struct{ Device, Source string }
+		}
+		if code != cli.ExitUndecided || json.Unmarshal([]byte(body), &doc) != nil || !doc.Result.NeedsReview ||
+			len(doc.Result.Firewalls) != 1 || doc.Result.Firewalls[0].EvaluatedMember.Name != dev.ID || doc.Result.Firewalls[0].Cluster != "" || len(doc.Freshness) != 2 ||
+			doc.Freshness[1].Device != "missing" || doc.Freshness[1].Source != string(cache.SourceUnavailable) {
+			t.Fatalf("partial policy search: exit %d, stdout %s, stderr %s", code, body, diag)
+		}
+		code, body, diag = run(t, "", args...)
+		if code != cli.ExitUndecided || !strings.Contains(body, "缺少设备配置：missing") || !strings.Contains(body, "rule id") {
+			t.Fatalf("partial text search: exit %d\n%s\n%s", code, body, diag)
+		}
+		nat := []string{"nat", "--ip", "172.16.0.10"}
+		code, body, diag = run(t, "", nat...)
+		if code != cli.ExitUndecided || !strings.Contains(body, "missing") || !strings.Contains(body, "198.51.100.80") {
+			t.Fatalf("NAT with one missing member: %d %s%s", code, body, diag)
+		}
+		topology := filepath.Join(t.TempDir(), "topology.yaml")
+		data := "firewalls:\n  - {name: fw, host: 127.0.0.1, cluster: edge, role: active}\n  - {name: standby, host: 127.0.0.3, cluster: edge, role: backup}\n"
+		if err := os.WriteFile(topology, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		code, body, diag = run(t, "", append(args, "--topology", topology, "--json")...)
+		if code != cli.ExitOK || json.Unmarshal([]byte(body), &doc) != nil || len(doc.Freshness) != 1 || doc.Freshness[0].Device != dev.ID || len(doc.Result.Firewalls) != 1 || doc.Result.Firewalls[0].Cluster != "edge" {
+			t.Fatalf("topology search: %d %s %s", code, body, diag)
+		}
+		code, body, diag = run(t, "", append(nat, "--topology", topology)...)
+		if code != cli.ExitOK || !strings.Contains(body, "198.51.100.80") || strings.Contains(body+diag, "missing") {
+			t.Fatalf("NAT included a device outside its topology: %d %s%s", code, body, diag)
+		}
+
+	})
 	checkDefaultSearch(t, dir, dev.ID)
 	checkEvidence(t, []string{"parse", "--offline"}, 0, cache.SourceStored, false)
 	checkNATFollowup(t, dev)
@@ -234,7 +289,7 @@ func checkDefaultSearch(t *testing.T, dir, deviceID string) {
 
 func checkNATFollowup(t *testing.T, dev device.Device) {
 	t.Helper()
-	rc, out, diag := run(t, "", "nat", "--environment", "lab", "--offline", "--select", "id="+dev.ID, "--ip", "172.16.0.10", "--service", "tcp/8080", "--src", "203.0.113.1")
+	rc, out, diag := run(t, "", "nat", "--environment", "lab", "--offline", "--select", "id="+dev.ID, "--ip", "172.16.0.10", "--service", "tcp/8080", "--src", "203.0.113.1", "-v")
 	if rc != cli.ExitOK {
 		t.Fatalf("NAT lookup %d: %s", rc, diag)
 	}
@@ -278,7 +333,7 @@ func checkEvidence(t *testing.T, args []string, want int, source cache.Source, f
 			Failure failure.Code
 		}
 	}
-	if code != want || json.Unmarshal([]byte(out), &doc) != nil || len(doc.Freshness) != 1 || doc.Schema != "firemon."+command+".v1" || doc.Freshness[0].Receipt.Source != source || (doc.Freshness[0].Failure != "") != failed || (string(doc.Result) == "null") != (want == cli.ExitError) {
+	if code != want || json.Unmarshal([]byte(out), &doc) != nil || len(doc.Freshness) != 1 || doc.Schema != "firemon."+command+".v2" || doc.Freshness[0].Receipt.Source != source || (doc.Freshness[0].Failure != "") != failed || (string(doc.Result) == "null") != (want == cli.ExitError) {
 		t.Fatalf("%v: code=%d stdout=%s stderr=%s", args, code, out, diag)
 	}
 	if source == cache.SourceFallback && doc.Freshness[0].Skipped == "" && len(doc.Freshness[0].Attempt) == 0 {

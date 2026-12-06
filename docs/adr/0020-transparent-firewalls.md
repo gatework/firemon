@@ -14,7 +14,7 @@ On the configuration backups with the operator's inventory, 31 of 60 sampled que
 - **Bridge premise.** The engine keeps `ZonesNeeded` (routing cannot tell whether an address sits on a bridged segment, as test V7 pins) and adds `Unplaced`: no route, or a path whose zone is unknown.
   - The trace lists a cluster under `ZonesNeeded` only when routing placed none of the traffic, or the request is strict.
   - Otherwise the cluster goes to `BridgeAssumed`, reported as the premise "按三层路由判定，假设不经过其透明网段".
-- **`firemon zones suggest`** proposes inventory bindings for clusters that bridge and declare nothing.
+- **`firemon config --suggest-zones`** proposes inventory bindings for clusters that bridge and declare nothing.
   - Evidence counts distinct rules for a zone and network. Several source or destination addresses in one rule count once. IPv4 prefixes between /8 and /16 retain their width and narrower prefixes are summarized to /16. A network needs at least two rules and 10% of the busiest network's count. Zones named untrust/outside/wan face 0.0.0.0/0.
   - A protected network that overlaps an observed outside prefix lowers confidence, including when their prefix lengths differ. Confidence is none without a protected candidate.
   - The operator reviews the proposed inventory YAML. A member's HA role appears only when explicitly declared in inventory.

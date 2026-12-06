@@ -13,7 +13,7 @@ import (
 func (o *options) bindCloudCache(root *cobra.Command) {
 	for _, path := range [][]string{{"cache", "import"}, {"snapshot", "list"}, {"snapshot", "show"}} {
 		cmd, _, _ := root.Find(path)
-		cmd.Flags().String("journal", "", "云策略表的观测与执行记录目录（默认使用环境目录）")
+		cmd.Flags().String("journal", "", "云策略表的观测与执行记录`目录`（默认使用环境目录）")
 		cmd.Flags().StringVar(&o.cloudTarget, "cloud-target", "", "核对拓扑中登记的云策略表及其观测")
 		cmd.Flags().StringVar(&o.inventoryFile, "topology", "", "登记云策略表的拓扑 YAML")
 		if cmd.Name() == "import" {

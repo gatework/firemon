@@ -139,12 +139,12 @@ func (c *invocation) exportOptions(t task, args map[string]any) error {
 		}
 		switch {
 		case t.action == "template":
-			c.flags = append(c.flags, "--init-mapping="+filepath.Join(dir, "mapping.yaml"))
+			c.flags = append(c.flags, "--template="+filepath.Join(dir, "mapping.yaml"))
 		case t.path == "migrate":
-			c.flags = append(c.flags, "--out="+dir)
+			c.flags = append(c.flags, "--output="+dir)
 		case t.path == "converge.plan":
 			if mode != "plans" {
-				c.flags = append(c.flags, "--out="+dir)
+				c.flags = append(c.flags, "--output="+dir)
 			}
 			if mode != "scripts" {
 				c.flags = append(c.flags, "--plan-out="+dir)
@@ -179,7 +179,7 @@ func (c *invocation) run(ctx context.Context, args []string, out, errOut io.Writ
 	args = append(args, "--format="+c.format)
 	var buf reportBuffer
 	code := cli.RunOperatorEnvironment(ctx, c.environment, args, &buf, errOut)
-	doc := map[string]any{"schema": "firemon.report.v1", "result": map[string]any{"format": c.format, "report": buf.String()}}
+	doc := map[string]any{"schema": "firemon.report.v2", "result": map[string]any{"format": c.format, "report": buf.String()}}
 	if err := json.NewEncoder(out).Encode(doc); err != nil {
 		return cli.ExitError
 	}

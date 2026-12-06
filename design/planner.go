@@ -38,16 +38,16 @@ func New(fw *firemon.Firewall, opts Options) *Planner {
 	return &Planner{fw: fw, naming: opts.Naming.withDefaults(), now: now, threshold: threshold, caps: opts.Capabilities}
 }
 
-// need is what one zone pair must newly permit.
-type need struct {
-	from, to string
-	region   traffic.Region // policy-space packets to open
-	scope    traffic.Region // policy-space packets of the intent on this pair
-	conflict traffic.Region // packets that must stay as they are: specific denies and undecidable parts
-	before   *firemon.Rule  // first deny deciding the need; nil means end
+// accessGap is what one zone pair must newly permit.
+type accessGap struct {
+	from, to        string
+	trafficToPermit traffic.Region        // policy-space packets to open
+	scope           traffic.Region        // policy-space packets of the intent on this pair
+	conflict        traffic.Region        // packets that must stay as they are: specific denies and undecidable parts
+	firstDenyRule   *firemon.SecurityRule // first deny deciding the need; nil means end
 	// bypass are the deny rules the new rules go before: definite denies
 	// and denies that match applications, URL categories or users first.
-	bypass []*firemon.Rule
+	bypass []*firemon.SecurityRule
 	// opens and keeps gather the disjoint pieces of one path for region
 	// and conflict, merged once the path is classified.
 	opens, keeps []traffic.Space
@@ -176,7 +176,7 @@ func (p *Planner) planAccess(ctx context.Context, intent Intent) (*Plan, error) 
 	// temporary access creates goes first.
 	cat.created = append(cat.created, until...)
 	var ruleChanges []Change
-	var opened []need
+	var opened []accessGap
 	for _, n := range needs {
 		changes, err := p.open(ctx, n, intent, cat, at, plan)
 		if cancelErr := ctx.Err(); cancelErr != nil {
@@ -286,25 +286,25 @@ func (p *Planner) engine(fw *firemon.Firewall, intent Intent) *query.Engine {
 
 // activities classifies every timed rule of fw over the period of intent.
 // A rule whose activity cannot be proved is partial.
-func activities(fw *firemon.Firewall, intent Intent, at time.Time) func(*firemon.Rule) query.Activity {
+func activities(fw *firemon.Firewall, intent Intent, at time.Time) func(*firemon.SecurityRule) query.Activity {
 	schedule := intent.Schedule
 	if schedule != "" && !hasSchedule(fw, schedule) && !intent.Until.IsZero() {
 		// The one-time schedule of a temporary access is not created
 		// yet: the period is bounded by Until alone.
 		schedule = ""
 	}
-	out := map[*firemon.Rule]query.Activity{}
+	out := map[*firemon.SecurityRule]query.Activity{}
 	for _, r := range fw.Rules() {
 		if r.Ignored() || !r.Scheduled() {
 			continue
 		}
 		out[r] = activity(fw, r, schedule, intent.Until, at)
 	}
-	return func(r *firemon.Rule) query.Activity { return out[r] }
+	return func(r *firemon.SecurityRule) query.Activity { return out[r] }
 }
 
-func activity(fw *firemon.Firewall, r *firemon.Rule, schedule string, until, at time.Time) query.Activity {
-	times, err := fw.PolicyTimes(at, schedule, []*firemon.Rule{r})
+func activity(fw *firemon.Firewall, r *firemon.SecurityRule, schedule string, until, at time.Time) query.Activity {
+	times, err := fw.PolicyTimes(at, schedule, []*firemon.SecurityRule{r})
 	if err != nil || !r.Decidable() {
 		return query.ActivityPartial
 	}
@@ -341,15 +341,15 @@ func (p *Planner) blockedStatus(plan *Plan) Status {
 
 // needs collects, per zone pair, the packets to open, the conflicts to keep
 // and the placement of new rules.
-func (p *Planner) needs(res *query.Result, intent Intent, plan *Plan) []need {
+func (p *Planner) needs(res *query.Result, intent Intent, plan *Plan) []accessGap {
 	if !res.Unrouted.IsEmpty() {
 		plan.Unknown = append(plan.Unknown, "unrouted destinations "+res.Unrouted.String())
 	}
-	var out []need
+	var out []accessGap
 	for _, path := range res.Paths {
-		i := slices.IndexFunc(out, func(n need) bool { return n.from == path.From && n.to == path.To })
+		i := slices.IndexFunc(out, func(n accessGap) bool { return n.from == path.From && n.to == path.To })
 		if i < 0 {
-			out = append(out, need{from: path.From, to: path.To})
+			out = append(out, accessGap{from: path.From, to: path.To})
 			i = len(out) - 1
 		}
 		n := &out[i]
@@ -363,29 +363,29 @@ func (p *Planner) needs(res *query.Result, intent Intent, plan *Plan) []need {
 		}
 		// The decisions of one path are disjoint: they are gathered on a
 		// scratch need without overlap checks and merged once per path.
-		scratch := need{from: n.from, to: n.to, before: n.before, bypass: n.bypass}
+		scratch := accessGap{from: n.from, to: n.to, firstDenyRule: n.firstDenyRule, bypass: n.bypass}
 		for _, d := range path.Decisions {
 			p.classify(&scratch, d, intent, plan)
 		}
-		n.region = n.region.Union(traffic.DisjointRegion(scratch.opens...))
+		n.trafficToPermit = n.trafficToPermit.Union(traffic.DisjointRegion(scratch.opens...))
 		n.conflict = n.conflict.Union(traffic.DisjointRegion(scratch.keeps...))
-		n.before, n.bypass = scratch.before, scratch.bypass
+		n.firstDenyRule, n.bypass = scratch.firstDenyRule, scratch.bypass
 	}
 	if p.fw.Semantics().PortServicesOnly {
 		for i := range out {
 			p.dropPortless(&out[i], plan, intent)
 		}
 	}
-	return slices.DeleteFunc(out, func(n need) bool { return n.region.IsEmpty() })
+	return slices.DeleteFunc(out, func(n accessGap) bool { return n.trafficToPermit.IsEmpty() })
 }
 
 var portProtocols = traffic.ProtocolService(traffic.ProtocolTCP).Union(traffic.ProtocolService(traffic.ProtocolUDP)).Union(traffic.ProtocolService(traffic.ProtocolSCTP))
 
 // dropPortless retains a portless need when the requested application's
 // default service expresses the entire piece exactly.
-func (p *Planner) dropPortless(n *need, plan *Plan, intent Intent) {
+func (p *Planner) dropPortless(n *accessGap, plan *Plan, intent Intent) {
 	var kept, unsupported []traffic.Space
-	for _, s := range n.region.Spaces() {
+	for _, s := range n.trafficToPermit.Spaces() {
 		if p.applicationDefault(intent, s.Service) {
 			kept = append(kept, s)
 			continue
@@ -397,11 +397,11 @@ func (p *Planner) dropPortless(n *need, plan *Plan, intent Intent) {
 	}
 	if rest := traffic.DisjointRegion(unsupported...); !rest.IsEmpty() {
 		plan.Unknown = append(plan.Unknown, n.from+" -> "+n.to+": "+rest.String()+" needs an application match (no port service)")
-		n.region = traffic.DisjointRegion(kept...)
+		n.trafficToPermit = traffic.DisjointRegion(kept...)
 	}
 }
 
-func (p *Planner) classify(n *need, d query.Decision, intent Intent, plan *Plan) {
+func (p *Planner) classify(n *accessGap, d query.Decision, intent Intent, plan *Plan) {
 	outcome := d.Outcome
 	switch {
 	case outcome == query.OutcomeUnknown && onlyPermits(d.Possible):
@@ -439,7 +439,7 @@ func (p *Planner) classify(n *need, d query.Decision, intent Intent, plan *Plan)
 // new rules before them too, since the traffic asked for may be exactly
 // what they block (SSH denied by application before tcp/22 is permitted);
 // otherwise the plan warns that they still come first.
-func (p *Planner) narrowDenies(n *need, d query.Decision, intent Intent, plan *Plan) {
+func (p *Planner) narrowDenies(n *accessGap, d query.Decision, intent Intent, plan *Plan) {
 	if !onlyNarrowDenies(d.Possible) {
 		return
 	}
@@ -455,16 +455,16 @@ func (p *Planner) narrowDenies(n *need, d query.Decision, intent Intent, plan *P
 
 // goBefore places the need's new rules before deny rule r, when r comes
 // earlier than the current place, and records that they bypass it.
-func (n *need) goBefore(r *firemon.Rule) {
-	if n.before == nil || r.Position() < n.before.Position() {
-		n.before = r
+func (n *accessGap) goBefore(r *firemon.SecurityRule) {
+	if n.firstDenyRule == nil || r.RuleNumber() < n.firstDenyRule.RuleNumber() {
+		n.firstDenyRule = r
 	}
 	if !slices.Contains(n.bypass, r) {
 		n.bypass = append(n.bypass, r)
 	}
 }
 
-func onlyPermits(rules []*firemon.Rule) bool {
+func onlyPermits(rules []*firemon.SecurityRule) bool {
 	for _, r := range rules {
 		if r.Action() != firemon.ActionPermit {
 			return false
@@ -473,7 +473,7 @@ func onlyPermits(rules []*firemon.Rule) bool {
 	return len(rules) > 0
 }
 
-func ruleIDs(rules []*firemon.Rule) string {
+func ruleIDs(rules []*firemon.SecurityRule) string {
 	ids := make([]string, len(rules))
 	for i, r := range rules {
 		ids[i] = r.ID()
@@ -484,7 +484,7 @@ func ruleIDs(rules []*firemon.Rule) string {
 // catchAll reports whether a deny rule is a final "deny everything" rule:
 // every zone, every service, and every address of a family on both sides.
 // Narrower denies are deliberate and become conflicts.
-func catchAll(r *firemon.Rule) bool {
+func catchAll(r *firemon.SecurityRule) bool {
 	m, s := r.Match(), r.Spec()
 	anyFamily := func(a traffic.AddressSet) bool {
 		return a.ContainsSet(traffic.AnyIPv4()) || a.ContainsSet(traffic.AnyIPv6())
@@ -495,7 +495,7 @@ func catchAll(r *firemon.Rule) bool {
 
 // extendable reports whether growing r cannot affect other zone pairs and
 // r's match is exact and unconditional.
-func extendable(r *firemon.Rule, from, to string, intent Intent) bool {
+func extendable(r *firemon.SecurityRule, from, to string, intent Intent) bool {
 	s := r.Spec()
 	return len(intent.Applications) == 0 && r.Action() == firemon.ActionPermit && r.Decidable() && !r.Ignored() && sameTime(r, intent) &&
 		slices.Equal(s.From, []string{from}) && slices.Equal(s.To, []string{to}) &&
@@ -506,7 +506,7 @@ func extendable(r *firemon.Rule, from, to string, intent Intent) bool {
 // growing a rule extends the new traffic to the rule's own schedule, so a
 // permanent intent grows only permanent rules and a scheduled one only rules
 // on the same schedule.
-func sameTime(r *firemon.Rule, intent Intent) bool {
+func sameTime(r *firemon.SecurityRule, intent Intent) bool {
 	s := r.Spec()
 	if s.Window != (firemon.TimeWindow{}) || !intent.Until.IsZero() {
 		return false
@@ -514,13 +514,13 @@ func sameTime(r *firemon.Rule, intent Intent) bool {
 	return s.Schedule == intent.Schedule
 }
 
-func (p *Planner) newRule(n need, s traffic.Space, intent Intent, cat *catalog) AddRule {
+func (p *Planner) newRule(n accessGap, s traffic.Space, intent Intent, cat *catalog) AddRule {
 	index := cat.nextRule()
 	name := p.naming.Rule(intent, index)
 	if intent.Name == "" {
 		name = cat.dated("P", p.now()) // P-20261118-001: the day and its sequence
 	}
-	r := firemon.SecurityRule{
+	r := firemon.SecurityRuleSpec{
 		Name: cat.unique(name), Description: intent.Description,
 		From: []string{n.from}, To: []string{n.to}, Action: firemon.ActionPermit, Schedule: intent.Schedule,
 		Conditions: firemon.WithApplications(nil, intent.Applications),
@@ -539,8 +539,8 @@ func (p *Planner) newRule(n need, s traffic.Space, intent Intent, cat *catalog) 
 	p.setRuleOperands(&r, s, intent, cat)
 	r.ID = p.ruleID(r.Name, index)
 	add := AddRule{Rule: r}
-	if n.before != nil {
-		add.Before = n.before.ID()
+	if n.firstDenyRule != nil {
+		add.Before = n.firstDenyRule.ID()
 	}
 	return add
 }
@@ -554,7 +554,7 @@ func (p *Planner) applicationDefault(in Intent, service traffic.ServiceSet) bool
 	return ok && !group && ports.Equal(service) && (in.Service.IsAny() || in.Service.IsEmpty() || in.Service.Equal(ports))
 }
 
-func (p *Planner) setRuleOperands(r *firemon.SecurityRule, s traffic.Space, in Intent, cat *catalog) {
+func (p *Planner) setRuleOperands(r *firemon.SecurityRuleSpec, s traffic.Space, in Intent, cat *catalog) {
 	for _, name := range cat.groupAddresses(cat.addressNames(s.Src), s.Src, p.naming.Group(r.Name, FieldSource)) {
 		r.Source = append(r.Source, firemon.NamedAddress(name))
 	}

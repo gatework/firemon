@@ -30,7 +30,7 @@ func TestBinaryPilot(t *testing.T) {
 			t.Parallel()
 			p := binaryProbe{bin: bin, work: t.TempDir()}
 			cfg, inventory := pilotFiles(t, p.work, mode.name, policy)
-			id := p.importMember(t, cfg, "hillstone", "LAB")
+			id := p.importMember(t, cfg, "hillstone", "LAB", "--topology", inventory)
 			var parsed struct{ Zones []struct{ Name, Mode string } }
 			if code := p.json(t, &parsed, "parse", "parse", "--no-settings", "--device-config", cfg, "--dump"); code != 0 {
 				t.Fatalf("parse exit %d", code)
@@ -126,7 +126,7 @@ func checkPANPilot(t *testing.T, p binaryProbe, mode string) {
 	if err := os.WriteFile(inventory, []byte(roster), 0600); err != nil {
 		t.Fatal(err)
 	}
-	id := p.importMember(t, cfg, "paloalto", "LAB")
+	id := p.importMember(t, cfg, "paloalto", "LAB", "--topology", inventory)
 	var parsed struct{ Zones []struct{ Name, Mode string } }
 	if c := p.json(t, &parsed, "parse", "parse", "--no-settings", "--device-config", cfg, "--dump"); c != 0 {
 		t.Fatalf("parse exit %d", c)
@@ -160,12 +160,13 @@ type pilotTicket struct {
 
 type pilotFirewall struct {
 	Rules []struct {
-		Rule  string
-		Lines []string `json:"configuration_lines"`
+		RuleID string   `json:"rule_id"`
+		Lines  []string `json:"configuration_lines"`
 	}
 	Undecided []struct {
-		Rule, Action string
-		Reasons      []string
+		RuleID  string `json:"rule_id"`
+		Action  string
+		Reasons []string
 	}
 	Plan     struct{ Verified bool }
 	Scripts  []struct{ Commands, Rollback []string }
@@ -181,9 +182,12 @@ func (ticket pilotTicket) check(t *testing.T, p binaryProbe, inventory, id, poli
 		Flows       []struct {
 			Status string
 			Hops   []struct {
-				Device    struct{ Name, Host string }
-				From, To  string
-				Decisions []struct{ Outcome, Rule string }
+				EvaluatedMember struct{ Name, Host string } `json:"evaluated_member"`
+				From, To        string
+				Decisions       []struct {
+					Outcome string
+					RuleID  string `json:"rule_id"`
+				}
 			}
 		}
 		Firewalls []pilotFirewall
@@ -198,25 +202,25 @@ func (ticket pilotTicket) check(t *testing.T, p binaryProbe, inventory, id, poli
 		t.Fatalf("flow %s with %d hops", flow.Status, len(flow.Hops))
 	}
 	hop := flow.Hops[0]
-	if hop.Device.Name != "LAB" || hop.Device.Host != "192.0.2.30" || hop.From != path.from || hop.To != path.to || len(hop.Decisions) != 1 {
+	if hop.EvaluatedMember.Name != "LAB" || hop.EvaluatedMember.Host != "192.0.2.30" || hop.From != path.from || hop.To != path.to || len(hop.Decisions) != 1 {
 		t.Fatalf("unexpected hop %+v", hop)
 	}
-	if d := hop.Decisions[0]; d.Rule != ticket.deciding || d.Outcome != ticket.outcome {
+	if d := hop.Decisions[0]; d.RuleID != ticket.deciding || d.Outcome != ticket.outcome {
 		t.Fatalf("decision %+v, want %s %s", d, ticket.outcome, ticket.deciding)
 	}
 	fw := result.Firewalls[0]
 	var ids []string
 	for _, rule := range fw.Rules {
 		if len(rule.Lines) < 3 || !strings.Contains(policy, strings.Join(rule.Lines, "\n")+"\n") {
-			t.Fatalf("native rule %s differs from fixture: %q", rule.Rule, rule.Lines)
+			t.Fatalf("native rule %s differs from fixture: %q", rule.RuleID, rule.Lines)
 		}
 		switch path.platform {
 		case "hillstone":
-			if rule.Lines[0] != "rule id "+rule.Rule || rule.Lines[len(rule.Lines)-1] != "exit" {
-				t.Fatalf("incomplete StoneOS rule %s", rule.Rule)
+			if rule.Lines[0] != "rule id "+rule.RuleID || rule.Lines[len(rule.Lines)-1] != "exit" {
+				t.Fatalf("incomplete StoneOS rule %s", rule.RuleID)
 			}
 		case "palo_alto":
-			prefix := "set rulebase security rules " + rule.Rule + " "
+			prefix := "set rulebase security rules " + rule.RuleID + " "
 			var original []string
 			for line := range strings.SplitSeq(policy, "\n") {
 				if strings.HasPrefix(line, prefix) {
@@ -224,10 +228,10 @@ func (ticket pilotTicket) check(t *testing.T, p binaryProbe, inventory, id, poli
 				}
 			}
 			if !slices.Equal(rule.Lines, original) {
-				t.Fatalf("incomplete PAN-OS rule %s", rule.Rule)
+				t.Fatalf("incomplete PAN-OS rule %s", rule.RuleID)
 			}
 		}
-		ids = append(ids, rule.Rule)
+		ids = append(ids, rule.RuleID)
 	}
 	var wantIDs []string
 	if ticket.deciding != "" {
@@ -235,7 +239,7 @@ func (ticket pilotTicket) check(t *testing.T, p binaryProbe, inventory, id, poli
 	}
 	if ticket.code == 4 {
 		wantIDs = append(wantIDs, path.possible)
-		if len(fw.Undecided) != 1 || fw.Undecided[0].Rule != path.possible || fw.Undecided[0].Action != "deny" || !slices.Contains(fw.Undecided[0].Reasons, "application") {
+		if len(fw.Undecided) != 1 || fw.Undecided[0].RuleID != path.possible || fw.Undecided[0].Action != "deny" || !slices.Contains(fw.Undecided[0].Reasons, "application") {
 			t.Fatalf("missing possible application-based deny: %+v", fw.Undecided)
 		}
 	}
@@ -336,16 +340,20 @@ func (ticket pilotTicket) nativeChange(path pilotPath) ([]string, []string) {
 		}
 		return do, append(undo, "delete address "+dst, "delete address "+src)
 	}
-	service := "HTTP"
-	if ticket.port == "443" {
-		service = "HTTPS"
-	}
 	src, dst := "Host_"+ticket.src, "Host_198.51.100.20"
-	want := []string{fmt.Sprintf("address %q", src), "  ip " + ticket.src + "/32", "exit", fmt.Sprintf("address %q", dst), "  ip 198.51.100.20/32", "exit",
-		ticket.insert, "  action permit", `  src-zone "inside"`, `  dst-zone "outside"`, fmt.Sprintf("  src-addr %q", src), fmt.Sprintf("  dst-addr %q", dst), fmt.Sprintf("  service %q", service),
-		`  name "T700"`, `  description "T700-By-Firemon"`, "  log session-start", "  log session-end", "exit"}
-	undo := []string{"no rule id 24", fmt.Sprintf("no address %q", dst), fmt.Sprintf("no address %q", src)}
-	return want, undo
+	want := []string{fmt.Sprintf("address %q", src), "  ip " + ticket.src + "/32", "exit", fmt.Sprintf("address %q", dst), "  ip 198.51.100.20/32", "exit"}
+	undo := []string{"no rule id 24"}
+	service := "HTTPS"
+	if ticket.port == "80" {
+		// StoneOS HTTP includes TCP/8080. This request must permit TCP/80 alone.
+		service = "TCP_80"
+		want = append(want, `service "TCP_80"`, "  tcp dst-port 80", "exit")
+		undo = append(undo, `no service "TCP_80"`)
+	}
+	want = append(want, ticket.insert, "  action permit", `  src-zone "inside"`, `  dst-zone "outside"`,
+		fmt.Sprintf("  src-addr %q", src), fmt.Sprintf("  dst-addr %q", dst), fmt.Sprintf("  service %q", service),
+		`  name "T700"`, `  description "T700-By-Firemon"`, "  log session-start", "  log session-end", "exit")
+	return want, append(undo, fmt.Sprintf("no address %q", dst), fmt.Sprintf("no address %q", src))
 }
 
 func matchesTransaction(commands []struct{ Text string }, lines []string) bool {

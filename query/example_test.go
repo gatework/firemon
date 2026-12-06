@@ -15,7 +15,7 @@ func ExampleEngine_Query() {
 		Vendor:    firemon.VendorPaloAlto,
 		Semantics: firemon.Semantics{InterzoneAction: firemon.ActionDeny, IntrazoneAction: firemon.ActionPermit},
 		Zones:     []firemon.Zone{{Name: "inside"}, {Name: "outside"}},
-		Rules: []firemon.SecurityRule{
+		Rules: []firemon.SecurityRuleSpec{
 			{ID: "block-host", Source: []firemon.AddressRef{firemon.InlineAddress(firemon.HostEntry(netip.MustParseAddr("10.0.0.66")))}, Action: firemon.ActionDeny},
 			{ID: "web", From: []string{"inside"}, To: []string{"outside"}, Action: firemon.ActionPermit},
 		},

@@ -14,22 +14,22 @@ import (
 // for concurrent use.
 type Engine struct {
 	fw        *firemon.Firewall
-	rules     []*firemon.Rule
+	rules     []*firemon.SecurityRule
 	now       func() time.Time
 	max       int
 	maxPaths  int
 	schedules ScheduleMode
-	activity  func(*firemon.Rule) Activity
+	activity  func(*firemon.SecurityRule) Activity
 	bridges   bool // some zone forwards at layer 2
 	pre       []natEntry
 	// appPorts bounds application-default rules whose applications all
 	// have known standard ports.
-	appPorts map[*firemon.Rule]traffic.ServiceSet
+	appPorts map[*firemon.SecurityRule]traffic.ServiceSet
 	// appRules are the rules restricted to applications, in order.
-	appRules []*firemon.Rule
+	appRules []*firemon.SecurityRule
 	// unknownApps marks application rules naming an application neither
 	// the book nor a group knows: on unidentified ports they may match.
-	unknownApps map[*firemon.Rule]bool
+	unknownApps map[*firemon.SecurityRule]bool
 	// urlRules reports rules by URL category, which identification
 	// settles for traffic that is not web.
 	urlRules bool
@@ -56,7 +56,7 @@ func New(fw *firemon.Firewall, opts Options) *Engine {
 		for _, a := range r.Applications() {
 			if !fw.KnowsApplication(a) {
 				if e.unknownApps == nil {
-					e.unknownApps = map[*firemon.Rule]bool{}
+					e.unknownApps = map[*firemon.SecurityRule]bool{}
 				}
 				e.unknownApps[r] = true
 			}
@@ -67,8 +67,8 @@ func New(fw *firemon.Firewall, opts Options) *Engine {
 
 // applicationPorts collects the port bound explicitly requested by each
 // application-default rule. An incomplete port book cannot bound the rule.
-func applicationPorts(fw *firemon.Firewall, rules []*firemon.Rule) map[*firemon.Rule]traffic.ServiceSet {
-	out := map[*firemon.Rule]traffic.ServiceSet{}
+func applicationPorts(fw *firemon.Firewall, rules []*firemon.SecurityRule) map[*firemon.SecurityRule]traffic.ServiceSet {
+	out := map[*firemon.SecurityRule]traffic.ServiceSet{}
 	for _, r := range rules {
 		apps := r.Applications()
 		if !r.DefaultPorts() || len(apps) == 0 {

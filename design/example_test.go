@@ -17,7 +17,7 @@ func ExamplePlanner_Plan() {
 		Zones:     []firemon.Zone{{Name: "inside"}, {Name: "outside"}},
 		Addresses: []firemon.Address{{Name: "web", Entries: []firemon.AddressEntry{firemon.HostEntry(netip.MustParseAddr("192.0.2.10"))}}},
 		Services:  []firemon.Service{{Name: "https", Entries: []firemon.ServiceEntry{firemon.PortEntry(traffic.ProtocolTCP, traffic.Port(443))}}},
-		Rules: []firemon.SecurityRule{{
+		Rules: []firemon.SecurityRuleSpec{{
 			ID: "web-access", From: []string{"inside"}, To: []string{"outside"}, Action: firemon.ActionPermit,
 			Source:      []firemon.AddressRef{firemon.InlineAddress(firemon.PrefixEntry(netip.MustParsePrefix("10.0.1.0/24")))},
 			Destination: []firemon.AddressRef{firemon.NamedAddress("web")}, Services: []string{"https"},

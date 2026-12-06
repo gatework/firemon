@@ -4,8 +4,8 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/gatework/firemon/access"
 	"github.com/gatework/firemon/intake"
-	"github.com/gatework/firemon/report"
 	"github.com/gatework/firemon/traffic"
 	cloud "github.com/gatework/firemon/vendors/aliyuncloudfw"
 )
@@ -117,7 +117,7 @@ func cloudRequestScope(req intake.Request, verdict string) cloudFlow {
 }
 
 func (f cloudFlow) serviceLabel() string {
-	return flowServiceText(report.Flow{Service: f.Service, Applications: f.Applications, ExplicitApplications: len(f.Applications) > 0})
+	return flowServiceText(access.Flow{Service: f.Service, Applications: f.Applications, ExplicitApplications: len(f.Applications) > 0})
 }
 
 func (f cloudFlow) scope() string {

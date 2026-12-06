@@ -32,7 +32,7 @@ type planPart struct {
 
 type accessProof struct {
 	intent Intent
-	opened []need
+	opened []accessGap
 	full   bool
 }
 

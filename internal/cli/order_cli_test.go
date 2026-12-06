@@ -21,7 +21,7 @@ import (
 )
 
 // Record the collector's observation time, independently of the backup mtime.
-func recordedBackup(t *testing.T, env map[string]string, d device.Device, body []byte, at time.Time) string {
+func recordedBackup(t *testing.T, env map[string]string, d device.Device, body []byte, at time.Time, flags ...string) string {
 	t.Helper()
 	st, err := store.Open(t.TempDir())
 	if err != nil {
@@ -37,7 +37,7 @@ func recordedBackup(t *testing.T, env map[string]string, d device.Device, body [
 	if err := backup.Finish(t.Context(), st, []backup.FileReceipt{row}); err != nil {
 		t.Fatal(err)
 	}
-	return importSnapshot(t, env, st.Root())
+	return importSnapshot(t, env, st.Root(), flags...)
 }
 
 func TestOrderVerifyUsesOnlyLocalMemberEvidence(t *testing.T) {
@@ -58,12 +58,12 @@ func TestOrderVerifyUsesOnlyLocalMemberEvidence(t *testing.T) {
 		t.Fatal(err)
 	}
 	d := device.Device{ID: "edge", Name: "edge", Mgmt: netip.MustParseAddr("192.0.2.1"), Platform: "hillstone"}
-	before := recordedBackup(t, env, d, body, at.Add(-time.Hour))
 	dir := t.TempDir()
 	book := filepath.Join(dir, "services.json")
 	if err := os.WriteFile(book, []byte(`{"order-web":["tcp/443"]}`), 0600); err != nil {
 		t.Fatal(err)
 	}
+	before := recordedBackup(t, env, d, body, at.Add(-time.Hour), "--timezone", "Asia/Tokyo", "--predefined-service", book)
 	code, out, diag := runEnv(t, env, "", "search", "--snapshot", before, "--select", "edge",
 		"--src", "198.51.100.9", "--dst", "172.16.0.10", "--service", "order-web", "--timezone", "Asia/Tokyo", "--predefined-service", book, "--plan-out", dir, "--json")
 	var result struct {

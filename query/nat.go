@@ -58,7 +58,7 @@ func (e *Engine) preEntries() []natEntry {
 			dyn = append(dyn, natEntry{rule: n, priority: n.Spec().Precedence})
 		}
 	}
-	for _, m := range e.fw.StaticNATs() {
+	for _, m := range e.fw.StaticMappings() {
 		static = append(static, natEntry{static: m, inbound: true, priority: m.Spec().Precedence})
 		if sem.NATOrder == firemon.NATOrderSingle && !m.Spec().InboundOnly {
 			static = append(static, natEntry{static: m, priority: m.Spec().Precedence})
@@ -254,6 +254,18 @@ func (e *Engine) toZoneCheck(en natEntry, cand traffic.Space, table *firemon.Rou
 	if len(to) == 0 && egress == "" {
 		return []traffic.Space{cand}, nil, nil
 	}
+	if out := req.natExit; out != nil {
+		zones := zoneApplies(nil, to, "", out.zone)
+		iface := e.egressFits(egress, *out)
+		switch {
+		case zones == appliesNo || iface == appliesNo:
+			return nil, nil, []traffic.Space{cand}
+		case zones == appliesMaybe || iface == appliesMaybe:
+			return nil, []traffic.Space{cand}, nil
+		default:
+			return []traffic.Space{cand}, nil, nil
+		}
+	}
 	// The security zone override describes the final path. NAT rule
 	// selectors inspect the route to the original, untranslated address.
 	exits, uncertain := e.route(table, cand.Dst)
@@ -322,6 +334,13 @@ func (e *Engine) applyEntry(en natEntry, s traffic.Space, pc natPiece) natPiece 
 		}
 		if t := n.Translation(firemon.NATKindDestination); t.Mode != firemon.TranslationModeUnset && t.Mode != firemon.TranslationModeNone {
 			d := n.Translated(firemon.NATKindDestination)
+			out.mapped = n.OffsetMapping(firemon.NATKindDestination)
+			if out.mapped != nil {
+				d = out.mapped.ToReal(s.Dst)
+				if d.IsEmpty() {
+					return out.withUncertain(en)
+				}
+			}
 			if !d.IsEmpty() {
 				d = familyOf(d, s.Dst)
 				if d.IsEmpty() {
@@ -332,10 +351,10 @@ func (e *Engine) applyEntry(en natEntry, s traffic.Space, pc natPiece) natPiece 
 			if t.Port != 0 {
 				out.translated.Service = s.Service.WithDestinationPort(t.Port)
 			}
-			out.dstHit = &NATHit{Rule: n, Side: firemon.NATKindDestination, Translated: out.translated.Dst, Position: n.Position(), Space: traffic.NewRegion(s)}
+			out.dstHit = &NATHit{Rule: n, Side: firemon.NATKindDestination, Translated: out.translated.Dst, RuleNumber: n.RuleNumber(), Space: traffic.NewRegion(s)}
 		}
 		if t := n.Translation(firemon.NATKindSource); t.Mode != firemon.TranslationModeUnset && t.Mode != firemon.TranslationModeNone {
-			out.srcHit = &NATHit{Rule: n, Side: firemon.NATKindSource, Translated: n.Translated(firemon.NATKindSource), Position: n.Position(), Space: traffic.NewRegion(s)}
+			out.srcHit = &NATHit{Rule: n, Side: firemon.NATKindSource, Translated: n.Translated(firemon.NATKindSource), RuleNumber: n.RuleNumber(), Space: traffic.NewRegion(s)}
 		}
 	case en.inbound:
 		translated := en.static.ToReal(s.Dst)
@@ -345,13 +364,13 @@ func (e *Engine) applyEntry(en natEntry, s traffic.Space, pc natPiece) natPiece 
 		}
 		out.translated.Dst = translated
 		out.mapped = en.static
-		out.dstHit = &NATHit{Static: en.static, Side: firemon.NATKindDestination, Translated: out.translated.Dst, Position: en.static.Position(), Space: traffic.NewRegion(s)}
+		out.dstHit = &NATHit{Static: en.static, Side: firemon.NATKindDestination, Translated: out.translated.Dst, RuleNumber: en.static.RuleNumber(), Space: traffic.NewRegion(s)}
 	default:
 		translated := en.static.ToMapped(s.Src)
 		if translated.IsEmpty() {
 			return out.withUncertain(en)
 		}
-		out.srcHit = &NATHit{Static: en.static, Side: firemon.NATKindSource, Translated: translated, Position: en.static.Position(), Space: traffic.NewRegion(s)}
+		out.srcHit = &NATHit{Static: en.static, Side: firemon.NATKindSource, Translated: translated, RuleNumber: en.static.RuleNumber(), Space: traffic.NewRegion(s)}
 	}
 	return out
 }
@@ -361,7 +380,7 @@ func (e *Engine) applyEntry(en natEntry, s traffic.Space, pc natPiece) natPiece 
 func (e *Engine) sourceNAT(p *Path, s traffic.Space, in, out hop) {
 	remaining := traffic.NewRegion(s)
 	statics := func() {
-		for _, m := range e.fw.StaticNATs() {
+		for _, m := range e.fw.StaticMappings() {
 			if remaining.IsEmpty() {
 				return
 			}
@@ -400,7 +419,7 @@ func (e *Engine) sourceStatic(p *Path, m *firemon.StaticMapping, remaining traff
 		p.pendingSource = append(p.pendingSource, NATHit{Static: m, Space: part})
 		return remaining.Subtract(inside)
 	}
-	p.SourceNAT = append(p.SourceNAT, NATHit{Static: m, Side: firemon.NATKindSource, Translated: m.ToMapped(s.Src.Intersect(m.Real())), Position: m.Position(), Space: part})
+	p.SourceNAT = append(p.SourceNAT, NATHit{Static: m, Side: firemon.NATKindSource, Translated: m.ToMapped(s.Src.Intersect(m.Real())), RuleNumber: m.RuleNumber(), Space: part})
 	return remaining.Subtract(inside)
 }
 
@@ -435,19 +454,22 @@ func (e *Engine) sourceNATRule(p *Path, n *firemon.NATRule, remaining traffic.Re
 	if n.Exempts() {
 		p.Exemptions = append(p.Exemptions, exemptHit(n, hit))
 	} else {
-		e.recordSourceNAT(p, NATHit{Rule: n, Side: firemon.NATKindSource, Position: n.Position(), Space: hit,
+		e.recordSourceNAT(p, NATHit{Rule: n, Side: firemon.NATKindSource, RuleNumber: n.RuleNumber(), Space: hit,
 			Translated: n.Translated(firemon.NATKindSource)}, hit.Bounds().Src, out.iface)
 	}
 	return remaining.Subtract(n.Match())
 }
 
 func exemptHit(n *firemon.NATRule, space traffic.Region) NATHit {
-	return NATHit{Rule: n, Side: n.Spec().TableSide(), Position: n.Position(), Space: space}
+	return NATHit{Rule: n, Side: n.Spec().TableSide(), RuleNumber: n.RuleNumber(), Space: space}
 }
 
 // recordSourceNAT resolves the egress address for this packet family before
 // publishing a translation that another firewall may use as its source.
 func (e *Engine) recordSourceNAT(p *Path, hit NATHit, src traffic.AddressSet, iface string) {
+	if m := hit.offsetMapping(); m != nil {
+		hit.Translated = m.ToMapped(src)
+	}
 	if hit.Translated.IsEmpty() && hit.Rule != nil && hit.Rule.Translation(firemon.NATKindSource).Mode == firemon.TranslationModeInterface {
 		hit.Translated = e.interfaceAddresses(iface)
 	}
@@ -462,6 +484,13 @@ func (e *Engine) recordSourceNAT(p *Path, hit NATHit, src traffic.AddressSet, if
 		return
 	}
 	p.SourceNAT = append(p.SourceNAT, hit)
+}
+
+func (h NATHit) offsetMapping() *firemon.StaticMapping {
+	if h.Rule != nil {
+		return h.Rule.OffsetMapping(h.Side)
+	}
+	return h.Static
 }
 
 // familyOf keeps the translated addresses of the families the sources

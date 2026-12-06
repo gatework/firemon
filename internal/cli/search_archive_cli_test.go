@@ -61,9 +61,12 @@ func TestSearchLocalArchiveIsScopedAndOffline(t *testing.T) {
 			t.Errorf("archive selector bypassed: %s", diag)
 		}
 	}
-	code, _, msg := runEnv(t, env, "", "nat", "--offline", "--ip", "203.0.113.9")
-	if code != cli.ExitUsage || !strings.Contains(msg, "--environment") {
-		t.Errorf("unrelated command inherited search fallback: %d %s", code, msg)
+	for _, flags := range [][]string{nil, {"--offline", "--select", "id=lab-pa1"}} {
+		args := append([]string{"nat", "--ip", "172.16.0.10"}, flags...)
+		code, out, msg := runEnv(t, env, "", args...)
+		if code != cli.ExitOK || !strings.Contains(out, "198.51.100.80") || !strings.Contains(out, "172.16.0.10") || !strings.Contains(msg, "本地 NetOps 备份") {
+			t.Errorf("NAT from configured backup: %d %s%s", code, out, msg)
+		}
 	}
 	if err := os.WriteFile(body, []byte("different configuration"), 0o600); err != nil {
 		t.Fatal(err)

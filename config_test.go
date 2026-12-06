@@ -14,7 +14,7 @@ import (
 func TestConfig_JSONRoundTrip(t *testing.T) {
 	t.Parallel()
 	cfg := sampleConfig()
-	cfg.DynamicNATs = []firemon.DynamicNAT{{ID: "1", TranslatedSource: firemon.Translation{Mode: firemon.TranslationModeInterface, Interface: "eth0/0"}}}
+	cfg.NATRules = []firemon.NATRuleSpec{{ID: "1", TranslatedSource: firemon.Translation{Mode: firemon.TranslationModeInterface, Interface: "eth0/0"}}}
 	raw, err := json.Marshal(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -58,7 +58,7 @@ func TestFingerprintPreservesDeclarationOrder(t *testing.T) {
 
 func TestConfig_RejectsUnknownEnum(t *testing.T) {
 	t.Parallel()
-	var r firemon.SecurityRule
+	var r firemon.SecurityRuleSpec
 	if err := json.Unmarshal([]byte(`{"id":"1","action":"allow-ish"}`), &r); err == nil {
 		t.Fatal("want error for unknown action")
 	}

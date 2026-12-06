@@ -189,7 +189,7 @@ func proveDesign(d device, planner *design.Planner, p oracle.Packet, n int, res 
 
 // warned reports whether the plan names every rule that may still decide
 // first.
-func warned(plan *design.Plan, rules []*firemon.Rule) bool {
+func warned(plan *design.Plan, rules []*firemon.SecurityRule) bool {
 	text := strings.Join(plan.Warnings, "\n")
 	for _, r := range rules {
 		if !strings.Contains(text, r.ID()) {

@@ -44,6 +44,8 @@ type Device struct {
 	Host string `json:"host,omitempty"`
 	// HA identifies a configured cluster member, including a one-member inventory.
 	HA bool `json:"ha,omitempty"`
+	// DeclaredRole comes from the management topology.
+	DeclaredRole MemberRole `json:"declared_role,omitempty"`
 	// Evaluated marks the member whose configuration supplied the cluster's results.
 	Evaluated bool     `json:"evaluated,omitempty"`
 	Evidence  Evidence `json:"evidence,omitzero"`
@@ -72,11 +74,9 @@ func (d Device) Label() string {
 func (inv *Inventory) Devices(cluster string) []Device {
 	p := inv.primary(cluster)
 	var out []Device
-	for _, m := range inv.members {
-		if m.cluster != cluster {
-			continue
-		}
-		d := Device{Name: m.name, Host: m.host, HA: m.ha, Evaluated: p != nil && p.name == m.name, Evidence: m.evidence}
+	for _, entry := range inv.roster.Members(cluster) {
+		m := inv.byName[entry.Name]
+		d := Device{Name: m.name, Host: m.host, HA: m.ha, DeclaredRole: entry.DeclaredRole, Evaluated: p == m, Evidence: m.evidence}
 		if d.Evaluated {
 			out = append([]Device{d}, out...)
 			continue
@@ -84,4 +84,12 @@ func (inv *Inventory) Devices(cluster string) []Device {
 		out = append(out, d)
 	}
 	return out
+}
+
+// EvaluatedMember returns the member whose configuration established this crossing.
+func (c *Crossing) EvaluatedMember() Device {
+	if len(c.Devices) > 0 {
+		return c.Devices[0]
+	}
+	return Device{Name: cmp.Or(c.Firewall, c.Cluster), Evaluated: true}
 }

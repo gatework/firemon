@@ -10,7 +10,7 @@ import (
 
 // zone parses: zone NAME network layer3|layer2|virtual-wire|tap [ IFS ].
 // PAN-OS binds interfaces to zones on the zone side only.
-func (s *state) zone(p *path) {
+func (s *state) zone(p *path, st statement) {
 	name := p.next()
 	i, ok := s.zones[name]
 	if !ok {
@@ -36,6 +36,7 @@ func (s *state) zone(p *path) {
 	}
 	for _, ifname := range p.value() {
 		s.ensureInterface(ifname).Zone = name
+		s.cfg.AddSource(firemon.SourceInterfaceBinding, ifname, s.rawLines(st)...)
 	}
 }
 
@@ -84,11 +85,16 @@ func (s *state) iface(p *path, st statement) {
 		case "units":
 			name = p.next()
 		case "ip":
+			s.cfg.AddSource(firemon.SourceInterface, name, s.rawLines(st)...)
 			values = p.value()
 		case "ipv6":
+			if !p.done() && (p.words[p.pos].text == "address" || p.words[p.pos].text == "enabled") {
+				s.cfg.AddSource(firemon.SourceInterface, name, s.rawLines(st)...)
+			}
 			s.interfaceIPv6(name, p)
 			return
 		case "comment":
+			s.cfg.AddSource(firemon.SourceInterface, name, s.rawLines(st)...)
 			s.ensureInterface(name).Description = p.scalar()
 		}
 	}
@@ -198,7 +204,9 @@ func (s *state) routerBody(vr string, p *path, st statement) {
 	switch p.next() {
 	case "interface":
 		for _, ifname := range p.value() {
+			s.ensureInterface(ifname)
 			s.ifaceVR[ifname] = vr
+			s.cfg.AddSource(firemon.SourceInterfaceBinding, ifname, s.rawLines(st)...)
 		}
 	case "routing-table":
 		fam := p.next()
@@ -218,6 +226,7 @@ type routeKey struct {
 }
 
 func (s *state) staticRoute(key routeKey, p *path, st statement) {
+	s.routeLines[key] = append(s.routeLines[key], s.rawLines(st)...)
 	r, ok := s.routes[key]
 	if !ok {
 		r = &firemon.Route{Name: key.name, VirtualRouter: key.vr, Distance: s.cfg.Semantics.StaticRouteDistance}
@@ -323,6 +332,7 @@ func (s *state) flushRoutes() {
 			continue
 		}
 		s.cfg.Routes = append(s.cfg.Routes, *r)
+		s.cfg.AddSource(firemon.SourceRoute, firemon.RouteSourceName(*r), s.routeLines[key]...)
 	}
 }
 

@@ -10,6 +10,8 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/gatework/firemon/configuration"
+
 	"github.com/gatework/netops/batch"
 	"github.com/gatework/netops/cache"
 	"github.com/gatework/netops/device"
@@ -31,6 +33,10 @@ type collectedMember struct {
 // Each worker owns its CLI options and its diagnostics until batch.Run returns.
 func (o *options) collectBatch(cmd *cobra.Command, configs configurationReader, devices []device.Device) error {
 	ctx := cmd.Context()
+	scope, err := o.acquisitionScope(devices)
+	if err != nil {
+		return err
+	}
 	started := o.deps.Now()
 	st, err := store.NewBatch(o.collectDir, started)
 	if err != nil {
@@ -66,6 +72,16 @@ func (o *options) collectBatch(cmd *cobra.Command, configs configurationReader, 
 	if root := layout.DataRoot(); root != "" {
 		report.ID, err = environment.PublishBackup(persist, root, layout.EnvironmentName(o.fleetProfile()), "firemon", st.Root(), started, o.deps.Now())
 	}
+	if ctx.Err() == nil {
+		profile := o.fleetProfile()
+		fixed, pinErr := (configuration.Archive{CacheDir: profile.CacheDir, Environment: profile.Name, Now: o.deps.Now}).SealCollection(ctx, configuration.ImportRequest{Directory: st.Root(), Scope: scope})
+		if pinErr != nil {
+			err = errors.Join(err, pinErr)
+		} else {
+			report.Snapshot = fixed.ID
+			report.Gaps = fixed.Gaps
+		}
+	}
 	outputErr := report.print(cmd, o.json)
 	if err := errors.Join(err, runErr, outputErr, progress.Err()); err != nil {
 		return err
@@ -82,7 +98,7 @@ func (o *options) collectMember(ctx context.Context, configs configurationReader
 	deps.Stderr = &diagnostics
 	reader := *o
 	reader.deps, reader.profile, reader.read.Live = &deps, o.fleetProfile(), true
-	loaded, _, err := reader.loadDevice(ctx, configs, d)
+	loaded, _, err := reader.loadConfiguration(ctx, configs, d, true)
 	row := collectedMember{diagnostics: diagnostics.String()}
 	if read, ok := errors.AsType[*evidenceReadError](err); ok {
 		row.observation = *read.freshness
@@ -103,7 +119,7 @@ func (o *options) collectMember(ctx context.Context, configs configurationReader
 	if err != nil {
 		return row, failure.Wrap(failure.CodeStorage, "保存本次配置快照", err)
 	}
-	if wantSummary {
+	if wantSummary && loaded.Firewall != nil {
 		model := summarize(loaded)
 		row.model = &model
 	}
@@ -113,11 +129,14 @@ func (o *options) collectMember(ctx context.Context, configs configurationReader
 // The single-device JSON result retains the ordinary configuration summary.
 type collectionReport struct {
 	*summary
-	ID        string `json:"collection_id,omitempty"`
-	Path      string `json:"path"`
-	Collected int    `json:"collected"`
-	Failed    int    `json:"failed"`
-	Skipped   int    `json:"skipped,omitempty"`
+
+	Gaps      []configuration.Gap `json:"gaps,omitempty"`
+	ID        string              `json:"collection_id,omitempty"`
+	Snapshot  string              `json:"snapshot_id,omitempty"`
+	Path      string              `json:"path"`
+	Collected int                 `json:"collected"`
+	Failed    int                 `json:"failed"`
+	Skipped   int                 `json:"skipped,omitempty"`
 
 	rows         []readEvidence
 	files        []backup.FileReceipt
@@ -164,7 +183,7 @@ func (r *collectionReport) print(cmd *cobra.Command, json bool) error {
 		diag.f("请在环境变量或凭据文件中设置 NC_DEVICE_USERNAME 和 NC_DEVICE_PASSWORD。\n")
 	}
 	if json {
-		if len(r.rows) == 1 && r.summary == nil {
+		if len(r.rows) == 1 && r.summary == nil && r.Collected == 0 {
 			// A failed single-device read has no configuration summary.
 			r.rows[0].SnapshotDir = r.Path
 			return errors.Join(diag.err, writeResult(cmd, nil, r.rows))
@@ -175,6 +194,9 @@ func (r *collectionReport) print(cmd *cobra.Command, json bool) error {
 	out.f("采集完成：%d 台成功，%d 台失败", r.Collected, r.Failed)
 	if r.Skipped > 0 {
 		out.f("，%d 台未开始", r.Skipped)
+	}
+	if r.Snapshot != "" {
+		out.f("\n固定快照 %s", r.Snapshot)
 	}
 	out.f("\n快照目录 %s\n", term.SingleLine(r.Path))
 	return errors.Join(diag.err, out.err)

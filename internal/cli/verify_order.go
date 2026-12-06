@@ -18,13 +18,13 @@ import (
 
 	"github.com/gatework/firemon"
 
+	"github.com/gatework/firemon/access"
 	"github.com/gatework/firemon/adapter/filestore"
 	"github.com/gatework/firemon/deploy"
 	"github.com/gatework/firemon/design"
 	"github.com/gatework/firemon/internal/bootstrap"
 	"github.com/gatework/firemon/planfile"
 	"github.com/gatework/firemon/query"
-	"github.com/gatework/firemon/report"
 )
 
 type memberCheck struct {
@@ -45,8 +45,8 @@ type scopeCheck struct {
 	NAT         *design.NATIntent     `json:"requested_nat,omitempty"`
 	NATVerified *bool                 `json:"nat_verified,omitempty"`
 	NATIssue    string                `json:"nat_issue,omitempty"`
-	Paths       []report.ObservedPath `json:"paths,omitempty"`
-	Premises    []report.Premise      `json:"observed_premises,omitempty"`
+	Paths       []access.ObservedPath `json:"paths,omitempty"`
+	Premises    []access.Premise      `json:"observed_premises,omitempty"`
 
 	Traffic  string `json:"traffic,omitempty"`
 	Cluster  string `json:"cluster"`
@@ -115,11 +115,11 @@ func (m *memberCheck) checkReceipt(ctx context.Context, path string, journal dep
 		m.Source = src
 	}
 	if b, ok := doc.Source(); ok {
-		if m.Zone != "" && (m.Zone != b.Zone || !maps.EqualFunc(m.Services, b.Services, slices.Equal[[]firemon.ServiceEntry])) {
+		if m.TimeZone != "" && (m.TimeZone != b.TimeZone || !maps.EqualFunc(m.ServiceOverrides, b.ServiceOverrides, slices.Equal[[]firemon.ServiceEntry])) {
 			m.Issues = append(m.Issues, "整单的解析时区或预定义服务与已审阅的设备方案不符")
 			return
 		}
-		m.Zone, m.Services = b.Zone, b.Services
+		m.TimeZone, m.ServiceOverrides = b.TimeZone, b.ServiceOverrides
 	}
 	if journal != nil {
 		rc, found, err := deploy.PreviousReview(ctx, journal, doc)
@@ -340,7 +340,7 @@ func (m *memberCheck) checkAccess(ctx context.Context, in design.Intent, at time
 		c.NATIssue = zhReason(natIssue)
 	}
 	if policy != nil {
-		c.Paths, c.Premises = report.ObservedAccess(m.Cluster, policy)
+		c.Paths, c.Premises = access.ObservedAccess(m.Cluster, policy)
 		c.Verdict = policy.Verdict
 	}
 	switch {
@@ -440,7 +440,7 @@ func (c scopeCheck) print(p *printer) {
 	}
 }
 
-func printObservedPath(p *printer, path report.ObservedPath) {
+func printObservedPath(p *printer, path access.ObservedPath) {
 
 	p.f("    %s", zonePair(path.From, path.To))
 	if path.VirtualRouter != "" {
@@ -452,7 +452,7 @@ func printObservedPath(p *printer, path report.ObservedPath) {
 	}
 	for _, n := range path.NAT {
 		if n.Uncertain {
-			p.f("      NAT 规则 %s 可能命中，转换待核实\n", n.Rule)
+			p.f("      NAT 规则 %s 可能命中，转换待核实\n", n.RuleID)
 			continue
 		}
 		table := ""
@@ -460,10 +460,10 @@ func printObservedPath(p *printer, path report.ObservedPath) {
 			table = "　虚拟路由器 " + n.VirtualRouter
 		}
 		if n.Exempt {
-			p.f("      NAT 豁免 %s（第 %d 条）　%s%s\n", n.Rule, n.Position, trafficText(n.Traffic), table)
+			p.f("      NAT 豁免 %s（第 %d 条）　%s%s\n", n.RuleID, n.RuleNumber, trafficText(n.Traffic), table)
 			continue
 		}
-		p.f("      %s %s（第 %d 条）　%s%s\n", text(natSideText, n.Side, n.Side.String()), n.Rule, n.Position, n.Translated, table)
+		p.f("      %s %s（第 %d 条）　%s%s\n", text(natSideText, n.Side, n.Side.String()), n.RuleID, n.RuleNumber, n.Translated, table)
 	}
 	for _, d := range path.Decisions {
 		if len(d.Possible) > 0 {
@@ -471,7 +471,7 @@ func printObservedPath(p *printer, path report.ObservedPath) {
 			continue
 		}
 		label := decisionLabel(d)
-		if d.Rule != "" {
+		if d.RuleID != "" {
 			label = outcomeMark(d.Outcome) + "　" + label
 		}
 		p.f("      %s　%s\n", label, trafficText(d.Traffic))

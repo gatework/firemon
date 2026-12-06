@@ -43,15 +43,16 @@ func TestNATScopedSnapshotEvidence(t *testing.T) {
 	env, id := importFirewallFiles(t, "edge", hillstoneConf)
 	args := []string{"nat", "--snapshot", id, "--select", "id=edge", "--ip", "198.51.100.80", "--service", "tcp/80", "--src", "203.0.113.9"}
 	code, out, diag := runEnv(t, env, "", slices.Concat(args, []string{"--dst", "198.51.100.80", "--virtual-router", "trust-vr", "--verbose"})...)
-	if code != cli.ExitOK || !strings.Contains(out, "快照 "+id) || !strings.Contains(out, "dnatrule id 1 ") || !strings.Contains(out, "转换前复核范围：源 203.0.113.9") {
+	if code != cli.ExitOK || !strings.Contains(out, "快照 "+id) || !strings.Contains(out, "dnatrule id 1 ") || !strings.Contains(out, "命中范围  源 203.0.113.9") {
 		t.Fatalf("scoped NAT evidence: %d %s%s", code, out, diag)
 	}
 	code, out, diag = runEnv(t, env, "", append(args, "--dst", "203.0.113.224", "--json")...)
-	var rows []struct {
-		Entries []json.RawMessage
-		Checked []string `json:"virtual_routers_checked"`
+	var result struct {
+		Mappings       []json.RawMessage
+		Candidates     []json.RawMessage
+		CheckedMembers int `json:"checked_members"`
 	}
-	if code != cli.ExitOK || json.Unmarshal(resultJSON(t, "nat", out), &rows) != nil || len(rows) != 1 || len(rows[0].Entries) != 0 || len(rows[0].Checked) == 0 {
+	if code != cli.ExitOK || json.Unmarshal(resultJSON(t, "nat", out), &result) != nil || len(result.Mappings)+len(result.Candidates) != 0 || result.CheckedMembers != 1 {
 		t.Fatalf("different destination: %d %s%s", code, out, diag)
 	}
 	for _, flag := range []string{"--src", "--dst", "--virtual-router"} {
@@ -59,6 +60,65 @@ func TestNATScopedSnapshotEvidence(t *testing.T) {
 		if code != cli.ExitUsage || out != "" || !strings.Contains(diag, "absent") && !strings.Contains(diag, flag) {
 			t.Errorf("%s: %d %s%s", flag, code, out, diag)
 		}
+	}
+}
+
+func TestNATFleetOnlyReportsFirewallsOnThePath(t *testing.T) {
+	t.Parallel()
+	dir := firewallFiles(t, "inside", hillstoneConf, "gateway", hillstoneConf, "remote", hillstoneConf)
+	path := filepath.Join(dir, "remote-192.0.2.3.txt")
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote := strings.NewReplacer(
+		`from address-book "lan" to address-book "Any"`, `from address-book "Any" to address-book "Any"`,
+		"from ip 10.1.0.0/16", "from ip 10.0.0.0/8",
+		"trans-to ip 172.16.0.10 port", "trans-to ip 10.0.0.7 port",
+	).Replace(string(b))
+	remote += "\nip vrouter \"trust-vr\"\n  dnatrule id 999 from ip 172.16.0.9/32 to address-book \"Any\" service \"Any\" trans-to ip 198.51.100.62\nexit\n"
+	if err := os.WriteFile(path, []byte(remote), 0600); err != nil {
+		t.Fatal(err)
+	}
+	topology := filepath.Join(dir, "fleet.yml")
+	const roster = `firewalls:
+  - {name: inside, host: 192.0.2.1, protected: [{zone: trust, networks: [10.0.0.0/24]}]}
+  - {name: gateway, host: 192.0.2.2, protected: [{zone: trust, networks: [10.0.0.0/24]}]}
+  - {name: remote, host: 192.0.2.3, protected: [{zone: dmz, networks: [172.16.0.0/16]}]}
+`
+	if err := os.WriteFile(topology, []byte(roster), 0600); err != nil {
+		t.Fatal(err)
+	}
+	env, id := importFirewallDir(t, dir, "--topology", topology)
+	base := []string{"nat", "--snapshot", id}
+	args := slices.Concat(base, []string{"--ip", "10.0.0.5", "--dst", "203.0.113.9", "--service", "443"})
+	for _, mode := range [][]string{nil, {"-v"}, {"-vv"}, {"-v", "--json"}, {"--verbose=true", "--json"}} {
+		code, body, diag := runEnv(t, env, "", slices.Concat(args, mode)...)
+		if code != cli.ExitOK || !strings.Contains(body, "inside") || !strings.Contains(body, "gateway") ||
+			strings.Contains(body, "remote") || strings.Contains(body, "192.0.2.3") {
+			t.Fatalf("shared owners, mode %v: %d %s%s", mode, code, body, diag)
+		}
+		if slices.Equal(mode, []string{"-v"}) && (strings.Count(body, "规则原文") != 2 || strings.Contains(body, "snatrule id 2")) {
+			t.Fatalf("verbose included a rule without a first match: %s", body)
+		}
+	}
+	for _, mode := range []string{"-v", "-vv"} {
+		code, body, diag := runEnv(t, env, "", slices.Concat(base, []string{"--ip", "10.0.0.5", mode})...)
+		if code != cli.ExitOK || strings.Contains(body, "remote") || strings.Contains(body, "dnatrule id 999") {
+			t.Fatalf("wildcard destination attributed to a foreign site, %s: %d %s%s", mode, code, body, diag)
+		}
+	}
+	args = slices.Concat(base, []string{"--ip", "10.0.0.5", "--src", "172.16.0.9", "--service", "445", "-v"})
+	rc, out, msg := runEnv(t, env, "", args...)
+	if rc != cli.ExitOK || !strings.Contains(out, "remote") || !strings.Contains(out, "dnatrule id 999") {
+		t.Fatalf("wildcard destination on the named client's firewall: %d %s%s", rc, out, msg)
+	}
+	// A distinct, explicit publication on the other site still belongs to
+	// the backend, even though that site does not own its source network.
+	args = slices.Concat(base, []string{"--ip", "10.0.0.7", "--src", "203.0.113.9", "--service", "8080", "-v"})
+	code, body, diag := runEnv(t, env, "", args...)
+	if code != cli.ExitOK || !strings.Contains(body, "remote") || !strings.Contains(body, "198.51.100.80 tcp/80,tcp/8080 → 10.0.0.7 tcp/8080") || strings.Contains(body, "出站 SNAT") {
+		t.Fatalf("explicit publication outside the source owners: %d %s%s", code, body, diag)
 	}
 }
 
@@ -77,7 +137,12 @@ func TestNATLookupUnknownPublishedServer(t *testing.T) {
 	}
 	args := []string{"nat", "--device-config", config, "--ip", "198.51.100.80", "--service", "tcp/80"}
 	code, out, diag := run(t, "", args...)
-	if code != cli.ExitOK || !strings.Contains(out, "未解析地址") || strings.Contains(out, "接口地址") || !strings.Contains(out, "来源 192.0.2.0/24") {
+	if code != cli.ExitUndecided || !strings.Contains(out, "无法从当前配置确定") || strings.Contains(out, "公网 DNAT") {
+		t.Fatalf("unresolved translation reported as an address: %d %s%s", code, out, diag)
+	}
+	args = append(args, "-v")
+	code, out, diag = run(t, "", args...)
+	if code != cli.ExitUndecided || !strings.Contains(out, "未解析地址") || strings.Contains(out, "接口地址") || !strings.Contains(out, "来源 192.0.2.0/24") {
 		t.Fatalf("unknown backend: %d %s%s", code, out, diag)
 	}
 	code, out, diag = run(t, "", append(args, "--json")...)
@@ -87,7 +152,7 @@ func TestNATLookupUnknownPublishedServer(t *testing.T) {
 			From []string `json:"from_zones"`
 		}
 	}
-	if code != cli.ExitOK || json.Unmarshal(resultJSON(t, "nat", out), &targets) != nil || len(targets) != 1 || len(targets[0].Entries) != 1 {
+	if code != cli.ExitUndecided || json.Unmarshal(natSection(t, out, "candidates"), &targets) != nil || len(targets) != 1 || len(targets[0].Entries) != 1 {
 		t.Fatalf("NAT JSON: %d %s%s", code, out, diag)
 	}
 	e := targets[0].Entries[0]
@@ -127,14 +192,15 @@ set rulebase nat rules fallback destination-translation translated-port 8443
 		{"172.16.0.11", "tcp/8443<-1024", "shadowed", "first"},
 		{"172.16.0.11", "tcp/8443<-1025", "partially-shadowed", "first"},
 	} {
-		code, out, diag := run(t, "", "nat", "--device-config", config, "--ip", tc.ip, "--service", tc.service, "--json")
+		code, out, diag := run(t, "", "nat", "--device-config", config, "--ip", tc.ip, "--service", tc.service, "-vv", "--json")
 		var targets []struct {
 			Entries []struct {
-				ID, State  string
+				ID         string `json:"rule_id"`
+				State      string
 				ShadowedBy string `json:"shadowed_by"`
 			}
 		}
-		if code != cli.ExitOK || json.Unmarshal(resultJSON(t, "nat", out), &targets) != nil || len(targets) != 1 {
+		if code != cli.ExitOK || json.Unmarshal(natSection(t, out, "rule_evidence"), &targets) != nil || len(targets) != 1 {
 			t.Fatalf("%s/%s: %d %s%s", tc.ip, tc.service, code, out, diag)
 		}
 		matched := false
@@ -171,7 +237,7 @@ func TestNATLookupStaticBehindDestinationRule(t *testing.T) {
 		if err := os.WriteFile(config, []byte(tc.config), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		code, out, diag := run(t, "", "nat", "--device-config", config, "--ip", tc.ip, "--service", tc.service)
+		code, out, diag := run(t, "", "nat", "--device-config", config, "--ip", tc.ip, "--service", tc.service, "-vv")
 		if code != cli.ExitOK || !strings.Contains(out, "静态 NAT static-web（第 3 条），内部源区域 任意，映射可见区域 untrust，"+tc.state) {
 			t.Errorf("%s %s: %d %s%s", tc.ip, tc.service, code, out, diag)
 		}
@@ -208,7 +274,7 @@ set rulebase nat rules from-client destination any
 		{"10.0.0.9", true, false},      // trust cannot match a wildcard destination restricted to untrust
 		{"172.16.0.10", false, false},  // the DMZ belongs to neither wildcard's zones
 	} {
-		code, out, diag := run(t, "", "nat", "--device-config", config, "--ip", tc.ip)
+		code, out, diag := run(t, "", "nat", "--device-config", config, "--ip", tc.ip, "-vv")
 		if code != cli.ExitOK || strings.Contains(out, "NAT 规则 to-server") != tc.toServer ||
 			strings.Contains(out, "NAT 规则 from-client") != tc.fromClient {
 			t.Errorf("%s: %d %s%s", tc.ip, code, out, diag)
@@ -224,7 +290,7 @@ func TestNATPositionAgreesWithSearch(t *testing.T) {
 		{paloaltoConf, "198.51.100.80", "NAT 规则 dnat-web（第 1 条）", "目的 NAT dnat-web（第 1 条，"},
 		{paloaltoConf, "198.51.100.11", "静态 NAT static-web（第 3 条）", "目的 NAT（静态映射） static-web（第 3 条，"},
 	} {
-		code, out, diag := run(t, "", "nat", "--device-config", tc.config, "--ip", tc.addr, "--service", "tcp/80")
+		code, out, diag := run(t, "", "nat", "--device-config", tc.config, "--ip", tc.addr, "--service", "tcp/80", "-v")
 		if code != cli.ExitOK || !strings.Contains(out, tc.lookup) {
 			t.Errorf("NAT lookup %s: %d %s%s", tc.addr, code, out, diag)
 		}
@@ -240,7 +306,7 @@ func TestNATPositionAgreesWithSearch(t *testing.T) {
 func TestPublishedConnectionBothSides(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct{ config, id, publicServices, definition string }{
-		{hillstoneConf, "1", "tcp/80", "dnatrule id 1 "},
+		{hillstoneConf, "1", "tcp/80,tcp/8080", "dnatrule id 1 "},
 		{paloaltoConf, "dnat-web", "tcp/80,tcp/8080", "set rulebase nat rules dnat-web "},
 	} {
 		for _, side := range []struct{ ip, port, role, before string }{
@@ -251,14 +317,18 @@ func TestPublishedConnectionBothSides(t *testing.T) {
 			code, out, diag := run(t, "", "nat", "--device-config", tc.config, "--src", "203.0.113.9", "--ip", side.ip, "--service", side.port, "--json")
 			var devices []struct {
 				Entries []struct {
-					ID, Role, State string
-					Query           struct{ Src, Dst, Service string }
-					After           string   `json:"query_service_after"`
-					Source          []string `json:"rule_configuration"`
+					ID          string `json:"rule_id"`
+					Role, State string
+					Query       struct{ Src, Dst, Service string }
+					After       string   `json:"query_service_after"`
+					Source      []string `json:"rule_configuration"`
 				}
 			}
-			if code != cli.ExitOK || json.Unmarshal(resultJSON(t, "nat", out), &devices) != nil || len(devices) != 1 {
+			if code != cli.ExitOK || json.Unmarshal(natSection(t, out, "mappings"), &devices) != nil || len(devices) > 1 || (len(devices) == 1) != (side.role != "") {
 				t.Fatalf("lookup %s %s/%s: %d %s%s", tc.config, side.ip, side.port, code, out, diag)
+			}
+			if len(devices) == 0 {
+				continue
 			}
 			found := false
 			for _, u := range devices[0].Entries {
@@ -305,8 +375,8 @@ func TestNATLookupUnverifiedStaticOffset(t *testing.T) {
 	if err := os.WriteFile(path, []byte(config), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	code, out, diag := run(t, "", "nat", "--device-config", path, "--ip", "198.51.100.42")
-	if code != cli.ExitOK || !strings.Contains(out, "⇒ 内部 未解析地址") ||
+	code, out, diag := run(t, "", "nat", "--device-config", path, "--ip", "198.51.100.42", "-v")
+	if code != cli.ExitUndecided || !strings.Contains(out, "⇒ 内部 未解析地址") ||
 		!strings.Contains(out, "可能匹配") || strings.Contains(out, "172.16.0.53") {
 		t.Fatalf("unexpected static mapping: exit %d, %s %s", code, out, diag)
 	}
@@ -328,19 +398,20 @@ exit
 		t.Fatal(err)
 	}
 	for _, vr := range []string{"", "blue", "red"} {
-		args := []string{"nat", "--device-config", path, "--ip", "198.51.100.80", "--service", "tcp/80", "--json"}
+		args := []string{"nat", "--device-config", path, "--ip", "198.51.100.80", "--service", "tcp/80", "-v", "--json"}
 		if vr != "" {
 			args = append(args, "--virtual-router", vr)
 		}
 		code, out, diag := run(t, "", args...)
 		var devices []struct {
 			Entries []struct {
-				ID, Translated string
-				VR             string   `json:"virtual_router"`
-				Native         []string `json:"rule_configuration"`
+				ID         string `json:"rule_id"`
+				Translated string
+				VR         string   `json:"virtual_router"`
+				Native     []string `json:"rule_configuration"`
 			}
 		}
-		if code != cli.ExitOK || json.Unmarshal(resultJSON(t, "nat", out), &devices) != nil || len(devices) != 1 {
+		if code != cli.ExitUndecided || json.Unmarshal(natSection(t, out, "candidates"), &devices) != nil || len(devices) != 1 {
 			t.Fatalf("%s: %d %s%s", vr, code, out, diag)
 		}
 		seen := map[string]bool{}
@@ -365,7 +436,7 @@ func TestNATLookupWithoutForwardingTable(t *testing.T) {
 		t.Fatal(err)
 	}
 	code, out, diag := run(t, "", "nat", "--device-config", path, "--ip", "198.51.100.5", "--src", "203.0.113.9", "--virtual-router", "default", "-v")
-	if code != cli.ExitOK || !strings.Contains(out, "NAT 规则 incomplete") || !strings.Contains(out, "可能匹配") || !strings.Contains(out, "unknown-client") {
+	if code != cli.ExitUndecided || !strings.Contains(out, "NAT 规则 incomplete") || !strings.Contains(out, "可能匹配") || !strings.Contains(out, "unknown-client") {
 		t.Fatalf("NAT-only export lost its possible match: %d %s%s", code, out, diag)
 	}
 }
@@ -384,7 +455,7 @@ func TestPublicationStillSubjectToAccessPolicy(t *testing.T) {
 		if err := os.WriteFile(path, []byte(strings.Replace(string(raw), tc.permit, tc.deny, 1)), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		code, out, diag := run(t, "", "nat", "--device-config", path, "--ip", "198.51.100.80", "--src", "203.0.113.9", "--service", "tcp/80")
+		code, out, diag := run(t, "", "nat", "--device-config", path, "--ip", "198.51.100.80", "--src", "203.0.113.9", "--service", "tcp/80", "-v")
 		if code != cli.ExitOK || !strings.Contains(out, "NAT 规则 "+tc.id+"（第 1 条）") || !strings.Contains(out, "访问复核") {
 			t.Fatalf("mapping %s: %d %s%s", tc.config, code, out, diag)
 		}
@@ -452,8 +523,8 @@ exit
 			t.Fatal(err)
 		}
 	}
-	env, id := importFirewallDir(t, dir)
-	code, out, diag := runEnv(t, env, "", "nat", "--no-settings", "--topology", path, "--snapshot", id, "--virtual-router", "trust-vr", "--ip", "172.16.0.10", "--service", "tcp/8080", "--src", "192.0.2.7")
+	env, id := importFirewallDir(t, dir, "--topology", path)
+	code, out, diag := runEnv(t, env, "", "nat", "--no-settings", "--snapshot", id, "--virtual-router", "trust-vr", "--ip", "172.16.0.10", "--service", "tcp/8080", "--src", "192.0.2.7", "-v")
 	if code != cli.ExitOK {
 		t.Fatalf("NAT lookup %d: %s", code, diag)
 	}
@@ -474,4 +545,16 @@ exit
 		return
 	}
 	t.Fatalf("published port has no client review: %s", out)
+}
+
+func natSection(t *testing.T, output, section string) json.RawMessage {
+	t.Helper()
+	var result map[string]json.RawMessage
+	if err := json.Unmarshal(resultJSON(t, "nat", output), &result); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := result[section]; !ok {
+		t.Fatalf("missing %s: %s", section, output)
+	}
+	return result[section]
 }

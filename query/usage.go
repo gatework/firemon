@@ -18,7 +18,7 @@ type ObjectUse struct {
 // RuleUse is a security rule whose source or destination relates to the
 // searched addresses.
 type RuleUse struct {
-	Rule *firemon.Rule
+	Rule *firemon.SecurityRule
 	// Source and Destination relate the rule side to the searched set, from
 	// the rule's point of view; RelationDisjoint means the side does not
 	// touch it.

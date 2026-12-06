@@ -1,15 +1,18 @@
 package cli
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
-	"maps"
 	"slices"
 	"strings"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 
 	"github.com/gatework/firemon"
+	"github.com/gatework/firemon/access"
+	"github.com/gatework/firemon/intake"
 	"github.com/gatework/firemon/inventory"
 	"github.com/gatework/firemon/query"
 	"github.com/gatework/firemon/traffic"
@@ -17,152 +20,329 @@ import (
 
 func newNATCmd(o *options) *cobra.Command {
 	var ip, service, src, dst, vr string
-	var verbose bool
+	var addr traffic.AddressSet
+	var scope query.Request
+	var verbose natVerbosity
 	cmd := &cobra.Command{
-		Use:   "nat --ip 地址 [--service 服务] [--virtual-router 路由器]",
-		Short: "追查内外地址的源 NAT、目的 NAT 和静态映射",
-		Long: "从内部地址查出访转换或发布地址，从公网地址查后端服务器或源地址池。公网地址配转换前服务，内部服务器配转换后服务。按虚拟路由器逐表核查，并结合清单中的受保护网段与安全区域判定映射。\n\n" +
-			"用 --src、--dst 限定转换前的连接，配合 --service 核查端口和遮蔽范围。实际访问是否放通由 search 核查。-v 展开规则配置原文和复核依据。阿里云 NAT 边界通过 VPC 网关的 SNAT、DNAT 表核查地址及端口。",
-		Example: "  firemon nat --device-config edge.conf --ip 172.16.0.10\n  firemon nat --environment lab --offline --topology fleet.yml --ip 198.51.100.80 --service tcp/80",
-		Args: func(_ *cobra.Command, args []string) error {
+		Use:     "nat --ip 地址",
+		Short:   "查 IP 的出站转换和公网映射",
+		Long:    "用本地配置查 IP 的出站转换和公网映射，默认只显示路径上首条命中的转换。",
+		Example: "  firemon nat --ip 10.248.110.1",
+		Args: func(cmd *cobra.Command, args []string) error {
 			if len(args) > 0 {
 				return &usageError{errors.New("不接受位置参数：请用 --ip 地址")}
 			}
-			return nil
-		},
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			if ip == "" {
+			if strings.TrimSpace(ip) == "" {
 				return &usageError{errors.New("需要 --ip 指定要查的地址")}
 			}
-			addr, err := traffic.ParseAddressSet(ip)
+			var err error
+			addr, err = traffic.ParseAddressSet(ip)
 			if err != nil {
 				return &usageError{errors.New("--ip 无法识别：请写 IP、网段或范围")}
 			}
-			var svc traffic.ServiceSet
-			if service != "" {
-				if svc, err = traffic.ParseServiceSet(service); err != nil {
-					return &usageError{errors.New("--service 无法识别：请写 tcp/443、udp/53 这样的协议/端口")}
+			scope.VirtualRouter = vr
+			if cmd.Flags().Changed("service") {
+				if scope.Service, err = intake.ParseService(service); err != nil {
+					return &usageError{errors.New("--service 无法识别，请填写端口或协议/端口")}
 				}
 			}
-			scope := query.Request{VirtualRouter: vr, Service: svc}
-			if src != "" {
+			if cmd.Flags().Changed("src") {
 				if scope.Src, err = traffic.ParseAddressSet(src); err != nil {
 					return &usageError{errors.New("--src 无法识别：请指定转换前的源 IP、网段或范围")}
 				}
 			}
-			if dst != "" {
+			if cmd.Flags().Changed("dst") {
 				if scope.Dst, err = traffic.ParseAddressSet(dst); err != nil {
 					return &usageError{errors.New("--dst 无法识别：请指定转换前的目的 IP、网段或范围")}
 				}
 			}
+			return nil
+		},
+		RunE: func(cmd *cobra.Command, _ []string) error {
 			if o.cloudInput() {
-				return o.cloudNAT(cmd, addr)
+				return o.cloudNAT(cmd, addr, scope)
 			}
-			return o.natLookup(cmd, addr, scope, verbose)
+			return o.natLookup(cmd, addr, scope, verbose.level)
 		},
 	}
-	cmd.Flags().StringVar(&ip, "ip", "", "要查的地址：内部地址或公网地址，IP、网段或范围")
-	cmd.Flags().StringVar(&service, "service", "", "查询地址一侧的服务，例如 tcp/443（默认全部）")
+	cmd.Flags().StringVar(&ip, "ip", "", "要查的内网或公网地址，支持网段和范围")
+	cmd.Flags().StringVar(&service, "service", "", "限定端口或协议/端口，如 443、udp/53")
 	cmd.Flags().StringVar(&vr, "virtual-router", "", "仅核查指定虚拟路由器（默认逐个核查）")
 	cmd.Flags().StringVar(&src, "src", "", "限定转换前的源地址，例如访问已发布服务的客户端")
-	cmd.Flags().StringVar(&dst, "dst", "", "限定转换前的目的地址，例如出访源 NAT 的远端服务器")
-	cmd.Flags().BoolVarP(&verbose, "verbose", "v", false, "显示本次匹配范围、配置依据与 NAT 规则原文")
+	cmd.Flags().StringVar(&dst, "dst", "", "限定访问的目的地址")
+	cmd.Flags().BoolP("verbose", "v", false, "展开命中规则和路径，-vv 查看相关候选规则")
+	flag := cmd.Flags().Lookup("verbose")
+	verbose.Value, flag.Value = flag.Value, &verbose
 	return cmd
 }
 
-// natFirewall is the JSON form of one firewall's NAT entries.
-type natFirewall struct {
-	Firewall  string           `json:"firewall"`
-	Evaluated inventory.Device `json:"evaluated_member"`
-	Entries   []query.NATUse   `json:"entries"`
-	Routers   []string         `json:"virtual_routers_checked"`
+// Keep the existing boolean flag contract for scripts and count repeated -v.
+type natVerbosity struct {
+	pflag.Value
+	level int
 }
 
-func (o *options) natLookup(cmd *cobra.Command, addr traffic.AddressSet, scope query.Request, verbose bool) error {
-	inv, _, fws, err := o.checkFleet(cmd)
+func (v *natVerbosity) Set(value string) error {
+	if err := v.Value.Set(value); err != nil {
+		return err
+	}
+	if v.String() == "true" {
+		v.level++
+	} else {
+		v.level = 0
+	}
+	return nil
+}
+
+func (o *options) natLookup(cmd *cobra.Command, addr traffic.AddressSet, scope query.Request, verbosity int) error {
+	inv, _, _, err := o.checkFleet(cmd)
 	if err != nil {
 		return err
 	}
-	out := make([]natFirewall, 0, len(fws))
-	var entries, targets int
-	for _, name := range slices.Sorted(maps.Keys(fws)) {
-		routers := query.NATLookupRouters(fws[name])
-		if scope.VirtualRouter != "" {
-			if !slices.Contains(routers, scope.VirtualRouter) {
-				continue
-			}
-			routers = []string{scope.VirtualRouter}
-		}
-		uses := []query.NATUse{}
-		for _, vr := range routers {
-			req := scope
-			req.VirtualRouter = vr
-			uses = append(uses, inv.NATLookup(name, addr, req)...)
-		}
-		if len(uses) > 0 {
-			entries += len(uses)
-			targets++
-		}
-		out = append(out, natFirewall{Firewall: name, Evaluated: inv.Devices(name)[0], Entries: uses, Routers: routers})
+	result, err := inv.LookupNAT(cmd.Context(), inventory.NATQuery{Address: addr, Source: scope.Src, Destination: scope.Dst, Service: scope.Service, VirtualRouter: scope.VirtualRouter, IncludeRules: verbosity > 1})
+	if err != nil {
+		return err
 	}
-	if scope.VirtualRouter != "" && len(out) == 0 {
+	if scope.VirtualRouter != "" && result.CheckedMembers == 0 && len(o.missingConfigs) == 0 {
 		return &usageError{fmt.Errorf("所选防火墙均未配置虚拟路由器 %q", scope.VirtualRouter)}
 	}
 	if o.json {
-		return o.writeReadResult(cmd, out)
-	}
-	p := &printer{w: cmd.OutOrStdout()}
-	subject := addr.String()
-	if !scope.Service.IsEmpty() {
-		subject += " " + serviceText(scope.Service)
-	}
-	if !scope.Src.IsEmpty() {
-		subject += "，转换前源 " + scope.Src.String()
-	}
-	if !scope.Dst.IsEmpty() {
-		subject += "，转换前目的 " + scope.Dst.String()
-	}
-	if entries == 0 {
-		scope := itoa(len(out)) + " 个防火墙或 HA 集群"
-		if len(out) == 1 {
-			scope = out[0].Evaluated.Label()
-		}
-		p.f("结论：已核查 %s，在可解析的映射中未找到与 %s 匹配的 NAT 规则或静态映射\n", scope, subject)
+		err = o.writeNATResult(cmd, result)
 	} else {
-		p.f("结论：%s 涉及 %d 个防火墙或 HA 集群的 %d 项 NAT 映射记录\n", subject, targets, entries)
+		p := &printer{w: cmd.OutOrStdout()}
+		o.printAddressMappings(cmd, p, result.Mappings, addr, result.CheckedMembers, len(result.Candidates) > 0, verbosity)
+		if verbosity > 1 {
+			for _, member := range result.RuleEvidence {
+				o.printNATFirewall(cmd, p, member)
+			}
+		} else if verbosity == 1 && len(result.Mappings) == 0 {
+			for _, member := range result.Candidates {
+				o.printNATFirewall(cmd, p, member)
+			}
+		}
+		for _, gap := range result.CoverageGaps {
+			if gap.Member == "" {
+				p.f("证据缺口：%s\n", issueText(access.ReviewIssue{Code: access.IncompleteEvidence, Detail: gap.Reason, ClusterID: gap.ClusterID}))
+			}
+		}
+		if len(o.missingConfigs) > 0 {
+			p.f("未核查（缺少设备配置）：%s\n", strings.Join(o.missingConfigs, "、"))
+		}
+		err = p.err
 	}
-	for _, f := range out {
-		o.printNATFirewall(cmd, p, f, verbose)
+	if err != nil {
+		return err
 	}
-	return p.err
+	if len(o.missingConfigs) > 0 || len(result.CoverageGaps) > 0 || len(result.Mappings) == 0 && len(result.Candidates) > 0 {
+		return errUndecided
+	}
+	return nil
 }
 
-func (o *options) printNATFirewall(cmd *cobra.Command, p *printer, f natFirewall, verbose bool) {
-	p.f("\n■ %s", f.Firewall)
-	if member := f.Evaluated.Label(); member != f.Firewall {
-		p.f("（评估成员 %s）", member)
+func (o *options) writeNATResult(cmd *cobra.Command, result inventory.NATResult) error {
+	members := make(map[string]bool)
+	for _, group := range [][]inventory.MemberNATResult{result.Mappings, result.Candidates, result.RuleEvidence} {
+		for _, row := range group {
+			members[row.EvaluatedMember.Name] = true
+			members[row.EvaluatedMember.Host] = true
+		}
 	}
-	p.f("  已核查虚拟路由器 %s\n", strings.Join(f.Routers, "、"))
-	if verbose {
-		p.f("  配置依据：%s\n", configurationEvidence(f.Evaluated.Evidence))
+	delete(members, "")
+	evidence := make([]readEvidence, 0)
+	if o.evidence != nil && len(o.fleetEvidence) == 0 {
+		evidence = append(evidence, *o.evidence)
 	}
-	for _, u := range f.Entries {
-		p.f("  %s\n", natUseText(u))
-		if verbose {
-			p.f("    转换前复核范围：源 %s → 目的 %s，服务 %s\n", anyText(u.Query.Src), anyText(u.Query.Dst), serviceText(u.Query.Service))
-			for _, issue := range u.Review {
-				p.f("    需确认：%s\n", natReviewText(issue))
+	for _, e := range o.fleetEvidence {
+		if len(o.fleetEvidence) == 1 || e.Failure != "" || members[e.Device] || members[e.identity.Mgmt.String()] {
+			evidence = append(evidence, e)
+		}
+	}
+	return writeResult(cmd, struct {
+		inventory.NATResult
+
+		TargetKind     string   `json:"target_kind"`
+		MissingMembers []string `json:"missing_members,omitempty"`
+	}{NATResult: result, TargetKind: "device", MissingMembers: o.missingConfigs}, evidence)
+}
+
+func (o *options) printAddressMappings(cmd *cobra.Command, p *printer, out []inventory.MemberNATResult, addr traffic.AddressSet, checked int, unresolved bool, verbosity int) {
+	for _, f := range out {
+		p.f("%s\n", f.EvaluatedMember.Label())
+		var headings []string
+		basis := make(map[string][]string)
+		rules := make(map[string][]query.NATUse)
+		for _, u := range f.Entries {
+			heading, basisLine := natMappingText(u, len(f.Entries) > 1)
+			rules[heading] = append(rules[heading], u)
+			if _, ok := basis[heading]; !ok {
+				headings = append(headings, heading)
 			}
-			if len(u.SourceLines) > 0 {
-				p.f("    规则原文\n")
-				for _, line := range u.SourceLines {
-					p.f("      %s\n", line)
-				}
-			} else {
-				p.f("    当前配置未记录规则原文\n")
+			if !slices.Contains(basis[heading], basisLine) {
+				basis[heading] = append(basis[heading], basisLine)
 			}
 		}
-		if next := o.natAccessCommand(cmd, f.Evaluated, u); next != "" {
+		for _, heading := range headings {
+			p.f("  %s\n", heading)
+			for _, line := range basis[heading] {
+				p.f("    %s\n", line)
+			}
+			if verbosity == 1 {
+				o.printMatchedNAT(cmd, p, f.EvaluatedMember, rules[heading])
+			}
+		}
+		if verbosity == 1 {
+			p.f("  配置依据：%s\n", configurationEvidence(f.EvaluatedMember.Evidence))
+		}
+	}
+	if len(out) == 0 && unresolved {
+		p.f("%s 的 NAT 映射无法从当前配置确定。", addr)
+		if verbosity == 0 {
+			p.f("用 -v 查看相关规则。")
+		}
+		p.f("\n")
+	} else if len(out) == 0 {
+		p.f("%s 在已核查的 %d 个防火墙或 HA 集群中未命中 NAT 映射。\n", addr, checked)
+	}
+}
+
+func (o *options) printMatchedNAT(cmd *cobra.Command, p *printer, member inventory.Device, entries []query.NATUse) {
+	type ruleKey struct {
+		vr     string
+		rule   *firemon.NATRule
+		static *firemon.StaticMapping
+	}
+	seen := make(map[ruleKey]bool)
+	for _, u := range entries {
+		p.f("    命中范围  源 %s → 目的 %s，服务 %s，虚拟路由 %s\n", natAddressSummary(u.Query.Src), natAddressSummary(u.Query.Dst), serviceText(u.Query.Service), u.VirtualRouter)
+		key := ruleKey{u.VirtualRouter, u.Rule, u.Static}
+		if !seen[key] {
+			printNATSource(p, u)
+			seen[key] = true
+		}
+		if next := o.natAccessCommand(cmd, member, u); next != "" {
+			p.f("    访问复核：%s\n", next)
+		}
+	}
+}
+
+func printNATSource(p *printer, u query.NATUse) {
+	if len(u.SourceLines) == 0 {
+		p.f("    当前配置未记录规则原文\n")
+		return
+	}
+	p.f("    规则原文\n")
+	p.commandLines("      ", u.ObjectLines)
+	p.commandLines("      ", u.SourceLines)
+}
+
+func natMappingText(u query.NATUse, split bool) (string, string) {
+	translated := natTranslatedText(u)
+	var line, peerLabel string
+	var peer traffic.AddressSet
+	var details []string
+	switch u.Role {
+	case query.NATRoleOutbound, query.NATRolePool:
+		line = "出站 SNAT  " + anyText(u.Query.Src) + " → " + translated
+		if u.Role == query.NATRolePool {
+			line = "源转换地址  " + translated
+			details = append(details, "来源 "+natAddressSummary(u.Query.Src))
+		}
+		peerLabel, peer = "目的", u.Query.Dst
+		if !u.Query.Service.IsAny() {
+			details = append(details, serviceText(u.Query.Service))
+		}
+	case query.NATRolePublished, query.NATRoleInbound:
+		line = "公网 DNAT  " + anyText(u.Query.Dst) + natServiceText(u.Query.Service) + " → " + translated + natServiceText(u.QueryServiceAfter)
+		peerLabel, peer = "来源", u.Query.Src
+	case query.NATRoleExempt:
+		line = "NAT 豁免  " + anyText(u.Query.Src) + " → " + anyText(u.Query.Dst) + natServiceText(u.Query.Service)
+	case query.NATRoleUnset:
+		return "", ""
+	}
+	line += natTranslationKind(u)
+	if !peer.IsEmpty() && !anyAddress(peer) && (split || len(peer.Ranges()) <= 3) {
+		details = append(details, peerLabel+" "+natAddressSummary(peer))
+	}
+	hit := u.FirstMatches[0]
+	exit := hit.EgressZone
+	switch {
+	case exit != "" && hit.EgressInterface != "":
+		exit += "（" + hit.EgressInterface + "）"
+	case exit == "":
+		exit = hit.EgressInterface
+	}
+	if exit != "" {
+		line += "  出口 " + exit
+	}
+	if hit.PolicyRouteID != "" {
+		details = append(details, "策略路由 "+hit.PolicyRouteID)
+	}
+	label := "NAT 规则 "
+	if u.Static != nil {
+		label = "静态 NAT "
+	}
+	rule := "首条命中 " + label + u.RuleID + "（第 " + itoa(u.RuleNumber) + " 条）"
+	details = append(details, rule)
+	return line, strings.Join(details, "，")
+}
+
+func natTranslationKind(u query.NATUse) string {
+	if u.Bidirectional {
+		return "（双向静态）"
+	}
+	if u.Rule == nil || u.Translated.IsEmpty() {
+		return ""
+	}
+	_, single := u.Translated.Single()
+	switch {
+	case u.FixedAddress:
+		return "（静态）"
+	case !single:
+		return "（动态地址池）"
+	case u.PortTranslation:
+		return "（动态 PAT）"
+	case u.Side == firemon.NATKindSource:
+		return "（动态）"
+	default:
+		return ""
+	}
+}
+
+func natAddressSummary(s traffic.AddressSet) string {
+	if n := len(s.Ranges()); n > 3 {
+		return fmt.Sprintf("%d 个地址段（-vv 查看明细）", n)
+	}
+	return anyText(s)
+}
+
+func (o *options) printNATFirewall(cmd *cobra.Command, p *printer, f inventory.MemberNATResult) {
+	p.f("\n相关规则 · %s", cmp.Or(f.ClusterID, f.EvaluatedMember.Label()))
+	if member := f.EvaluatedMember.Label(); f.ClusterID != "" && member != f.ClusterID {
+		p.f("（评估成员 %s）", member)
+	}
+	p.f("  已核查虚拟路由器 %s\n", strings.Join(f.VirtualRouters, "、"))
+	p.f("  配置依据：%s\n", configurationEvidence(f.EvaluatedMember.Evidence))
+	for _, u := range f.Entries {
+		p.f("  %s\n", natUseText(u))
+		p.f("    转换前复核范围：源 %s → 目的 %s，服务 %s\n", anyText(u.Query.Src), anyText(u.Query.Dst), serviceText(u.Query.Service))
+		for _, hit := range u.FirstMatches {
+			p.f("    首条命中：源 %s → 目的 %s，服务 %s", anyText(hit.Before.Src), anyText(hit.Before.Dst), serviceText(hit.Before.Service))
+			if !hit.Address.IsEmpty() {
+				p.f("，转换为 %s", hit.Address)
+			}
+			if hit.EgressInterface != "" {
+				p.f("，出接口 %s", hit.EgressInterface)
+			}
+			if hit.PolicyRouteID != "" {
+				p.f("，策略路由 %s", hit.PolicyRouteID)
+			}
+			p.f("\n")
+		}
+		for _, issue := range u.Review {
+			p.f("    需确认：%s\n", natReviewText(issue))
+		}
+		printNATSource(p, u)
+		if next := o.natAccessCommand(cmd, f.EvaluatedMember, u); next != "" {
 			p.f("    访问复核：%s\n", next)
 		}
 	}
@@ -193,46 +373,31 @@ func (o *options) natAccessCommand(cmd *cobra.Command, member inventory.Device, 
 
 // natUseText writes one NAT entry from the address's point of view.
 func natUseText(u query.NATUse) string {
-	label := "NAT 规则 " + u.ID
+	label := "NAT 规则 " + u.RuleID
 	if u.Static != nil {
-		label = "静态 NAT " + u.ID
+		label = "静态 NAT " + u.RuleID
 	}
-	if u.Position > 0 {
-		label += "（第 " + itoa(u.Position) + " 条）"
+	if u.RuleNumber > 0 {
+		label += "（第 " + itoa(u.RuleNumber) + " 条）"
 	}
-	svc := func(s traffic.ServiceSet) string {
-		if s.IsAny() || s.IsEmpty() {
-			return ""
-		}
-		return " " + serviceText(s)
-	}
-	to := u.Translated.String()
-	if u.Translated.IsEmpty() {
-		to = "未解析地址"
-		if u.Mode == firemon.TranslationModeInterface {
-			to = "出接口地址"
-			if u.Interface != "" {
-				to = u.Interface + " 的接口地址"
-			}
-		}
-	}
+	to := natTranslatedText(u)
 	// The internal service, when the rule translates the port.
 	internal := ""
 	if !u.QueryServiceAfter.Equal(u.Query.Service) {
-		internal = svc(u.QueryServiceAfter)
+		internal = natServiceText(u.QueryServiceAfter)
 	}
 	var what string
 	switch u.Role {
 	case query.NATRoleOutbound:
-		what = "出访源转换：源 " + anyText(u.Query.Src) + " → 目的 " + anyText(u.Query.Dst) + svc(u.Query.Service) + "，源转换为 " + to
+		what = "出访源转换：源 " + anyText(u.Query.Src) + " → 目的 " + anyText(u.Query.Dst) + natServiceText(u.Query.Service) + "，源转换为 " + to
 	case query.NATRolePublished:
-		what = "被发布：公网 " + anyText(u.Query.Dst) + svc(u.Query.Service) + " ⇒ 内部 " + to + internal
+		what = "被发布：公网 " + anyText(u.Query.Dst) + natServiceText(u.Query.Service) + " ⇒ 内部 " + to + internal
 	case query.NATRoleInbound:
-		what = "入站目的转换：公网 " + anyText(u.Query.Dst) + svc(u.Query.Service) + " ⇒ 内部 " + to + internal
+		what = "入站目的转换：公网 " + anyText(u.Query.Dst) + natServiceText(u.Query.Service) + " ⇒ 内部 " + to + internal
 	case query.NATRolePool:
-		what = "作为源转换地址：源 " + anyText(u.Query.Src) + " → 目的 " + anyText(u.Query.Dst) + svc(u.Query.Service) + " 出访时转换为 " + to
+		what = "作为源转换地址：源 " + anyText(u.Query.Src) + " → 目的 " + anyText(u.Query.Dst) + natServiceText(u.Query.Service) + " 出访时转换为 " + to
 	case query.NATRoleExempt:
-		what = "不转换（NAT 豁免）：源 " + anyText(u.Query.Src) + " → 目的 " + anyText(u.Query.Dst) + svc(u.Query.Service)
+		what = "不转换（NAT 豁免）：源 " + anyText(u.Query.Src) + " → 目的 " + anyText(u.Query.Dst) + natServiceText(u.Query.Service)
 	case query.NATRoleUnset:
 	}
 	if u.Rule != nil {
@@ -248,14 +413,31 @@ func natUseText(u query.NATUse) string {
 	if u.VirtualRouter != "" {
 		scope = append(scope, "虚拟路由 "+u.VirtualRouter)
 	}
-	if u.Egress != "" {
-		scope = append(scope, "出接口 "+u.Egress)
+	if u.EgressInterface != "" {
+		scope = append(scope, "出接口 "+u.EgressInterface)
 	}
 	line := what + "  [" + label + "，" + natStateText(u) + "]"
 	if len(scope) > 0 {
 		line += "\n    " + strings.Join(scope, "，")
 	}
 	return line
+}
+
+func natServiceText(s traffic.ServiceSet) string {
+	if s.IsAny() || s.IsEmpty() {
+		return ""
+	}
+	return " " + serviceText(s)
+}
+
+func natTranslatedText(u query.NATUse) string {
+	if !u.Translated.IsEmpty() {
+		return u.Translated.String()
+	}
+	if u.Mode == firemon.TranslationModeInterface {
+		return strings.TrimSpace(u.Interface + " 接口地址待确认")
+	}
+	return "未解析地址"
 }
 
 func natReviewText(issue string) string {
@@ -266,6 +448,8 @@ func natReviewText(issue string) string {
 		return "查询范围未完整评估"
 	case "security zones unresolved":
 		return "缺少确定的安全区域"
+	case "address ownership unresolved":
+		return "多个路由归属同样匹配，无法定位流量经过的防火墙或虚拟路由器"
 	case "conditional forwarding or NAT":
 		return "路径或前序 NAT 匹配条件待确认"
 	case "no verified first match on a forwarding path":
@@ -307,8 +491,12 @@ func anyText(s traffic.AddressSet) string {
 	if s.IsEmpty() {
 		return "未解析地址"
 	}
-	if s.Equal(traffic.AnyAddress()) || s.Equal(traffic.AnyIPv4()) {
+	if anyAddress(s) {
 		return "任意"
 	}
 	return s.String()
+}
+
+func anyAddress(s traffic.AddressSet) bool {
+	return s.Equal(traffic.AnyAddress()) || s.Equal(traffic.AnyIPv4()) || s.Equal(traffic.AnyIPv6())
 }

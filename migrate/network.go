@@ -51,7 +51,7 @@ func (tr *translator) checkZoneMapping() error {
 	return nil
 }
 
-func (tr *translator) mergesRuleZones(r *firemon.Rule) bool {
+func (tr *translator) mergesRuleZones(r *firemon.SecurityRule) bool {
 	for _, pair := range tr.zoneAliases {
 		for _, z := range tr.zoneNames {
 			if r.Applies(pair[0], z) != r.Applies(pair[1], z) || r.Applies(z, pair[0]) != r.Applies(z, pair[1]) {

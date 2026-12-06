@@ -13,7 +13,7 @@ import (
 
 // ruleResult is the translation of one source rule.
 type ruleResult struct {
-	rules    []firemon.SecurityRule
+	rules    []firemon.SecurityRuleSpec
 	fidelity Fidelity
 	notes    []string
 	// apps are the applications that stand for the rule's services
@@ -67,7 +67,7 @@ func (tr *translator) rules(ctx context.Context) error {
 }
 
 // ruleID returns the target identifier of the n-th rule made from src.
-func (tr *translator) ruleID(src firemon.SecurityRule, n int) string {
+func (tr *translator) ruleID(src firemon.SecurityRuleSpec, n int) string {
 	if tr.t.Semantics.NumericRuleIDs {
 		return strconv.Itoa(len(tr.out.Rules) + 1)
 	}
@@ -81,12 +81,12 @@ func (tr *translator) ruleID(src firemon.SecurityRule, n int) string {
 	return tr.names.fresh(nsRule, base)
 }
 
-func (tr *translator) rule(src firemon.SecurityRule, compiled *firemon.Rule) ruleResult {
+func (tr *translator) rule(src firemon.SecurityRuleSpec, compiled *firemon.SecurityRule) ruleResult {
 	res := ruleResult{fidelity: FidelityExact}
 	if tr.mergesRuleZones(compiled) {
 		res.untranslatable("the zone mapping merges source zone pairs that the rule distinguishes")
 	}
-	out := firemon.SecurityRule{
+	out := firemon.SecurityRuleSpec{
 		Name: src.Name, Description: src.Description, From: tr.zones(src.From), To: tr.zones(src.To),
 		Action: src.Action, Disabled: src.Disabled, Log: src.Log,
 	}
@@ -119,22 +119,22 @@ func (tr *translator) rule(src firemon.SecurityRule, compiled *firemon.Rule) rul
 // withPortless returns the rule and, for services without ports on
 // port-only targets, a companion rule matching their applications. A rule
 // that already matches applications cannot hold both.
-func (tr *translator) withPortless(res *ruleResult, out firemon.SecurityRule, src firemon.SecurityRule) []firemon.SecurityRule {
+func (tr *translator) withPortless(res *ruleResult, out firemon.SecurityRuleSpec, src firemon.SecurityRuleSpec) []firemon.SecurityRuleSpec {
 	if len(res.apps) == 0 {
-		return []firemon.SecurityRule{out}
+		return []firemon.SecurityRuleSpec{out}
 	}
 	if len(src.Applications()) > 0 {
 		res.untranslatable("services " + strings.Join(res.apps, ",") + " are applications on the target and the rule already matches applications")
-		return []firemon.SecurityRule{out}
+		return []firemon.SecurityRuleSpec{out}
 	}
 	app := out
 	app.Services, app.ServiceEntries = nil, nil
 	app.Conditions = firemon.WithApplications(app.Conditions, res.apps)
 	res.notes = append(res.notes, "services without ports written as applications "+strings.Join(res.apps, ","))
 	if len(out.Services) == 0 && len(out.ServiceEntries) == 0 {
-		return []firemon.SecurityRule{app}
+		return []firemon.SecurityRuleSpec{app}
 	}
-	return []firemon.SecurityRule{out, app}
+	return []firemon.SecurityRuleSpec{out, app}
 }
 
 func (tr *translator) groupName(id string) string {
@@ -148,7 +148,7 @@ func (tr *translator) groupName(id string) string {
 
 // operands translates one address side. Negation the target lacks becomes
 // an object of the complement, taken from the compiled source rule.
-func (tr *translator) operands(res *ruleResult, refs []firemon.AddressRef, negate bool, compiled *firemon.Rule, side, ruleID string) []firemon.AddressRef {
+func (tr *translator) operands(res *ruleResult, refs []firemon.AddressRef, negate bool, compiled *firemon.SecurityRule, side, ruleID string) []firemon.AddressRef {
 	if negate && !tr.caps.NegateAddresses {
 		if compiled == nil || !compiled.Decidable() {
 			res.untranslatable("negated " + side + " cannot be resolved exactly")
@@ -256,7 +256,7 @@ func (tr *translator) addressRef(res *ruleResult, name string) (*firemon.Address
 	return &ref, true
 }
 
-func (tr *translator) ruleServices(res *ruleResult, out *firemon.SecurityRule, src firemon.SecurityRule) {
+func (tr *translator) ruleServices(res *ruleResult, out *firemon.SecurityRuleSpec, src firemon.SecurityRuleSpec) {
 	for _, s := range src.Services {
 		set, known := tr.fw.Service(s)
 		if known && set.IsAny() {
@@ -302,7 +302,7 @@ func (tr *translator) ruleServices(res *ruleResult, out *firemon.SecurityRule, s
 	}
 }
 
-func (tr *translator) ruleApplications(res *ruleResult, out *firemon.SecurityRule, src firemon.SecurityRule) {
+func (tr *translator) ruleApplications(res *ruleResult, out *firemon.SecurityRuleSpec, src firemon.SecurityRuleSpec) {
 	var missing []string
 	for _, a := range src.Applications() {
 		t, approx, ok := tr.application(a)
@@ -335,7 +335,7 @@ func (tr *translator) ruleApplications(res *ruleResult, out *firemon.SecurityRul
 // applications and denies on the rule's services, or, when it has none, on
 // the applications' default ports: stricter on those ports, and blind to
 // the applications elsewhere, which the report says.
-func (tr *translator) denyWithoutApplications(res *ruleResult, out *firemon.SecurityRule, src firemon.SecurityRule, missing []string) {
+func (tr *translator) denyWithoutApplications(res *ruleResult, out *firemon.SecurityRuleSpec, src firemon.SecurityRuleSpec, missing []string) {
 	out.Conditions, out.DefaultPorts = firemon.WithApplications(out.Conditions, nil), false
 	what := "applications " + strings.Join(missing, ",") + " have no mapping"
 	if len(out.Services) > 0 || len(out.ServiceEntries) > 0 || len(res.apps) > 0 {
@@ -362,7 +362,7 @@ func (tr *translator) denyWithoutApplications(res *ruleResult, out *firemon.Secu
 
 // ruleTime carries the schedule and the validity window; a window the
 // target cannot hold inline becomes a schedule.
-func (tr *translator) ruleTime(res *ruleResult, out *firemon.SecurityRule, src firemon.SecurityRule) {
+func (tr *translator) ruleTime(res *ruleResult, out *firemon.SecurityRuleSpec, src firemon.SecurityRuleSpec) {
 	if src.Schedule != "" {
 		if reason, bad := tr.broken[nsSchedule][src.Schedule]; bad {
 			res.untranslatable("schedule " + src.Schedule + ": " + reason)
@@ -406,10 +406,10 @@ func (tr *translator) ruleTime(res *ruleResult, out *firemon.SecurityRule, src f
 }
 
 // scoped writes a rule-type the target lacks as explicit zone pairs.
-func (tr *translator) scoped(res *ruleResult, r firemon.SecurityRule, scope firemon.ZoneScope) []firemon.SecurityRule {
+func (tr *translator) scoped(res *ruleResult, r firemon.SecurityRuleSpec, scope firemon.ZoneScope) []firemon.SecurityRuleSpec {
 	if scope == firemon.ZoneScopeAny || tr.caps.RuleTypes {
 		r.Scope = scope
-		return []firemon.SecurityRule{r}
+		return []firemon.SecurityRuleSpec{r}
 	}
 	from, to := r.From, r.To
 	all := tr.allZones()
@@ -419,7 +419,7 @@ func (tr *translator) scoped(res *ruleResult, r firemon.SecurityRule, scope fire
 	if len(to) == 0 {
 		to = all
 	}
-	var out []firemon.SecurityRule
+	var out []firemon.SecurityRuleSpec
 	for _, f := range from {
 		for _, t := range to {
 			if (scope == firemon.ZoneScopeIntra) != (f == t) {
@@ -448,11 +448,11 @@ func (tr *translator) defaults() {
 	src, dst := tr.src.Semantics, tr.t.Semantics
 	add := func(scope firemon.ZoneScope, action firemon.Action, what string) {
 		res := ruleResult{fidelity: FidelityExact}
-		base := firemon.SecurityRule{Name: "migrated " + what + " default", Action: action, Description: "the source device's " + what + " default action"}
+		base := firemon.SecurityRuleSpec{Name: "migrated " + what + " default", Action: action, Description: "the source device's " + what + " default action"}
 		rules := tr.scoped(&res, base, scope)
 		var ids []string
 		for _, r := range rules {
-			r.ID = tr.ruleID(firemon.SecurityRule{ID: what + "-default", Name: "migrated-" + what + "-default"}, len(ids))
+			r.ID = tr.ruleID(firemon.SecurityRuleSpec{ID: what + "-default", Name: "migrated-" + what + "-default"}, len(ids))
 			if !tr.t.Semantics.NumericRuleIDs {
 				r.Name = r.ID
 			}

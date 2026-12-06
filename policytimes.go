@@ -30,7 +30,7 @@ const recurrencePeriod = 8 * 24 * time.Hour
 // configurations): each is read through its own schedule, validity window
 // and time zone. Rules whose schedule the compiler could not model are
 // undecidable at every instant and do not split time.
-func (fw *Firewall) PolicyTimes(at time.Time, schedule string, timed []*Rule) ([]time.Time, error) {
+func (fw *Firewall) PolicyTimes(at time.Time, schedule string, timed []*SecurityRule) ([]time.Time, error) {
 	loc := cmpLoc(fw.loc)
 	var want *Schedule
 	if schedule != "" {
@@ -83,7 +83,7 @@ type timeSource struct {
 // timeSources returns the schedules and windows that decide activity: the
 // requested schedule and each timed rule's own. Unmodelled schedules are
 // undecidable at every instant and contribute no boundary.
-func timeSources(loc *time.Location, want *Schedule, timed []*Rule) []timeSource {
+func timeSources(loc *time.Location, want *Schedule, timed []*SecurityRule) []timeSource {
 	var out []timeSource
 	if want != nil {
 		out = append(out, timeSource{loc: loc, schedule: want})
@@ -126,7 +126,7 @@ func (in *instants) add(t time.Time) error {
 // or window involved may change state, sorted and without duplicates.
 // Activity is constant between consecutive boundaries, so they are the
 // only instants worth evaluating.
-func policyBoundaries(at time.Time, loc *time.Location, want *Schedule, timed []*Rule) ([]time.Time, error) {
+func policyBoundaries(at time.Time, loc *time.Location, want *Schedule, timed []*SecurityRule) ([]time.Time, error) {
 	sources := timeSources(loc, want, timed)
 	in := &instants{after: at, out: []time.Time{at}}
 	// Absolute window edges split time into segments in which only the

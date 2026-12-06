@@ -57,6 +57,18 @@ func (d DomainSet) Match(name string) bool {
 	return slices.ContainsFunc(d.patterns, func(p string) bool { return patternCovers(p, name) })
 }
 
+// MatchingPatterns returns the configured patterns covering the entire target.
+func (d DomainSet) MatchingPatterns(name string) []string {
+	name = NormalizeDomain(name)
+	var matches []string
+	for _, pattern := range d.patterns {
+		if name != "" && patternCovers(pattern, name) {
+			matches = append(matches, pattern)
+		}
+	}
+	return matches
+}
+
 // Overlaps reports whether at least one name belongs both to d and to
 // name, which may itself be a wildcard pattern.
 func (d DomainSet) Overlaps(name string) bool {

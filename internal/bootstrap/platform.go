@@ -1,7 +1,6 @@
 package bootstrap
 
 import (
-	"strings"
 	"time"
 
 	"github.com/gatework/firemon"
@@ -9,7 +8,6 @@ import (
 	"github.com/gatework/firemon/adapter/netconnector"
 	"github.com/gatework/firemon/migrate"
 	"github.com/gatework/firemon/platform"
-	"github.com/gatework/firemon/vendors/hillstone"
 	"github.com/gatework/firemon/vendors/paloalto"
 )
 
@@ -22,19 +20,8 @@ var ErrMultipleVirtualSystems = paloalto.ErrMultipleVirtualSystems
 // ErrChangeVirtualSystem identifies a proposal whose target policy scope cannot be rendered.
 var ErrChangeVirtualSystem = paloalto.ErrChangeVirtualSystem
 
-// IdentifyConfig returns the vendor and any declared time zone of a backup.
-func IdentifyConfig(text string) (firemon.Vendor, string) {
-	for line := range strings.SplitSeq(text, "\n") {
-		line = strings.TrimSpace(line)
-		switch {
-		case hillstone.IsConfigLine(line):
-			return firemon.VendorHillstone, ""
-		case paloalto.IsConfigLine(line):
-			return firemon.VendorPaloAlto, paloalto.ConfigTimezone(text)
-		}
-	}
-	return firemon.VendorUnset, ""
-}
+// IdentifyConfig returns the vendor and declared device time zone.
+func IdentifyConfig(text string) (firemon.Vendor, string) { return platform.IdentifyConfig(text) }
 
 // MigrationTarget describes the platform as the target of a migration.
 func MigrationTarget(p Platform) (migrate.Target, error) { return p.MigrationTarget() }

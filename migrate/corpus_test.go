@@ -191,7 +191,7 @@ func (c *migrationCounts) checkForwarding(bindings []firemon.PolicyBinding, item
 
 // Rule IDs may repeat in the source. Check the sequence of source items
 // and the position of every emitted rule, including explicit defaults.
-func (c *migrationCounts) checkRules(items []migrate.Item, rules []*firemon.Rule, back *firemon.Firewall) {
+func (c *migrationCounts) checkRules(items []migrate.Item, rules []*firemon.SecurityRule, back *firemon.Firewall) {
 	next, position := 0, -1
 	for _, it := range items {
 		if it.Kind != migrate.ItemKindRule && it.Kind != migrate.ItemKindDefault {
@@ -199,11 +199,11 @@ func (c *migrationCounts) checkRules(items []migrate.Item, rules []*firemon.Rule
 		}
 		for _, id := range it.Target {
 			r, ok := back.Rule(id)
-			if !ok || r.Position() <= position {
+			if !ok || r.RuleNumber() <= position {
 				c.mismatches++
 				continue
 			}
-			position = r.Position()
+			position = r.RuleNumber()
 		}
 		if it.Kind == migrate.ItemKindDefault {
 			continue
@@ -264,7 +264,7 @@ func exactCorpusObject(it migrate.Item, src, back *firemon.Firewall) bool {
 	return ok && found && want.Equal(got)
 }
 
-func exactCorpusRule(it migrate.Item, source *firemon.Rule, back *firemon.Firewall) bool {
+func exactCorpusRule(it migrate.Item, source *firemon.SecurityRule, back *firemon.Firewall) bool {
 	var union traffic.Region
 	for _, id := range it.Target {
 		r, found := back.Rule(id)

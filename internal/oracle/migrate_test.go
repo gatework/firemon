@@ -146,7 +146,7 @@ func natAgrees(src, dst *firemon.Firewall, exact map[string]bool) []string {
 			check(r.Spec().ID, r.Translated(firemon.NATKindDestination))
 		}
 	}
-	for _, m := range src.StaticNATs() {
+	for _, m := range src.StaticMappings() {
 		if m.Enabled() {
 			check(m.Spec().ID, m.Real())
 		}
@@ -174,7 +174,7 @@ func explain(src *firemon.Firewall, p oracle.Packet, vs, vt oracle.Verdict, exac
 	}
 	svc := p.Service()
 	for _, r := range src.Rules() {
-		if vs.Rule != nil && r.Position() >= vs.Rule.Position() {
+		if vs.Rule != nil && r.RuleNumber() >= vs.Rule.RuleNumber() {
 			break
 		}
 		if !exact[r.ID()] && !r.Ignored() {
@@ -187,7 +187,7 @@ func explain(src *firemon.Firewall, p oracle.Packet, vs, vt oracle.Verdict, exac
 	return ""
 }
 
-func ruleID(r *firemon.Rule) string {
+func ruleID(r *firemon.SecurityRule) string {
 	if r == nil {
 		return ""
 	}

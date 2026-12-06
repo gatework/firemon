@@ -67,7 +67,7 @@ func (o *options) fleetClusters(cmd *cobra.Command, only []string) ([]fleetClust
 	if err != nil {
 		return nil, err
 	}
-	names := inv.Clusters()
+	names := inv.Roster().Clusters()
 	if len(names) == 0 {
 		return nil, &usageError{errors.New("设备清单中没有可审查的防火墙")}
 	}
@@ -99,7 +99,7 @@ func (o *options) fleetClusters(cmd *cobra.Command, only []string) ([]fleetClust
 		for _, d := range devices {
 			members[d.Name] = inv.MemberFirewall(d.Name)
 		}
-		out = append(out, fleetCluster{Name: name, Firewall: inv.Firewall(name), Platform: platforms[devices[0].Name], Devices: devices, members: members, hitMembers: hitMembers})
+		out = append(out, fleetCluster{Name: name, Firewall: inv.MemberFirewall(devices[0].Name), Platform: platforms[devices[0].Name], Devices: devices, members: members, hitMembers: hitMembers})
 	}
 	return out, nil
 }

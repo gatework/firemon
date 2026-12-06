@@ -22,7 +22,7 @@ func largeConfig(n int) *firemon.Config {
 		if i%7 == 0 {
 			action = firemon.ActionDeny
 		}
-		cfg.Rules = append(cfg.Rules, firemon.SecurityRule{
+		cfg.Rules = append(cfg.Rules, firemon.SecurityRuleSpec{
 			ID: strconv.Itoa(i + 1), From: []string{"trust"}, To: []string{"dmz"}, Action: action,
 			Source:      []firemon.AddressRef{firemon.InlineAddress(firemon.PrefixEntry(src))},
 			Destination: []firemon.AddressRef{firemon.InlineAddress(firemon.PrefixEntry(dst))},

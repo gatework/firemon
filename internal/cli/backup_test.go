@@ -125,3 +125,22 @@ func TestMatchBackupMembers(t *testing.T) {
 		t.Errorf("duplicate backup error = %v", err)
 	}
 }
+
+func TestPolicyMembers(t *testing.T) {
+	entries := []yamlfile.Firewall{
+		{Name: "standby", Cluster: "edge", Role: "backup"},
+		{Name: "primary", Cluster: "edge", Role: "active"},
+		{Name: "standalone"},
+	}
+	o := options{topology: &yamlfile.File{Firewalls: entries}}
+	selected, err := o.policyMembers(entries, nil)
+	if err != nil || len(selected) != 2 || selected[0].Name != "primary" || selected[1].Name != "standalone" || entries[0].Name != "standby" {
+		t.Fatalf("selection %v: %v", selected, err)
+	}
+	if only, err := o.policyMembers(entries[:1], nil); err != nil || len(only) != 0 || len(o.policyGaps) != 1 || o.policyGaps[0].ClusterID != "edge" {
+		t.Fatalf("standby-only scope: members %v, gaps %v, error %v", only, o.policyGaps, err)
+	}
+	if err := o.checkPolicyTarget(memberIdentity{name: "standby", host: "192.0.2.10"}); err == nil {
+		t.Fatal("standby accepted as a direct policy target")
+	}
+}

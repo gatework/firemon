@@ -42,6 +42,75 @@ func run(t *testing.T, stdin string, args ...string) (code int, stdout, stderr s
 	return runEnv(t, nil, stdin, args...)
 }
 
+func TestSearchNativeRuleNamedDefault(t *testing.T) {
+	t.Parallel()
+	cfg := filepath.Join(t.TempDir(), "edge.conf")
+	raw := `set deviceconfig system hostname edge
+set zone trust network layer3 ethernet1/1
+set zone untrust network layer3 ethernet1/2
+set network interface ethernet ethernet1/1 layer3 ip 10.0.0.1/24
+set network interface ethernet ethernet1/2 layer3 ip 192.0.2.1/24
+set network virtual-router default interface [ ethernet1/1 ethernet1/2 ]
+set rulebase security rules "(default)" from trust
+set rulebase security rules "(default)" to untrust
+set rulebase security rules "(default)" source any
+set rulebase security rules "(default)" destination any
+set rulebase security rules "(default)" application any
+set rulebase security rules "(default)" service service-https
+set rulebase security rules "(default)" action allow
+`
+	if err := os.WriteFile(cfg, []byte(raw), 0600); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"search", "--device-config", cfg, "--vendor", "paloalto", "--src", "10.0.0.3", "--dst", "192.0.2.7",
+		"--service", "443", "--from-zone", "trust", "--to-zone", "untrust", "--no-design", "-v"}
+	code, out, diag := run(t, "", args...)
+	if code != cli.ExitOK || !strings.Contains(out, `set rulebase security rules "(default)" action allow`) || !strings.Contains(out, "第 1 条") {
+		t.Fatalf("native policy evidence: exit %d, %s%s", code, out, diag)
+	}
+	roster := filepath.Join(t.TempDir(), "roster.yml")
+	if err := os.WriteFile(roster, []byte("firewalls:\n  - {name: edge, cluster: pair, role: backup}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	code, out, diag = run(t, "", append(args, "--topology", roster)...)
+	if code == cli.ExitOK || !strings.Contains(diag, "主设备") || strings.Contains(out, "命中放通策略") {
+		t.Fatalf("standby accepted through a name-only import: exit %d, %s%s", code, out, diag)
+	}
+}
+
+func TestNATLookupReportsOnlySelectedClustersWithoutAPrimary(t *testing.T) {
+	t.Parallel()
+	dir := firewallFiles(t, "east", paloaltoConf, "west-peer", paloaltoConf)
+	topology := filepath.Join(t.TempDir(), "topology.yml")
+	if err := os.WriteFile(topology, []byte("firewalls:\n  - {name: east}\n  - {name: west-peer, cluster: WEST, role: backup}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	env, id := importFirewallDir(t, dir, "--topology", topology)
+	for _, tc := range []struct {
+		selectName          string
+		checked, gaps, exit int
+	}{{"", 1, 1, cli.ExitUndecided}, {"west-peer", 0, 1, cli.ExitUndecided}, {"east", 1, 0, cli.ExitOK}} {
+		args := []string{"nat", "--snapshot", id, "--ip", "192.0.2.30", "--json"}
+		if tc.selectName != "" {
+			args = append(args, "--select", tc.selectName)
+		}
+		code, out, diag := runEnv(t, env, "", args...)
+		var r struct {
+			Checked int `json:"checked_members"`
+			Gaps    []struct {
+				Cluster string `json:"cluster_id"`
+				Reason  string `json:"reason"`
+			} `json:"coverage_gaps"`
+		}
+		if code != tc.exit || json.Unmarshal(resultJSON(t, "nat", out), &r) != nil || r.Checked != tc.checked || len(r.Gaps) != tc.gaps {
+			t.Fatalf("selection %q: exit %d, %s%s", tc.selectName, code, out, diag)
+		}
+		if tc.gaps > 0 && (r.Gaps[0].Cluster != "WEST" || r.Gaps[0].Reason != "missing_active_member") {
+			t.Fatalf("unidentified missing primary: %+v", r.Gaps)
+		}
+	}
+}
+
 // runEnv runs with an environment; the settings file is never the user's.
 func runEnv(t *testing.T, env map[string]string, stdin string, args ...string) (code int, stdout, stderr string) {
 	t.Helper()
@@ -286,7 +355,7 @@ func TestRun_ServiceBook(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(backupDir, "peer-192.0.2.2.txt"), []byte(peerConfig), 0600); err != nil {
 		t.Fatal(err)
 	}
-	env, id := importFirewallDir(t, backupDir)
+	env, id := importFirewallDir(t, backupDir, "--predefined-service", book, "--timezone", "America/New_York")
 	settings := filepath.Join(dir, "firemon.yml")
 	if err := os.WriteFile(settings, []byte("environment: lab\nsnapshot: "+id+"\ntimezone: America/New_York\n"), 0600); err != nil {
 		t.Fatal(err)
@@ -325,13 +394,13 @@ func TestRun_ServiceBook(t *testing.T) {
 		t.Fatalf("reviewed parser inputs: %d %s%s", code, out, diag)
 	}
 
-	// The same raw evidence can be reinterpreted. Reopening an issued approval must still reproduce its original parser inputs.
+	// Editing the source book cannot change a fixed snapshot or its issued approval.
 	if err := os.WriteFile(book, []byte(`{"TICKET":["tcp/443"],"Service-HTTPS":["tcp/8443"]}`), 0600); err != nil {
 		t.Fatal(err)
 	}
 	code, out, diag = call(append(slices.Clone(search), "--select", "id=edge", "--predefined-service", book, "--service", "ticket")...)
-	if code != cli.ExitOK || !strings.Contains(out, `"result": "tcp/443"`) || !strings.Contains(out, id) {
-		t.Fatalf("reparsed fixed evidence: %d %s%s", code, out, diag)
+	if code != cli.ExitOK || !strings.Contains(out, `"result": "tcp/8443"`) || !strings.Contains(out, id) {
+		t.Fatalf("changed book affected fixed evidence: %d %s%s", code, out, diag)
 	}
 	code, out, diag = call("change", "--show", plan.Digest, "--journal", journal, "--json")
 	var original reviewedInputs
@@ -346,7 +415,11 @@ func TestRun_ServiceBook(t *testing.T) {
 	}
 
 	// Hillstone sees the operator's Service-HTTPS alone. The PAN-OS member also has service-https = tcp/443.
-	base := []string{"--snapshot", id, "--predefined-service", book}
+	updated := importSnapshot(t, env, backupDir, "--predefined-service", book, "--timezone", "America/New_York")
+	if updated == id {
+		t.Fatal("changed interpretation retained its snapshot ID")
+	}
+	base := []string{"--snapshot", updated}
 	code, out, diag = call(slices.Concat(search, base, []string{"--select", "id=edge", "--service", "service-https"})...)
 	if code != cli.ExitNotAllowed || !strings.Contains(out, `"result": "tcp/8443"`) {
 		t.Fatalf("single member's unambiguous name: %d %s%s", code, out, diag)
@@ -425,11 +498,12 @@ func TestRun_Check(t *testing.T) {
 // fleet imports a PAN-OS firewall and binds its protected trust network.
 func fleet(t *testing.T) (map[string]string, string, string) {
 	t.Helper()
-	env, id := importFirewallFiles(t, "pa1", paloaltoConf)
+	dir := firewallFiles(t, "pa1", paloaltoConf)
 	inv := filepath.Join(t.TempDir(), "topology.yaml")
 	if err := os.WriteFile(inv, []byte("firewalls:\n  - name: pa1\n    protected:\n      - zone: trust\n        networks: [10.0.0.0/16]\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
+	env, id := importFirewallDir(t, dir, "--topology", inv)
 	return env, id, inv
 }
 
@@ -515,13 +589,13 @@ func TestRun_CheckFullMatch(t *testing.T) {
 	env, id := importFirewallFiles(t, "edge", hillstoneConf)
 	code, out, errOut := runEnv(t, env, "", "search", "-v", "--snapshot", id, "--host", "192.0.2.1", "--timezone", "UTC",
 		"--src", "198.51.100.9", "--dst", "172.16.0.10", "--service", "tcp/443")
-	want := "结论：无需变更。当前配置已放通申请流量\n\n■ lab-fw1(192.0.2.1)：完全命中\n  配置依据：快照 " + id + "，指纹 <hash>\n" +
+	want := "结论：无需变更。当前配置已放通申请流量\n\n■ lab-fw1(192.0.2.1)：完全命中\n  配置依据：快照 " + id + "\n    导入于 2026-11-17T10:00:00Z，指纹 <hash>\n" +
 		`  ✓ 已放通  198.51.100.9 -> 172.16.0.10 tcp/443
       放通策略：策略 1 web-in（第 2 条）
 
   引用对象
     地址 web-servers = 172.16.0.10、172.16.0.20-172.16.0.29
-    服务 HTTP = tcp/80
+    服务 HTTP = tcp/80、tcp/8080
     服务 HTTPS = tcp/443
     服务 TCP_8080 = tcp/8080
     服务组 web = HTTP、HTTPS、TCP_8080
@@ -536,9 +610,20 @@ func TestRun_CheckFullMatch(t *testing.T) {
       时间：永久  日志：会话结束
 
     配置原文 · 策略 1 web-in
-      本次命中流量（源 → 目的，协议/端口）
-        198.51.100.9 → 172.16.0.10 tcp/443
+      命中流量：198.51.100.9 → 172.16.0.10 tcp/443
 
+      address "web-servers"
+        ip 172.16.0.10/32
+        range 172.16.0.20 172.16.0.29
+        description "dmz web farm"
+      exit
+      service "TCP_8080"
+        tcp dst-port 8080` + " \n" + `      exit
+      servgroup "web"
+        service "HTTP"
+        service "HTTPS"
+        service "TCP_8080"
+      exit
       rule id 1
         action permit
         log session-end
@@ -568,9 +653,9 @@ func TestRun_NAT(t *testing.T) {
 		{paloaltoConf, "198.51.100.80", []string{"入站目的转换：公网 198.51.100.80 tcp/80,tcp/8080 ⇒ 内部 172.16.0.10 tcp/8080"}},
 		{paloaltoConf, "172.16.0.11", []string{"[NAT 规则 static-web（第 3 条），区域 dmz → untrust，查询范围被前面的规则 snat-out 完全覆盖]", "被发布：公网 198.51.100.11 ⇒ 内部 172.16.0.11  [静态 NAT static-web（第 3 条），内部源区域 任意，映射可见区域 untrust，部分流量已命中，其余需确认]"}},
 		{hillstoneConf, "10.1.0.5", []string{"[NAT 规则 2（第 2 条），区域 任意 → 任意，已禁用]"}},
-		{hillstoneConf, "172.16.0.10", []string{"被发布：公网 198.51.100.80 tcp/80 ⇒ 内部 172.16.0.10 tcp/8080  [NAT 规则 1（第 1 条），区域 任意 → 任意，已启用，未发现完整遮蔽]"}},
+		{hillstoneConf, "172.16.0.10", []string{"被发布：公网 198.51.100.80 tcp/80,tcp/8080 ⇒ 内部 172.16.0.10 tcp/8080  [NAT 规则 1（第 1 条），区域 任意 → 任意，已启用，未发现完整遮蔽]"}},
 	} {
-		code, out, errOut := run(t, "", "nat", fixtureDeviceConfig, tt.conf, "--ip", tt.ip)
+		code, out, errOut := run(t, "", "nat", fixtureDeviceConfig, tt.conf, "--ip", tt.ip, "-vv")
 		for _, w := range tt.want {
 			if code != cli.ExitOK || !strings.Contains(out, w) {
 				t.Errorf("%s %s: missing %q (code %d)\n%s%s", tt.conf, tt.ip, w, code, out, errOut)
@@ -579,7 +664,7 @@ func TestRun_NAT(t *testing.T) {
 	}
 	// The public address of a source translation is not "translated when
 	// it goes out" by a rule for traffic from the inside.
-	_, out, _ := run(t, "", "nat", fixtureDeviceConfig, paloaltoConf, "--ip", "198.51.100.80")
+	_, out, _ := run(t, "", "nat", fixtureDeviceConfig, paloaltoConf, "--ip", "198.51.100.80", "-v")
 	if strings.Contains(out, "出访源转换") {
 		t.Errorf("an inside source rule listed for a public address:\n%s", out)
 	}
@@ -733,7 +818,7 @@ func TestSearchBackupDirectory(t *testing.T) {
 		t.Fatal(err)
 	}
 	code, out, errOut = runEnv(t, env, "", "health", "--settings", settings, "--snapshot", id, "--timezone", "UTC")
-	if !strings.Contains(out, "firemon converge --settings '"+settings+"' --timezone 'UTC'") {
+	if !strings.Contains(out, "firemon audit --candidates --settings '"+settings+"' --timezone 'UTC'") {
 		t.Errorf("follow-up command lost report settings: %s", out)
 	}
 	if code != cli.ExitOK || !strings.Contains(out, "物理成员 2 台，评估对象 1 个，策略 5 条") || !strings.Contains(out, "健康分") {
@@ -831,32 +916,53 @@ func TestBatchExportsOriginalBaseline(t *testing.T) {
 
 func TestOperatorCommandHelp(t *testing.T) {
 	t.Parallel()
-	for _, tt := range []struct {
-		path, want, unwanted string
-	}{
-		{"search", "--device-config 文本", "--snapshot-name "},
-		{"collect", "--select 列表", "--device-config "},
-		{"cache import", "--dry-run", "--ssh-user "},
-		{"snapshot list", "--environment 文本", "--ssh-user "},
-		{"hits import", "--file 文本", "--ssh-user "},
-		{"hits show", "--name 文本", "--file "},
-		{"health", "--format 文本", "--plan-out "},
-		{"converge", "--min-window 时长", "--plan-out "},
-		{"converge plan", "--plan-out 文本", "--confirm "},
-		{"change", "--confirm 文本", "--refresh-snapshot "},
-		{"settings show", "--format 文本", "--device-config "},
+	missing := map[string]string{"FIREMON_CONFIG": "/missing/settings.yml"}
+	flagLine := regexp.MustCompile(`^(?:      |  -[a-zA-Z0-9], )--([a-z0-9-]+) {2,}\S`)
+	for _, tc := range []struct{ path, first, second string }{
+		{"search", "service", "port"}, {"block", "plan-out", "command-timeout"}, {"nat", "ip", "virtual-router"},
+		{"collect", "select", "environment"}, {"change", "confirm", "lease-ttl"}, {"config", "ip", "include-any"},
+		{"audit", "candidates", "min-window"}, {"migrate", "template", "environment"}, {"order", "verify", "journal"},
+		{"cache", "import", "dry-run"}, {"snapshot", "show", "environment"}, {"settings", "validate", "settings"},
+		{"hits", "show", "hits-dir"}, {"completion", "shell", "no-settings"},
 	} {
-		t.Run(tt.path, func(t *testing.T) {
+		t.Run(tc.path, func(t *testing.T) {
 			t.Parallel()
-			path := strings.Fields(tt.path)
-			args := append(slices.Clone(path), "--help")
-			code, out, diag := runEnv(t, map[string]string{"FIREMON_CONFIG": "/missing/settings.yml"}, "", args...)
-			if code != cli.ExitOK || diag != "" || !strings.Contains(out, tt.want) || strings.Contains(out, tt.unwanted) {
-				t.Fatalf("help for %s: %d\n%s%s", tt.path, code, out, diag)
+			help := func(args ...string) string {
+				t.Helper()
+				code, page, diag := runEnv(t, missing, "", args...)
+				if code != cli.ExitOK || diag != "" {
+					t.Fatalf("%v: %d %s", args, code, diag)
+				}
+				return page
 			}
-			code, topic, diag := run(t, "", append([]string{"help"}, path...)...)
-			if code != cli.ExitOK || diag != "" || topic != out {
-				t.Fatalf("help topic differs from --help for %s: %d\n%s%s", tt.path, code, topic, diag)
+			page := help(tc.path, "--help")
+			if help(tc.path, "-h") != page || help("help", "--command", tc.path) != page {
+				t.Fatal("help entry points disagree")
+			}
+			full := help(tc.path, "--help-all")
+			if (full == page) == (tc.path == "nat") {
+				t.Fatalf("unexpected everyday help for %s", tc.path)
+			}
+			flags := map[string]string{}
+			_, body, ok := strings.Cut(full, "操作选项：\n")
+			if !ok {
+				t.Fatal("missing option table")
+			}
+			for line := range strings.Lines(body) {
+				if !strings.HasPrefix(line, "  ") {
+					continue
+				}
+				match := flagLine.FindStringSubmatch(line)
+				if match == nil {
+					t.Fatalf("flag has a parameter placeholder or a missing description: %q", line)
+				}
+				flags[match[1]] = strings.TrimSpace(line)
+			}
+			if flags[tc.first] == "" || flags[tc.second] == "" {
+				t.Fatalf("missing --%s or --%s in %s", tc.first, tc.second, tc.path)
+			}
+			if tc.path == "search" && !strings.HasSuffix(flags["port"], "设备 SSH 端口（默认 22）") {
+				t.Fatalf("SSH port: %s", flags["port"])
 			}
 		})
 	}

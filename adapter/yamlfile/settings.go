@@ -15,6 +15,7 @@ import (
 // file (~/.gatework/firemon.yml by default), so that everyday
 // commands need no repeated flags.
 type Settings struct {
+	File        `yaml:",inline"`
 	Environment string `yaml:"environment,omitempty"`
 	Snapshot    string `yaml:"snapshot,omitempty"`
 	Topology    string `yaml:"topology,omitempty"`
@@ -24,6 +25,11 @@ type Settings struct {
 	Timezone string `yaml:"timezone,omitempty"`
 	// LogSetting is the log forwarding profile new PAN-OS rules use.
 	LogSetting string `yaml:"log_setting,omitempty"`
+}
+
+// HasTopology reports an explicit roster, including an explicitly empty list.
+func (s Settings) HasTopology() bool {
+	return s.Firewalls != nil || s.CloudTargets != nil || s.ExcludeRouteOwnership != nil || s.IgnoreOwnershipRoutes != nil
 }
 
 // LoadSettings reads a settings file; a missing file is the zero value.
@@ -43,6 +49,17 @@ func ParseSettings(raw []byte) (Settings, error) {
 	var s Settings
 	if err := bootstrap.DecodeYAML(raw, &s); err != nil {
 		return Settings{}, fmt.Errorf("yamlfile: settings: %w", err)
+	}
+	if s.HasTopology() {
+		if s.Topology != "" {
+			return Settings{}, errors.New("yamlfile: topology 与内嵌 firewalls/cloud_targets 不能同时设置")
+		}
+		if err := s.validate(); err != nil {
+			return Settings{}, err
+		}
+		if len(s.Firewalls)+len(s.CloudTargets) == 0 {
+			return Settings{}, errors.New("yamlfile: 内嵌拓扑至少需要一台防火墙或一个云策略表")
+		}
 	}
 	if s.Parallel < 0 || s.Parallel > batch.MaxWorkers {
 		return Settings{}, fmt.Errorf("yamlfile: parallel 需要在 1 至 %d 之间", batch.MaxWorkers)

@@ -42,7 +42,7 @@ type transferKey struct {
 type pathWalk struct {
 	inv     *Inventory
 	trace   *Trace
-	work    works
+	work    clusterAssignments
 	req     query.Request
 	parents map[string][]string
 	handed  map[transferKey]bool
@@ -53,11 +53,11 @@ type pathWalk struct {
 
 // followPaths starts from each owner and continues only with the packets
 // and physical ingress just reached, including an egress selected by PBR.
-func (inv *Inventory) followPaths(t *Trace, work works, req query.Request) error {
+func (inv *Inventory) followPaths(t *Trace, work clusterAssignments, req query.Request) error {
 	if len(t.Crossings) == 0 {
 		return nil
 	}
-	if len(inv.Clusters()) == 1 {
+	if inv.solePolicyMember() != nil {
 		t.Crossings[0].Seq = 1
 		return nil
 	}
@@ -326,7 +326,7 @@ func (inv *Inventory) forwardingPeers(m *member, p query.Path, dst traffic.Addre
 
 // handOff re-evaluates cluster with up's original traffic replaced by its
 // translation.
-func (inv *Inventory) handOff(t *Trace, work works, next gateway, up Upstream, req query.Request, mapped bool) error {
+func (inv *Inventory) handOff(t *Trace, work clusterAssignments, next gateway, up Upstream, req query.Request, mapped bool) error {
 	cluster := next.cluster
 	old := work[cluster]
 	a := &assignment{ownership: OwnershipTransit}

@@ -34,12 +34,12 @@ set rulebase qos rules class1 destination any
 	}
 	internal, _ := traffic.ParseAddressSet("10.0.0.1")
 	external, _ := traffic.ParseAddressSet("192.0.2.1")
-	mappings := back.StaticNATs()
+	mappings := back.StaticMappings()
 	if len(mappings) != 1 || !mappings[0].ToReal(external).Equal(internal) || !mappings[0].ToMapped(internal).Equal(external) {
 		t.Fatal("both address translations must survive emitted command readback")
 	}
 	res, _, back = translate(t, firemon.VendorPaloAlto, firemon.VendorHillstone, src+"set rulebase nat rules one-to-one from internal\n", migrate.Mapping{})
-	if got := item(res, migrate.ItemKindNAT, "one-to-one"); got.Fidelity != migrate.FidelityUntranslatable || !back.StaticNATs()[0].Spec().Disabled {
+	if got := item(res, migrate.ItemKindNAT, "one-to-one"); got.Fidelity != migrate.FidelityUntranslatable || !back.StaticMappings()[0].Spec().Disabled {
 		t.Fatalf("the target cannot express the source zone restriction: %+v", got)
 	}
 }

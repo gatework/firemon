@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/gatework/netops/change"
@@ -36,6 +37,7 @@ type Platform struct {
 	Naming           design.Naming
 	Parse            func(text string) (*firemon.Config, error)
 	ParseContext     func(context.Context, string) (*firemon.Config, error)
+	parseViews       func(context.Context, string) ([]*firemon.Config, error)
 	Render           func(plan *design.Plan) (design.Script, error)
 	DeployCommands   func(script design.Script) []string
 	// HitCountCommand reads the rule hit counters; ParseHits reads its
@@ -52,6 +54,19 @@ type Platform struct {
 	HARole func(prompt, output string) firemon.HARole
 	// Capabilities describe what the vendor's configuration expresses.
 	Capabilities firemon.Capabilities
+}
+
+// ParseViewsContext parses the independent policy namespaces in a backup for
+// read-only inspection. A single-namespace platform returns one configuration.
+func (p Platform) ParseViewsContext(ctx context.Context, text string) ([]*firemon.Config, error) {
+	if p.parseViews != nil {
+		return p.parseViews(ctx, text)
+	}
+	cfg, err := p.ParseContext(ctx, text)
+	if err != nil {
+		return nil, err
+	}
+	return []*firemon.Config{cfg}, nil
 }
 
 // HitCommand selects the read-only counter command for the observed configuration.
@@ -104,7 +119,7 @@ func For(vendor firemon.Vendor, opts Options) (Platform, error) {
 		loc := cmp.Or(opts.Location, time.UTC)
 		return Platform{
 			Vendor: vendor, ServiceOverrides: opts.Services, Services: paloalto.DefaultServices().With(opts.Services), Applications: paloalto.DefaultApplications(), Naming: paloalto.Naming(),
-			Parse: p.Parse, ParseContext: p.ParseContext, Render: paloalto.Renderer{}.Render, DeployCommands: paloalto.DeployCommands,
+			Parse: p.Parse, ParseContext: p.ParseContext, parseViews: p.ParseViewsContext, Render: paloalto.Renderer{}.Render, DeployCommands: paloalto.DeployCommands,
 			HitCountCommand: paloalto.HitCountCommand, hitCommandFor: paloalto.SecurityHitCommand,
 			parseScopedHits: func(virtualSystem, text, firewall string, taken time.Time) (hits.Snapshot, error) {
 				return paloalto.ParseScopedHits(virtualSystem, text, firewall, taken, loc)
@@ -145,4 +160,18 @@ func (p Platform) DeploymentScript(s design.Script) change.Script {
 		out.Rollback = change.Commands(p.DeployCommands(design.Script{Commands: s.Rollback})...)
 	}
 	return out
+}
+
+// IdentifyConfig returns the vendor and any declared time zone of a backup.
+func IdentifyConfig(text string) (firemon.Vendor, string) {
+	for line := range strings.SplitSeq(text, "\n") {
+		line = strings.TrimSpace(line)
+		switch {
+		case hillstone.IsConfigLine(line):
+			return firemon.VendorHillstone, ""
+		case paloalto.IsConfigLine(line):
+			return firemon.VendorPaloAlto, paloalto.ConfigTimezone(text)
+		}
+	}
+	return firemon.VendorUnset, ""
 }

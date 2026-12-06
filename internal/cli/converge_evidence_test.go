@@ -89,7 +89,7 @@ func TestConvergencePlanFollowup(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	env, id := importFirewallDir(t, dir)
+	env, id := importFirewallDir(t, dir, "--topology", inventory, "--timezone", "UTC")
 	code, out, diag := runEnv(t, env, "", "converge", "--no-settings", "--environment", "lab", "--topology", inventory, "--snapshot", id, "--timezone", "UTC", "--hits", counter, "--min-window", "72h", "--json")
 	var reports []struct {
 		Cluster string
@@ -100,7 +100,7 @@ func TestConvergencePlanFollowup(t *testing.T) {
 	}
 	for _, r := range reports {
 		followup := followupArgs(t, r.Next)
-		for _, value := range []string{"converge", "plan", "--no-settings", inventory, id, "UTC", counter, "72h0m0s", r.Cluster} {
+		for _, value := range []string{"audit", "--plan", "--no-settings", id, "UTC", counter, "72h0m0s", r.Cluster} {
 			if !slices.Contains(followup, value) {
 				t.Fatalf("missing %s in %v", value, followup)
 			}
@@ -128,9 +128,10 @@ func TestConvergenceUsesEveryNamedHAMember(t *testing.T) {
 		}
 	}
 	write(filepath.Join(data, "primary-192.0.2.1.txt"), string(raw)+"\nset deviceconfig high-availability enabled yes\n")
-	env, id := importFirewallDir(t, data)
 	roster := filepath.Join(store, "roster.yml")
 	write(roster, "firewalls:\n  - {name: primary, cluster: pair, role: active}\n  - {name: standby, cluster: pair, role: backup}\n")
+	env, id := importFirewallDir(t, data, "--topology", roster)
+	unpaired := importSnapshot(t, env, data)
 	call := func(args ...string) (int, string, string) {
 		t.Helper()
 		return runEnv(t, env, "", append(args, "--hits-dir", store)...)
@@ -160,7 +161,11 @@ func TestConvergenceUsesEveryNamedHAMember(t *testing.T) {
 	}
 	check := func(missing []string, incomplete, zero bool, opts ...string) {
 		t.Helper()
-		args := append([]string{"converge", "--snapshot", id, "--json"}, opts...)
+		snapshotID := id
+		if !slices.Contains(opts, "--topology") {
+			snapshotID = unpaired
+		}
+		args := append([]string{"converge", "--snapshot", snapshotID, "--json"}, opts...)
 		code, out, diag := call(args...)
 		var rows []review
 		if code != cli.ExitOK || json.Unmarshal(resultJSON(t, "converge", out), &rows) != nil || len(rows) != 1 {
@@ -200,6 +205,9 @@ func TestConvergenceUsesEveryNamedHAMember(t *testing.T) {
 	check(nil, false, true, two...)
 	check(nil, true, false, append(one, "--hits", left)...)
 	check(nil, true, false, append(two, "--topology", roster, "--hits", right)...)
+	if code, out, diag := call("audit", "--plan", "--snapshot", id, "--select", "standby", "--topology", roster, "--json"); code != cli.ExitUndecided || !strings.Contains(out, "主设备配置") || strings.Contains(out, `"script":`) {
+		t.Fatalf("cleanup with only a standby observation: %d %s%s", code, out, diag)
+	}
 	// A different destination under the same policy ID invalidates that member's old counts.
 	replaced := strings.Replace(string(raw), "rules web-in destination public-web", "rules web-in destination web-01", 1)
 	if replaced == string(raw) {
@@ -207,7 +215,8 @@ func TestConvergenceUsesEveryNamedHAMember(t *testing.T) {
 	}
 	write(filepath.Join(data, "standby-192.0.2.2.txt"), replaced)
 	first := id
-	id = importSnapshot(t, env, data)
+	id = importSnapshot(t, env, data, "--topology", roster)
+	unpaired = importSnapshot(t, env, data)
 	if first == id {
 		t.Fatal("configuration did not create a new snapshot")
 	}
@@ -231,6 +240,7 @@ func TestConvergenceUsesEveryNamedHAMember(t *testing.T) {
 	check(nil, false, false, "--select", "primary", "--select", "standby", "--topology", roster)
 	// Counters imported without a configuration cannot acquire a baseline on reimport.
 	env, id = importFirewallFiles(t, "unbound", paloaltoConf, "other", paloaltoConf)
+	unpaired = id
 	archive := hitFile("unbound", "2026-11-16T10:00:00Z")
 	if importHits("unbound", archive, false) != 0 || importHits("unbound", archive, true) == 0 {
 		t.Fatal("unbound observation acquired a baseline on reimport")
@@ -266,7 +276,7 @@ func TestArchiveAndReviewModeValidation(t *testing.T) {
 		{[]string{"hits", "collect", "--name", "edge", "--host", "192.0.2.10", "--vendor", "hillstone", "--command-timeout=-1s"}, "--command-timeout"},
 		{[]string{"hits", "import", "--name", "edge"}, "--file"},
 		{[]string{"hits", "show", "--file", "counts.csv"}, "--file"},
-		{[]string{"converge", "--out", dir}, "converge plan"},
+		{[]string{"converge", "--out", dir}, "audit --plan"},
 		{[]string{"converge", "--hits="}, "--hits"},
 		{[]string{"converge", "plan", "--finding="}, "--finding"},
 		{[]string{"converge", "plan", "--min-window=-1s"}, "--min-window"},

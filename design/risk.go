@@ -143,7 +143,7 @@ func (p *Plan) Preview(fw *firemon.Firewall) (*firemon.Firewall, []Risk, error) 
 }
 
 // permitRisks grades what a permit rule opens.
-func permitRisks(fw *firemon.Firewall, r *firemon.Rule) []Risk {
+func permitRisks(fw *firemon.Firewall, r *firemon.SecurityRule) []Risk {
 	m := r.Match()
 	if r.DefaultPorts() {
 		m.Service, _ = fw.RuleServices(r, r.Applications())
@@ -177,7 +177,7 @@ func permitRisks(fw *firemon.Firewall, r *firemon.Rule) []Risk {
 
 // bypassRisk grades a deny that new rules are placed before: one that
 // isolates a whole network for every service is a segmentation control.
-func bypassRisk(r *firemon.Rule) Risk {
+func bypassRisk(r *firemon.SecurityRule) Risk {
 	m := r.Match()
 	if apps := r.Spec().Applications(); len(apps) > 0 {
 		return Risk{Level: RiskMedium, Code: RiskBypassDeny, Rule: r.ID(), Detail: m.Src.String() + " -> " + m.Dst.String() + " 应用 " + strings.Join(apps, "、")}

@@ -24,6 +24,17 @@ import (
 
 func newCacheCmd(o *options, group cachecmd.Factory) *cobra.Command {
 	parent := group(o.cacheScope)
+	if parent.Name() == "snapshot" {
+		show, _, _ := parent.Find([]string{"show"})
+		shared := show.RunE
+		show.RunE = func(cmd *cobra.Command, args []string) error { return o.showConfigurationSet(cmd, args, shared) }
+	}
+	if parent.Name() == "cache" {
+		imp, _, _ := parent.Find([]string{"import"})
+		imp.RunE = o.importConfiguration
+		imp.Flags().StringVar(&o.book, "predefined-service", "", "归档时采用的预定义服务表 JSON 文件")
+		imp.Flags().StringVar(&o.timezone, "timezone", "", "归档时采用的 IANA 时区")
+	}
 	parent.PersistentFlags().StringVar(&o.read.Environment, "environment", "", "设备清单与缓存所属环境")
 	parent.PersistentFlags().StringArrayVar(&o.read.Select, "select", nil, "设备选择器，可重复")
 	parent.PersistentFlags().StringArrayVar(&o.read.Exclude, "exclude", nil, "排除设备")
@@ -33,6 +44,9 @@ func newCacheCmd(o *options, group cachecmd.Factory) *cobra.Command {
 func (o *options) cacheScope(cmd *cobra.Command) (cachecmd.Scope, error) {
 	if o.profile == nil {
 		return cachecmd.Scope{}, &usageError{fmt.Errorf("请使用 --environment 指定设备环境")}
+	}
+	if cmd.Parent() != nil && cmd.Parent().Name() == "snapshot" {
+		return cachecmd.Scope{Profile: *o.profile}, nil
 	}
 	sel, filter, err := o.firewallSelection()
 	if err != nil {
@@ -99,6 +113,10 @@ type configurationReader interface {
 }
 
 func (o *options) loadDevice(ctx context.Context, configs configurationReader, found device.Device) (workflow.Loaded, bootstrap.Platform, error) {
+	return o.loadConfiguration(ctx, configs, found, false)
+}
+
+func (o *options) loadConfiguration(ctx context.Context, configs configurationReader, found device.Device, retainRaw bool) (workflow.Loaded, bootstrap.Platform, error) {
 	var empty workflow.Loaded
 	selectedVendor, _ := netconnector.FirewallVendor(found.Platform)
 	o.vendor = selectedVendor.String()
@@ -128,7 +146,12 @@ func (o *options) loadDevice(ctx context.Context, configs configurationReader, f
 	o.evidence = row
 	loaded, p, parseErr := o.parseObservation(ctx, p, obs, row)
 	if parseErr != nil {
-		return empty, p, parseErr
+		if !retainRaw || ctx.Err() != nil {
+			return empty, p, parseErr
+		}
+		// A successful physical read is usable acquisition evidence even when
+		// the single-policy parser cannot interpret its scope.
+		loaded = workflow.Loaded{Raw: obs.Text, Host: found.Mgmt.String()}
 	}
 	persistence, checkErr := publication.checkRead(ctx, obs, err)
 	if checkErr != nil {

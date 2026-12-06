@@ -21,7 +21,7 @@ var webPorts = traffic.PortService(traffic.ProtocolTCP, traffic.Port(80)).
 // traffic. Otherwise the rule is taken not to match and the path records
 // the premise. A rule with any other unresolved part is left as it is: a
 // possible match.
-func (e *Engine) conditionView(r *firemon.Rule, p *Path, v view, named bool) view {
+func (e *Engine) conditionView(r *firemon.SecurityRule, p *Path, v view, named bool) view {
 	conds := r.Spec().Conditions
 	users := firemon.ConditionValues(conds, firemon.ConditionUser)
 	cats := firemon.ConditionValues(conds, firemon.ConditionURLCategory)
@@ -62,6 +62,12 @@ func (e *Engine) conditionView(r *firemon.Rule, p *Path, v view, named bool) vie
 		}
 	}
 	if assumed {
+		if p.Domain != "" && r.Action() == firemon.ActionDeny {
+			// An absent identity or category cannot clear an earlier deny
+			// when checking access to a named destination.
+			v.decidable, v.certain = false, traffic.Space{}
+			return v
+		}
 		return view{skip: true, assumed: true, bound: v.bound}
 	}
 	// Every criterion holds: the rule is exact on this target, unless the
@@ -143,7 +149,7 @@ func (e *Engine) settledKinds(named bool) []firemon.IssueKind {
 }
 
 // byDomain reports a rule with domain names among its operands.
-func byDomain(r *firemon.Rule) bool {
+func byDomain(r *firemon.SecurityRule) bool {
 	return slices.ContainsFunc(r.Issues(), func(is firemon.Issue) bool {
 		return is.Kind == firemon.IssueKindDomain || is.Kind == firemon.IssueKindDestinationDomain
 	})

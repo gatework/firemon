@@ -55,6 +55,7 @@ type claim struct {
 	zone        string
 	unqualified bool // selectable without a requested VR
 	set         traffic.AddressSet
+	peers       traffic.AddressSet
 	bits        int
 	ownership   Ownership
 }
@@ -73,29 +74,27 @@ type owned struct {
 // buildClaims turns declared protections into claims and, for clusters
 // without declarations, derives claims from non-default routes.
 func (inv *Inventory) buildClaims(protections []Protection) ([]claim, error) {
-	declared := map[routingContext][]string{}
+	declared := map[string]bool{}
 	var out []claim
 	for _, p := range protections {
 		ctx, err := inv.contextOf(p.Firewall, p.VirtualRouter)
 		if err != nil {
 			return nil, err
 		}
-		zones := declared[ctx]
-		if p.Zone != "" && !slices.Contains(zones, p.Zone) {
-			zones = append(zones, p.Zone)
-		}
-		declared[ctx] = zones
+		declared[ctx.cluster] = true
+		peers := traffic.NewAddressSet(p.ExcludePeers...)
 		excluded := traffic.NewAddressSet(p.Exclude...)
 		for _, n := range p.Networks {
 			set := traffic.NewAddressSet(n).Subtract(excluded)
-			out = append(out, claim{routingContext: ctx, zone: p.Zone, set: set, bits: n.Bits(), ownership: OwnershipDeclared, unqualified: true})
+			out = append(out, claim{routingContext: ctx, zone: p.Zone, peers: peers, set: set, bits: n.Bits(), ownership: OwnershipDeclared, unqualified: true})
 		}
 	}
-	for _, m := range inv.members {
-		if inv.primary(m.cluster).name != m.name {
+	except := traffic.NewAddressSet(inv.opts.ExcludeRouteOwnership...)
+	for _, m := range inv.policyMembers {
+		if declared[m.cluster] || m.declaredOwnershipOnly {
 			continue
 		}
-		out = append(out, inv.derivedClaims(m, declared)...)
+		out = append(out, inv.derivedClaims(m, except)...)
 	}
 	// Declared claims win over derived ones; within each, longest prefix.
 	slices.SortStableFunc(out, func(a, b claim) int {
@@ -104,70 +103,113 @@ func (inv *Inventory) buildClaims(protections []Protection) ([]claim, error) {
 	return out, nil
 }
 
-func (inv *Inventory) derivedClaims(m member, declared map[routingContext][]string) []claim {
+func (inv *Inventory) derivedClaims(m *member, except traffic.AddressSet) []claim {
 	var out []claim
 	for _, vr := range m.fw.VirtualRouters() {
 		ctx := m.context(vr)
-		zones, isDeclared := declared[ctx]
-		if isDeclared && len(zones) == 0 {
-			continue
-		}
 		table, _ := m.fw.RoutingTable(vr)
 		egress, _ := table.Lookup(traffic.AnyAddress())
 		for _, e := range egress {
 			b := e.Route.Destination.Bits()
+			if slices.ContainsFunc(inv.opts.IgnoreOwnershipRoutes, func(prefix netip.Prefix) bool { return prefix.Masked() == e.Route.Destination.Masked() }) {
+				continue
+			}
 			if b == 0 || e.Interface == "" || inv.towardOther(m.cluster, e.NextHop) || managementPort(m.fw, e.Interface) {
 				continue
 			}
-			if isDeclared && !slices.Contains(zones, e.Zone) {
+			addresses := e.Addresses.Subtract(except)
+			if addresses.IsEmpty() {
 				continue
 			}
-			out = append(out, claim{routingContext: ctx, zone: e.Zone, set: e.Addresses, bits: b, ownership: OwnershipDerived,
-				unqualified: vr == m.fw.Semantics().DefaultVirtualRouter || isDeclared})
+			out = append(out, claim{routingContext: ctx, zone: e.Zone, set: addresses, bits: b, ownership: OwnershipDerived,
+				unqualified: vr == m.fw.Semantics().DefaultVirtualRouter})
 		}
 	}
 	return out
 }
 
 // owners splits s by owner. Claims of equal rank and prefix length that
-// belong to different clusters share the addresses; ambiguous reports them.
-func (inv *Inventory) owners(s traffic.AddressSet, vr string) (parts []owned, unowned traffic.AddressSet, ambiguous []string) {
+// belong to different clusters share the addresses. Explicit protections
+// identify participating clusters. Route-derived ties only identify candidates.
+func (inv *Inventory) owners(s, opposite traffic.AddressSet, vr string, t *Trace) (parts []owned, unowned traffic.AddressSet) {
+	parts, unowned, _ = inv.selectOwners(s, opposite, func(c claim) bool {
+		if vr == "" {
+			return c.unqualified
+		}
+		return vr == c.vr
+	}, t)
+	return parts, unowned
+}
+
+// selectOwners also returns the addresses for which equal-ranking routes
+// point to different clusters. Shared declarations have known participants.
+func (inv *Inventory) selectOwners(s, opposite traffic.AddressSet, eligible func(claim) bool, t *Trace) (parts []owned, unowned, routeTies traffic.AddressSet) {
 	remaining := s
+	// A peer exclusion also suppresses weaker claims in the same routing context.
+	// Other firewalls can still own these packets through a broader declaration.
+	blocked := map[routingContext]traffic.AddressSet{}
 	for i := 0; i < len(inv.claims) && !remaining.IsEmpty(); {
 		j := i
 		var matched []owned
+		var bypassed []owned
 		var taken, shared traffic.AddressSet
 		for ; j < len(inv.claims) && inv.claims[j].ownership == inv.claims[i].ownership && inv.claims[j].bits == inv.claims[i].bits; j++ {
 			c := inv.claims[j]
-			if vr == "" && !c.unqualified || vr != "" && c.vr != vr {
+			if !eligible(c) {
 				continue
 			}
-			hit := remaining.Intersect(c.set)
+			hit := remaining.Intersect(c.set).Subtract(blocked[c.routingContext])
 			if hit.IsEmpty() {
 				continue
 			}
-			matched = appendOwned(matched, owned{cluster: c.cluster, vr: c.vr, zone: c.zone, set: hit, ownership: c.ownership, networks: []string{c.set.String()}})
+			if !opposite.IsEmpty() && c.peers.ContainsSet(opposite) {
+				bypassed = append(bypassed, owned{cluster: c.cluster, vr: c.vr, set: hit})
+				continue
+			}
 			taken = taken.Union(hit)
+			matched = appendOwned(matched, owned{cluster: c.cluster, vr: c.vr, zone: c.zone, set: hit, ownership: c.ownership, networks: []string{c.set.String()}})
+		}
+		for _, b := range bypassed {
+			ctx := routingContext{b.cluster, b.vr}
+			blocked[ctx] = blocked[ctx].Union(b.set)
 		}
 		parts, shared = distinguishOwners(parts, matched)
-		if !shared.IsEmpty() {
-			ambiguous = append(ambiguous, shared.String())
+		t.recordShared(shared, inv.claims[i].ownership)
+		if inv.claims[i].ownership == OwnershipDerived {
+			routeTies = routeTies.Union(shared)
 		}
 		remaining = remaining.Subtract(taken)
 		i = j
 	}
-	return parts, remaining, ambiguous
+	return parts, remaining, routeTies
+}
+
+func (t *Trace) recordShared(shared traffic.AddressSet, ownership Ownership) {
+	if shared.IsEmpty() {
+		return
+	}
+	entries := &t.SharedProtection
+	if ownership == OwnershipDerived {
+		entries = &t.Ambiguous
+	}
+	s := shared.String()
+	if !slices.Contains(*entries, s) {
+		*entries = append(*entries, s)
+	}
 }
 
 // unclaimed preserves evidence from other VRs only for addresses left after
 // all eligible claims. A candidate cannot establish a crossing by itself.
-func (inv *Inventory) unclaimed(remaining traffic.AddressSet, vr string) owned {
+func (inv *Inventory) unclaimed(remaining, opposite traffic.AddressSet, vr string) owned {
 	o := owned{set: remaining}
 	if vr != "" || remaining.IsEmpty() {
 		return o
 	}
 	for _, i := range inv.unselectedClaims {
 		c := inv.claims[i]
+		if !opposite.IsEmpty() && c.peers.ContainsSet(opposite) {
+			continue
+		}
 		if hit := remaining.Intersect(c.set); !hit.IsEmpty() {
 			o.unselected = appendOwned(o.unselected, owned{cluster: c.cluster, vr: c.vr, zone: c.zone, set: hit, ownership: c.ownership})
 		}

@@ -255,7 +255,7 @@
       ]
     },
     {
-      "name": "AFP",
+      "name": "AFS",
       "entries": [
         {
           "protocol": "tcp",
@@ -264,25 +264,36 @@
             "high": 65535
           },
           "dst": {
-            "low": 548,
-            "high": 548
+            "low": 7002,
+            "high": 7009
+          }
+        },
+        {
+          "protocol": "udp",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
+            "low": 7002,
+            "high": 7009
           }
         }
       ],
       "predefined": true
     },
     {
-      "name": "AH",
+      "name": "AIM",
       "entries": [
         {
-          "protocol": "51",
+          "protocol": "tcp",
           "src": {
             "low": 0,
             "high": 65535
           },
           "dst": {
-            "low": 0,
-            "high": 65535
+            "low": 5190,
+            "high": 5194
           }
         }
       ],
@@ -307,6 +318,34 @@
       "predefined": true
     },
     {
+      "name": "BFD",
+      "entries": [
+        {
+          "protocol": "udp",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
+            "low": 3784,
+            "high": 3785
+          }
+        },
+        {
+          "protocol": "udp",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
+            "low": 4784,
+            "high": 4784
+          }
+        }
+      ],
+      "predefined": true
+    },
+    {
       "name": "BGP",
       "entries": [
         {
@@ -324,7 +363,7 @@
       "predefined": true
     },
     {
-      "name": "DHCP",
+      "name": "CHARGEN",
       "entries": [
         {
           "protocol": "udp",
@@ -333,8 +372,25 @@
             "high": 65535
           },
           "dst": {
-            "low": 67,
-            "high": 68
+            "low": 19,
+            "high": 19
+          }
+        }
+      ],
+      "predefined": true
+    },
+    {
+      "name": "COPA-WEBSERVER",
+      "entries": [
+        {
+          "protocol": "tcp",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
+            "low": 1102,
+            "high": 1102
           }
         }
       ],
@@ -352,6 +408,79 @@
           "dst": {
             "low": 67,
             "high": 68
+          }
+        }
+      ],
+      "predefined": true
+    },
+    {
+      "name": "DHCPCv6",
+      "entries": [
+        {
+          "protocol": "tcp",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
+            "low": 546,
+            "high": 546
+          }
+        },
+        {
+          "protocol": "udp",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
+            "low": 546,
+            "high": 546
+          }
+        }
+      ],
+      "predefined": true
+    },
+    {
+      "name": "DHCPSv6",
+      "entries": [
+        {
+          "protocol": "tcp",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
+            "low": 547,
+            "high": 547
+          }
+        },
+        {
+          "protocol": "udp",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
+            "low": 547,
+            "high": 547
+          }
+        }
+      ],
+      "predefined": true
+    },
+    {
+      "name": "DISCARD",
+      "entries": [
+        {
+          "protocol": "udp",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
+            "low": 9,
+            "high": 9
           }
         }
       ],
@@ -386,17 +515,62 @@
       "predefined": true
     },
     {
-      "name": "ESP",
+      "name": "DayTime",
       "entries": [
         {
-          "protocol": "50",
+          "protocol": "tcp",
           "src": {
             "low": 0,
             "high": 65535
           },
           "dst": {
+            "low": 13,
+            "high": 13
+          }
+        },
+        {
+          "protocol": "udp",
+          "src": {
             "low": 0,
             "high": 65535
+          },
+          "dst": {
+            "low": 13,
+            "high": 13
+          }
+        }
+      ],
+      "predefined": true
+    },
+    {
+      "name": "DoT",
+      "entries": [
+        {
+          "protocol": "tcp",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
+            "low": 853,
+            "high": 853
+          }
+        }
+      ],
+      "predefined": true
+    },
+    {
+      "name": "ECHO",
+      "entries": [
+        {
+          "protocol": "udp",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
+            "low": 7,
+            "high": 7
           }
         }
       ],
@@ -437,6 +611,51 @@
       "predefined": true
     },
     {
+      "name": "FTPS",
+      "entries": [
+        {
+          "protocol": "tcp",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
+            "low": 990,
+            "high": 990
+          }
+        }
+      ],
+      "predefined": true
+    },
+    {
+      "name": "GIT",
+      "entries": [
+        {
+          "protocol": "tcp",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
+            "low": 9418,
+            "high": 9418
+          }
+        },
+        {
+          "protocol": "udp",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
+            "low": 9418,
+            "high": 9418
+          }
+        }
+      ],
+      "predefined": true
+    },
+    {
       "name": "GOPHER",
       "entries": [
         {
@@ -471,17 +690,68 @@
       "predefined": true
     },
     {
-      "name": "H323",
+      "name": "GTPCv1",
       "entries": [
         {
-          "protocol": "tcp",
+          "protocol": "udp",
           "src": {
             "low": 0,
             "high": 65535
           },
           "dst": {
-            "low": 1720,
-            "high": 1720
+            "low": 2123,
+            "high": 2123
+          }
+        }
+      ],
+      "predefined": true
+    },
+    {
+      "name": "GTPUv1",
+      "entries": [
+        {
+          "protocol": "udp",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
+            "low": 2152,
+            "high": 2152
+          }
+        }
+      ],
+      "predefined": true
+    },
+    {
+      "name": "GTPv0",
+      "entries": [
+        {
+          "protocol": "udp",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
+            "low": 3386,
+            "high": 3386
+          }
+        }
+      ],
+      "predefined": true
+    },
+    {
+      "name": "Gnutella",
+      "entries": [
+        {
+          "protocol": "udp",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
+            "low": 6346,
+            "high": 6347
           }
         }
       ],
@@ -489,23 +759,6 @@
     },
     {
       "name": "HTTP",
-      "entries": [
-        {
-          "protocol": "tcp",
-          "src": {
-            "low": 0,
-            "high": 65535
-          },
-          "dst": {
-            "low": 80,
-            "high": 80
-          }
-        }
-      ],
-      "predefined": true
-    },
-    {
-      "name": "HTTP-EXT",
       "entries": [
         {
           "protocol": "tcp",
@@ -525,8 +778,25 @@
             "high": 65535
           },
           "dst": {
-            "low": 443,
-            "high": 443
+            "low": 8080,
+            "high": 8080
+          }
+        }
+      ],
+      "predefined": true
+    },
+    {
+      "name": "HTTP-EXT",
+      "entries": [
+        {
+          "protocol": "tcp",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
+            "low": 7001,
+            "high": 7001
           }
         }
       ],
@@ -584,17 +854,17 @@
       "predefined": true
     },
     {
-      "name": "IGMP",
+      "name": "IDENT",
       "entries": [
         {
-          "protocol": "2",
+          "protocol": "tcp",
           "src": {
             "low": 0,
             "high": 65535
           },
           "dst": {
-            "low": 0,
-            "high": 65535
+            "low": 113,
+            "high": 113
           }
         }
       ],
@@ -618,7 +888,24 @@
       "predefined": true
     },
     {
-      "name": "IMAP",
+      "name": "IKE-NAT",
+      "entries": [
+        {
+          "protocol": "udp",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
+            "low": 4500,
+            "high": 4500
+          }
+        }
+      ],
+      "predefined": true
+    },
+    {
+      "name": "IMAP4",
       "entries": [
         {
           "protocol": "tcp",
@@ -646,6 +933,102 @@
           "dst": {
             "low": 993,
             "high": 993
+          }
+        }
+      ],
+      "predefined": true
+    },
+    {
+      "name": "IP-IP",
+      "entries": [
+        {
+          "protocol": "4",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
+            "low": 0,
+            "high": 65535
+          }
+        }
+      ],
+      "predefined": true
+    },
+    {
+      "name": "IPSEC",
+      "entries": [
+        {
+          "protocol": "50",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
+            "low": 0,
+            "high": 65535
+          }
+        },
+        {
+          "protocol": "51",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
+            "low": 0,
+            "high": 65535
+          }
+        }
+      ],
+      "predefined": true
+    },
+    {
+      "name": "IPv6-IP",
+      "entries": [
+        {
+          "protocol": "41",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
+            "low": 0,
+            "high": 65535
+          }
+        }
+      ],
+      "predefined": true
+    },
+    {
+      "name": "IRC",
+      "entries": [
+        {
+          "protocol": "tcp",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
+            "low": 6660,
+            "high": 6669
+          }
+        }
+      ],
+      "predefined": true
+    },
+    {
+      "name": "Kerberos",
+      "entries": [
+        {
+          "protocol": "udp",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
+            "low": 88,
+            "high": 88
           }
         }
       ],
@@ -681,6 +1064,62 @@
             "low": 389,
             "high": 389
           }
+        },
+        {
+          "protocol": "udp",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
+            "low": 389,
+            "high": 389
+          }
+        }
+      ],
+      "predefined": true
+    },
+    {
+      "name": "LLMNR",
+      "entries": [
+        {
+          "protocol": "tcp",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
+            "low": 5355,
+            "high": 5355
+          }
+        },
+        {
+          "protocol": "udp",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
+            "low": 5355,
+            "high": 5355
+          }
+        }
+      ],
+      "predefined": true
+    },
+    {
+      "name": "LPR",
+      "entries": [
+        {
+          "protocol": "tcp",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
+            "low": 515,
+            "high": 515
+          }
         }
       ],
       "predefined": true
@@ -688,6 +1127,17 @@
     {
       "name": "MDNS",
       "entries": [
+        {
+          "protocol": "tcp",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
+            "low": 5353,
+            "high": 5353
+          }
+        },
         {
           "protocol": "udp",
           "src": {
@@ -697,6 +1147,40 @@
           "dst": {
             "low": 5353,
             "high": 5353
+          }
+        }
+      ],
+      "predefined": true
+    },
+    {
+      "name": "MGCP-CA",
+      "entries": [
+        {
+          "protocol": "udp",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
+            "low": 2727,
+            "high": 2727
+          }
+        }
+      ],
+      "predefined": true
+    },
+    {
+      "name": "MGCP-UA",
+      "entries": [
+        {
+          "protocol": "udp",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
+            "low": 2427,
+            "high": 2427
           }
         }
       ],
@@ -720,6 +1204,23 @@
       "predefined": true
     },
     {
+      "name": "MS-SQL-MON",
+      "entries": [
+        {
+          "protocol": "udp",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
+            "low": 1434,
+            "high": 1434
+          }
+        }
+      ],
+      "predefined": true
+    },
+    {
       "name": "MSRPC",
       "entries": [
         {
@@ -731,6 +1232,45 @@
           "dst": {
             "low": 135,
             "high": 135
+          }
+        },
+        {
+          "protocol": "udp",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
+            "low": 135,
+            "high": 135
+          }
+        }
+      ],
+      "predefined": true
+    },
+    {
+      "name": "McIDAS",
+      "entries": [
+        {
+          "protocol": "tcp",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
+            "low": 112,
+            "high": 112
+          }
+        },
+        {
+          "protocol": "udp",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
+            "low": 112,
+            "high": 112
           }
         }
       ],
@@ -782,6 +1322,23 @@
           "dst": {
             "low": 137,
             "high": 137
+          }
+        }
+      ],
+      "predefined": true
+    },
+    {
+      "name": "NDP",
+      "entries": [
+        {
+          "protocol": "icmpv6",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
+            "low": 34048,
+            "high": 34048
           }
         }
       ],
@@ -850,17 +1407,17 @@
       "predefined": true
     },
     {
-      "name": "ORACLE",
+      "name": "ONVIF",
       "entries": [
         {
-          "protocol": "tcp",
+          "protocol": "udp",
           "src": {
             "low": 0,
             "high": 65535
           },
           "dst": {
-            "low": 1521,
-            "high": 1521
+            "low": 3702,
+            "high": 3702
           }
         }
       ],
@@ -884,6 +1441,34 @@
       "predefined": true
     },
     {
+      "name": "OpenVPN",
+      "entries": [
+        {
+          "protocol": "tcp",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
+            "low": 1194,
+            "high": 1194
+          }
+        },
+        {
+          "protocol": "udp",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
+            "low": 1194,
+            "high": 1194
+          }
+        }
+      ],
+      "predefined": true
+    },
+    {
       "name": "PING",
       "entries": [
         {
@@ -894,7 +1479,7 @@
           },
           "dst": {
             "low": 2048,
-            "high": 2303
+            "high": 2048
           }
         }
       ],
@@ -911,7 +1496,7 @@
           },
           "dst": {
             "low": 32768,
-            "high": 33023
+            "high": 32768
           }
         }
       ],
@@ -969,6 +1554,23 @@
       "predefined": true
     },
     {
+      "name": "Q.931",
+      "entries": [
+        {
+          "protocol": "tcp",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
+            "low": 1720,
+            "high": 1720
+          }
+        }
+      ],
+      "predefined": true
+    },
+    {
       "name": "RADIUS",
       "entries": [
         {
@@ -980,6 +1582,23 @@
           "dst": {
             "low": 1812,
             "high": 1813
+          }
+        }
+      ],
+      "predefined": true
+    },
+    {
+      "name": "RAS",
+      "entries": [
+        {
+          "protocol": "udp",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
+            "low": 1719,
+            "high": 1719
           }
         }
       ],
@@ -1003,6 +1622,23 @@
       "predefined": true
     },
     {
+      "name": "REXEC",
+      "entries": [
+        {
+          "protocol": "tcp",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
+            "low": 512,
+            "high": 512
+          }
+        }
+      ],
+      "predefined": true
+    },
+    {
       "name": "RIP",
       "entries": [
         {
@@ -1014,6 +1650,40 @@
           "dst": {
             "low": 520,
             "high": 520
+          }
+        }
+      ],
+      "predefined": true
+    },
+    {
+      "name": "RLOGIN",
+      "entries": [
+        {
+          "protocol": "tcp",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
+            "low": 513,
+            "high": 513
+          }
+        }
+      ],
+      "predefined": true
+    },
+    {
+      "name": "RMI",
+      "entries": [
+        {
+          "protocol": "tcp",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
+            "low": 1099,
+            "high": 1099
           }
         }
       ],
@@ -1037,6 +1707,51 @@
       "predefined": true
     },
     {
+      "name": "RTIP",
+      "entries": [
+        {
+          "protocol": "tcp",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
+            "low": 771,
+            "high": 771
+          }
+        },
+        {
+          "protocol": "udp",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
+            "low": 771,
+            "high": 771
+          }
+        }
+      ],
+      "predefined": true
+    },
+    {
+      "name": "RTMP",
+      "entries": [
+        {
+          "protocol": "tcp",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
+            "low": 1935,
+            "high": 1935
+          }
+        }
+      ],
+      "predefined": true
+    },
+    {
       "name": "RTSP",
       "entries": [
         {
@@ -1048,6 +1763,113 @@
           "dst": {
             "low": 554,
             "high": 554
+          }
+        }
+      ],
+      "predefined": true
+    },
+    {
+      "name": "Razor",
+      "entries": [
+        {
+          "protocol": "tcp",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
+            "low": 1666,
+            "high": 1666
+          }
+        }
+      ],
+      "predefined": true
+    },
+    {
+      "name": "RealMedia",
+      "entries": [
+        {
+          "protocol": "tcp",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
+            "low": 7070,
+            "high": 7070
+          }
+        }
+      ],
+      "predefined": true
+    },
+    {
+      "name": "Redis",
+      "entries": [
+        {
+          "protocol": "tcp",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
+            "low": 6379,
+            "high": 6379
+          }
+        }
+      ],
+      "predefined": true
+    },
+    {
+      "name": "Rsync",
+      "entries": [
+        {
+          "protocol": "tcp",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
+            "low": 873,
+            "high": 873
+          }
+        },
+        {
+          "protocol": "udp",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
+            "low": 873,
+            "high": 873
+          }
+        }
+      ],
+      "predefined": true
+    },
+    {
+      "name": "SCVPN",
+      "entries": [
+        {
+          "protocol": "tcp",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
+            "low": 4433,
+            "high": 4433
+          }
+        },
+        {
+          "protocol": "udp",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
+            "low": 4433,
+            "high": 4433
           }
         }
       ],
@@ -1110,6 +1932,34 @@
       "predefined": true
     },
     {
+      "name": "SMS",
+      "entries": [
+        {
+          "protocol": "tcp",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
+            "low": 2701,
+            "high": 2704
+          }
+        },
+        {
+          "protocol": "udp",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
+            "low": 2701,
+            "high": 2704
+          }
+        }
+      ],
+      "predefined": true
+    },
+    {
       "name": "SMTP",
       "entries": [
         {
@@ -1155,6 +2005,40 @@
           "dst": {
             "low": 161,
             "high": 162
+          }
+        }
+      ],
+      "predefined": true
+    },
+    {
+      "name": "SQLNETv1",
+      "entries": [
+        {
+          "protocol": "tcp",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
+            "low": 1525,
+            "high": 1525
+          }
+        }
+      ],
+      "predefined": true
+    },
+    {
+      "name": "SQLNETv2",
+      "entries": [
+        {
+          "protocol": "tcp",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
+            "low": 1521,
+            "high": 1521
           }
         }
       ],
@@ -1223,6 +2107,40 @@
       "predefined": true
     },
     {
+      "name": "TALK",
+      "entries": [
+        {
+          "protocol": "udp",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
+            "low": 517,
+            "high": 518
+          }
+        }
+      ],
+      "predefined": true
+    },
+    {
+      "name": "TCP-ANY",
+      "entries": [
+        {
+          "protocol": "tcp",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
+            "low": 0,
+            "high": 65535
+          }
+        }
+      ],
+      "predefined": true
+    },
+    {
       "name": "TELNET",
       "entries": [
         {
@@ -1257,6 +2175,141 @@
       "predefined": true
     },
     {
+      "name": "Time",
+      "entries": [
+        {
+          "protocol": "tcp",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
+            "low": 37,
+            "high": 37
+          }
+        },
+        {
+          "protocol": "udp",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
+            "low": 37,
+            "high": 37
+          }
+        }
+      ],
+      "predefined": true
+    },
+    {
+      "name": "TimeServer",
+      "entries": [
+        {
+          "protocol": "tcp",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
+            "low": 525,
+            "high": 525
+          }
+        },
+        {
+          "protocol": "udp",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
+            "low": 525,
+            "high": 525
+          }
+        }
+      ],
+      "predefined": true
+    },
+    {
+      "name": "UDP-ANY",
+      "entries": [
+        {
+          "protocol": "udp",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
+            "low": 0,
+            "high": 65535
+          }
+        }
+      ],
+      "predefined": true
+    },
+    {
+      "name": "UUCP",
+      "entries": [
+        {
+          "protocol": "udp",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
+            "low": 540,
+            "high": 540
+          }
+        }
+      ],
+      "predefined": true
+    },
+    {
+      "name": "VDO-Live",
+      "entries": [
+        {
+          "protocol": "tcp",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
+            "low": 7000,
+            "high": 7010
+          }
+        }
+      ],
+      "predefined": true
+    },
+    {
+      "name": "VMware",
+      "entries": [
+        {
+          "protocol": "tcp",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
+            "low": 902,
+            "high": 902
+          }
+        },
+        {
+          "protocol": "udp",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
+            "low": 902,
+            "high": 902
+          }
+        }
+      ],
+      "predefined": true
+    },
+    {
       "name": "VNC",
       "entries": [
         {
@@ -1266,8 +2319,165 @@
             "high": 65535
           },
           "dst": {
+            "low": 5800,
+            "high": 5809
+          }
+        },
+        {
+          "protocol": "tcp",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
             "low": 5900,
-            "high": 5900
+            "high": 5909
+          }
+        }
+      ],
+      "predefined": true
+    },
+    {
+      "name": "WAIS",
+      "entries": [
+        {
+          "protocol": "tcp",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
+            "low": 210,
+            "high": 210
+          }
+        }
+      ],
+      "predefined": true
+    },
+    {
+      "name": "WHOIS",
+      "entries": [
+        {
+          "protocol": "tcp",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
+            "low": 43,
+            "high": 43
+          }
+        },
+        {
+          "protocol": "tcp",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
+            "low": 4321,
+            "high": 4321
+          }
+        },
+        {
+          "protocol": "udp",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
+            "low": 4321,
+            "high": 4321
+          }
+        }
+      ],
+      "predefined": true
+    },
+    {
+      "name": "WINFRAME",
+      "entries": [
+        {
+          "protocol": "tcp",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
+            "low": 1494,
+            "high": 1494
+          }
+        }
+      ],
+      "predefined": true
+    },
+    {
+      "name": "WINS",
+      "entries": [
+        {
+          "protocol": "tcp",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
+            "low": 42,
+            "high": 42
+          }
+        },
+        {
+          "protocol": "udp",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
+            "low": 42,
+            "high": 42
+          }
+        }
+      ],
+      "predefined": true
+    },
+    {
+      "name": "X-WINDOW",
+      "entries": [
+        {
+          "protocol": "tcp",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
+            "low": 6000,
+            "high": 6003
+          }
+        }
+      ],
+      "predefined": true
+    },
+    {
+      "name": "XDMCP",
+      "entries": [
+        {
+          "protocol": "tcp",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
+            "low": 177,
+            "high": 177
+          }
+        },
+        {
+          "protocol": "udp",
+          "src": {
+            "low": 0,
+            "high": 65535
+          },
+          "dst": {
+            "low": 177,
+            "high": 177
           }
         }
       ],
@@ -1825,6 +3035,27 @@
       "  description \"dmz web farm\"",
       "exit"
     ],
+    "interface:ethernet0/0": [
+      "interface ethernet0/0",
+      "  zone  \"untrust\"",
+      "  ip address 203.0.113.2 255.255.255.252",
+      "  ip address 198.51.100.1 255.255.255.0 secondary",
+      "  ipv6 address 2001:db8:1::2/64",
+      "exit"
+    ],
+    "interface:ethernet0/1": [
+      "interface ethernet0/1",
+      "  zone  \"trust\"",
+      "  ip address 10.0.0.1 255.255.255.0",
+      "  description \"inside\"",
+      "exit"
+    ],
+    "interface:ethernet0/2": [
+      "interface ethernet0/2",
+      "  zone  \"dmz\"",
+      "  ip address 172.16.0.1 255.255.255.0",
+      "exit"
+    ],
     "nat:\"trust-vr\"/destination/1": [
       "  dnatrule id 1 from address-book \"Any\" to ip 198.51.100.80/32 service \"HTTP\" trans-to ip 172.16.0.10 port 8080 "
     ],
@@ -1836,6 +3067,18 @@
     ],
     "nat:\"trust-vr\"/unset/1": [
       "  bnatrule id 1 virtual ip 198.51.100.10/32 real ip 172.16.0.11/32 "
+    ],
+    "route:\"trust-vr\"/\"ipv4\"/\"\"/\"0.0.0.0/0\"/\"203.0.113.1\"/\"\"/\"\"/\"1\"/\"0\"/\"false\"": [
+      "  ip route 0.0.0.0/0 203.0.113.1"
+    ],
+    "route:\"trust-vr\"/\"ipv4\"/\"\"/\"10.0.0.0/8\"/\"10.0.0.254\"/\"\"/\"\"/\"1\"/\"0\"/\"false\"": [
+      "  ip route 10.0.0.0/8 10.0.0.254"
+    ],
+    "route:\"trust-vr\"/\"ipv4\"/\"\"/\"192.168.50.0/24\"/\"invalid IP\"/\"ethernet0/2\"/\"\"/\"1\"/\"0\"/\"false\"": [
+      "  ip route 192.168.50.0/24 \"ethernet0/2\" description \"lab\""
+    ],
+    "route:\"trust-vr\"/\"ipv6\"/\"\"/\"::/0\"/\"2001:db8:1::1\"/\"\"/\"\"/\"1\"/\"0\"/\"false\"": [
+      "  ipv6 route ::/0 2001:db8:1::1"
     ],
     "rule:1": [
       "rule id 1",
@@ -1940,6 +3183,27 @@
     "service:TCP_8080": [
       "service \"TCP_8080\"",
       "  tcp dst-port 8080 ",
+      "exit"
+    ],
+    "zone:dmz": [
+      "zone \"dmz\"",
+      "  vrouter \"trust-vr\"",
+      "exit"
+    ],
+    "zone:l2-trust": [
+      "zone \"l2-trust\" l2",
+      "exit",
+      "zone \"l2-trust\" l2",
+      "exit"
+    ],
+    "zone:trust": [
+      "zone \"trust\"",
+      "exit"
+    ],
+    "zone:untrust": [
+      "zone \"untrust\"",
+      "exit",
+      "zone \"untrust\"",
       "exit"
     ]
   },

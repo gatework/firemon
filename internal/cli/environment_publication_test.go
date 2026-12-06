@@ -190,7 +190,7 @@ func TestOrderFollowsCollectedMemberBytes(t *testing.T) {
 		t.Fatal(err)
 	}
 	o := &options{}
-	m := memberCheck{orderMember: orderMember{Vendor: firemon.VendorHillstone, Zone: "UTC"}}
+	m := memberCheck{orderMember: orderMember{Vendor: firemon.VendorHillstone, TimeZone: "UTC"}}
 	at := time.Now().UTC().Add(-time.Hour)
 	collect := func(text string, when time.Time) filestore.Snapshot {
 		t.Helper()

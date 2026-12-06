@@ -68,10 +68,10 @@ func (tr *translator) checkItems(ctx context.Context, res *Result, expected, out
 	src := tr.fw.Rules()
 	rule := 0
 	sameDefaults := tr.out.Semantics.IntrazoneAction == back.Semantics.IntrazoneAction && tr.out.Semantics.InterzoneAction == back.Semantics.InterzoneAction
-	ordered := slices.EqualFunc(expected.Rules(), out.Rules(), func(a, b *firemon.Rule) bool { return a.ID() == b.ID() })
+	ordered := slices.EqualFunc(expected.Rules(), out.Rules(), func(a, b *firemon.SecurityRule) bool { return a.ID() == b.ID() })
 	natOrder := slices.EqualFunc(expected.NATRules(), out.NATRules(), func(a, b *firemon.NATRule) bool {
 		return a.Spec().ID == b.Spec().ID && a.Translates(firemon.NATKindDestination) == b.Translates(firemon.NATKindDestination)
-	}) && slices.EqualFunc(expected.StaticNATs(), out.StaticNATs(), func(a, b *firemon.StaticMapping) bool { return a.Spec().ID == b.Spec().ID })
+	}) && slices.EqualFunc(expected.StaticMappings(), out.StaticMappings(), func(a, b *firemon.StaticMapping) bool { return a.Spec().ID == b.Spec().ID })
 	mappings := sourceMappings(tr.fw)
 	changes := tr.destinationChanges()
 	shifted := tr.shiftedSchedules(out)
@@ -154,7 +154,7 @@ func (tr *translator) shiftedSchedules(target *firemon.Firewall) map[string]bool
 	return shifted
 }
 
-func (tr *translator) checkRule(it *Item, r *firemon.Rule, out *firemon.Firewall, changes []destinationChange) {
+func (tr *translator) checkRule(it *Item, r *firemon.SecurityRule, out *firemon.Firewall, changes []destinationChange) {
 	if len(it.Target) == 0 {
 		if !r.Ignored() {
 			it.review("the source rule has no target rule")
@@ -199,7 +199,7 @@ func (tr *translator) objectDifference(it *Item, out *firemon.Firewall) string {
 // report entry, including a reverse mapping paired with a dynamic rule.
 func sourceMappings(fw *firemon.Firewall) map[string]*firemon.StaticMapping {
 	out := make(map[string]*firemon.StaticMapping)
-	for _, m := range fw.StaticNATs() {
+	for _, m := range fw.StaticMappings() {
 		id := "static " + m.Spec().ID
 		if m.Spec().InboundOnly {
 			id = m.Spec().ID
@@ -210,7 +210,7 @@ func sourceMappings(fw *firemon.Firewall) map[string]*firemon.StaticMapping {
 }
 
 func mappingReadBack(src *firemon.StaticMapping, fw *firemon.Firewall, ids []string) bool {
-	for _, m := range fw.StaticNATs() {
+	for _, m := range fw.StaticMappings() {
 		if !slices.Contains(ids, m.Spec().ID) || !src.Decidable() || !m.Decidable() || src.Enabled() != m.Enabled() ||
 			!src.Real().Equal(m.Real()) || !src.Mapped().Equal(m.Mapped()) {
 			continue
@@ -246,7 +246,7 @@ func (it *Item) review(reason string) {
 	it.Reason += reason
 }
 
-func (tr *translator) compare(src *firemon.Rule, out *firemon.Firewall, ids []string) string {
+func (tr *translator) compare(src *firemon.SecurityRule, out *firemon.Firewall, ids []string) string {
 	var union traffic.Region
 	for _, id := range ids {
 		r, ok := out.Rule(id)

@@ -22,7 +22,8 @@ func fingerprint(cfg *Config) string {
 	// nested values read-only and copy only the slices we rearrange.
 	c := *cfg
 	c.Diagnostics = nil
-	c.Source = nil // how the text is written does not change the firewall
+	c.Source = nil       // how the text is written does not change the firewall
+	c.Declarations = nil // native scope evidence and shadowed text are for inspection
 	byName := func(a, b string) int { return strings.Compare(a, b) }
 	c.VirtualRouters = sortedForFingerprint(c.VirtualRouters, func(a, b VirtualRouter) int { return byName(a.Name, b.Name) })
 	c.Zones = sortedForFingerprint(c.Zones, func(a, b Zone) int { return byName(a.Name, b.Name) })
@@ -36,13 +37,13 @@ func fingerprint(cfg *Config) string {
 	if c.Semantics.NATOrder == NATOrderSeparate {
 		// Device readback groups declarations by router and native table.
 		// Only the order inside each group participates in first match.
-		c.DynamicNATs = slices.Clone(c.DynamicNATs)
-		slices.SortStableFunc(c.DynamicNATs, func(a, b DynamicNAT) int {
+		c.NATRules = slices.Clone(c.NATRules)
+		slices.SortStableFunc(c.NATRules, func(a, b NATRuleSpec) int {
 			return cmp.Or(byName(c.Semantics.NATTableRouter(a.VirtualRouter), c.Semantics.NATTableRouter(b.VirtualRouter)),
 				cmp.Compare(a.TableSide(), b.TableSide()))
 		})
-		c.StaticNATs = slices.Clone(c.StaticNATs)
-		slices.SortStableFunc(c.StaticNATs, func(a, b StaticNAT) int {
+		c.StaticMappings = slices.Clone(c.StaticMappings)
+		slices.SortStableFunc(c.StaticMappings, func(a, b StaticMappingSpec) int {
 			return byName(c.Semantics.NATTableRouter(a.VirtualRouter), c.Semantics.NATTableRouter(b.VirtualRouter))
 		})
 	}

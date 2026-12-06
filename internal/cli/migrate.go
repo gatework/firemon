@@ -21,34 +21,35 @@ import (
 )
 
 type migrateFlags struct {
-	to, mapping, initMapping, out string
-	verbosity                     int
+	to, mapping, template, out string
+	verbosity                  int
 }
 
 func newMigrateCmd(o *options) *cobra.Command {
 	var f migrateFlags
 	cmd := &cobra.Command{
-		Use:   "migrate",
+		Use:   "migrate --to 目标厂商 [--mapping 映射文件] [--output 输出目录]",
 		Short: "将源设备配置翻译为目标厂商命令，并标出需要复核的差异",
-		Long: "迁移前先用 --init-mapping 生成映射模板，核对两端的安全区域、接口、虚拟路由器、服务和应用。\n" +
+		Long: "迁移前先用 --template 生成映射模板，核对两端的安全区域、接口、虚拟路由器、服务和应用。\n" +
 			"用 --mapping 翻译对象、路由、访问控制策略和 NAT。按空目标设备生成迁移草案，在本地重新解析目标厂商命令。\n" +
 			"根据翻译差异复核禁用的拒绝策略和 NAT。退出码 4 表示存在需人工复核的迁移风险。",
-		Example: "  firemon migrate --environment lab --select id=edge-a --offline --to paloalto --init-mapping mapping.yaml\n" +
-			"  firemon migrate --environment lab --select id=edge-a --offline --to paloalto --mapping mapping.yaml --out draft",
+		Example: "  firemon migrate --device-config edge.conf --to paloalto --template mapping.yaml\n" +
+			"  firemon migrate --environment lab --select id=edge-a --offline --to paloalto --mapping mapping.yaml --output draft",
 		Args: usageArgs(cobra.NoArgs),
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			if f.initMapping != "" && (f.mapping != "" || f.out != "") {
-				return &usageError{errors.New("--init-mapping 仅生成映射模板。填写后另行运行 migrate --mapping 文件 --out 目录")}
+			if f.template != "" && (f.mapping != "" || f.out != "") {
+				return &usageError{errors.New("--template 仅生成映射模板。填写后另行运行 migrate --mapping 文件 --output 目录")}
 			}
 			return o.migrate(cmd, f)
 		},
 	}
 	fl := cmd.Flags()
+	fl.SetNormalizeFunc(migrateFlagName)
 	fl.StringVar(&f.to, "to", "", "目标设备厂商，hillstone 或 paloalto")
 	fl.StringVar(&f.mapping, "mapping", "", "已核对的源端到目标端名称映射（YAML）")
-	fl.StringVar(&f.initMapping, "init-mapping", "", "写入新的 YAML 映射模板并结束")
+	fl.StringVar(&f.template, "template", "", "写入新的 YAML 映射模板并结束")
 	fl.CountVarP(&f.verbosity, "verbose", "v", "展开逐项差异；-vv 同时列出完整命令")
-	fl.StringVar(&f.out, "out", "", "保存完整 commands.txt 与详细 report.txt 的目录")
+	fl.StringVarP(&f.out, "output", "o", "", "保存完整 commands.txt 与详细 report.txt 的目录")
 	return cmd
 }
 
@@ -72,8 +73,8 @@ func (o *options) migrate(cmd *cobra.Command, f migrateFlags) error {
 	if err != nil {
 		return err
 	}
-	if f.initMapping != "" {
-		return writeSkeleton(cmd, o.json, loaded.Config, target, f.initMapping)
+	if f.template != "" {
+		return writeSkeleton(cmd, o.json, loaded.Config, target, f.template)
 	}
 	var m migrate.Mapping
 	if f.mapping != "" {
@@ -178,7 +179,7 @@ func writeSkeleton(cmd *cobra.Command, asJSON bool, src *firemon.Config, target 
 	// Publish the completed template only if the operator's path is still free.
 	if err := os.Link(fh.Name(), path); err != nil {
 		if errors.Is(err, os.ErrExist) {
-			return &usageError{fmt.Errorf("映射模板 %s 已存在，请用 --mapping 读取，或为 --init-mapping 指定新路径", path)}
+			return &usageError{fmt.Errorf("映射模板 %s 已存在，请用 --mapping 读取，或为 --template 指定新路径", path)}
 		}
 		return err
 	}
@@ -221,7 +222,7 @@ func printMigration(p *printer, source inventory.Device, from, to firemon.Vendor
 		if len(affected) > 0 {
 			printMigrationRules(p, "翻译有差异的安全策略（源 → 目标）", affected, false)
 		}
-		p.f("用 -v 查看每项差异及原因，-vv 查看完整命令，或用 --out 保存报告和命令。\n")
+		p.f("用 -v 查看每项差异及原因，-vv 查看完整命令，或用 --output 保存报告和命令。\n")
 		return
 	}
 

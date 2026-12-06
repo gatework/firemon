@@ -32,9 +32,8 @@ type Suggestion struct {
 	// EvaluatedMember identifies the configuration from which the suggestions were inferred.
 	EvaluatedMember string           `json:"evaluated_member"`
 	Zones           []ZoneSuggestion `json:"zones,omitempty"`
-	// DeclaredActive contains only members whose inventory role was stated.
-	// True means active, false means backup.
-	DeclaredActive map[string]bool `json:"-"`
+	// DeclaredRoles contains the roles explicitly recorded in the topology.
+	DeclaredRoles map[string]MemberRole `json:"-"`
 	// Confidence is "high" when the protected side's networks are not
 	// also seen on the outside, "low" when they are, "none" without
 	// evidence.
@@ -56,22 +55,23 @@ const (
 // and declare no networks, in cluster order.
 func (inv *Inventory) SuggestZones() []Suggestion {
 	out := []Suggestion{}
-	for _, cluster := range inv.Clusters() {
+	for _, cluster := range inv.roster.clusters {
+		group := inv.roster.groups[cluster]
 		m := inv.primary(cluster)
-		if m == nil || !m.fw.Bridges() || inv.declared(cluster) {
+		if m == nil {
+			// A standby can provide zone evidence without supplying policy.
+			m = inv.byName[group.members[0].Name]
+		}
+		if !m.fw.Bridges() || inv.declared(cluster) {
 			continue
 		}
 		s := suggestFor(m.fw)
-		s.Cluster = cluster
-		s.EvaluatedMember = m.name
-		s.DeclaredActive = make(map[string]bool)
-		for _, peer := range inv.members {
-			if peer.cluster != cluster {
-				continue
-			}
-			s.Members = append(s.Members, peer.name)
-			if peer.roleDeclared {
-				s.DeclaredActive[peer.name] = peer.active
+		s.Cluster, s.EvaluatedMember = cluster, m.name
+		s.DeclaredRoles = make(map[string]MemberRole)
+		for _, peer := range group.members {
+			s.Members = append(s.Members, peer.Name)
+			if peer.DeclaredRole != RoleUnspecified {
+				s.DeclaredRoles[peer.Name] = peer.DeclaredRole
 			}
 		}
 		out = append(out, s)

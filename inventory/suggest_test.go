@@ -11,7 +11,7 @@ import (
 
 // bridged is a transparent firewall: l2-trust and l2-untrust bridge two
 // ports, the only routed interface is the management port.
-func bridged(t *testing.T, rules ...firemon.SecurityRule) *firemon.Firewall {
+func bridged(t *testing.T, rules ...firemon.SecurityRuleSpec) *firemon.Firewall {
 	t.Helper()
 	cfg := &firemon.Config{
 		Vendor:         firemon.VendorHillstone,
@@ -32,8 +32,8 @@ func bridged(t *testing.T, rules ...firemon.SecurityRule) *firemon.Firewall {
 	return fw
 }
 
-func zoneRule(id, from, to, src, dst string) firemon.SecurityRule {
-	r := firemon.SecurityRule{ID: id, Action: firemon.ActionPermit, From: []string{from}, To: []string{to}}
+func zoneRule(id, from, to, src, dst string) firemon.SecurityRuleSpec {
+	r := firemon.SecurityRuleSpec{ID: id, Action: firemon.ActionPermit, From: []string{from}, To: []string{to}}
 	if src != "" {
 		r.Source = []firemon.AddressRef{firemon.InlineAddress(firemon.PrefixEntry(netip.MustParsePrefix(src)))}
 	}
@@ -90,11 +90,11 @@ func TestSuggestZones_DistinctRules(t *testing.T) {
 	another := zoneRule("two", "l2-untrust", "l2-trust", "", "192.0.2.8/32")
 	for _, tc := range []struct {
 		name       string
-		rules      []firemon.SecurityRule
+		rules      []firemon.SecurityRuleSpec
 		confidence string
 	}{
-		{"one rule on both sides of the zone", []firemon.SecurityRule{repeated}, "none"},
-		{"two distinct rules", []firemon.SecurityRule{repeated, another}, "high"},
+		{"one rule on both sides of the zone", []firemon.SecurityRuleSpec{repeated}, "none"},
+		{"two distinct rules", []firemon.SecurityRuleSpec{repeated, another}, "high"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

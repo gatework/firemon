@@ -195,7 +195,7 @@ func TestOrderRechecksPublishedPortOnBothVendors(t *testing.T) {
 			// The original mapping survives drift, while one client now hits a
 			// higher-priority isolation rule. Both actual decisions must be visible.
 			changed := fw.Config()
-			deny := firemon.SecurityRule{ID: "isolation", Name: "restricted client", Action: firemon.ActionDeny, Source: []firemon.AddressRef{firemon.InlineAddress(firemon.HostEntry(netip.MustParseAddr("203.0.113.2")))}}
+			deny := firemon.SecurityRuleSpec{ID: "isolation", Name: "restricted client", Action: firemon.ActionDeny, Source: []firemon.AddressRef{firemon.InlineAddress(firemon.HostEntry(netip.MustParseAddr("203.0.113.2")))}}
 			changed.Rules = slices.Insert(changed.Rules, 0, deny)
 			m.observation.Firewall, err = firemon.Compile(changed)
 			if err != nil {

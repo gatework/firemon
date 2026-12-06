@@ -119,8 +119,8 @@ func ports(r Rule, books map[string]Book) ([]firemon.ServiceEntry, bool) {
 	return entries, len(entries) > 0
 }
 
-func nativeRule(r Rule, books map[string]Book, version string) firemon.SecurityRule {
-	spec := firemon.SecurityRule{ID: r.UUID, Description: r.Description}
+func nativeRule(r Rule, books map[string]Book, version string) firemon.SecurityRuleSpec {
+	spec := firemon.SecurityRuleSpec{ID: r.UUID, Description: r.Description}
 	issues := slices.Clone(r.Unsupported)
 	var ok bool
 	if spec.Source, ok = addresses(r.SourceType, r.Source, books, version); !ok {

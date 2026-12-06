@@ -8,7 +8,7 @@ import "slices"
 // defines before it uses. Objects without recorded text (predefined ones)
 // are left out. False when the rule has no recorded text.
 func (c *Config) RuleSource(id string) ([]string, bool) {
-	i := slices.IndexFunc(c.Rules, func(r SecurityRule) bool { return r.ID == id })
+	i := slices.IndexFunc(c.Rules, func(r SecurityRuleSpec) bool { return r.ID == id })
 	if i < 0 {
 		return nil, false
 	}
@@ -16,20 +16,41 @@ func (c *Config) RuleSource(id string) ([]string, bool) {
 	if !ok || len(rule) == 0 {
 		return nil, false
 	}
-	r := c.Rules[i]
+	return append(c.RuleObjectSource(c.Rules[i]), rule...), true
+}
+
+// RuleObjectSource returns the recorded definitions referenced by a rule,
+// with group members before groups. Built-in objects have no definition.
+func (c *Config) RuleObjectSource(r SecurityRuleSpec) []string {
 	w := sourceWriter{c: c, seen: map[string]bool{}}
-	for _, a := range slices.Concat(r.Source, r.Destination) {
-		if a.Name != "" {
-			w.address(a.Name)
-		}
-	}
+	w.operands(r.Source, r.Destination)
 	for _, s := range r.Services {
 		w.service(s)
 	}
 	if r.Schedule != "" {
 		w.emit(SourceSchedule, r.Schedule)
 	}
-	return append(w.out, rule...), true
+	return w.out
+}
+
+// NATObjectSource returns the recorded address and service definitions used
+// by a native NAT rule, including its translated addresses.
+func (fw *Firewall) NATObjectSource(rule *NATRule, mapping *StaticMapping) []string {
+	w := sourceWriter{c: fw.cfg, seen: map[string]bool{}}
+	if rule != nil {
+		r := rule.Spec()
+		w.operands(r.Source, r.Destination, r.TranslatedSource.Addresses, r.TranslatedDestination.Addresses)
+		if name := r.TranslatedSource.InterfaceAddressObject; name != "" {
+			w.address(name)
+		}
+		for _, service := range r.Services {
+			w.service(service)
+		}
+	} else if mapping != nil {
+		s := mapping.Spec()
+		w.operands([]AddressRef{s.Real, s.Mapped})
+	}
+	return w.out
 }
 
 // sourceWriter collects object text in definition order.
@@ -37,6 +58,16 @@ type sourceWriter struct {
 	c    *Config
 	seen map[string]bool
 	out  []string
+}
+
+func (w *sourceWriter) operands(lists ...[]AddressRef) {
+	for _, list := range lists {
+		for _, a := range list {
+			if a.Name != "" {
+				w.address(a.Name)
+			}
+		}
+	}
 }
 
 func (w *sourceWriter) address(name string) {

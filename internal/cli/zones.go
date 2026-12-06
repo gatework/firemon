@@ -22,7 +22,7 @@ func newZonesCmd(o *options) *cobra.Command {
 			"取 IPv4 /8 至 /32 的前缀，细于 /16 的按 /16 汇总。每个网段至少需要 2 条不同策略，且达到该区域最高条数的 10%。\n" +
 			"名称含 untrust、outside、external、wan 或 internet 的区域视为外侧。无此名称时选策略涉及网段最多的区域。\n" +
 			"可信度 high 表示建议网段与外侧观察网段无重叠，low 表示有重叠，none 表示缺少达到门槛的内侧网段。",
-		Example: "  firemon zones suggest --environment lab --snapshot ID --topology fleet.yml",
+		Example: "  firemon config --suggest-zones --environment lab --snapshot ID --topology fleet.yml",
 		Args:    usageArgs(cobra.NoArgs),
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if o.profile == nil && o.fixedSet == nil {
@@ -59,7 +59,7 @@ func printZoneSuggestions(p *printer, ss []inventory.Suggestion) {
 		if len(s.Members) > 1 {
 			p.f("  # 推断依据：成员 %q 的配置\n", s.EvaluatedMember)
 		}
-		if len(s.Members) > 1 && len(s.DeclaredActive) < len(s.Members) {
+		if len(s.Members) > 1 && len(s.DeclaredRoles) < len(s.Members) {
 			p.f("  # 清单缺少成员的主备角色，请核对设备状态后填写。\n")
 		}
 		for i, name := range s.Members {
@@ -75,11 +75,7 @@ func printSuggestedMember(p *printer, s inventory.Suggestion, i int, name string
 	if s.Cluster != name || len(s.Members) > 1 {
 		p.f("    cluster: %q\n", s.Cluster)
 	}
-	if active, declared := s.DeclaredActive[name]; declared {
-		role := "backup"
-		if active {
-			role = "active"
-		}
+	if role := s.DeclaredRoles[name]; role != inventory.RoleUnspecified {
 		p.f("    role: %s\n", role)
 	}
 	if len(s.Zones) == 0 {

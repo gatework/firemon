@@ -7,11 +7,9 @@ import (
 	"github.com/gatework/firemon"
 )
 
-// predefinedServices is the default StoneOS 5.5 service book. It holds the
-// predefined names whose ports are protocol standards (IANA) or confirmed
-// on devices (HTTP-EXT: tcp/80 and tcp/443); names whose ports are not
-// known are left out so rules using them stay undecidable until
-// Options.Services supplies the book observed on the device.
+// predefinedServices contains the fully named services observed in the
+// StoneOS "show service predefined" table. Options.Services supplies
+// model-specific variations. A truncated CLI name cannot be referenced.
 //
 //go:embed predefined_services.json
 var predefinedServices []byte

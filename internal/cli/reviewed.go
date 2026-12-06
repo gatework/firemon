@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"github.com/gatework/netops/device"
 	roster "github.com/gatework/netops/inventory"
 	"github.com/gatework/netops/store/disk"
+	"github.com/gatework/netops/term"
 
 	"github.com/gatework/firemon"
 	"github.com/gatework/firemon/adapter/netconnector"
@@ -59,8 +61,31 @@ func (o *options) exportPlan(cmd *cobra.Command, dir string, t fleetCluster, pla
 	if _, err := disk.WriteFile(cmd.Context(), path, append(b, '\n')); err != nil {
 		return "", err
 	}
-	cmd.PrintErrln("已导出设备方案", path)
+	o.printReviewCommand(cmd, "change", "--show", path)
 	return path, nil
+}
+
+// Print a runnable handoff only for an artifact successfully written by this invocation.
+func (o *options) printReviewCommand(cmd *cobra.Command, command, action, path string) {
+	if o.json {
+		return
+	}
+	if strings.HasPrefix(path, "-") {
+		path = "./" + path
+	}
+	args := []string{cmp.Or(o.deps.Program, "firemon"), command, action, path}
+	if environment := cmp.Or(o.orderEnvironment(), o.read.Environment); environment != "" {
+		args = append(args, "--environment", environment)
+	}
+	if o.noSettings {
+		args = append(args, "--no-settings")
+	} else if cmd.Flags().Changed("settings") {
+		args = append(args, "--settings", o.settings)
+	}
+	if journal := stringFlag(cmd, "journal"); journal != "" {
+		args = append(args, "--journal", journal)
+	}
+	cmd.PrintErrln(term.ShellCommand(args))
 }
 
 // sealReview records the inventory identity and acquisition settings of the evaluated

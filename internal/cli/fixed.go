@@ -3,15 +3,14 @@ package cli
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/netip"
-	"time"
 
 	"github.com/gatework/firemon/adapter/netconnector"
 	"github.com/gatework/firemon/internal/bootstrap"
 	"github.com/gatework/firemon/internal/workflow"
 	"github.com/gatework/netops/cache"
 	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/store/archive"
 	"github.com/gatework/netops/store/snapshot"
 )
 
@@ -23,7 +22,11 @@ func (o *options) fixedMembers() ([]snapshot.Member, error) {
 	}
 	var rows []snapshot.Member
 	for _, row := range o.fixedSet.Manifest.Members {
-		if filter.Match(row.Device) && sel.Match(row.Device) {
+		alias := row.Device.Name
+		if m, ok := o.pinned.MemberByHost(row.Device.Mgmt); ok {
+			alias = m.Topology.Name
+		}
+		if filter.Match(row.Device) && sel.MatchNames(row.Device, alias) {
 			rows = append(rows, row)
 		}
 	}
@@ -34,35 +37,14 @@ func (o *options) fixedMembers() ([]snapshot.Member, error) {
 }
 
 func (o *options) readMember(ctx context.Context, host netip.Addr) (workflow.Loaded, bootstrap.Platform, error) {
-	raw, m, err := o.fixedSet.ReadConfig(ctx, host)
-	if err != nil {
+	if err := ctx.Err(); err != nil {
 		return workflow.Loaded{}, bootstrap.Platform{}, err
 	}
-	var loaded workflow.Loaded
-	var p bootstrap.Platform
-	v, _ := netconnector.FirewallVendor(m.Device.Platform)
-	book, err := o.serviceBook()
-	if err != nil {
-		return loaded, p, err
+	m, ok := o.pinned.MemberByHost(host)
+	if !ok || m.Config == nil {
+		return workflow.Loaded{}, bootstrap.Platform{}, fmt.Errorf("快照缺少 %s 可解析的配置", host)
 	}
-	p, err = platformFor(v, o.timezone, book)
-	if err != nil {
-		return loaded, p, err
-	}
-	reader := *o
-	reader.device.host = m.Device.Mgmt.String()
-	obs := archive.Observation{Text: raw, RecordedAt: m.ObservedAt, Cached: true}
-	row := readEvidence{Observation: obs, Device: m.Device.ID, Environment: o.fixedSet.Manifest.Environment}
-	row.Text = ""
-	loaded, p, err = reader.parseObservation(ctx, p, obs, &row)
-	if err == nil {
-		loaded.Evidence.Source = "snapshot"
-		loaded.Evidence.SnapshotID = o.fixedSet.ID
-		if m.TimeBasis != "observation" {
-			loaded.Evidence.CollectedAt = time.Time{}
-		}
-	}
-	return loaded, p, err
+	return workflow.Loaded{Raw: m.Raw, Host: m.Device.Mgmt.String(), Config: m.Config, Firewall: m.Firewall, Evidence: m.Evidence}, m.Platform, nil
 }
 
 func (o *options) loadFixed(ctx context.Context) (workflow.Loaded, bootstrap.Platform, device.Device, error) {

@@ -35,13 +35,13 @@ func TestStaticReturnFromObservedEgress(t *testing.T) {
 			if tc.split {
 				cfg.Routes = append(cfg.Routes, firemon.Route{VirtualRouter: "vr", Destination: prefix("172.16.0.10/32"), NextHop: netip.MustParseAddr("10.0.0.254")})
 			}
-			cfg.StaticNATs = []firemon.StaticNAT{{ID: "publish", Real: inline("172.16.0.10/32"), Mapped: inline("198.51.100.80/32"), Zones: []string{"untrust"}, Precedence: 2}}
+			cfg.StaticMappings = []firemon.StaticMappingSpec{{ID: "publish", Real: inline("172.16.0.10/32"), Mapped: inline("198.51.100.80/32"), Zones: []string{"untrust"}, Precedence: 2}}
 			if tc.override {
 				from := "dmz"
 				if tc.split {
 					from = "trust"
 				}
-				cfg.DynamicNATs = []firemon.DynamicNAT{{ID: "other-source", From: []string{from}, Source: []firemon.AddressRef{inline("172.16.0.10/32")}, Precedence: 1,
+				cfg.NATRules = []firemon.NATRuleSpec{{ID: "other-source", From: []string{from}, Source: []firemon.AddressRef{inline("172.16.0.10/32")}, Precedence: 1,
 					TranslatedSource: firemon.Translation{Mode: firemon.TranslationModeAddress, Addresses: []firemon.AddressRef{inline("198.51.100.99/32")}}}}
 			}
 			in := intent(t, "203.0.113.1", "172.16.0.10", "tcp/443")

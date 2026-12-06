@@ -16,12 +16,12 @@ import (
 	"github.com/gatework/netops/store/disk"
 
 	"github.com/gatework/firemon"
+	"github.com/gatework/firemon/access"
 	"github.com/gatework/firemon/adapter/netconnector"
 	"github.com/gatework/firemon/design"
 	"github.com/gatework/firemon/internal/bootstrap"
 	"github.com/gatework/firemon/inventory"
 	"github.com/gatework/firemon/planfile"
-	"github.com/gatework/firemon/report"
 )
 
 // A work order binds the original requests, including unchanged hops, to the
@@ -35,24 +35,24 @@ type workOrder struct {
 }
 
 type orderMember struct {
-	Cluster  string              `json:"cluster"`
-	Device   inventory.Device    `json:"device"`
-	Zone     string              `json:"timezone,omitempty"`
-	Services firemon.ServiceBook `json:"service_overrides,omitempty"`
-	Source   planfile.Source     `json:"source,omitzero"`
-	Vendor   firemon.Vendor      `json:"vendor"`
-	Expected evidence.Digest     `json:"expected"`
-	File     string              `json:"plan_file,omitempty"`
-	Digest   evidence.Digest     `json:"plan_digest,omitempty"`
+	Cluster          string              `json:"cluster"`
+	Device           inventory.Device    `json:"device"`
+	TimeZone         string              `json:"timezone,omitempty"`
+	ServiceOverrides firemon.ServiceBook `json:"service_overrides,omitempty"`
+	Source           planfile.Source     `json:"source,omitzero"`
+	Vendor           firemon.Vendor      `json:"vendor"`
+	Expected         evidence.Digest     `json:"expected"`
+	File             string              `json:"plan_file,omitempty"`
+	Digest           evidence.Digest     `json:"plan_digest,omitempty"`
 }
 
 type orderRow struct {
-	Premises        []report.Premise `json:"premises,omitempty"`
+	Premises        []access.Premise `json:"premises,omitempty"`
 	Ticket          ticket           `json:"ticket"`
 	DependsOn       []string         `json:"depends_on,omitempty"`
 	DependencyLines []int            `json:"depends_on_lines,omitempty"`
 	Hops            []orderHop       `json:"hops,omitempty"`
-	Inside          []report.Inside  `json:"inside,omitempty"`
+	Inside          []access.Inside  `json:"inside,omitempty"`
 }
 
 type orderHop struct {
@@ -122,7 +122,7 @@ func (o *options) exportOrder(cmd *cobra.Command, dir string, inv *inventory.Inv
 	for _, res := range results {
 		res.Report.WorkOrder = path
 	}
-	cmd.PrintErrln("整单复核文件", path)
+	o.printReviewCommand(cmd, "order", "--verify", path)
 	return nil
 }
 
@@ -130,7 +130,7 @@ func (o *options) orderMember(cmd *cobra.Command, t fleetCluster, artifact strin
 	if len(t.Devices) == 0 || !t.Devices[0].Evaluated {
 		return orderMember{}, fmt.Errorf("%s 缺少已评估的物理成员", t.Name)
 	}
-	member := orderMember{Cluster: t.Name, Device: t.Devices[0], Vendor: t.Platform.Vendor, Zone: t.Firewall.Location().String(), Services: t.Platform.ServiceOverrides, Expected: evidence.Digest(t.Firewall.Fingerprint())}
+	member := orderMember{Cluster: t.Name, Device: t.Devices[0], Vendor: t.Platform.Vendor, TimeZone: t.Firewall.Location().String(), ServiceOverrides: t.Platform.ServiceOverrides, Expected: evidence.Digest(t.Firewall.Fingerprint())}
 	if artifact != "" {
 		doc, err := loadOrderPlan(cmd.Context(), artifact)
 		if err != nil {

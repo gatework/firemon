@@ -191,7 +191,7 @@ func inspectionLines(p string, inspection []string) []string {
 }
 
 // ruleOptions writes the attributes that do not match addresses.
-func ruleOptions(p string, r firemon.SecurityRule) []string {
+func ruleOptions(p string, r firemon.SecurityRuleSpec) []string {
 	var out []string
 	switch r.Scope {
 	case firemon.ZoneScopeIntra:
@@ -342,7 +342,7 @@ func renderNAT(c design.AddNAT) ([]string, error) {
 		}
 		kind := "dynamic-ip"
 		switch {
-		case c.Bidirectional:
+		case c.Bidirectional || t.StaticIP:
 			kind = "static-ip"
 		case t.PortTranslation:
 			kind = "dynamic-ip-and-port"

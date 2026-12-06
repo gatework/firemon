@@ -116,7 +116,7 @@ func AnalyzeContext(ctx context.Context, fw *firemon.Firewall, opts Options) (Re
 	r.Findings = append(r.Findings, noLog(fw, flagged)...)
 	position := map[string]int{}
 	for _, rule := range fw.Rules() {
-		position[rule.ID()] = rule.Position()
+		position[rule.ID()] = rule.RuleNumber()
 	}
 	slices.SortStableFunc(r.Findings, func(x, y Finding) int {
 		return cmp.Or(cmp.Compare(x.Category, y.Category), cmp.Compare(firstPosition(x, position), firstPosition(y, position)))

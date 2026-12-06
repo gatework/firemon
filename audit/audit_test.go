@@ -17,8 +17,8 @@ func inline(s string) []firemon.AddressRef {
 	return []firemon.AddressRef{firemon.InlineAddress(firemon.PrefixEntry(netip.MustParsePrefix(s)))}
 }
 
-func rule(id string, action firemon.Action, from, to []string, src, dst string, services ...string) firemon.SecurityRule {
-	r := firemon.SecurityRule{ID: id, Action: action, From: from, To: to, Services: services}
+func rule(id string, action firemon.Action, from, to []string, src, dst string, services ...string) firemon.SecurityRuleSpec {
+	r := firemon.SecurityRuleSpec{ID: id, Action: action, From: from, To: to, Services: services}
 	if src != "" {
 		r.Source = inline(src)
 	}
@@ -47,7 +47,7 @@ func TestRun(t *testing.T) {
 			{Name: "https", Entries: []firemon.ServiceEntry{firemon.PortEntry(traffic.ProtocolTCP, traffic.Port(443))}},
 			{Name: "ssh", Entries: []firemon.ServiceEntry{firemon.PortEntry(traffic.ProtocolTCP, traffic.Port(22))}},
 		},
-		Rules: []firemon.SecurityRule{
+		Rules: []firemon.SecurityRuleSpec{
 			rule("1", p, trust, dmz, "10.0.0.0/16", "172.16.0.0/24", "https"),
 			rule("2", p, trust, dmz, "10.0.1.0/24", "172.16.0.10/32", "https"), // redundant with 1
 			rule("3", d, nil, nil, "10.0.2.0/24", ""),                          // reachable: other services and zones
@@ -125,7 +125,7 @@ func TestH4_PolicyRouteObjectsAreUsed(t *testing.T) {
 
 func TestV1_IncompleteRuleIsReported(t *testing.T) {
 	t.Parallel()
-	cfg := &firemon.Config{Vendor: firemon.VendorHillstone, Rules: []firemon.SecurityRule{{ID: "6", Action: firemon.ActionPermit, Incomplete: "no source"}}}
+	cfg := &firemon.Config{Vendor: firemon.VendorHillstone, Rules: []firemon.SecurityRuleSpec{{ID: "6", Action: firemon.ActionPermit, Incomplete: "no source"}}}
 	fw, err := firemon.Compile(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -143,13 +143,13 @@ func TestV1_IncompleteRuleIsReported(t *testing.T) {
 func TestRun_ApplicationCoverage(t *testing.T) {
 	t.Parallel()
 	p, d := firemon.ActionPermit, firemon.ActionDeny
-	withApps := func(r firemon.SecurityRule, apps ...string) firemon.SecurityRule {
+	withApps := func(r firemon.SecurityRuleSpec, apps ...string) firemon.SecurityRuleSpec {
 		r.Conditions = []firemon.Condition{firemon.ApplicationCondition(apps...)}
 		return r
 	}
 	cfg := &firemon.Config{
 		Vendor: firemon.VendorHillstone,
-		Rules: []firemon.SecurityRule{
+		Rules: []firemon.SecurityRuleSpec{
 			withApps(rule("1", d, nil, nil, "10.0.0.0/8", ""), "SSH", "RDP"),
 			withApps(rule("2", d, nil, nil, "10.1.0.0/16", ""), "ssh"),  // covered by 1: same action
 			withApps(rule("3", p, nil, nil, "10.2.0.0/16", ""), "SSH"),  // covered by 1: opposite action

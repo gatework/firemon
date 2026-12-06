@@ -87,17 +87,17 @@ func (o Outcome) MarshalText() ([]byte, error) { return []byte(o.String()), nil 
 // Spaces are in policy terms: the addresses the rules match.
 type Decision struct {
 	// Rule is nil for the default action.
-	Rule    *firemon.Rule
+	Rule    *firemon.SecurityRule
 	Outcome Outcome
 	Space   traffic.Region
 	// Possible lists undecidable rules that might have matched this space
 	// before Rule did.
-	Possible []*firemon.Rule
+	Possible []*firemon.SecurityRule
 	// Assumed lists the rules taken not to match this space because a
 	// criterion the request did not give (user, URL category) is unknown:
 	// the premises of the decision. Conditional returns those that would
 	// change it.
-	Assumed []*firemon.Rule
+	Assumed []*firemon.SecurityRule
 	// FallbackOutcome is the outcome Rule (or the default action) gives. It equals
 	// Outcome unless a possible rule with a different action makes the
 	// outcome unknown.
@@ -112,9 +112,9 @@ type NATHit struct {
 	Side firemon.NATKind
 	// Translated is the rewritten address set.
 	Translated traffic.AddressSet
-	// Position is the rule's place in its NAT list (zero-based): NAT is
+	// RuleNumber is the one-based ordinal in the native NAT table. NAT is
 	// first-match in order, like security rules.
-	Position int
+	RuleNumber int
 	// Space is the traffic this rule translates or exempts on the path.
 	Space traffic.Region
 }
@@ -173,6 +173,7 @@ type Path struct {
 	Conditions []Condition
 	// PolicyRoute names the policy route that chose the egress, if any.
 	PolicyRoute string
+	natExit     *hop // policy-forwarded exit used during pre-NAT rule selection
 	// PolicyNextHop is the directly reachable gateway selected by that entry.
 	PolicyNextHop netip.Addr
 	// NATUncertain names NAT rules that may apply to this path but cannot
@@ -285,7 +286,7 @@ func (c Condition) String() string {
 
 // AppPorts records a rule whose service is application-default.
 type AppPorts struct {
-	Rule *firemon.Rule
+	Rule *firemon.SecurityRule
 	// Ports are the standard ports of the rule's applications.
 	Ports traffic.ServiceSet
 }

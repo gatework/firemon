@@ -20,7 +20,7 @@ import (
 // match it.
 func mergeable(ctx context.Context, fw *firemon.Firewall, flagged map[string]bool, at time.Time, budget int) (out []Finding, incomplete []string) {
 	rules := fw.Rules()
-	buckets := map[mergeClass][]*firemon.Rule{}
+	buckets := map[mergeClass][]*firemon.SecurityRule{}
 	var keys []mergeClass
 	for _, r := range rules {
 		if !mergeEligible(r, flagged, at) {
@@ -42,7 +42,7 @@ func mergeable(ctx context.Context, fw *firemon.Firewall, flagged map[string]boo
 	return out, incomplete
 }
 
-func mergeEligible(r *firemon.Rule, flagged map[string]bool, at time.Time) bool {
+func mergeEligible(r *firemon.SecurityRule, flagged map[string]bool, at time.Time) bool {
 	spec := r.Spec()
 	return !r.Ignored() && r.Decidable() && !r.Scheduled() && !r.ExpiredAt(at) && !flagged[r.ID()] &&
 		(r.Action() == firemon.ActionPermit || r.Action() == firemon.ActionDeny) &&
@@ -57,7 +57,7 @@ type treatment struct {
 	inspection string
 }
 
-func treatmentOf(r *firemon.Rule) treatment {
+func treatmentOf(r *firemon.SecurityRule) treatment {
 	spec := r.Spec()
 	return treatment{spec.Action, spec.Log, spec.Group, sortedNames(spec.Inspection)}
 }
@@ -71,7 +71,7 @@ type mergeClass struct {
 	criteria     string
 }
 
-func mergeKey(r *firemon.Rule) mergeClass {
+func mergeKey(r *firemon.SecurityRule) mergeClass {
 	s := r.Spec()
 	return mergeClass{treatmentOf(r), sortedNames(s.From), sortedNames(s.To), s.Scope,
 		sortedNames(r.Applications()), s.DefaultPorts, sortedNames(firemon.Criteria(s.Conditions))}
@@ -88,7 +88,7 @@ func sortedNames(names []string) string {
 
 // mergeBucket groups the rules of one bucket, each with the earliest rule
 // it can join.
-func mergeBucket(ctx context.Context, all, bucket []*firemon.Rule, budget int) (out []Finding, incomplete []string) {
+func mergeBucket(ctx context.Context, all, bucket []*firemon.SecurityRule, budget int) (out []Finding, incomplete []string) {
 	used := map[string]bool{}
 	for i, first := range bucket {
 		if used[first.ID()] {
@@ -149,8 +149,8 @@ func differing(a, b traffic.Space) (design.Field, bool) {
 // position of first: every rule in between that may match it decides it
 // the same way.
 // It stops, unsafe and incomplete, after budget rules in between.
-func orderSafe(all []*firemon.Rule, first, later *firemon.Rule, budget int) (safe, complete bool) {
-	between := all[first.Position()+1 : later.Position()]
+func orderSafe(all []*firemon.SecurityRule, first, later *firemon.SecurityRule, budget int) (safe, complete bool) {
+	between := all[first.RuleNumber() : later.RuleNumber()-1]
 	if len(between) > budget {
 		return false, false
 	}
@@ -168,7 +168,7 @@ func orderSafe(all []*firemon.Rule, first, later *firemon.Rule, budget int) (saf
 }
 
 // zonesMeet reports whether two rules can apply to a common zone pair.
-func zonesMeet(a, b *firemon.Rule) bool {
+func zonesMeet(a, b *firemon.SecurityRule) bool {
 	af, at := a.Zones()
 	bf, bt := b.Zones()
 	meet := func(x, y []string) bool {

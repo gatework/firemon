@@ -4,7 +4,10 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"net/netip"
 	"path/filepath"
+
+	"github.com/gatework/netops/device"
 
 	"github.com/spf13/cobra"
 
@@ -31,7 +34,18 @@ func (o *options) archivedFirewallMembers(cmd *cobra.Command) ([]backupMember, e
 	if err != nil {
 		return nil, err
 	}
-	records, err := topologyBackups(topology, dir.Records())
+	batchRecords := dir.Records()
+	if isFleetLookup(cmd) {
+		devices := make([]device.Device, len(batchRecords))
+		for i, record := range batchRecords {
+			devices[i] = record.Device()
+		}
+		topology, err = o.policyMembers(topology, devices)
+		if err != nil {
+			return nil, err
+		}
+	}
+	records, missing, err := topologyBackups(topology, batchRecords)
 	if err != nil {
 		return nil, err
 	}
@@ -41,20 +55,33 @@ func (o *options) archivedFirewallMembers(cmd *cobra.Command) ([]backupMember, e
 	}
 	verified := dir.Verification()
 	batch := filepath.Base(dir.Root())
-	var members []backupMember
+	members := make([]backupMember, 0, len(records))
+	for _, fw := range missing {
+		host, _ := netip.ParseAddr(fw.Host)
+		d := device.Device{ID: fw.Name, Name: fw.Name, Mgmt: host}
+		if sel.MayMatchKnown(d) && !sel.Excludes(d) && (!filter.Host.IsValid() || filter.Host == host) {
+			o.missingConfigs = append(o.missingConfigs, fw.Name)
+			o.fleetEvidence = append(o.fleetEvidence, readEvidence{Device: fw.Name, BackupBatch: batch, Source: cache.SourceUnavailable})
+		}
+	}
 	for _, r := range records {
 		d := r.Device()
 		if !sel.Match(d) || !filter.Match(d) {
 			continue
 		}
-		m, row, err := o.readArchivedFirewall(cmd.Context(), verified, r, batch)
+		if r.Status == backup.StatusMissing {
+			o.missingConfigs = append(o.missingConfigs, d.ID)
+			o.fleetEvidence = append(o.fleetEvidence, readEvidence{identity: d, Device: d.ID, View: d.Labels["view"], BackupBatch: batch, Source: cache.SourceUnavailable})
+			continue
+		}
+		m, row, err := o.readArchivedFirewall(cmd.Context(), verified, r, batch, cmd.Name() == "objects")
 		if err != nil {
 			return nil, err
 		}
 		members = append(members, m)
 		o.fleetEvidence = append(o.fleetEvidence, row)
 	}
-	if len(members) == 0 {
+	if len(members) == 0 && len(o.missingConfigs) == 0 && len(o.policyGaps) == 0 {
 		return nil, &usageError{fmt.Errorf("本地配置备份中没有符合选择条件的拓扑防火墙")}
 	}
 	if !o.json {
@@ -63,34 +90,36 @@ func (o *options) archivedFirewallMembers(cmd *cobra.Command) ([]backupMember, e
 	return members, nil
 }
 
-func topologyBackups(topology []yamlfile.Firewall, records []backup.Record) ([]backup.Record, error) {
+func topologyBackups(topology []yamlfile.Firewall, records []backup.Record) ([]backup.Record, []yamlfile.Firewall, error) {
 	identities := make([]backupMember, len(records))
 	for i, r := range records {
 		identities[i] = backupMember{name: cmp.Or(r.Name, r.Device().ID), host: r.Host.String()}
 	}
 	bindings, err := matchBackupMembers(identities, topology)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	byName := make(map[string]backup.Record, len(bindings))
 	for i, f := range bindings {
 		byName[f.Name] = records[i]
 	}
+	var absent []yamlfile.Firewall
 	selected := make([]backup.Record, 0, len(topology))
 	for _, f := range topology {
 		record, found := byName[f.Name]
 		if !found {
-			return nil, fmt.Errorf("本地 NetOps 备份缺少拓扑成员 %s，请核对设备名称或管理地址", f.Name)
+			absent = append(absent, f)
+			continue
 		}
 		if _, supported := netconnector.FirewallVendor(record.Device().Platform); !supported {
-			return nil, fmt.Errorf("拓扑成员 %s 的备份缺少受支持的防火墙平台", f.Name)
+			return nil, nil, fmt.Errorf("拓扑成员 %s 的备份缺少受支持的防火墙平台", f.Name)
 		}
 		selected = append(selected, record)
 	}
-	return selected, nil
+	return selected, absent, nil
 }
 
-func (o *options) readArchivedFirewall(ctx context.Context, v *backup.Verification, r backup.Record, batch string) (backupMember, readEvidence, error) {
+func (o *options) readArchivedFirewall(ctx context.Context, v *backup.Verification, r backup.Record, batch string, objects bool) (backupMember, readEvidence, error) {
 	d := r.Device()
 	row := readEvidence{identity: d, Device: d.ID, View: d.Labels["view"], Source: cache.SourceStored, BackupBatch: batch}
 	if r.Status != backup.StatusAvailable || !evidence.Digest(r.Digest).Valid() {
@@ -121,9 +150,18 @@ func (o *options) readArchivedFirewall(ctx context.Context, v *backup.Verificati
 	obs := row.Observation
 	obs.Text = body
 	loaded, p, err := reader.parseObservation(ctx, p, obs, &row)
+	m := backupMember{name: cmp.Or(d.Name, d.ID), host: reader.device.host, platform: p, view: d.Labels["view"], observation: checked.Digest}
+	if err != nil && objects && ctx.Err() == nil {
+		m.views, err = p.ParseViewsContext(ctx, body)
+		if err == nil {
+			row.Failure = ""
+			return m, row, nil
+		}
+	}
 	if err != nil {
 		return backupMember{}, row, err
 	}
 	loaded.Evidence.File = r.File
-	return backupMember{name: cmp.Or(d.Name, d.ID), host: reader.device.host, loaded: loaded, platform: p, ha: loaded.Config.HAEnabled}, row, nil
+	m.loaded, m.ha = loaded, loaded.Config.HAEnabled
+	return m, row, nil
 }

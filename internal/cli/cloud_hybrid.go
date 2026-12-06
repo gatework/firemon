@@ -16,6 +16,7 @@ import (
 )
 
 type hybridAccess struct {
+	TargetKind  string             `json:"target_kind"`
 	Physical    searchReport       `json:"physical"`
 	Cloud       *cloudAccessReport `json:"cloud,omitempty"`
 	Handoff     string             `json:"handoff"`
@@ -45,7 +46,7 @@ func (o *options) hybridSearch(cmd *cobra.Command, f checkFlags) error {
 		return &usageError{errors.New("跨边界交接需要 IP 地址和协议端口")}
 	}
 	if cloudSameEndpoint(req) {
-		return o.printSameCloudEndpoint(cmd, f, req)
+		return o.printSameCloudEndpoint(cmd, f, req, "hybrid")
 	}
 	f.format = o.format
 	a, err := o.answer(cmd, f, physical, platforms, fws, inputs)
@@ -57,7 +58,7 @@ func (o *options) hybridSearch(cmd *cobra.Command, f checkFlags) error {
 		return err
 	}
 	original := traffic.Space{Src: req.Src, Dst: req.Dst, Service: req.Service}
-	r := hybridAccess{Physical: a.rep, Verdict: "indeterminate", EvaluatedAt: f.evaluatedAt}
+	r := hybridAccess{TargetKind: "hybrid", Physical: a.rep, Verdict: "indeterminate", EvaluatedAt: f.evaluatedAt}
 	handoff, reason := hybridArrival(a.trace, original, s.Target)
 	r.Review = reason
 	evaluate := unprovenCloudFlow
@@ -231,9 +232,9 @@ func (o *options) printHybrid(cmd *cobra.Command, r *hybridAccess, view reportVi
 		}
 	}
 	deviceProse(p, view.markdown, func(out *printer) {
-		printPremises(out, r.Physical.Report, deviceLabels(r.Physical.Report), view.verbose)
+		printPremises(out, r.Physical.Assessment, deviceLabels(r.Physical.Assessment), view.verbose)
 		if !view.access {
-			printPendingScopes(out, r.Physical.Report)
+			printPendingScopes(out, r.Physical.Assessment)
 		}
 	})
 	for _, f := range r.Physical.Firewalls {

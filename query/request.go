@@ -14,49 +14,52 @@ var ErrEmptyRequest = errors.New("query: empty request")
 
 // Request is the traffic to evaluate.
 type Request struct {
-	Src     traffic.AddressSet
-	Dst     traffic.AddressSet
-	Service traffic.ServiceSet
+	Src     traffic.AddressSet `json:"src"`
+	Dst     traffic.AddressSet `json:"dst"`
+	Service traffic.ServiceSet `json:"service"`
 	// At is the instant schedules are evaluated at; zero means Options.Now.
-	At time.Time
+	At time.Time `json:"at,omitzero"`
 	// VirtualRouter selects the routing context; empty means the vendor
 	// default.
-	VirtualRouter string
+	VirtualRouter string `json:"virtual_router,omitempty"`
 	// FromZone and ToZone override zone discovery by routing, for transparent
 	// (layer-2) deployments and for asking about one zone pair.
-	FromZone string
-	ToZone   string
+	FromZone string `json:"from_zone,omitempty"`
+	ToZone   string `json:"to_zone,omitempty"`
 	// IngressInterface identifies the physical data-plane arrival when known.
-	IngressInterface string
+	IngressInterface string `json:"ingress_interface,omitempty"`
 	// DstDomains are destination domain names. Rules match them by their
 	// domain patterns; rules written with addresses only match them through
 	// Resolved, or are possible matches when the name is not resolved.
 	// Unresolved names leave through the default route.
-	DstDomains []string
+	DstDomains []string `json:"dst_domains,omitempty"`
 	// Resolved maps a domain name to its addresses, when known.
-	Resolved map[string][]netip.Addr
+	Resolved map[string][]netip.Addr `json:"resolved,omitempty"`
 	// domainRoute is the packet destination at this hop for one named
 	// target. A NAT hand-off may change it without changing the requested name.
 	domainRoute traffic.AddressSet
+	// natExit is the exit selected by policy forwarding for the original
+	// packet. A single NAT rulebase matches its destination zone and interface.
+	natExit *hop
 	// Applications are application names. Rules restricted to other
 	// applications do not match; with Service any, the application's
 	// default ports are evaluated.
-	Applications []string
+	Applications []string `json:"applications,omitempty"`
 	// Strict keeps rules by application, user and URL category possible
 	// matches when the request does not give those criteria, the
 	// conservative reading of ADR 0016. By default the request is taken to be the
 	// standard application of its ports (tcp/22 is SSH): rules restricted
 	// to other applications do not match, and each path records the
 	// application it assumed.
-	Strict bool
+	Strict bool `json:"strict,omitempty"`
 	// Users are the users, groups or roles the source is known to be. Rules
 	// that match by user are matched against them; with none given they are
 	// taken not to match, a premise every path records.
-	Users []string
+	Users []string `json:"users,omitempty"`
 	// URLCategories are the URL categories of the request, matched the same
 	// way. Rules by URL category never match traffic identified as an
 	// application that is not web traffic.
-	URLCategories []string
+	URLCategories []string `json:"url_categories,omitempty"`
 }
 
 // ForScope evaluates the operator's complete match criteria.
@@ -107,7 +110,7 @@ type Options struct {
 	// Activity tells, under ScheduleWorstCase, how each timed rule behaves
 	// over the evaluated period. Nil, or a rule it does not know, is
 	// ActivityPartial.
-	Activity func(*firemon.Rule) Activity
+	Activity func(*firemon.SecurityRule) Activity
 }
 
 // ScheduleMode tells how scheduled rules take part in evaluation.

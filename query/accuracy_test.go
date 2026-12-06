@@ -18,7 +18,7 @@ func TestPolicyRouteAfterDNATKeepsOriginalService(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			cfg := lab(firemon.AddressStageOriginal, permit("web", "trust", "dmz", "", "", "http", "reply"), permit("secure", "trust", "untrust", "", "", "https", "echo"))
-			cfg.DynamicNATs = []firemon.DynamicNAT{{ID: "publish", Destination: []firemon.AddressRef{inline("198.51.100.8/32")},
+			cfg.NATRules = []firemon.NATRuleSpec{{ID: "publish", Destination: []firemon.AddressRef{inline("198.51.100.8/32")},
 				TranslatedDestination: firemon.Translation{Mode: firemon.TranslationModeAddress, Addresses: []firemon.AddressRef{inline("172.16.0.5/32")}, Port: tc.port}}}
 			cfg.Services = append(cfg.Services,
 				firemon.Service{Name: "echo", Entries: []firemon.ServiceEntry{firemon.PortEntry(traffic.ProtocolICMP, traffic.ICMPRange(8, 0, 255))}},
@@ -47,7 +47,7 @@ func TestPolicyRouteAfterDNATKeepsOriginalService(t *testing.T) {
 func TestSourceNATForOnlyOneService(t *testing.T) {
 	t.Parallel()
 	cfg := lab(firemon.AddressStageTranslated, permit("1", "", "", "", "", ""))
-	cfg.DynamicNATs = []firemon.DynamicNAT{{ID: "nat-http", Services: []string{"http"},
+	cfg.NATRules = []firemon.NATRuleSpec{{ID: "nat-http", Services: []string{"http"},
 		TranslatedSource: firemon.Translation{Mode: firemon.TranslationModeAddress, Addresses: []firemon.AddressRef{inline("192.0.2.10/32")}}}}
 	r := req(t, "10.0.0.9", "203.0.113.208", "tcp/80,tcp/443")
 	res := queryOne(t, cfg, r)
@@ -68,7 +68,7 @@ func TestSourceNATForOnlyOneService(t *testing.T) {
 func TestOriginalPartRestoresDNATDestinationAndPort(t *testing.T) {
 	t.Parallel()
 	cfg := lab(firemon.AddressStageTranslated, permit("web", "", "", "", ""))
-	cfg.DynamicNATs = []firemon.DynamicNAT{
+	cfg.NATRules = []firemon.NATRuleSpec{
 		{ID: "publish", Destination: []firemon.AddressRef{inline("198.51.100.8/32")}, Services: []string{"http"},
 			TranslatedDestination: firemon.Translation{Mode: firemon.TranslationModeAddress, Addresses: []firemon.AddressRef{inline("172.16.0.5/32")}, Port: 8443}},
 	}
@@ -164,7 +164,7 @@ func TestM1_SourceDomainStaysUndecidableForDomainTargets(t *testing.T) {
 func TestM3_StaticSourceNATIsFirstMatch(t *testing.T) {
 	t.Parallel()
 	cfg := lab(firemon.AddressStageTranslated, permit("1", "", "", "", ""))
-	cfg.StaticNATs = []firemon.StaticNAT{
+	cfg.StaticMappings = []firemon.StaticMappingSpec{
 		{ID: "1", VirtualRouter: "vr", Real: inline("10.0.0.9/32"), Mapped: inline("198.51.100.9/32")},
 		{ID: "2", VirtualRouter: "vr", Real: inline("10.0.0.0/24"), Mapped: inline("198.51.100.0/24")},
 	}
@@ -190,14 +190,14 @@ func TestNATTranslationAddressFamily(t *testing.T) {
 					if compatible {
 						pool.Addresses = append(pool.Addresses, inline("172.16.0.7/32"))
 					}
-					n := firemon.DynamicNAT{ID: "mapping"}
+					n := firemon.NATRuleSpec{ID: "mapping"}
 					if side == firemon.NATKindSource {
 						n.TranslatedSource = pool
 					} else {
 						n.TranslatedDestination = pool
 						cfg.Routes = nil // Only the compatible backend has a route.
 					}
-					cfg.DynamicNATs = []firemon.DynamicNAT{n}
+					cfg.NATRules = []firemon.NATRuleSpec{n}
 					res := queryOne(t, cfg, req(t, "10.0.0.9", "198.51.100.7", "tcp/443"))
 					if len(res.Paths) != 1 {
 						t.Fatalf("compatible %v: got %d paths, verdict %v", compatible, len(res.Paths), res.Verdict)
@@ -257,7 +257,7 @@ func TestUncertainStaticMapping(t *testing.T) {
 				if tc.noRoute {
 					cfg.Routes = nil
 				}
-				cfg.StaticNATs = []firemon.StaticNAT{{ID: "one-to-one", Real: tc.real, Mapped: tc.mapped, From: []string{"trust"}, Zones: []string{"untrust"}, Disabled: tc.disabled}}
+				cfg.StaticMappings = []firemon.StaticMappingSpec{{ID: "one-to-one", Real: tc.real, Mapped: tc.mapped, From: []string{"trust"}, Zones: []string{"untrust"}, Disabled: tc.disabled}}
 				r := queryOne(t, cfg, req(t, tc.src, tc.dst, "tcp/443"))
 				if len(r.Paths) != 1 {
 					t.Fatalf("expected a path, got %v", r)
@@ -285,7 +285,7 @@ func TestPartialUncertainSourceNAT(t *testing.T) {
 			pool := func(s string, port uint16) firemon.Translation {
 				return firemon.Translation{Mode: firemon.TranslationModeAddress, Addresses: []firemon.AddressRef{inline(s)}, Port: port}
 			}
-			cfg.DynamicNATs = []firemon.DynamicNAT{
+			cfg.NATRules = []firemon.NATRuleSpec{
 				{ID: "web", Services: []string{"http"}, TranslatedDestination: pool("172.16.0.5/32", 443)},
 				{ID: "family", Source: []firemon.AddressRef{inline("10.0.0.9/32")}, Destination: []firemon.AddressRef{inline("172.16.0.5/32")}, Services: []string{"https"}, TranslatedSource: pool("2001:db8::7/128", 0)},
 				{ID: "fallback", TranslatedSource: pool("192.0.2.7/32", 0)},
@@ -336,5 +336,26 @@ func TestPartialUncertainSourceNAT(t *testing.T) {
 				t.Fatalf("path budget: %+v, %v", limited, err)
 			}
 		})
+	}
+}
+
+func TestUnresolvedDomainKeepsPolicyRouteIPBounds(t *testing.T) {
+	cfg := lab(firemon.AddressStageOriginal, permit("unrelated", "trust", "dmz", "", "192.0.2.0/24"), permit("fallback", "", "", "", ""))
+	cfg.PolicyBindings = []firemon.PolicyBinding{{Zone: "trust", Policy: "split"}}
+	cfg.PolicyRoutes = []firemon.PolicyRoute{{Policy: "split", ID: "7", Interface: "e2", Destination: []firemon.AddressRef{inline("198.51.100.0/24")}}}
+	r := req(t, "10.0.0.9", "198.51.100.1", "tcp/443")
+	r.Dst, r.DstDomains = traffic.AddressSet{}, []string{"target.example"}
+	res := queryOne(t, cfg, r)
+	bound := req(t, "10.0.0.9", "198.51.100.0/24", "tcp/443").Dst
+	if len(res.Paths) != 2 {
+		t.Fatalf("paths %d", len(res.Paths))
+	}
+	for _, p := range res.Paths {
+		if len(p.Conditions) != 1 || (p.To == "dmz" && !p.Policy.Dst.Equal(bound)) || (p.To != "dmz" && p.Policy.Dst.Overlaps(bound)) {
+			t.Fatalf("inconsistent destination bound for %s: %s", p.To, p.Policy.Dst)
+		}
+		if len(p.Decisions) != 1 || len(p.Decisions[0].Possible) != 0 || p.Decisions[0].Rule.ID() != "fallback" {
+			t.Fatalf("unexpected first match for %s", p.To)
+		}
 	}
 }

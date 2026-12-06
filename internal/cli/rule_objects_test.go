@@ -5,8 +5,8 @@ import (
 	"testing"
 
 	"github.com/gatework/firemon"
+	"github.com/gatework/firemon/access"
 	"github.com/gatework/firemon/design"
-	"github.com/gatework/firemon/report"
 )
 
 func TestPolicyObjectsKeepNamespacesAndUnresolvedReferences(t *testing.T) {
@@ -16,13 +16,13 @@ func TestPolicyObjectsKeepNamespacesAndUnresolvedReferences(t *testing.T) {
 	p := &printer{w: &out}
 	// A missing address in the snapshot and a valid service can share the
 	// name of an address that the proposed change creates.
-	r := report.RuleDetail{
-		Source:   []report.Object{{Name: "shared", Missing: true}},
-		Services: []report.Object{{Name: "shared", Values: []string{"tcp/443"}}},
+	r := access.RuleDetail{
+		Source:   []access.Object{{Name: "shared", Missing: true}},
+		Services: []access.Object{{Name: "shared", Values: []string{"tcp/443"}}},
 	}
 	s.printBefore(p, "", r, false)
-	r.Source[0] = report.Object{Name: "shared", Values: []string{"192.0.2.1"}}
-	r.Destination = []report.Object{{Name: "parent", Group: true, Members: []report.Object{
+	r.Source[0] = access.Object{Name: "shared", Values: []string{"192.0.2.1"}}
+	r.Destination = []access.Object{{Name: "parent", Group: true, Members: []access.Object{
 		{Name: "empty", Group: true}, {Name: "empty", Group: true, Reference: "previous"}, {Name: "parent", Reference: "cycle"},
 	}}}
 	s.printBefore(p, "", r, true)
@@ -37,17 +37,17 @@ func TestPolicyObjectsKeepNamespacesAndUnresolvedReferences(t *testing.T) {
 func TestPolicyReferencesRetainWildcardScope(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
-		obj      report.Object
+		obj      access.Object
 		wildcard bool
 		want     string
 	}{
-		{report.Object{Name: "Any", Values: []string{"0.0.0.0/0"}}, true, "Any（0.0.0.0/0）"},
-		{report.Object{Name: "Any", Values: []string{"0.0.0.0/0", "::/0"}}, true, "Any（0.0.0.0/0、::/0）"},
-		{report.Object{Name: "Any", Values: []string{"any"}}, true, "Any（any）"},
-		{report.Object{Name: "Any", Values: []string{"192.0.2.0/24"}}, false, "Any"},
-		{report.Object{Values: []string{"application-default"}}, false, "application-default"},
+		{access.Object{Name: "Any", Values: []string{"0.0.0.0/0"}}, true, "Any（0.0.0.0/0）"},
+		{access.Object{Name: "Any", Values: []string{"0.0.0.0/0", "::/0"}}, true, "Any（0.0.0.0/0、::/0）"},
+		{access.Object{Name: "Any", Values: []string{"any"}}, true, "Any（any）"},
+		{access.Object{Name: "Any", Values: []string{"192.0.2.0/24"}}, false, "Any"},
+		{access.Object{Values: []string{"application-default"}}, false, "application-default"},
 	} {
-		if wildcardObject(tc.obj) != tc.wildcard || ruleReferences([]report.Object{tc.obj}, true) != "除 "+tc.want+" 以外" {
+		if wildcardObject(tc.obj) != tc.wildcard || ruleReferences([]access.Object{tc.obj}, true) != "除 "+tc.want+" 以外" {
 			t.Errorf("unexpected wildcard or policy field for %+v", tc.obj)
 		}
 	}

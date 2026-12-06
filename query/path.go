@@ -2,6 +2,7 @@ package query
 
 import (
 	"cmp"
+	"iter"
 	"net/netip"
 	"slices"
 
@@ -47,25 +48,54 @@ func (e *search) pathsFromIngress(req Request, in hop, table *firemon.RoutingTab
 			return nil, traffic.AddressSet{}, false
 		}
 	}
-	for _, pc := range e.translate(base, in, table, req, unknownDst) {
-		for _, rt := range e.policyRoute(pc, in) {
-			outs, lost := e.routedEgress(req, table, rt, unknownDst)
-			unrouted = unrouted.Union(lost)
-			for _, out := range outs {
-				path := e.routedPath(in, out, rt)
-				if unknownDst && pc.dstHit == nil {
-					path.checkDomainSourceNAT()
+	for rt := range e.forwardNAT(base, in, table, req, unknownDst) {
+		outs, lost := e.routedEgress(req, table, rt, unknownDst)
+		unrouted = unrouted.Union(lost)
+		for _, out := range outs {
+			path := e.routedPath(in, out, rt)
+			if unknownDst && rt.piece.dstHit == nil {
+				path.checkDomainSourceNAT()
+			}
+			for part := range path.sourceParts(e.fw.Semantics().PolicyDestination) {
+				if !e.admit() {
+					return paths, unrouted, true
 				}
-				for part := range path.sourceParts(e.fw.Semantics().PolicyDestination) {
-					if !e.admit() {
-						return paths, unrouted, true
-					}
-					paths = append(paths, part)
-				}
+				paths = append(paths, part)
 			}
 		}
 	}
 	return paths, unrouted, false
+}
+
+// A single NAT table uses the forwarding decision for the original packet.
+// DNAT can then require a second route lookup for the translated destination.
+// Separate NAT tables route the destination-translated packet before SNAT.
+func (e *search) forwardNAT(base traffic.Space, in hop, table *firemon.RoutingTable, req Request, unknownDst bool) iter.Seq[routed] {
+	return func(yield func(routed) bool) {
+		if e.fw.Semantics().NATOrder == firemon.NATOrderSingle {
+			for _, route := range e.policyRoute(natPiece{original: base, translated: base}, in) {
+				req.natExit = route.out
+				for _, piece := range e.translate(route.piece.original, in, table, req, unknownDst) {
+					rt := route
+					rt.piece, rt.natExit = piece, route.out
+					if piece.dstHit != nil && !piece.original.Dst.Equal(piece.translated.Dst) && (route.out == nil || route.out.iface != "") {
+						rt.out = nil
+					}
+					if !yield(rt) {
+						return
+					}
+				}
+			}
+			return
+		}
+		for _, piece := range e.translate(base, in, table, req, unknownDst) {
+			for _, rt := range e.policyRoute(piece, in) {
+				if !yield(rt) {
+					return
+				}
+			}
+		}
+	}
 }
 
 // families splits a request into its IPv4 and IPv6 parts. Traffic always
@@ -116,9 +146,6 @@ func (e *Engine) path(in, out hop, pc natPiece) Path {
 	if pc.srcHit != nil {
 		hit := *pc.srcHit
 		hit.Space = traffic.NewRegion(original)
-		if hit.Static != nil {
-			hit.Translated = hit.Static.ToMapped(original.Src)
-		}
 		e.recordSourceNAT(&p, hit, original.Src, out.iface)
 	}
 	if pc.srcHit == nil && e.fw.Semantics().NATOrder != firemon.NATOrderSingle {
@@ -155,8 +182,9 @@ func (e *Engine) routedEgress(req Request, table *firemon.RoutingTable, rt route
 func (e *Engine) routedPath(in, out hop, rt routed) Path {
 	p := e.path(in, out, rt.piece)
 	p.Conditions = rt.conditions
+	p.natExit = rt.natExit
+	p.PolicyRoute = rt.policy
 	if rt.out != nil {
-		p.PolicyRoute = rt.policy
 		p.PolicyNextHop = rt.out.nextHop
 	}
 	return p

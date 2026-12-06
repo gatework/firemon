@@ -16,6 +16,7 @@ import (
 )
 
 type cloudSearchReview struct {
+	TargetKind  string      `json:"target_kind"`
 	Verdict     string      `json:"verdict"`
 	Disposition string      `json:"disposition"`
 	Reasons     []string    `json:"reasons,omitempty"`
@@ -51,7 +52,7 @@ func (o *options) discoverCloudSearch(cmd *cobra.Command, f checkFlags) (bool, e
 		return true, o.discoveryReview(cmd, f, &req, []string{"自动定位云边界需要具体地址和协议端口。"})
 	}
 	if cloudSameEndpoint(req) {
-		return true, o.printSameCloudEndpoint(cmd, f, req)
+		return true, o.printSameCloudEndpoint(cmd, f, req, "cloud")
 	}
 	revealTargets := o.json || !f.noDesign || f.verbosity > 0
 	selected, reasons := o.cloudCandidates(cmd, inv.CloudTargets, req, revealTargets)
@@ -88,7 +89,7 @@ func (o *options) discoverCloudSearch(cmd *cobra.Command, f checkFlags) (bool, e
 }
 
 func (o *options) discoveryReview(cmd *cobra.Command, f checkFlags, req *intake.Request, reasons []string) error {
-	r := cloudSearchReview{Verdict: "indeterminate", Disposition: "review_required", Reasons: reasons, EvaluatedAt: f.evaluatedAt}
+	r := cloudSearchReview{TargetKind: "cloud", Verdict: "indeterminate", Disposition: "review_required", Reasons: reasons, EvaluatedAt: f.evaluatedAt}
 	if req != nil {
 		var err error
 		r.Flows, err = assessCloudFlows(*req, f.flowPage, r.Verdict, unprovenCloudFlow)

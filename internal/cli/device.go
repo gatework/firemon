@@ -30,10 +30,10 @@ type deviceFlags struct {
 
 func (d *deviceFlags) register(cmd *cobra.Command) {
 	f := cmd.PersistentFlags()
-	f.StringVar(&d.host, "host", "", "设备管理 IP，在线读取时用于 SSH，本地导入或方案导出时用于标识设备")
-	f.StringVar(&d.user, "ssh-user", "", "SSH 登录账号；密码从 "+envPassword+" 读取")
+	f.StringVar(&d.host, "host", "", "设备管理 `IP`，在线读取时用于 SSH，本地导入或方案导出时用于标识设备")
+	f.StringVar(&d.user, "ssh-user", "", "SSH 登录`账号`，密码从 "+envPassword+" 读取")
 	f.IntVar(&d.port, "port", 22, "设备 SSH 端口")
-	f.StringVar(&d.knownHosts, "known-hosts", "", "SSH known_hosts 文件（默认使用当前用户的）")
+	f.StringVar(&d.knownHosts, "known-hosts", "", "SSH known_hosts `文件`（默认使用当前用户的）")
 	f.DurationVar(&d.timeout, "command-timeout", 2*time.Minute, "单条设备命令的超时时间")
 }
 

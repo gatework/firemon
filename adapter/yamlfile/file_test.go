@@ -2,6 +2,7 @@ package yamlfile_test
 
 import (
 	"fmt"
+	"net/netip"
 	"slices"
 	"testing"
 
@@ -55,6 +56,7 @@ func TestParse_ZoneBindings(t *testing.T) {
     zones:
       - {zone: dmz, protected: true, networks: [172.16.0.0/24]}
       - {zone: untrust, networks: [0.0.0.0/0], exclude: [10.0.0.0/8]}
+      - {virtual_router: multi, networks: [0.0.0.0/0], exclude: [10.0.0.0/8]}
 `))
 	if err != nil {
 		t.Fatal(err)
@@ -67,11 +69,31 @@ func TestParse_ZoneBindings(t *testing.T) {
 	for i, b := range bs {
 		got[i] = fmt.Sprintf("%s %v %v %v", b.Zone, b.Protected, b.Networks, b.Exclude)
 	}
-	want := []string{"trust true [10.1.0.0/16] []", "dmz true [172.16.0.0/24] []", "untrust false [0.0.0.0/0] [10.0.0.0/8]"}
+	want := []string{"trust true [10.1.0.0/16] []", "dmz true [172.16.0.0/24] []", "untrust false [0.0.0.0/0] [10.0.0.0/8]", " false [0.0.0.0/0] [10.0.0.0/8]"}
 	if !slices.Equal(got, want) {
 		t.Fatalf("bindings %q", got)
 	}
 	if _, err := yamlfile.Parse([]byte("firewalls:\n  - name: fw1\n    zones: [{networks: [10.0.0.0/8]}]\n")); err == nil {
 		t.Fatal("a binding without a zone is refused")
+	}
+}
+
+func TestPeerNetworks(t *testing.T) {
+	f, err := yamlfile.Parse([]byte("firewalls: [{name: fw, zones: [{zone: inside, protected: true, networks: [192.0.2.0/24], peer_networks: [198.51.100.0/24]}]}]"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bs, err := f.ZoneBindings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		addr     string
+		excluded bool
+	}{{"198.51.100.2", false}, {"198.51.101.2", true}, {"2001:db8::1", true}} {
+		a := netip.MustParseAddr(tc.addr)
+		if got := slices.ContainsFunc(bs[0].ExcludePeers, func(p netip.Prefix) bool { return p.Contains(a) }); got != tc.excluded {
+			t.Errorf("excluded(%s) = %v", a, got)
+		}
 	}
 }

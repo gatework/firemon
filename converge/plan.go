@@ -136,7 +136,7 @@ type builder struct {
 	extend        []design.Change
 	deleteRules   map[string]bool
 	deleteObjects []objectDeletion
-	affected      []*firemon.Rule // rules whose traffic must keep its decisions
+	affected      []*firemon.SecurityRule // rules whose traffic must keep its decisions
 	merged        []mergeCheck
 }
 
@@ -269,7 +269,7 @@ func (b *builder) deleteObject(o firemon.ObjectRef) error {
 }
 
 // affect records a rule whose traffic must keep its decisions, once.
-func (b *builder) affect(r *firemon.Rule) {
+func (b *builder) affect(r *firemon.SecurityRule) {
 	if !slices.Contains(b.affected, r) {
 		b.affected = append(b.affected, r)
 	}
@@ -312,7 +312,7 @@ func (b *builder) changes() []design.Change {
 
 // verify compares each affected rule's possible traffic across all relevant
 // time states. Merged rules must also preserve the union of their matches.
-func verify(ctx context.Context, fw, after *firemon.Firewall, affected []*firemon.Rule, merged []mergeCheck, at time.Time, workers int) error {
+func verify(ctx context.Context, fw, after *firemon.Firewall, affected []*firemon.SecurityRule, merged []mergeCheck, at time.Time, workers int) error {
 	for _, m := range merged {
 		r, ok := after.Rule(m.keep)
 		if !ok || !(withinRegion(traffic.NewRegion(r.Match()), m.want) && withinRegion(m.want, traffic.NewRegion(r.Match()))) {
@@ -322,11 +322,11 @@ func verify(ctx context.Context, fw, after *firemon.Firewall, affected []*firemo
 	zones := zoneNames(fw.Config())
 	beforeEngine, afterEngine := query.New(fw, query.Options{}), query.New(after, query.Options{})
 	timed := slices.Concat(scheduledRules(fw), scheduledRules(after))
-	return parallel(ctx, affected, workers, func(r *firemon.Rule) error {
+	return parallel(ctx, affected, workers, func(r *firemon.SecurityRule) error {
 		if r.Ignored() || r.ExpiredAt(at) || r.Bound().IsEmpty() {
 			return nil
 		}
-		var relevant []*firemon.Rule
+		var relevant []*firemon.SecurityRule
 		for _, s := range timed {
 			if s.Bound().Overlaps(r.Bound()) && zonesMeet(s, r) {
 				relevant = append(relevant, s)
@@ -346,13 +346,13 @@ func verify(ctx context.Context, fw, after *firemon.Firewall, affected []*firemo
 }
 
 // scheduledRules are the rules with a schedule or a validity window.
-func scheduledRules(fw *firemon.Firewall) []*firemon.Rule {
-	return slices.DeleteFunc(fw.Rules(), func(r *firemon.Rule) bool { return !r.Scheduled() })
+func scheduledRules(fw *firemon.Firewall) []*firemon.SecurityRule {
+	return slices.DeleteFunc(fw.Rules(), func(r *firemon.SecurityRule) bool { return !r.Scheduled() })
 }
 
 // sameDecisions compares the decisions of rule r's traffic before and
 // after on every zone pair r applies to.
-func sameDecisions(ctx context.Context, before, after *query.Engine, r *firemon.Rule, zones []string, at time.Time) error {
+func sameDecisions(ctx context.Context, before, after *query.Engine, r *firemon.SecurityRule, zones []string, at time.Time) error {
 	for _, pair := range pairsOf(r, zones) {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -393,7 +393,7 @@ func treatmentRegions(p query.Path) map[disposition][]traffic.Space {
 // parallel runs check for every rule on a bounded number of goroutines and
 // returns the first error in rule order, so the result does not depend on
 // scheduling. The engines are safe for concurrent use.
-func parallel(ctx context.Context, rules []*firemon.Rule, workers int, check func(*firemon.Rule) error) error {
+func parallel(ctx context.Context, rules []*firemon.SecurityRule, workers int, check func(*firemon.SecurityRule) error) error {
 	workers = max(1, min(cmp.Or(workers, runtime.GOMAXPROCS(0)), len(rules)))
 	if workers == 1 {
 		for _, r := range rules {
@@ -444,7 +444,7 @@ type zonePair struct{ from, to string }
 
 // pairsOf lists the zone pairs a rule applies to; a rule for any zone is
 // checked on the zones that have interfaces.
-func pairsOf(r *firemon.Rule, zones []string) []zonePair {
+func pairsOf(r *firemon.SecurityRule, zones []string) []zonePair {
 	from, to := r.Zones()
 	if len(from) == 0 {
 		from = zones

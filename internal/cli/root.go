@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/gatework/firemon"
+	"github.com/gatework/firemon/configuration"
+	"github.com/gatework/firemon/inventory"
 	"github.com/gatework/netops/cli/cachecmd"
 	"github.com/gatework/netops/store/snapshot"
 
@@ -30,6 +32,8 @@ import (
 
 // Deps are the process resources the commands use.
 type Deps struct {
+	// Program is the executable used for copyable follow-up commands.
+	Program             string
 	operatorEnvironment string
 	// CloudClient supplies a scoped Cloud Firewall client. A nil factory uses the signed official SDK.
 	CloudClient func(region string) (workflow.CloudAPI, error)
@@ -72,11 +76,11 @@ func Run(ctx context.Context, args []string, deps Deps) (exitCode int) {
 	o := &options{deps: &deps}
 	root := o.root(ctx)
 	ncli.Configure(root)
-	root.SetArgs(args)
+	bindResultSchemas(root)
 	root.SetIn(deps.Stdin)
 	root.SetOut(deps.Stdout)
 	root.SetErr(deps.Stderr)
-	cmd, err := ncli.Execute(ctx, root)
+	cmd, err := executeCLI(ctx, root, args, deps.Program)
 	if o.readErr != nil && (err == nil || errors.Is(err, errNotAllowed) || errors.Is(err, errUndecided)) {
 		err = o.readErr
 	}
@@ -87,6 +91,9 @@ func Run(ctx context.Context, args []string, deps Deps) (exitCode int) {
 		if jsonOutput || format == "json" || dump {
 			err = errors.Join(err, writeResult(cmd, nil, []any{read.freshness}))
 		}
+	}
+	if action := changeAction(cmd); action != "" {
+		ncli.SetResultSchema(cmd, "firemon.change."+action+".v2")
 	}
 	ncli.ConfigureFailure(output, cmd, args, err)
 	code := ncli.ExitCode(err)
@@ -150,7 +157,10 @@ type options struct {
 	format           string
 	timezoneExplicit bool
 	fixedSet         *snapshot.Set
+	pinned           *configuration.SnapshotSet
 	fleetEvidence    []readEvidence
+	missingConfigs   []string
+	policyGaps       []inventory.CoverageGap
 	read             ncli.ReadOptions
 	readErr          error
 	profile          *nbootstrap.Environment
@@ -166,8 +176,9 @@ type options struct {
 	store           string
 	book            string
 	// inventoryFile holds the operator inventory.
-	inventoryFile string
-	timezone      string
+	inventoryFile  string
+	inlineTopology bool
+	timezone       string
 
 	// timezoneDefault reports no time zone chosen by flag, environment or
 	// settings: a configuration that names its own is read in it.
@@ -182,8 +193,8 @@ func (o *options) root(ctx context.Context) *cobra.Command {
 	deps := o.deps
 	root := &cobra.Command{
 		Use:           "firemon",
-		Short:         "防火墙策略查询、设计、收敛、迁移与下发（StoneOS、PAN-OS、阿里云云防火墙）",
-		Long:          "用设备配置或阿里云云防火墙策略表核查访问路径、设计和执行变更、收敛及迁移策略。\n从 search 核对访问。用 change --show 审阅设备方案，用 order verify 离线复核整张工单。",
+		Short:         "查询防火墙策略、核查流量并设计变更",
+		Long:          "用设备配置或阿里云云防火墙策略表核查访问路径、设计和执行变更、收敛及迁移策略。\n从 search 核对访问。用 change --show 审阅设备方案，用 order --verify 离线复核整张工单。",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}
@@ -220,16 +231,16 @@ func (o *options) root(ctx context.Context) *cobra.Command {
 	validate, _, _ := settingsCmd.Find([]string{"validate"})
 	validate.PreRunE = func(_ *cobra.Command, args []string) error {
 		if len(args) == 0 && o.noSettings {
-			return &usageError{errors.New("没有可校验的设置文件，请用 settings validate FILE 指定 YAML 文件")}
+			return &usageError{errors.New("没有可校验的设置文件，请用 settings --validate --settings 文件路径 指定 YAML 文件")}
 		}
 		return nil
 	}
-	root.AddCommand(settingsCmd)
-	root.AddCommand(newCacheCmd(o, cachecmd.Command), newCacheCmd(o, cachecmd.Snapshots), newCheckCmd(o), newNATCmd(o), newBlockCmd(o), newChangeCmd(o), newOrderCmd(o), newCollectCmd(o), newHitsCmd(o), newConvergeCmd(o), newHealthCmd(o), newZonesCmd(o), newAuditCmd(o), newMigrateCmd(o), newParseCmd(o), newServicesCmd(o), newUsageCmd(o)) //nolint:contextcheck // cobra hands the context to RunE through cmd.Context()
+	root.AddCommand(settingsCmd, &cobra.Command{Use: "config", Short: "查看配置、地址引用、预定义服务和区域网段"})
+	root.AddCommand(newCacheCmd(o, cachecmd.Command), newCacheCmd(o, cachecmd.Snapshots), newCheckCmd(o), newNATCmd(o), newBlockCmd(o), newChangeCmd(o), newOrderCmd(o), newCollectCmd(o), newHitsCmd(o), newConvergeCmd(o), newHealthCmd(o), newZonesCmd(o), newAuditCmd(o), newMigrateCmd(o), newParseCmd(o), newServicesCmd(o), newUsageCmd(o), newObjectsCmd(o)) //nolint:contextcheck // cobra hands the context to RunE through cmd.Context()
 	o.bindOperationFlags(root)
 	o.bindCloudCommands(root) //nolint:contextcheck // Registered Cobra callbacks consume the execution context from cmd.Context().
 	ncli.ApplySections(root,
-		ncli.Section{ID: "baseline", Title: "配置与设备基线", Commands: []string{"cache", "collect", "parse", "settings", "snapshot"}},
+		ncli.Section{ID: "baseline", Title: "配置与设备基线", Commands: []string{"cache", "collect", "config", "parse", "settings", "snapshot"}},
 		ncli.Section{ID: "access", Title: "访问核查与路径定位", Commands: []string{"search", "nat", "usage", "zones", "predefined-service"}},
 		ncli.Section{ID: "change", Title: "变更设计与复核", Commands: []string{"block", "change", "migrate", "order"}},
 		ncli.Section{ID: "audit", Title: "审计、收敛与命中分析", Commands: []string{"audit", "converge", "health", "hits"}},
@@ -282,7 +293,7 @@ func (o *options) effectiveZone(deviceZone string) string {
 }
 
 func platformFor(v firemon.Vendor, zone string, book firemon.ServiceBook) (bootstrap.Platform, error) {
-	loc, err := time.LoadLocation(zone)
+	loc, err := configuration.Location(zone)
 	if err != nil {
 		return bootstrap.Platform{}, &usageError{fmt.Errorf("时区 %q 无效，请用 --timezone 指定 IANA 名称，例如 Asia/Shanghai", zone)}
 	}

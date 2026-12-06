@@ -2,6 +2,7 @@ package inventory
 
 import (
 	"cmp"
+	"fmt"
 	"net/netip"
 	"slices"
 
@@ -15,6 +16,18 @@ type binding struct {
 	zone string
 	set  traffic.AddressSet
 	bits int
+}
+
+// LimitPeersTo restricts a protected binding to these peer networks, keeping
+// any exclusions already configured on the binding.
+func (z *ZoneBinding) LimitPeersTo(networks []netip.Prefix) {
+	outside := traffic.AnyAddress().Subtract(traffic.NewAddressSet(networks...))
+	z.ExcludePeers = append(z.ExcludePeers, outside.Prefixes()...)
+}
+
+type peerScope struct {
+	routingContext
+	zone string
 }
 
 // buildBindings indexes the zone of every bound network per cluster,
@@ -43,15 +56,55 @@ func (inv *Inventory) buildBindings(protections []Protection, zones []ZoneBindin
 			return nil, err
 		}
 	}
+	externalExclusions := map[peerScope]traffic.AddressSet{}
 	for _, z := range zones {
 		if err := add(z.Firewall, z.VirtualRouter, z.Zone, z.Networks, z.Exclude); err != nil {
 			return nil, err
+		}
+		if !z.Protected && len(z.Exclude) > 0 {
+			ctx, err := inv.contextOf(z.Firewall, z.VirtualRouter)
+			if err != nil {
+				return nil, err
+			}
+			excluded := traffic.NewAddressSet(z.Networks...).Intersect(traffic.NewAddressSet(z.Exclude...))
+			key := peerScope{ctx, z.ForProtectedZone}
+			externalExclusions[key] = externalExclusions[key].Union(excluded)
 		}
 	}
 	for c := range out {
 		slices.SortStableFunc(out[c], func(a, b binding) int { return cmp.Or(cmp.Compare(b.bits, a.bits), cmp.Compare(a.zone, b.zone)) })
 	}
-	return out, nil
+	return out, inv.applyPeerExclusions(out, externalExclusions)
+}
+
+func (inv *Inventory) applyPeerExclusions(out map[routingContext][]binding, externalExclusions map[peerScope]traffic.AddressSet) error {
+	// Keep an explicit exclusion distinct from an address with no inventory evidence.
+	// A positive binding in the same context can still place the address in a zone.
+	for key, excluded := range externalExclusions {
+		if key.zone != "" && !slices.ContainsFunc(inv.claims, func(c claim) bool {
+			return c.routingContext == key.routingContext && c.zone == key.zone && c.ownership == OwnershipDeclared
+		}) {
+			return fmt.Errorf("inventory: cluster %s VR %s has no protected zone %q", key.cluster, key.vr, key.zone)
+		}
+		for _, b := range out[key.routingContext] {
+			excluded = excluded.Subtract(b.set)
+		}
+		externalExclusions[key] = excluded
+	}
+	for i := range inv.claims {
+		c := &inv.claims[i]
+		excluded := externalExclusions[peerScope{c.routingContext, ""}].Union(externalExclusions[peerScope{c.routingContext, c.zone}])
+		if !excluded.IsEmpty() {
+			c.peers = c.peers.Union(excluded)
+			if c.ownership == OwnershipDerived {
+				c.set = c.set.Subtract(excluded)
+			}
+		}
+		if !c.peers.IsEmpty() && !slices.ContainsFunc(inv.peerSets, c.peers.Equal) {
+			inv.peerSets = append(inv.peerSets, c.peers)
+		}
+	}
+	return nil
 }
 
 // zonePart is the part of an address set in one zone; zone is empty for
@@ -248,4 +301,34 @@ func routeConflicts(fw *firemon.Firewall, result *query.Result, bound string, so
 		}
 	}
 	return conflicts
+}
+
+// BridgePolicyChecks evaluates declared layer-2 exits for a named destination
+// whose actual zone is unknown. These alternatives never enter the traced path.
+func (inv *Inventory) BridgePolicyChecks(g ZoneGap, req query.Request) ([]Crossing, error) {
+	m := inv.primary(g.Cluster)
+	if m == nil || g.Domain == "" || g.FromZone == "" || g.ToZone != "" || !halfBridged(m.fw, g.FromZone, g.ToZone) {
+		return nil, nil
+	}
+	ctx := m.context(g.VirtualRouter)
+	var family traffic.AddressSet
+	for _, ips := range []traffic.AddressSet{traffic.AnyIPv4(), traffic.AnyIPv6()} {
+		if g.Traffic.Src.Overlaps(ips) {
+			family = family.Union(ips.Intersect(g.Traffic.Dst))
+		}
+	}
+	var checks []Crossing
+	for _, exit := range inv.zonesOf(ctx, family) {
+		z, ok := m.fw.Zone(exit.zone)
+		if !ok || z.Mode != firemon.ZoneModeLayer2 || exit.zone == g.FromZone {
+			continue
+		}
+		part := Part{Src: g.Traffic.Src, DstDomains: []string{g.Domain}, Service: g.Traffic.Service, Applications: g.Applications, VirtualRouter: ctx.vr, IngressInterface: g.IngressInterface, FromZone: g.FromZone, ToZone: exit.zone}
+		c := Crossing{Cluster: g.Cluster, ClusterID: m.clusterID, Firewall: m.name, Devices: inv.Devices(g.Cluster), Members: inv.clusterMembers(g.Cluster), Parts: []Part{part}}
+		if err := c.evaluatePart(m, part, req); err != nil {
+			return nil, err
+		}
+		checks = append(checks, c)
+	}
+	return checks, nil
 }

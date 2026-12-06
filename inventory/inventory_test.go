@@ -22,7 +22,7 @@ type link struct {
 type route struct{ dst, hop string }
 
 // firewall builds a layer-3 firewall with one zone per interface.
-func firewall(t *testing.T, links []link, routes []route, rules ...firemon.SecurityRule) *firemon.Firewall {
+func firewall(t *testing.T, links []link, routes []route, rules ...firemon.SecurityRuleSpec) *firemon.Firewall {
 	t.Helper()
 	fw, err := newFirewall(links, routes, rules...)
 	if err != nil {
@@ -31,7 +31,7 @@ func firewall(t *testing.T, links []link, routes []route, rules ...firemon.Secur
 	return fw
 }
 
-func newFirewall(links []link, routes []route, rules ...firemon.SecurityRule) (*firemon.Firewall, error) {
+func newFirewall(links []link, routes []route, rules ...firemon.SecurityRuleSpec) (*firemon.Firewall, error) {
 	cfg := &firemon.Config{
 		Vendor:         firemon.VendorPaloAlto,
 		Semantics:      firemon.Semantics{InterzoneAction: firemon.ActionDeny, IntrazoneAction: firemon.ActionPermit, DefaultVirtualRouter: "vr"},
@@ -48,7 +48,7 @@ func newFirewall(links []link, routes []route, rules ...firemon.SecurityRule) (*
 	return firemon.Compile(cfg)
 }
 
-func lab(t *testing.T, coreRules ...firemon.SecurityRule) *inventory.Inventory {
+func lab(t *testing.T, coreRules ...firemon.SecurityRuleSpec) *inventory.Inventory {
 	t.Helper()
 	core := firewall(t,
 		[]link{{"c0", "transit", "10.0.0.2/30"}, {"c1", "users", "10.1.0.1/16"}, {"c2", "servers", "10.2.0.1/16"}},
@@ -56,7 +56,7 @@ func lab(t *testing.T, coreRules ...firemon.SecurityRule) *inventory.Inventory {
 	edge := firewall(t,
 		[]link{{"e0", "internet", "203.0.113.2/30"}, {"e1", "inside", "10.0.0.1/30"}},
 		[]route{{"0.0.0.0/0", "203.0.113.1"}, {"10.0.0.0/8", "10.0.0.2"}},
-		firemon.SecurityRule{ID: "out", From: []string{"inside"}, To: []string{"internet"}, Action: firemon.ActionPermit})
+		firemon.SecurityRuleSpec{ID: "out", From: []string{"inside"}, To: []string{"internet"}, Action: firemon.ActionPermit})
 	dc := firewall(t,
 		[]link{{"d0", "up", "192.168.9.2/30"}, {"d1", "racks", "192.168.10.1/24"}},
 		[]route{{"0.0.0.0/0", "192.168.9.1"}})
@@ -84,7 +84,7 @@ func names(t inventory.Trace) []string {
 
 func TestInventory_Locate(t *testing.T) {
 	t.Parallel()
-	webOut := firemon.SecurityRule{ID: "web", From: []string{"users"}, To: []string{"transit"}, Action: firemon.ActionPermit}
+	webOut := firemon.SecurityRuleSpec{ID: "web", From: []string{"users"}, To: []string{"transit"}, Action: firemon.ActionPermit}
 	tests := []struct {
 		name     string
 		inv      *inventory.Inventory
@@ -143,13 +143,90 @@ func TestNew_RejectsDuplicates(t *testing.T) {
 	}
 }
 
+func TestBackupCannotSupplyPolicyForItsCluster(t *testing.T) {
+	t.Parallel()
+	fw := firewall(t, nil, nil)
+	inv, err := inventory.New([]inventory.Member{{Name: "peer", Cluster: "site", DeclaredRole: inventory.RoleBackup, Firewall: fw}}, inventory.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if inv.Primary("site") != "" || inv.Firewall("site") != nil || len(inv.Clusters()) != 0 {
+		t.Fatalf("backup supplies policy: %q", inv.Primary("site"))
+	}
+	gap := inventory.CoverageGap{ClusterID: "site", Reason: inventory.MissingActiveMember}
+	if inv.MemberFirewall("peer") != fw || len(inv.Devices("site")) != 1 || inv.Devices("site")[0].Evaluated || !slices.Equal(inv.CoverageGaps(), []inventory.CoverageGap{gap}) {
+		t.Fatalf("physical evidence or missing-primary gap lost: %v, %v", inv.Devices("site"), inv.CoverageGaps())
+	}
+	req := request("10.1.0.4", "203.0.113.1", "tcp/443")
+	trace, err := inv.Locate(req)
+	if err != nil || trace.Verdict != query.VerdictIndeterminate || len(trace.Crossings) != 0 || !slices.Contains(trace.CoverageGaps, gap) {
+		t.Fatalf("policy from an unavailable active member: %+v, %v", trace, err)
+	}
+	nat, err := inv.LookupNAT(t.Context(), inventory.NATQuery{Address: req.Src})
+	if err != nil || nat.CheckedMembers != 0 || len(nat.Mappings) != 0 || !slices.Contains(nat.CoverageGaps, gap) {
+		t.Fatalf("NAT from an unavailable active member: %+v, %v", nat, err)
+	}
+	replayed, err := inv.Applied(nil)
+	if err != nil || !slices.Equal(replayed.CoverageGaps(), []inventory.CoverageGap{gap}) {
+		t.Fatalf("replaying inventory changed its coverage gaps: %v", err)
+	}
+}
+
+func TestUnavailableClusterCannotImplySingleDevicePlacement(t *testing.T) {
+	t.Parallel()
+	fw := firewall(t, []link{{"e0", "lan", "10.1.0.1/24"}, {"e1", "wan", "192.0.2.1/30"}}, nil)
+	inv, err := inventory.New([]inventory.Member{
+		{Name: "edge", Firewall: fw},
+		{Name: "peer", Cluster: "inner", DeclaredRole: inventory.RoleBackup, Firewall: fw},
+	}, inventory.Options{Zones: []inventory.ZoneBinding{
+		{Firewall: "peer", Zone: "lan", Networks: []netip.Prefix{netip.MustParsePrefix("198.51.100.0/24")}, Protected: true},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := request("198.51.100.1", "203.0.113.1", "tcp/443")
+	req.FromZone, req.ToZone = "lan", "wan"
+	trace, err := inv.Locate(req)
+	if err != nil || len(trace.Crossings) != 0 || trace.Verdict != query.VerdictIndeterminate {
+		t.Fatalf("unowned traffic assigned to a device: %+v, %v", trace, err)
+	}
+}
+
+func TestRosterUsesDeclaredRoleAndStableMemberOrder(t *testing.T) {
+	t.Parallel()
+	entries := []inventory.Membership{
+		{Name: "z", Cluster: "pair", DeclaredRole: inventory.RoleActive}, {Name: "a", Cluster: "pair", DeclaredRole: inventory.RoleBackup},
+		{Name: "second", Cluster: "historical"}, {Name: "first", Cluster: "historical"},
+		{Name: "unknown", Cluster: "incomplete"}, {Name: "standby", Cluster: "incomplete", DeclaredRole: inventory.RoleBackup},
+	}
+	r, err := inventory.NewRoster(entries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Primary("pair") != "z" || r.Primary("historical") != "first" || r.Primary("incomplete") != "" ||
+		r.PolicyCandidate("a") || r.PolicyCandidate("unknown") || !r.PolicyCandidate("second") {
+		t.Fatalf("primary members %q, %q, %q", r.Primary("pair"), r.Primary("historical"), r.Primary("incomplete"))
+	}
+	r.Members("pair")[0].Name = "mutated"
+	if r.Members("pair")[0].Name != "a" || entries[0].Name != "z" {
+		t.Fatal("roster aliases caller's slices")
+	}
+	for _, extra := range []inventory.Membership{
+		{Name: "another", Cluster: "pair", DeclaredRole: inventory.RoleActive}, {Name: "typo", DeclaredRole: "primary"}, {Name: "pair"},
+	} {
+		if _, err := inventory.NewRoster(append(slices.Clone(entries), extra)); err == nil {
+			t.Errorf("accepted ambiguous membership %+v", extra)
+		}
+	}
+}
+
 func TestInventory_DeclaredProtectionWins(t *testing.T) {
 	t.Parallel()
 	// Two sites both route 10.0.0.0/8 inward; only the declaration tells
 	// which one protects 10.1.0.0/16.
 	siteA, _ := newFirewall([]link{{"a0", "wan", "192.0.2.2/30"}, {"a1", "lan", "10.1.0.1/24"}},
 		[]route{{"0.0.0.0/0", "192.0.2.1"}, {"10.0.0.0/8", "10.1.0.254"}},
-		firemon.SecurityRule{ID: "out", Action: firemon.ActionPermit})
+		firemon.SecurityRuleSpec{ID: "out", Action: firemon.ActionPermit})
 	siteB, _ := newFirewall([]link{{"b0", "wan", "198.51.100.2/30"}, {"b1", "lan", "10.2.0.1/24"}},
 		[]route{{"0.0.0.0/0", "198.51.100.1"}, {"10.0.0.0/8", "10.2.0.254"}})
 	inv, err := inventory.New([]inventory.Member{{Name: "a", Firewall: siteA}, {Name: "b", Firewall: siteB}},

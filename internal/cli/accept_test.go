@@ -61,10 +61,10 @@ func TestMigrationOutputLevels(t *testing.T) {
 func TestMigrationMappingTemplate(t *testing.T) {
 	t.Parallel()
 	path := filepath.Join(t.TempDir(), "mapping.yaml")
-	args := []string{"migrate", fixtureDeviceConfig, paloaltoConf, "--to", "hillstone", "--init-mapping", path}
+	args := []string{"migrate", fixtureDeviceConfig, paloaltoConf, "--to", "hillstone", "--template", path}
 	for _, conflict := range []string{"--mapping", "--out"} {
 		code, _, diag := run(t, "", append(args, conflict, path)...)
-		if code != cli.ExitUsage || !strings.Contains(diag, "--init-mapping") {
+		if code != cli.ExitUsage || !strings.Contains(diag, "--template") {
 			t.Fatalf("conflicting %s: %d %s", conflict, code, diag)
 		}
 	}
@@ -120,9 +120,9 @@ func TestAccept_Matrix(t *testing.T) {
 		{"publication needs a public address", []string{"search", "--src", "203.0.113.9", "--dst", "172.16.0.120", "--service", "tcp/8080", "--nat", "dnat"}, cli.ExitUndecided, "172.16.0.120 缺少可用公网地址，请用 --nat-ip 指定", "结论：需要新增策略"},
 		{"occupied publication needs review", []string{"search", "--format", "markdown", "--src", "203.0.113.9", "--dst", "172.16.0.120", "--service", "tcp/8080", "--nat", "dnat", "--nat-ip", "198.51.100.80", "--nat-port", "80"}, cli.ExitUndecided, "198.51.100.80 tcp/80 已发布到 172.16.0.10，请核对 --nat-ip 或 --nat-port", "**结论**：需要新增策略"},
 		// NAT both ways.
-		{"published server", []string{"nat", "--ip", "172.16.0.10"}, cli.ExitOK, "公网 198.51.100.80 tcp/80 ⇒ 内部 172.16.0.10 tcp/8080", "tcp/0"},
-		{"public address", []string{"nat", "--ip", "198.51.100.80"}, cli.ExitOK, "入站目的转换", ""},
-		{"static mapping", []string{"nat", "--ip", "198.51.100.10"}, cli.ExitOK, "内部 172.16.0.11", ""},
+		{"published server", []string{"nat", "--ip", "172.16.0.10"}, cli.ExitOK, "198.51.100.80 tcp/80,tcp/8080 → 172.16.0.10 tcp/8080", "tcp/0"},
+		{"public address", []string{"nat", "--ip", "198.51.100.80"}, cli.ExitOK, "公网 DNAT", ""},
+		{"static mapping", []string{"nat", "--ip", "198.51.100.10"}, cli.ExitOK, "198.51.100.10 → 172.16.0.11", ""},
 		// Usage.
 		{"usage relations in Chinese", []string{"usage", "--addr", "172.16.0.10"}, cli.ExitOK, "包含所查地址", "superset"},
 		// Library reasons, in Chinese.
@@ -359,13 +359,17 @@ func TestAccept_PublishedFlow(t *testing.T) {
 		var r struct {
 			Flows []struct {
 				Dst, Service, Status string
-				Hops                 []struct{ Decisions []struct{ Rule string } }
+				Hops                 []struct {
+					Decisions []struct {
+						RuleID string `json:"rule_id"`
+					}
+				}
 			}
 			NeedsReview *bool `json:"needs_review"`
 		}
 		if err := json.Unmarshal(resultJSON(t, "search", out), &r); err != nil || code != cli.ExitOK || r.NeedsReview == nil || *r.NeedsReview || len(r.Flows) != 1 ||
 			r.Flows[0].Dst != "198.51.100.80" || r.Flows[0].Service != "tcp/80" || r.Flows[0].Status != "allowed" || len(r.Flows[0].Hops) != 1 ||
-			len(r.Flows[0].Hops[0].Decisions) != 1 || r.Flows[0].Hops[0].Decisions[0].Rule != "1" {
+			len(r.Flows[0].Hops[0].Decisions) != 1 || r.Flows[0].Hops[0].Decisions[0].RuleID != "1" {
 			t.Fatalf("published flow: exit %d, flows %+v, needs_review %v, %v %s", code, r.Flows, r.NeedsReview, err, stderr)
 		}
 	}
@@ -388,7 +392,10 @@ func TestAccept_NewPublication(t *testing.T) {
 				Backend, Service string
 				PlanStatus       string `json:"plan_status"`
 				BackendHops      []struct {
-					Decisions []struct{ Rule, Outcome string }
+					Decisions []struct {
+						RuleID  string `json:"rule_id"`
+						Outcome string
+					}
 				} `json:"backend_hops"`
 			}
 		}
@@ -406,7 +413,7 @@ func TestAccept_NewPublication(t *testing.T) {
 	f := got.Flows[0]
 	if f.Dst != "198.51.100.82" || f.Service != "tcp/9000" || f.Status != "need-change" || len(f.Hops) != 0 ||
 		f.Publication.Backend != "172.16.0.10" || f.Publication.Service != "tcp/8080" || f.Publication.PlanStatus != "added" ||
-		len(f.Publication.BackendHops) != 1 || len(f.Publication.BackendHops[0].Decisions) != 1 || f.Publication.BackendHops[0].Decisions[0].Rule != "1" ||
+		len(f.Publication.BackendHops) != 1 || len(f.Publication.BackendHops[0].Decisions) != 1 || f.Publication.BackendHops[0].Decisions[0].RuleID != "1" ||
 		f.Publication.BackendHops[0].Decisions[0].Outcome != "permit" {
 		t.Fatalf("public flow and backend evidence: %+v", f)
 	}
@@ -563,9 +570,9 @@ func TestNATLookupReportsOtherRoutingContexts(t *testing.T) {
 	if err := os.WriteFile(path, []byte(config), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	args := []string{"nat", fixtureDeviceConfig, path, "--ip", "10.0.0.20", "--service", "tcp/443"}
+	args := []string{"nat", fixtureDeviceConfig, path, "--ip", "10.0.0.20", "--service", "tcp/443", "-v"}
 	code, out, diag := run(t, "", args...)
-	if code != cli.ExitOK || !strings.Contains(out, "已核查虚拟路由器 default、test") {
+	if code != cli.ExitUndecided || !strings.Contains(out, "已核查虚拟路由器 default、test") {
 		t.Fatalf("routing context guidance missing: exit %d, %s %s", code, out, diag)
 	}
 	code, out, diag = run(t, "", append(args, "--json")...)
@@ -575,7 +582,7 @@ func TestNATLookupReportsOtherRoutingContexts(t *testing.T) {
 			VR string `json:"virtual_router"`
 		} `json:"entries"`
 	}
-	if code != cli.ExitOK || json.Unmarshal(resultJSON(t, "nat", out), &rows) != nil || len(rows) != 1 ||
+	if code != cli.ExitUndecided || json.Unmarshal(natSection(t, out, "candidates"), &rows) != nil || len(rows) != 1 ||
 		!slices.Equal(rows[0].Checked, []string{"default", "test"}) || len(rows[0].Entries) != 1 || rows[0].Entries[0].VR != "test" {
 		t.Fatalf("routing context evidence missing: exit %d, %s %s", code, out, diag)
 	}
@@ -587,7 +594,11 @@ func TestNATLookupReportsOtherRoutingContexts(t *testing.T) {
 			}
 			continue
 		}
-		if code != cli.ExitOK || strings.Contains(out, "NAT 规则 snat-out") != (vr == "test") {
+		wantCode := cli.ExitOK
+		if vr == "test" {
+			wantCode = cli.ExitUndecided
+		}
+		if code != wantCode || strings.Contains(out, "NAT 规则 snat-out") != (vr == "test") {
 			t.Fatalf("wrong lookup scope %s: %d %s%s", vr, code, out, diag)
 		}
 	}

@@ -158,10 +158,10 @@ func applyMoves(cfg *firemon.Config, cmds []string) {
 		if len(f) != 7 || f[0] != "move" || f[2] != "security" || f[5] != "before" {
 			continue
 		}
-		i := slices.IndexFunc(cfg.Rules, func(r firemon.SecurityRule) bool { return r.ID == f[4] })
+		i := slices.IndexFunc(cfg.Rules, func(r firemon.SecurityRuleSpec) bool { return r.ID == f[4] })
 		r := cfg.Rules[i]
 		cfg.Rules = slices.Delete(cfg.Rules, i, i+1)
-		j := slices.IndexFunc(cfg.Rules, func(r firemon.SecurityRule) bool { return r.ID == f[6] })
+		j := slices.IndexFunc(cfg.Rules, func(r firemon.SecurityRuleSpec) bool { return r.ID == f[6] })
 		cfg.Rules = slices.Insert(cfg.Rules, j, r)
 	}
 }

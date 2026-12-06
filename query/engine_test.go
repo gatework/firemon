@@ -38,7 +38,7 @@ func inline(s string) firemon.AddressRef {
 
 // lab is a three-zone firewall: trust 10.0.0.0/8, dmz 172.16.0.0/24,
 // untrust default route.
-func lab(stage firemon.AddressStage, rules ...firemon.SecurityRule) *firemon.Config {
+func lab(stage firemon.AddressStage, rules ...firemon.SecurityRuleSpec) *firemon.Config {
 	return &firemon.Config{
 		Vendor: firemon.VendorHillstone,
 		Semantics: firemon.Semantics{
@@ -75,8 +75,8 @@ func engine(t *testing.T, cfg *firemon.Config) *query.Engine {
 	return query.New(fw, query.Options{Now: func() time.Time { return at }})
 }
 
-func permit(id string, from, to string, src, dst string, services ...string) firemon.SecurityRule {
-	r := firemon.SecurityRule{ID: id, Action: firemon.ActionPermit, Services: services}
+func permit(id string, from, to string, src, dst string, services ...string) firemon.SecurityRuleSpec {
+	r := firemon.SecurityRuleSpec{ID: id, Action: firemon.ActionPermit, Services: services}
 	if from != "" {
 		r.From = []string{from}
 	}
@@ -92,7 +92,7 @@ func permit(id string, from, to string, src, dst string, services ...string) fir
 	return r
 }
 
-func deny(id string, from, to string, src, dst string, services ...string) firemon.SecurityRule {
+func deny(id string, from, to string, src, dst string, services ...string) firemon.SecurityRuleSpec {
 	r := permit(id, from, to, src, dst, services...)
 	r.Action = firemon.ActionDeny
 	return r
@@ -139,7 +139,7 @@ func TestEngine_Query(t *testing.T) {
 		{
 			name: "strict: undecidable rule before permit is indeterminate",
 			cfg: lab(firemon.AddressStageOriginal,
-				firemon.SecurityRule{ID: "1", Action: firemon.ActionDeny, Destination: []firemon.AddressRef{firemon.NamedAddress("cdn")}},
+				firemon.SecurityRuleSpec{ID: "1", Action: firemon.ActionDeny, Destination: []firemon.AddressRef{firemon.NamedAddress("cdn")}},
 				permit("2", "", "", "", "", "https")),
 			src: "10.0.0.9", dst: "172.16.0.10", service: "tcp/443", want: query.VerdictIndeterminate, paths: 1, strict: true,
 		},
@@ -147,14 +147,14 @@ func TestEngine_Query(t *testing.T) {
 			// ADR 0017: the address is taken not to be one cdn resolves to.
 			name: "deny by domain name before permit is a premise",
 			cfg: lab(firemon.AddressStageOriginal,
-				firemon.SecurityRule{ID: "1", Action: firemon.ActionDeny, Destination: []firemon.AddressRef{firemon.NamedAddress("cdn")}},
+				firemon.SecurityRuleSpec{ID: "1", Action: firemon.ActionDeny, Destination: []firemon.AddressRef{firemon.NamedAddress("cdn")}},
 				permit("2", "", "", "", "", "https")),
 			src: "10.0.0.9", dst: "172.16.0.10", service: "tcp/443", want: query.VerdictAllowed, paths: 1,
 		},
 		{
 			name: "undecidable rule that cannot overlap is ignored",
 			cfg: lab(firemon.AddressStageOriginal,
-				firemon.SecurityRule{ID: "1", Action: firemon.ActionDeny, Source: []firemon.AddressRef{inline("192.0.2.0/24")}, Conditions: []firemon.Condition{firemon.ApplicationCondition("ssh")}},
+				firemon.SecurityRuleSpec{ID: "1", Action: firemon.ActionDeny, Source: []firemon.AddressRef{inline("192.0.2.0/24")}, Conditions: []firemon.Condition{firemon.ApplicationCondition("ssh")}},
 				permit("2", "", "", "", "", "https")),
 			src: "10.0.0.9", dst: "172.16.0.10", service: "tcp/443", want: query.VerdictAllowed, paths: 1,
 		},
@@ -219,7 +219,7 @@ func TestEngine_ShadowedPieces(t *testing.T) {
 
 func TestEngine_DestinationNAT(t *testing.T) {
 	t.Parallel()
-	dnat := firemon.DynamicNAT{
+	dnat := firemon.NATRuleSpec{
 		ID:          "1",
 		To:          []string{"untrust"},
 		Destination: []firemon.AddressRef{inline("198.51.100.80/32")}, Services: []string{"http"},
@@ -228,7 +228,7 @@ func TestEngine_DestinationNAT(t *testing.T) {
 	tests := []struct {
 		name  string
 		stage firemon.AddressStage
-		rule  firemon.SecurityRule
+		rule  firemon.SecurityRuleSpec
 	}{
 		{"policy on translated address", firemon.AddressStageTranslated, permit("1", "untrust", "dmz", "", "172.16.0.10/32")},
 		{"policy on original address with post-NAT zone", firemon.AddressStageOriginal, permit("1", "untrust", "dmz", "", "198.51.100.80/32", "http")},
@@ -237,7 +237,7 @@ func TestEngine_DestinationNAT(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			cfg := lab(tt.stage, tt.rule)
-			cfg.DynamicNATs = []firemon.DynamicNAT{dnat}
+			cfg.NATRules = []firemon.NATRuleSpec{dnat}
 			res, err := engine(t, cfg).Query(query.Request{Src: addrs(t, "192.0.2.1"), Dst: addrs(t, "198.51.100.80"), Service: svc(t, "tcp/80")})
 			if err != nil {
 				t.Fatal(err)
@@ -299,7 +299,7 @@ func TestEngine_NATLookupWithoutRoutingTable(t *testing.T) {
 	cfg.VirtualRouters, cfg.Routes, cfg.Interfaces = nil, nil, nil
 	cfg.Semantics.NATOrder = firemon.NATOrderSingle
 	cfg.Zones[0].Mode, cfg.Zones[1].Mode, cfg.Zones[2].Mode = firemon.ZoneModeLayer2, firemon.ZoneModeLayer2, firemon.ZoneModeLayer3
-	cfg.DynamicNATs = []firemon.DynamicNAT{{ID: "pat", Source: []firemon.AddressRef{inline("10.0.0.9/32")},
+	cfg.NATRules = []firemon.NATRuleSpec{{ID: "pat", Source: []firemon.AddressRef{inline("10.0.0.9/32")},
 		TranslatedSource: firemon.Translation{Mode: firemon.TranslationModeAddress, Addresses: []firemon.AddressRef{inline("192.0.2.9/32")}}}}
 	e := engine(t, cfg)
 	for _, tc := range []struct {
@@ -369,7 +369,7 @@ func TestEngine_ExplicitEgressZoneKeepsInterfaceNAT(t *testing.T) {
 			t.Parallel()
 			cfg := lab(firemon.AddressStageOriginal)
 			cfg.Semantics.NATOrder = order
-			cfg.DynamicNATs = []firemon.DynamicNAT{{ID: "pat", Egress: "e0", To: []string{"untrust"},
+			cfg.NATRules = []firemon.NATRuleSpec{{ID: "pat", Egress: "e0", To: []string{"untrust"},
 				TranslatedSource: firemon.Translation{Mode: firemon.TranslationModeInterface}}}
 			req := query.Request{Src: addrs(t, "10.0.0.5"), Dst: addrs(t, "192.0.2.8"),
 				Service: svc(t, "tcp/443"), FromZone: "trust", ToZone: "untrust"}

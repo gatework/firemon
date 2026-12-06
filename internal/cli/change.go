@@ -98,7 +98,7 @@ func (o *options) changeCredentials(cmd *cobra.Command, p *workflow.StoredPlan) 
 		if !ok || d.ID != p.Target.ID || d.Platform != p.Target.Platform || d.Name != p.Target.Name || d.Role != p.Target.Role || d.Site != p.Target.Site || d.Vendor != p.Target.Vendor || d.Model != p.Target.Model || d.Version != p.Target.Version || !maps.Equal(d.Labels, p.Target.Labels) {
 			return errors.New("设备清单身份已改变")
 		}
-		if cmp.Or(profile.SSH.Port, 22) != p.Port {
+		if cmp.Or(profile.SSH.Port, 22) != p.SSHPort {
 			return errors.New("设备环境的 SSH 端口已改变")
 		}
 		envFile = cmp.Or(envFile, profile.EnvFile)
@@ -120,8 +120,8 @@ type changeFlags struct {
 func newChangeCmd(o *options) *cobra.Command {
 	var f changeFlags
 	cmd := &cobra.Command{
-		Use: "change", Short: "审阅防火墙变更、执行及回读",
-		Example: "  firemon change --plan --snapshot SNAPSHOT --select id=edge --src 192.0.2.1 --dst 198.51.100.2 --service tcp/443\n  firemon change --show REF\n  firemon change --apply PLAN_ID --confirm DIGEST\n  firemon change --verify ATTEMPT",
+		Use: "change (--plan | --show 引用 | --apply 方案摘要 --confirm 方案摘要 | --verify 执行ID)", Short: "审阅防火墙变更、执行及回读",
+		Example: "  firemon change --show ./plans/device.json\n  firemon change --plan --src 192.0.2.1 --dst 198.51.100.2 --service 443\n  firemon change --apply PLAN_ID --confirm DIGEST\n  firemon change --verify ATTEMPT",
 		Args:    f.validate,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if err := o.findJournal(cmd, cmp.Or(f.show, f.apply, f.verify, stringFlag(cmd, "rollback-of"))); err != nil {
@@ -387,7 +387,7 @@ func (o *options) portableBinding(cmd *cobra.Command, doc *planfile.Document) (p
 	if b, ok := doc.Source(); ok {
 		return b, nil
 	}
-	b := planfile.Binding{Target: doc.Target(), Zone: cmp.Or(o.timezone, "UTC"), Port: cmp.Or(o.device.port, 22)}
+	b := planfile.Binding{Target: doc.Target(), TimeZone: cmp.Or(o.timezone, "UTC"), SSHPort: cmp.Or(o.device.port, 22)}
 	layout := o.deps.layout()
 	profile, err := layout.ReadEnvironment(cmd.Context(), o.environmentName, "")
 	if err != nil || profile == nil {
@@ -401,7 +401,7 @@ func (o *options) portableBinding(cmd *cobra.Command, doc *planfile.Document) (p
 	if !ok || target.Platform != b.Target.Platform {
 		return b, &usageError{errors.New("审批设备与环境清单不符")}
 	}
-	b.Environment, b.Target, b.Port = profile.Name, target, cmp.Or(profile.SSH.Port, 22)
+	b.Environment, b.Target, b.SSHPort = profile.Name, target, cmp.Or(profile.SSH.Port, 22)
 	return b, nil
 }
 
@@ -412,7 +412,7 @@ func (o *options) matchEndpoint(cmd *cobra.Command, p *workflow.StoredPlan) erro
 			return &usageError{errors.New("管理地址与方案不一致")}
 		}
 	}
-	if cmd.Flags().Changed("port") && o.device.port != p.Port || o.vendor != "" && o.vendor != p.Document.Vendor().String() || o.environmentName != "" && o.environmentName != p.Environment {
+	if cmd.Flags().Changed("port") && o.device.port != p.SSHPort || o.vendor != "" && o.vendor != p.Document.Vendor().String() || o.environmentName != "" && o.environmentName != p.Environment {
 		return &usageError{errors.New("设备身份与方案不一致")}
 	}
 	return nil
@@ -501,18 +501,24 @@ func (o *options) reportDecision(cmd *cobra.Command, plan *design.Plan, fw *fire
 }
 
 func (o *options) bindSource(cmd *cobra.Command, b *planfile.Binding, fw *firemon.Firewall, platform bootstrap.Platform) error {
-	b.Zone, b.Services, b.Port = fw.Location().String(), platform.ServiceOverrides, cmp.Or(o.device.port, 22)
+	b.TimeZone, b.ServiceOverrides, b.SSHPort = fw.Location().String(), platform.ServiceOverrides, cmp.Or(o.device.port, 22)
 	if b.Environment != "" {
 		layout := o.deps.layout()
 		profile, err := layout.ReadEnvironment(cmd.Context(), b.Environment, "")
+		// A portable baseline can be reviewed before an execution environment
+		// exists. Its explicit SSH port (or 22) is still sealed in the artifact.
+		if b.Snapshot != "" && errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+
 		if err != nil {
 			return err
 		}
 		if profile == nil {
 			return errors.New("缺少源设备环境")
 		}
-		b.Port = cmp.Or(profile.SSH.Port, 22)
-		if cmd.Flags().Changed("port") && o.device.port != b.Port {
+		b.SSHPort = cmp.Or(profile.SSH.Port, 22)
+		if cmd.Flags().Changed("port") && o.device.port != b.SSHPort {
 			return &usageError{errors.New("SSH 端口与设备环境不同")}
 		}
 	}
@@ -520,7 +526,12 @@ func (o *options) bindSource(cmd *cobra.Command, b *planfile.Binding, fw *firemo
 }
 
 func (o *options) runChange(cmd *cobra.Command, p *workflow.StoredPlan, root, source string, confirm evidence.Digest, authz string, ttl time.Duration) error {
-	o.device.host, o.device.port = p.Target.Mgmt.String(), p.Port
+	if source == "" {
+		if err := o.checkPolicyTarget(memberIdentity{name: p.Target.ID, hostname: p.Target.Name, host: p.Target.Mgmt.String()}); err != nil {
+			return err
+		}
+	}
+	o.device.host, o.device.port = p.Target.Mgmt.String(), p.SSHPort
 	var closePublication func() error
 	connect := func(platform bootstrap.Platform) (deploy.Opener, deploy.Guard, *deploy.Publication, error) {
 		var guard deploy.Guard
@@ -538,7 +549,7 @@ func (o *options) runChange(cmd *cobra.Command, p *workflow.StoredPlan, root, so
 				o.device.timeout = ssh.CommandTimeout
 			}
 		}
-		client, err := o.profileDeviceClient(platform, p.Zone, ssh)
+		client, err := o.profileDeviceClient(platform, p.TimeZone, ssh)
 		if err != nil {
 			return nil, guard, nil, err
 		}

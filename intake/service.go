@@ -20,6 +20,18 @@ type serviceSide struct {
 	opts Options
 }
 
+// ParseService reads a port or protocol filter using the same syntax as a policy request.
+func ParseService(text string) (traffic.ServiceSet, error) {
+	side := parseServices(halfWidth(text), Options{})
+	if slices.ContainsFunc(side.notes, func(n Note) bool { return n.Code == CodeInvalid || n.Code == CodeUnknownApplication }) {
+		return traffic.ServiceSet{}, ErrInvalidItem
+	}
+	if side.set.IsEmpty() {
+		return traffic.ServiceSet{}, ErrNoService
+	}
+	return side.set, nil
+}
+
 // parseServices reads the service field.
 func parseServices(text string, opts Options) serviceSide {
 	if opts.Services != nil {

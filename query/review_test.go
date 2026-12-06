@@ -51,8 +51,8 @@ func TestQ2_AddressFamiliesStaySeparate(t *testing.T) {
 	}
 }
 
-func dnatTo(zone string) firemon.DynamicNAT {
-	return firemon.DynamicNAT{
+func dnatTo(zone string) firemon.NATRuleSpec {
+	return firemon.NATRuleSpec{
 		ID: "d1", To: []string{zone},
 		TranslatedDestination: firemon.Translation{Mode: firemon.TranslationModeAddress, Addresses: []firemon.AddressRef{inline("172.16.0.10/32")}},
 	}
@@ -61,7 +61,7 @@ func dnatTo(zone string) firemon.DynamicNAT {
 func TestQ3_DestinationNATChecksTheZoneOfTheRequestPart(t *testing.T) {
 	t.Parallel()
 	cfg := lab(firemon.AddressStageTranslated, permit("1", "", "", "", "", ""))
-	cfg.DynamicNATs = []firemon.DynamicNAT{dnatTo("untrust")}
+	cfg.NATRules = []firemon.NATRuleSpec{dnatTo("untrust")}
 	res := queryOne(t, cfg, req(t, "203.0.113.9", "10.0.0.50", "tcp/80"))
 	for _, p := range res.Paths {
 		if p.DestinationNAT != nil {
@@ -80,7 +80,7 @@ func TestQ4_UndecidableNATMakesThePathUnknown(t *testing.T) {
 	n := dnatTo("untrust")
 	n.To = nil
 	n.Destination = []firemon.AddressRef{firemon.NamedAddress("cdn")} // FQDN: undecidable
-	cfg.DynamicNATs = []firemon.DynamicNAT{n}
+	cfg.NATRules = []firemon.NATRuleSpec{n}
 	res := queryOne(t, cfg, req(t, "10.0.0.9", "203.0.113.208", "tcp/80"))
 	if res.Verdict != query.VerdictIndeterminate || len(res.Paths[0].NATUncertain) == 0 {
 		t.Fatalf("got %s %v", res.Verdict, res.Paths[0].NATUncertain)
@@ -90,9 +90,9 @@ func TestQ4_UndecidableNATMakesThePathUnknown(t *testing.T) {
 func TestQ4_ExemptionConsumesTheTraffic(t *testing.T) {
 	t.Parallel()
 	cfg := lab(firemon.AddressStageTranslated, permit("1", "", "", "", "", ""))
-	exempt := firemon.DynamicNAT{ID: "x", Destination: []firemon.AddressRef{inline("203.0.113.208/32")},
+	exempt := firemon.NATRuleSpec{ID: "x", Destination: []firemon.AddressRef{inline("203.0.113.208/32")},
 		TranslatedDestination: firemon.Translation{Mode: firemon.TranslationModeNone}}
-	cfg.DynamicNATs = []firemon.DynamicNAT{exempt, dnatTo("untrust")}
+	cfg.NATRules = []firemon.NATRuleSpec{exempt, dnatTo("untrust")}
 	res := queryOne(t, cfg, req(t, "10.0.0.9", "203.0.113.208", "tcp/80"))
 	if path := res.Paths[0]; path.DestinationNAT != nil || len(path.Exemptions) != 1 || path.Exemptions[0].Rule.Spec().ID != "x" {
 		t.Fatal("the first exemption must be reported without a destination translation")
@@ -105,7 +105,7 @@ func TestExemptionLookupCoverage(t *testing.T) {
 		t.Run(order.String(), func(t *testing.T) {
 			cfg := lab(firemon.AddressStageOriginal, permit("allow", "", "", "", "", ""))
 			cfg.Semantics.NATOrder = order
-			cfg.DynamicNATs = []firemon.DynamicNAT{
+			cfg.NATRules = []firemon.NATRuleSpec{
 				{ID: "vpn", From: []string{"trust"}, Source: []firemon.AddressRef{inline("10.0.0.10/32")}, TranslatedSource: firemon.Translation{Mode: firemon.TranslationModeNone}},
 				{ID: "pat", From: []string{"trust"}, Source: []firemon.AddressRef{inline("10.0.0.0/24")}, TranslatedSource: firemon.Translation{Mode: firemon.TranslationModeInterface, Interface: "e0"}},
 			}
@@ -124,7 +124,7 @@ func TestExemptionLookupCoverage(t *testing.T) {
 				uses := e.NATLookupIn(src, svc(t, "tcp/22"), query.NATLookupOptions{Source: src, Destination: target})
 				found, exempt := false, false
 				for _, u := range uses {
-					switch u.ID {
+					switch u.RuleID {
 					case "pat":
 						found = true
 						if u.State != tc.want || u.ShadowedBy != tc.by {
@@ -155,7 +155,7 @@ func TestUnresolvedExemption(t *testing.T) {
 		t.Run(order.String(), func(t *testing.T) {
 			cfg := lab(firemon.AddressStageOriginal, permit("allow", "trust", "untrust", "", ""))
 			cfg.Semantics.NATOrder = order
-			cfg.DynamicNATs = []firemon.DynamicNAT{{
+			cfg.NATRules = []firemon.NATRuleSpec{{
 				ID: "vpn", From: []string{"trust"}, Destination: []firemon.AddressRef{inline("198.51.100.9/32")},
 				TranslatedSource: firemon.Translation{Mode: firemon.TranslationModeNone},
 			}}
@@ -165,7 +165,7 @@ func TestUnresolvedExemption(t *testing.T) {
 				len(got.Paths[0].Exemptions) != 0 || len(got.Paths[0].NATUncertain) != 1 || got.Paths[0].NATUncertain[0].ID() != "vpn" {
 				t.Fatalf("unresolved exemption: %s, paths %+v", got.Verdict, got.Paths)
 			}
-			cfg.DynamicNATs[0].Disabled = true
+			cfg.NATRules[0].Disabled = true
 			got = queryOne(t, cfg, r)
 			if got.Verdict != query.VerdictAllowed || len(got.Paths) != 1 || len(got.Paths[0].Exemptions) != 0 {
 				t.Fatalf("disabled exemption: %s, paths %+v", got.Verdict, got.Paths)
@@ -178,11 +178,11 @@ func TestQ5_SingleOrderNATIsFirstMatchAcrossSides(t *testing.T) {
 	t.Parallel()
 	cfg := lab(firemon.AddressStageOriginal, permit("1", "", "", "", "", ""))
 	cfg.Semantics.NATOrder = firemon.NATOrderSingle
-	snatOnly := firemon.DynamicNAT{ID: "s1", Precedence: 1, From: []string{"trust"},
+	snatOnly := firemon.NATRuleSpec{ID: "s1", Precedence: 1, From: []string{"trust"},
 		TranslatedSource: firemon.Translation{Mode: firemon.TranslationModeInterface, Interface: "e0"}}
 	dnat := dnatTo("untrust")
 	dnat.Precedence = 2
-	cfg.DynamicNATs = []firemon.DynamicNAT{snatOnly, dnat}
+	cfg.NATRules = []firemon.NATRuleSpec{snatOnly, dnat}
 	res := queryOne(t, cfg, req(t, "10.0.0.9", "203.0.113.208", "tcp/80"))
 	p := res.Paths[0]
 	if p.DestinationNAT != nil || len(p.SourceNAT) != 1 || p.SourceNAT[0].Rule.Spec().ID != "s1" {
@@ -193,7 +193,7 @@ func TestQ5_SingleOrderNATIsFirstMatchAcrossSides(t *testing.T) {
 func TestQ6Q7_StaticNATNarrowsAndChecksZones(t *testing.T) {
 	t.Parallel()
 	cfg := lab(firemon.AddressStageTranslated, permit("1", "", "", "", "", ""))
-	cfg.StaticNATs = []firemon.StaticNAT{{
+	cfg.StaticMappings = []firemon.StaticMappingSpec{{
 		ID: "b1", Real: firemon.InlineAddress(firemon.PrefixEntry(prefix("10.0.0.0/31"))),
 		Mapped: firemon.InlineAddress(firemon.PrefixEntry(prefix("198.51.100.0/31"))), Zones: []string{"untrust"},
 	}}

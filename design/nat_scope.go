@@ -85,7 +85,7 @@ func (n natPlan) ingresses(fw *firemon.Firewall) []string {
 // A one-to-one mapping publishes every port of the host. The security policy
 // must still deny clients and services outside the request.
 func (n natPlan) staticScope(before, after *firemon.Firewall, names []string, at time.Time) error {
-	timed := slices.DeleteFunc(after.Rules(), func(r *firemon.Rule) bool { return !r.Scheduled() || r.Ignored() })
+	timed := slices.DeleteFunc(after.Rules(), func(r *firemon.SecurityRule) bool { return !r.Scheduled() || r.Ignored() })
 	instants, err := after.PolicyTimes(at, "", timed)
 	if err != nil {
 		return err

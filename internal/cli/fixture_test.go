@@ -59,15 +59,15 @@ func firewallEnvironment(t *testing.T, dir string) map[string]string {
 	return map[string]string{"HOME": home, "GATEWORK_ENVIRONMENT": "lab"}
 }
 
-func importFirewallDir(t *testing.T, dir string) (map[string]string, string) {
+func importFirewallDir(t *testing.T, dir string, flags ...string) (map[string]string, string) {
 	t.Helper()
 	env := firewallEnvironment(t, dir)
-	return env, importSnapshot(t, env, dir)
+	return env, importSnapshot(t, env, dir, flags...)
 }
 
-func importSnapshot(t *testing.T, env map[string]string, dir string) string {
+func importSnapshot(t *testing.T, env map[string]string, dir string, flags ...string) string {
 	t.Helper()
-	code, out, diag := runEnv(t, env, "", "cache", "import", dir, "--json")
+	code, out, diag := runEnv(t, env, "", append([]string{"cache", "import", dir, "--json"}, flags...)...)
 	var doc struct{ Result struct{ Snapshot string } }
 	if code != 0 || json.Unmarshal([]byte(out), &doc) != nil || doc.Result.Snapshot == "" {
 		t.Fatalf("import: %d %s %s", code, out, diag)
@@ -115,8 +115,15 @@ func runConfigFixture(t *testing.T, settings map[string]string, stdin string, ar
 	if err := os.WriteFile(filepath.Join(dir, "fixture-"+host+".txt"), body, 0600); err != nil {
 		t.Fatal(err)
 	}
-	env, id := importFirewallDir(t, dir)
+	env := firewallEnvironment(t, dir)
 	maps.Copy(env, settings)
+	var interpretation []string
+	for _, flag := range []string{"--timezone", "--predefined-service", "--topology"} {
+		if i := slices.Index(args, flag); i >= 0 && i+1 < len(args) {
+			interpretation = append(interpretation, flag, args[i+1])
+		}
+	}
+	id := importSnapshot(t, env, dir, interpretation...)
 	args = slices.Replace(slices.Clone(args), at, at+2, "--snapshot", id, "--select", "fixture")
 	if !slices.Contains(args, "--host") && (args[0] == "search" || args[0] == "block" || args[0] == "health") {
 		args = append(args, "--host", host)
@@ -136,7 +143,7 @@ func resultJSON(t *testing.T, command, output string) json.RawMessage {
 		Issues      []json.RawMessage
 		NextActions []json.RawMessage `json:"next_actions"`
 	}
-	if err := json.Unmarshal([]byte(output), &doc); err != nil || doc.Schema != "firemon."+command+".v1" || doc.Generated.IsZero() || len(doc.Result) == 0 {
+	if err := json.Unmarshal([]byte(output), &doc); err != nil || doc.Schema != "firemon."+command+".v2" || doc.Generated.IsZero() || len(doc.Result) == 0 {
 		t.Fatalf("invalid %s document: %v: %s", command, err, output)
 	}
 	if doc.Status == "" || doc.Status == "unreported" || doc.Evidence == nil || doc.Issues == nil || doc.NextActions == nil {

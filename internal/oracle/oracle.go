@@ -38,10 +38,10 @@ func (p Packet) Service() traffic.ServiceSet {
 type Verdict struct {
 	// Rule is the first rule that certainly matches; nil when the default
 	// action decides.
-	Rule *firemon.Rule
+	Rule *firemon.SecurityRule
 	// Possible are the rules above Rule that might match: rules the model
 	// cannot evaluate exactly, or whose schedule it cannot read.
-	Possible []*firemon.Rule
+	Possible []*firemon.SecurityRule
 	// Default is the default action when no rule matches.
 	Default firemon.Action
 }
@@ -93,7 +93,7 @@ func Decide(fw *firemon.Firewall, p Packet, at time.Time) Verdict {
 
 // offAppPorts reports whether every application in an application-default
 // rule has a known standard service that excludes this packet.
-func offAppPorts(fw *firemon.Firewall, r *firemon.Rule, svc traffic.ServiceSet) bool {
+func offAppPorts(fw *firemon.Firewall, r *firemon.SecurityRule, svc traffic.ServiceSet) bool {
 	apps := r.Applications()
 	if !r.DefaultPorts() || len(apps) == 0 {
 		return false
@@ -112,7 +112,7 @@ func offAppPorts(fw *firemon.Firewall, r *firemon.Rule, svc traffic.ServiceSet) 
 
 // applies reports whether a rule is written for the zone pair: an empty
 // list is any zone, and the scope restricts to or excludes one zone.
-func applies(r *firemon.Rule, from, to string) bool {
+func applies(r *firemon.SecurityRule, from, to string) bool {
 	in := func(zones []string, z string) bool { return len(zones) == 0 || slices.Contains(zones, z) }
 	fromZones, toZones := r.Zones()
 	if !in(fromZones, from) || !in(toZones, to) {

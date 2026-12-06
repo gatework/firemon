@@ -18,11 +18,11 @@ type Diagnostic struct {
 // ModelVersion numbers the shape of Config and what its fingerprint
 // covers. It changes whenever either does: a configuration stored by an
 // older version is parsed again from its text rather than trusted.
-const ModelVersion = 13
+const ModelVersion = 15
 
 // Config is the declarative configuration of one firewall as produced by a
-// vendor parser. Order is significant for Rules, DynamicNATs and
-// StaticNATs; other lists are kept in declaration order.
+// vendor parser. Order is significant for Rules, NATRules and
+// StaticMappings; other lists are kept in declaration order.
 type Config struct {
 	Vendor    Vendor    `json:"vendor"`
 	Hostname  string    `json:"hostname,omitempty"`
@@ -38,21 +38,21 @@ type Config struct {
 	// can restore it.
 	TimeZone string `json:"time_zone,omitempty"`
 
-	VirtualRouters []VirtualRouter `json:"virtual_routers,omitempty"`
-	Zones          []Zone          `json:"zones,omitempty"`
-	Interfaces     []Interface     `json:"interfaces,omitempty"`
-	Routes         []Route         `json:"routes,omitempty"`
-	Addresses      []Address       `json:"addresses,omitempty"`
-	AddressGroups  []AddressGroup  `json:"address_groups,omitempty"`
-	Services       []Service       `json:"services,omitempty"`
-	ServiceGroups  []ServiceGroup  `json:"service_groups,omitempty"`
-	Schedules      []Schedule      `json:"schedules,omitempty"`
-	Rules          []SecurityRule  `json:"rules,omitempty"`
-	RuleGroups     []RuleGroup     `json:"rule_groups,omitempty"`
-	StaticNATs     []StaticNAT     `json:"static_nats,omitempty"`
-	DynamicNATs    []DynamicNAT    `json:"dynamic_nats,omitempty"`
-	PolicyRoutes   []PolicyRoute   `json:"policy_routes,omitempty"`
-	PolicyBindings []PolicyBinding `json:"policy_bindings,omitempty"`
+	VirtualRouters []VirtualRouter     `json:"virtual_routers,omitempty"`
+	Zones          []Zone              `json:"zones,omitempty"`
+	Interfaces     []Interface         `json:"interfaces,omitempty"`
+	Routes         []Route             `json:"routes,omitempty"`
+	Addresses      []Address           `json:"addresses,omitempty"`
+	AddressGroups  []AddressGroup      `json:"address_groups,omitempty"`
+	Services       []Service           `json:"services,omitempty"`
+	ServiceGroups  []ServiceGroup      `json:"service_groups,omitempty"`
+	Schedules      []Schedule          `json:"schedules,omitempty"`
+	Rules          []SecurityRuleSpec  `json:"rules,omitempty"`
+	RuleGroups     []RuleGroup         `json:"rule_groups,omitempty"`
+	StaticMappings []StaticMappingSpec `json:"static_nats,omitempty"`
+	NATRules       []NATRuleSpec       `json:"dynamic_nats,omitempty"`
+	PolicyRoutes   []PolicyRoute       `json:"policy_routes,omitempty"`
+	PolicyBindings []PolicyBinding     `json:"policy_bindings,omitempty"`
 	// ExternalUses are references from constructs the model does not
 	// evaluate, such as QoS pipes.
 	ExternalUses []ExternalUse `json:"external_uses,omitempty"`
@@ -67,6 +67,8 @@ type Config struct {
 	// writes it, by SourceKey: what a query shows for a rule it hits, with
 	// the objects the rule names. It is not part of the fingerprint.
 	Source map[string][]string `json:"source,omitempty"`
+	// Declarations preserves native scope and shadowed definitions for read-only inspection.
+	Declarations *Declarations `json:"declarations,omitempty"`
 	// ApplicationGroups maps lowercase predefined application group names
 	// to their members (applications or groups), for rules that name a group.
 	ApplicationGroups map[string][]string `json:"application_groups,omitempty"`
@@ -109,11 +111,11 @@ func (c *Config) Clone() *Config {
 	})
 	out.Rules = cloneEach(c.Rules, cloneRule)
 	out.RuleGroups = slices.Clone(c.RuleGroups)
-	out.StaticNATs = cloneEach(c.StaticNATs, func(n StaticNAT) StaticNAT {
+	out.StaticMappings = cloneEach(c.StaticMappings, func(n StaticMappingSpec) StaticMappingSpec {
 		n.Zones, n.From = slices.Clone(n.Zones), slices.Clone(n.From)
 		return n
 	})
-	out.DynamicNATs = cloneEach(c.DynamicNATs, func(n DynamicNAT) DynamicNAT {
+	out.NATRules = cloneEach(c.NATRules, func(n NATRuleSpec) NATRuleSpec {
 		n.From, n.To = slices.Clone(n.From), slices.Clone(n.To)
 		n.Source, n.Destination = slices.Clone(n.Source), slices.Clone(n.Destination)
 		n.Services = slices.Clone(n.Services)
@@ -135,6 +137,7 @@ func (c *Config) Clone() *Config {
 	out.Applications = c.Applications.With(nil)
 	out.ApplicationGroups = cloneStringLists(c.ApplicationGroups)
 	out.Source = cloneStringLists(c.Source)
+	out.Declarations = c.Declarations.clone()
 	return &out
 }
 
@@ -151,7 +154,7 @@ func cloneInterface(i Interface) Interface {
 	return i
 }
 
-func cloneRule(r SecurityRule) SecurityRule {
+func cloneRule(r SecurityRuleSpec) SecurityRuleSpec {
 	r.From, r.To = slices.Clone(r.From), slices.Clone(r.To)
 	r.Source, r.Destination = slices.Clone(r.Source), slices.Clone(r.Destination)
 	r.Services = slices.Clone(r.Services)
@@ -218,5 +221,5 @@ func (c *Config) natSourceName(vr string, side NATKind, id string) string {
 
 // NATSource returns the original device statements of one native NAT entry.
 func (fw *Firewall) NATSource(vr string, side NATKind, id string) []string {
-	return slices.Clone(fw.cfg.Source[SourceKey(SourceNAT, fw.cfg.natSourceName(vr, side, id))])
+	return fw.cfg.NATSource(vr, side, id)
 }

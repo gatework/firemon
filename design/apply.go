@@ -71,7 +71,7 @@ func apply(cfg *firemon.Config, ch Change) error {
 	case AddServiceGroup:
 		cfg.ServiceGroups = append(cfg.ServiceGroups, c.Group)
 	case ExtendRule:
-		i := slices.IndexFunc(cfg.Rules, func(r firemon.SecurityRule) bool { return r.ID == c.RuleID })
+		i := slices.IndexFunc(cfg.Rules, func(r firemon.SecurityRuleSpec) bool { return r.ID == c.RuleID })
 		if i < 0 {
 			return fmt.Errorf("%w %q", ErrUnknownRule, c.RuleID)
 		}
@@ -105,7 +105,7 @@ func apply(cfg *firemon.Config, ch Change) error {
 	case AddRule:
 		at := len(cfg.Rules)
 		if c.Before != "" {
-			at = slices.IndexFunc(cfg.Rules, func(r firemon.SecurityRule) bool { return r.ID == c.Before })
+			at = slices.IndexFunc(cfg.Rules, func(r firemon.SecurityRuleSpec) bool { return r.ID == c.Before })
 			if at < 0 {
 				return fmt.Errorf("%w %q", ErrUnknownRule, c.Before)
 			}
@@ -118,7 +118,7 @@ func apply(cfg *firemon.Config, ch Change) error {
 }
 
 // extendsAny reports whether field of r is empty, which means any.
-func extendsAny(r *firemon.SecurityRule, f Field) bool {
+func extendsAny(r *firemon.SecurityRuleSpec, f Field) bool {
 	switch f {
 	case FieldSource:
 		return len(r.Source) == 0
@@ -137,13 +137,13 @@ func extendsAny(r *firemon.SecurityRule, f Field) bool {
 // configuration does not have.
 var ErrUnknownNAT = errors.New("design: unknown NAT rule")
 
-func applyStaticNAT(cfg *firemon.Config, m firemon.StaticNAT) error {
-	if slices.ContainsFunc(cfg.StaticNATs, func(o firemon.StaticNAT) bool {
+func applyStaticNAT(cfg *firemon.Config, m firemon.StaticMappingSpec) error {
+	if slices.ContainsFunc(cfg.StaticMappings, func(o firemon.StaticMappingSpec) bool {
 		return o.ID == m.ID && cfg.Semantics.NATTableRouter(o.VirtualRouter) == cfg.Semantics.NATTableRouter(m.VirtualRouter)
 	}) {
 		return fmt.Errorf("design: duplicate static NAT rule %q", m.ID)
 	}
-	cfg.StaticNATs = append(cfg.StaticNATs, m)
+	cfg.StaticMappings = append(cfg.StaticMappings, m)
 	return nil
 }
 
@@ -151,24 +151,24 @@ func applyStaticNAT(cfg *firemon.Config, m firemon.StaticNAT) error {
 // renumbers the precedences to the new order.
 func applyNAT(cfg *firemon.Config, c AddNAT) error {
 	single := cfg.Semantics.NATOrder == firemon.NATOrderSingle
-	if slices.ContainsFunc(cfg.DynamicNATs, func(n firemon.DynamicNAT) bool {
+	if slices.ContainsFunc(cfg.NATRules, func(n firemon.NATRuleSpec) bool {
 		return n.ID == c.Rule.ID && cfg.Semantics.SameNATTable(n, c.Rule)
 	}) {
 		return fmt.Errorf("design: duplicate NAT rule %q", c.Rule.ID)
 	}
-	at := len(cfg.DynamicNATs)
+	at := len(cfg.NATRules)
 	if c.Before != "" {
-		at = slices.IndexFunc(cfg.DynamicNATs, func(n firemon.DynamicNAT) bool {
+		at = slices.IndexFunc(cfg.NATRules, func(n firemon.NATRuleSpec) bool {
 			return n.ID == c.Before && cfg.Semantics.SameNATTable(n, c.Rule)
 		})
 		if at < 0 {
 			return fmt.Errorf("%w %q", ErrUnknownNAT, c.Before)
 		}
 	}
-	cfg.DynamicNATs = slices.Insert(cfg.DynamicNATs, at, c.Rule)
+	cfg.NATRules = slices.Insert(cfg.NATRules, at, c.Rule)
 	if c.Bidirectional && len(c.Rule.Source) == 1 && len(c.Rule.TranslatedSource.Addresses) == 1 {
 		r := c.Rule
-		cfg.StaticNATs = append(cfg.StaticNATs, firemon.StaticNAT{
+		cfg.StaticMappings = append(cfg.StaticMappings, firemon.StaticMappingSpec{
 			ID: r.ID, Name: r.Name, Real: r.Source[0], Mapped: r.TranslatedSource.Addresses[0], Zones: slices.Clone(r.To),
 			Disabled: r.Disabled, InboundOnly: true,
 		})
@@ -182,14 +182,14 @@ func applyNAT(cfg *firemon.Config, c AddNAT) error {
 // renumber gives single-list NAT rules precedences in list order; the
 // reverse halves of bi-directional rules follow their rule.
 func renumber(cfg *firemon.Config) {
-	byID := make(map[string]int, len(cfg.DynamicNATs))
-	for i := range cfg.DynamicNATs {
-		cfg.DynamicNATs[i].Precedence = i + 1
-		byID[cfg.DynamicNATs[i].ID] = i + 1
+	byID := make(map[string]int, len(cfg.NATRules))
+	for i := range cfg.NATRules {
+		cfg.NATRules[i].Precedence = i + 1
+		byID[cfg.NATRules[i].ID] = i + 1
 	}
-	for i := range cfg.StaticNATs {
-		if p, ok := byID[cfg.StaticNATs[i].ID]; ok && cfg.StaticNATs[i].InboundOnly {
-			cfg.StaticNATs[i].Precedence = p
+	for i := range cfg.StaticMappings {
+		if p, ok := byID[cfg.StaticMappings[i].ID]; ok && cfg.StaticMappings[i].InboundOnly {
+			cfg.StaticMappings[i].Precedence = p
 		}
 	}
 }

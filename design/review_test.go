@@ -60,7 +60,7 @@ func TestD3_ScheduledPermitDoesNotSatisfyPermanentAccess(t *testing.T) {
 
 func TestD4_UndecidableSpaceIsNotOpened(t *testing.T) {
 	t.Parallel()
-	cfg := lab(firemon.SecurityRule{ID: "1", Action: firemon.ActionDeny, Source: []firemon.AddressRef{firemon.NamedAddress("missing")}})
+	cfg := lab(firemon.SecurityRuleSpec{ID: "1", Action: firemon.ActionDeny, Source: []firemon.AddressRef{firemon.NamedAddress("missing")}})
 	p := plan(t, cfg, intent(t, "10.0.1.9", "172.16.0.10", "tcp/443"))
 	if len(p.Changes) != 0 || len(p.Unknown) == 0 {
 		t.Fatalf("a possible deny must not be bypassed: %v", describe(p.Changes))

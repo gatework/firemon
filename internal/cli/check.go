@@ -13,14 +13,13 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/gatework/firemon"
+	"github.com/gatework/firemon/access"
 	"github.com/gatework/firemon/adapter/dns"
 	"github.com/gatework/firemon/design"
 	"github.com/gatework/firemon/intake"
 	"github.com/gatework/firemon/internal/bootstrap"
 	"github.com/gatework/firemon/inventory"
 	"github.com/gatework/firemon/query"
-	"github.com/gatework/firemon/report"
-	"github.com/gatework/firemon/traffic"
 )
 
 // checkFlags are the inputs of the check command: free-form text the
@@ -57,30 +56,24 @@ func newCheckCmd(o *options) *cobra.Command {
 	var f checkFlags
 	cmd := &cobra.Command{
 		Use:   "search (--src 源地址 --dst 目的地址 --service 服务 | --file 工单.csv)",
-		Short: "核查访问申请经过的防火墙、命中策略及所需变更",
+		Short: "逐台核查首条命中策略，为未放通的流量设计放通方案。",
 		Long: "默认使用最近采集的配置，输入源地址、目的地址和服务即可查询。用 firemon collect 更新配置，加 --live 可在本次查询时重新采集。\n\n" +
 			"根据安全区域保护的网段、路由和接口定位防火墙，逐台核对地址转换，并按设备上的策略顺序判定访问结果。透明或混合部署可在清单中绑定区域网段，也可指定已知的入、出区域。\n\n" +
 			"默认按设备列出命中的放通和拒绝策略，每条原文前标明实际命中的申请源、目的和服务。随后列出拟新增或修改的策略、风险及变更、回退命令。工单中还有待确认流量时，已独立验证的物理设备变更仍可导出，待确认范围单列。\n" +
 			"只想知道策略通不通，用 --no-design 逐项查看源、目的和服务的当前判定。超过 64 对时按范围汇总，用 --flow-page 指定页码。加 -v 可展开区域、对象和策略字段，加 -vv 可追踪逐跳路径与 NAT。\n" +
 			"退出码 0 表示无需变更，3 表示需要变更，4 表示路径、匹配条件或方案仍需核实，2 表示输入或参数错误，1 表示运行失败。",
-		Example: "  # 用最近采集的配置核查 TCP/22\n" +
-			"  firemon search --src 192.0.2.5 --dst 198.51.100.25 --service 22\n" +
-			"  # 业务查询，逐项核对当前策略是否放通\n" +
-			"  firemon search --no-design --src 192.0.2.5,192.0.2.8 --dst 198.51.100.25 --service 22\n" +
-			"  # 按 CSV 顺序评估工单，审阅每台设备合并后的命令并导出方案\n" +
-			"  firemon search --file tickets.csv --format markdown --plan-out ./plans",
-		Args: func(_ *cobra.Command, args []string) error {
+		Example: "  firemon search --src 192.0.2.0/24 --dst 198.51.100.25,203.0.113.10 --service 3306\n" +
+			"  firemon search --file tickets.csv --plan-out ./plans",
+		Args: func(cmd *cobra.Command, args []string) error {
 			if len(args) > 0 {
 				return &usageError{fmt.Errorf("不接受位置参数 %q：请用 --src 源地址 --dst 目的地址 --service 服务", args)}
 			}
-			return nil
+			return f.validateSearch(cmd)
 		},
 		RunE: func(cmd *cobra.Command, _ []string) error { return o.runSearch(cmd, f) },
 	}
 	fl := cmd.Flags()
-	fl.StringVar(&f.src, "src", "", "源 IP、CIDR 网段、地址范围或“IP 掩码”；多个地址可用逗号分隔")
-	fl.StringVar(&f.dst, "dst", "", "目的 IP、网段、地址范围或域名；多个值可用逗号分隔")
-	fl.StringVar(&f.service, "service", "", "目的服务，例如 8011（TCP 端口）、udp/53、tcp/8000-8010、https 或 app:ssh")
+	bindFlowFlags(cmd, &f.src, &f.dst, &f.service)
 	fl.StringVar(&f.fromZone, "from-zone", "", "报文进入防火墙的安全区域")
 	fl.StringVar(&f.toZone, "to-zone", "", "报文离开防火墙的安全区域")
 	fl.StringVar(&f.vr, "virtual-router", "", "源端虚拟路由器（省略时按保护区域绑定或设备默认路由表定位）")
@@ -121,8 +114,23 @@ func (f *checkFlags) validateSearch(cmd *cobra.Command) error {
 	if cmd.Flags().Changed("flow-page") && f.flowPage < 1 {
 		return &usageError{errors.New("--flow-page 从 1 开始，请指定正整数页码")}
 	}
-	if f.file == "" && (f.src == "" || f.dst == "" || f.service == "") {
-		return &usageError{errors.New("需要 --src 源地址、--dst 目的地址和 --service 服务")}
+	if cmd.Flags().Changed("file") && strings.TrimSpace(f.file) == "" {
+		return &usageError{errors.New("--file 需要 CSV 文件路径")}
+	}
+	if f.file == "" {
+		var missing []string
+		for _, field := range []struct{ name, value string }{{"src", f.src}, {"dst", f.dst}, {"service", f.service}} {
+			if strings.TrimSpace(field.value) == "" {
+				missing = append(missing, "--"+field.name)
+			}
+		}
+		switch len(missing) {
+		case 0:
+		case 3:
+			return &usageError{errors.New("请提供 --src 源地址 --dst 目的地址 --service 服务，或用 --file 读取 CSV")}
+		default:
+			return &usageError{errors.New("缺少 " + strings.Join(missing, " "))}
+		}
 	}
 	if f.file != "" {
 		for _, flag := range []string{"src", "dst", "service", "name"} {
@@ -150,9 +158,6 @@ func (f *checkFlags) validateSearch(cmd *cobra.Command) error {
 }
 
 func (o *options) runSearch(cmd *cobra.Command, f checkFlags) error {
-	if err := f.validateSearch(cmd); err != nil {
-		return err
-	}
 	if o.cloudInput() && o.file != "" {
 		return o.hybridSearch(cmd, f)
 	}
@@ -237,68 +242,62 @@ func (o *options) answer(cmd *cobra.Command, f checkFlags, inv *inventory.Invent
 	if f.resolve && len(in.DstDomains) > 0 {
 		req.Resolved = dns.Resolver{}.Resolve(cmd.Context(), in.DstDomains)
 	}
-	var tr inventory.Trace
-	located := req
-	_, oneHost := req.Src.Single()
-	self := nat == nil && oneHost && req.Src.Equal(req.Dst) && len(req.DstDomains) == 0
-	if nat == nil && !self {
-		tr, err = inv.Locate(req)
-		if err != nil {
-			return answer{}, err
-		}
-	}
-	until, err := o.untilTime(f.until, fws, tr.Crossings)
-	if err != nil {
-		return answer{}, err
-	}
-	var plans []inventory.ClusterPlan
-	intent := design.ForScope(scope)
-	if f.plan && !self {
-		intent.Schedule, intent.Until, intent.Strict = f.schedule, until, f.strict
-		intent.Name, intent.Description, intent.NAT = f.name, f.description, nat
-		intent.NoLog, intent.LogSetting = f.noLog, o.logSetting
-		intent.Override = true // report the deciding deny the new rule precedes
-		if nat == nil {
-			plans, err = inv.PlanTraceContext(cmd.Context(), tr, intent)
-		} else {
-			// Publication is queried from its public side but designed from the real server.
-			plans, err = inv.PlanContext(cmd.Context(), intent)
+	analyzer := access.NewAnalyzer(inv).WithOptions(access.Options{
+		Input: in, FlowPage: f.flowPage, Resolved: req.Resolved, MissingConfigurations: o.missingConfigs,
+	})
+	var proposal access.Proposal
+	if f.plan {
+		// A local deadline follows the clocks of the devices the request crosses.
+		var crossings []inventory.Crossing
+		if f.until != "" && nat == nil {
+			trace, err := inv.Locate(req)
 			if err != nil {
 				return answer{}, err
 			}
-			tr, located, err = locatePublished(inv, req, *nat, plans)
+			crossings = trace.Crossings
 		}
-		if err != nil {
-			return answer{}, err
+		until, deadlineErr := o.untilTime(f.until, fws, crossings)
+		if deadlineErr != nil {
+			return answer{}, deadlineErr
 		}
+		intent := design.ForScope(scope)
+		intent.Schedule, intent.Until, intent.Strict = f.schedule, until, f.strict
+		intent.Name, intent.Description, intent.NAT = f.name, f.description, nat
+		intent.NoLog, intent.LogSetting = f.noLog, o.logSetting
+		intent.Override = true // Record the deciding deny that the proposed rule precedes.
+		proposal, err = analyzer.Plan(cmd.Context(), intent)
+	} else {
+		proposal.Assessment, err = analyzer.Evaluate(cmd.Context(), req)
 	}
-	delivery, err := physicalDelivery(cmd.Context(), inv, located, tr, in, intent, plans, f.plan)
 	if err != nil {
 		return answer{}, err
 	}
-	return assembledAnswer(in, tr, fws, plans, delivery, f, located, platforms)
-}
-
-func assembledAnswer(in intake.Request, tr inventory.Trace, fws map[string]*firemon.Firewall, plans []inventory.ClusterPlan, delivery scopeDelivery, f checkFlags, located query.Request, platforms map[string]bootstrap.Platform) (answer, error) {
-	rep := report.Build(in.Notes, tr, fws, withPlanDiagnostics(delivery.plans, plans))
-	rep = withLocatedFlows(rep, tr, fws, in, located, f.flowPage)
-	result := newSearchReport(rep, f.plan)
-	applyScopeDisposition(&result, delivery)
-	if err := attachScripts(&result.Report, platforms); err != nil {
+	result := newSearchReport(proposal.Assessment)
+	if err := attachScripts(&result.Assessment, platforms); err != nil {
 		return answer{}, err
 	}
-	result.EvaluatedAt = located.At
-	return answer{rep: result, plans: delivery.plans, trace: tr}, nil
+	if err := attachOwnershipCandidates(&result, proposal.OwnershipCandidates, platforms); err != nil {
+		return answer{}, err
+	}
+	return answer{rep: result, plans: proposal.Plans, trace: result.Trace}, nil
 }
 
-// withLocatedFlows keeps individual address items for the requested server, or
-// uses the public destination and port when that is the packet we traced.
-func withLocatedFlows(rep report.Report, tr inventory.Trace, fws map[string]*firemon.Firewall, in intake.Request, located query.Request, page int) report.Report {
-	dsts := in.DstItems
-	if !located.Dst.Equal(in.Dst) {
-		dsts = []traffic.AddressSet{located.Dst}
+func attachOwnershipCandidates(result *searchReport, candidates []inventory.ClusterPlan, platforms map[string]bootstrap.Platform) error {
+	for _, candidate := range candidates {
+		for i := range result.Firewalls {
+			fw := &result.Firewalls[i]
+			if fw.Cluster != candidate.Cluster {
+				continue
+			}
+			script, err := platforms[fw.EvaluatedMember.Name].Render(candidate.Plan)
+			if err != nil {
+				return fmt.Errorf("%s 生成候选变更：%w", firewallLabel(*fw), err)
+			}
+			fw.Candidate = &script
+			result.ReviewReason = issueText(access.ReviewIssue{Code: access.AmbiguousOwnership})
+		}
 	}
-	return rep.WithFlowMatrix(tr, fws, in.SrcItems, dsts, located.Service, page)
+	return nil
 }
 
 // Output formats of search.
@@ -324,13 +323,13 @@ func (o *options) writeReport(cmd *cobra.Command, format string, rep searchRepor
 }
 
 // attachScripts renders each verified plan once for the ticket and all output formats.
-func attachScripts(rep *report.Report, platforms map[string]bootstrap.Platform) error {
+func attachScripts(rep *access.Assessment, platforms map[string]bootstrap.Platform) error {
 	for i := range rep.Firewalls {
 		f := &rep.Firewalls[i]
 		if !f.Plan.Ready() {
 			continue
 		}
-		script, err := platforms[f.Firewall].Render(f.Plan)
+		script, err := platforms[f.EvaluatedMember.Name].Render(f.Plan)
 		if err != nil {
 			return fmt.Errorf("%s 生成变更命令：%w", firewallLabel(*f), err)
 		}
@@ -344,10 +343,13 @@ func (o *options) single() bool {
 	return o.file != "" || o.device.host != ""
 }
 
-// Only a physical fleet search can infer an offline archive as its source.
-// runSearch dispatches explicit and discovered cloud targets before checkFleet.
-func (o *options) canSearchArchive(cmd *cobra.Command) bool {
-	return cmd.CommandPath() == "firemon search" && !o.cloudInput() && !o.single() &&
+// Policy and NAT lookups use the same configured standalone firewalls and HA primaries.
+func isFleetLookup(cmd *cobra.Command) bool {
+	return cmd.CommandPath() == "firemon search" || cmd.CommandPath() == "firemon nat"
+}
+
+func (o *options) canLookupArchive(cmd *cobra.Command) bool {
+	return (isFleetLookup(cmd) || cmd.Name() == "objects") && !o.cloudInput() && !o.single() &&
 		!o.noSettings && !o.read.Live && o.fleetProfile() == nil && o.fixedSet == nil &&
 		o.read.Environment == "" && o.snapshotID == "" &&
 		!cmd.Flags().Changed("environment") && !cmd.Flags().Changed("snapshot")
@@ -357,6 +359,11 @@ func (o *options) canSearchArchive(cmd *cobra.Command) bool {
 func (o *options) checkFleet(cmd *cobra.Command) (*inventory.Inventory, map[string]bootstrap.Platform, map[string]*firemon.Firewall, error) {
 	fws := map[string]*firemon.Firewall{}
 	if o.single() {
+		if o.device.host != "" {
+			if err := o.checkPolicyTarget(memberIdentity{name: o.device.host, host: o.device.host}); err != nil {
+				return nil, nil, nil, err
+			}
+		}
 		loaded, p, err := o.load(cmd.Context())
 		if err != nil {
 			return nil, nil, nil, err
@@ -366,17 +373,20 @@ func (o *options) checkFleet(cmd *cobra.Command) (*inventory.Inventory, map[stri
 			name = o.evidence.identity.Name
 		}
 		host := cmp.Or(loaded.Host, o.device.host)
-		name, zones, err := o.singleTopology(name, host)
+		member, zones, err := o.singleTopology(name, host)
 		if err != nil {
 			return nil, nil, nil, err
 		}
-		// The operator named the firewall: it answers for every address,
-		// so no part of the request is set aside as not crossing it.
-		everything := inventory.Protection{Firewall: name, Networks: []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0"), netip.MustParsePrefix("::/0")}}
-		inv, err := inventory.New([]inventory.Member{{Name: name, Host: host, Evidence: loaded.Evidence, Firewall: loaded.Firewall, Naming: p.Naming, Capabilities: p.Capabilities}},
-			inventory.Options{Now: o.deps.Now, Zones: zones, Protections: []inventory.Protection{everything}})
-		fws[name] = loaded.Firewall
-		return inv, map[string]bootstrap.Platform{name: p}, fws, err
+		opts := inventory.Options{Now: o.deps.Now, Zones: zones}
+		// A single-device access check evaluates every address. NAT already
+		// searches its native tables in each VR without a synthetic owner.
+		if cmd.Name() != "nat" {
+			opts.Protections = []inventory.Protection{{Firewall: member.Name, Networks: []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0"), netip.MustParsePrefix("::/0")}}}
+		}
+		inv, err := inventory.New([]inventory.Member{{Name: member.Name, Cluster: member.Cluster, DeclaredRole: member.DeclaredRole, Host: host, Evidence: loaded.Evidence, Firewall: loaded.Firewall, Naming: p.Naming, Capabilities: p.Capabilities}},
+			opts)
+		fws[member.ClusterName()] = loaded.Firewall
+		return inv, map[string]bootstrap.Platform{member.Name: p}, fws, err
 	}
 	inv, platforms, err := o.inventory(cmd)
 	if err != nil {
@@ -431,7 +441,7 @@ func printNotes(p *printer, notes []intake.Note) {
 	}
 }
 
-func printPath(p *printer, path report.Path) {
+func printPath(p *printer, path access.Path) {
 	target := ""
 	if path.Domain != "" {
 		target += " 域名 " + path.Domain
@@ -474,22 +484,22 @@ func printPath(p *printer, path report.Path) {
 	}
 	for _, n := range path.NAT {
 		if n.Uncertain {
-			p.f("    NAT %s 可能生效，无法判定\n", n.Rule)
+			p.f("    NAT %s 可能生效，无法判定\n", n.RuleID)
 			continue
 		}
 		order := ""
-		if n.Position > 0 {
-			order = fmt.Sprintf("（第 %d 条，按顺序首条命中）", n.Position)
+		if n.RuleNumber > 0 {
+			order = fmt.Sprintf("（第 %d 条，按顺序首条命中）", n.RuleNumber)
 		}
 		if n.Exempt {
-			p.f("    NAT 豁免 %s%s：%s\n", n.Rule, order, orDash(n.Traffic))
+			p.f("    NAT 豁免 %s%s：%s\n", n.RuleID, order, orDash(n.Traffic))
 			continue
 		}
 		kind := text(natSideText, n.Side, n.Side.String())
 		if n.Static {
 			kind += "（静态映射）"
 		}
-		p.f("    %s %s%s：%s → %s\n", kind, n.Rule, order, orDash(n.Traffic), n.Translated)
+		p.f("    %s %s%s：%s → %s\n", kind, n.RuleID, order, orDash(n.Traffic), n.Translated)
 	}
 }
 
@@ -586,44 +596,4 @@ func natOutcomeText(n *design.NATOutcome) string {
 		line += "：" + zhReason(n.Reason)
 	}
 	return line
-}
-
-// locatePublished locates the request as clients send it: to the published
-// address when destination or static NAT already maps it, else to the
-// server itself (an unpublished address ends at the firewall).
-func locatePublished(inv *inventory.Inventory, req query.Request, nat design.NATIntent, plans []inventory.ClusterPlan) (inventory.Trace, query.Request, error) {
-	address := nat.Address
-	if !address.IsValid() && nat.Mode != design.NATModeSource {
-		address = reusedPublication(plans)
-	}
-	if nat.Mode != design.NATModeSource && address.IsValid() {
-		pub := req
-		svc, err := design.PublishedService(req.Service, nat.Port)
-		if err != nil {
-			return inventory.Trace{}, req, &usageError{err}
-		}
-		pub.Dst, pub.Service = traffic.NewAddressSet(netip.PrefixFrom(address, address.BitLen())), svc
-		if tr, err := inv.Locate(pub); err != nil || len(tr.Crossings) > 0 {
-			return tr, pub, err
-		}
-	}
-	tr, err := inv.Locate(req)
-	return tr, req, err
-}
-
-// reusedPublication returns the public address the plans agree to reuse.
-func reusedPublication(plans []inventory.ClusterPlan) netip.Addr {
-	var addr netip.Addr
-	for _, cp := range plans {
-		p := cp.Plan
-		if p == nil || p.NAT == nil || !p.NAT.Reused {
-			continue
-		}
-		a, err := netip.ParseAddr(p.NAT.Address)
-		if err != nil || (addr.IsValid() && a != addr) {
-			return netip.Addr{}
-		}
-		addr = a
-	}
-	return addr
 }

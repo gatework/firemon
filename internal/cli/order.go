@@ -34,8 +34,8 @@ func newOrderCmd(o *options) *cobra.Command {
 	group := &cobra.Command{Use: "order", Short: "复核整张访问工单及参与设备的证据"}
 	cmd := &cobra.Command{
 		Use: "verify FILE", Short: "按原请求、物理成员回执与本地运行配置复核整单",
-		Long:    "读取 search --plan-out 导出的 .order 或 .cloudplan。云工单检查已保存的控制面回读与实际流量证据。逐跳核对访问、NAT、前序依赖以及设备写入、回读和保存或提交回执。可指定变更后采集的配置快照。全部核实返回 0，证据待核实返回 4。\n旧入口 verify --order FILE 已迁至 order verify FILE。可复核模型 13 工单，用 --journal DIR 指定原执行目录。模型 12 工单须从配置原文重新导出并审阅。",
-		Example: "  firemon order verify ./plans/ORDER.order --environment lab --snapshot ID --json",
+		Long:    "读取 search --plan-out 导出的 .order 或 .cloudplan。云工单检查已保存的控制面回读与实际流量证据。逐跳核对访问、NAT、前序依赖以及设备写入、回读和保存或提交回执。可指定变更后采集的配置快照。全部核实返回 0，证据待核实返回 4。\n旧版物理工单须按当前模型从配置原文重新导出并审阅。用 --journal DIR 指定原执行目录。",
+		Example: "  firemon order --verify ./plans/ORDER.order --environment lab --snapshot ID --json",
 		Args:    usageArgs(cobra.ExactArgs(1)),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if strings.HasSuffix(args[0], ".cloudplan") {
@@ -140,10 +140,10 @@ func (m orderMember) matches(d device.Device) bool {
 func (s orderEvidence) parse(ctx context.Context, o *options, m orderMember, obs archive.Observation) (filestore.Snapshot, error) {
 	reader := *o
 	reader.device.host, reader.toolDir = m.Device.Host, "" // Verification parses in memory.
-	if m.Zone != "" && !reader.timezoneExplicit {
-		reader.timezone, reader.timezoneDefault = m.Zone, false
+	if m.TimeZone != "" && !reader.timezoneExplicit {
+		reader.timezone, reader.timezoneDefault = m.TimeZone, false
 	}
-	book := m.Services
+	book := m.ServiceOverrides
 	if o.book != "" {
 		book = s.book
 	}
@@ -334,6 +334,8 @@ func (s orderEvidence) checkMember(ctx context.Context, o *options, m *memberChe
 			}
 		}
 	}
+	// The post-change set proves these bytes and their collection time. The
+	// approved order fixes the parser inputs used to verify the resulting policy.
 	observed, err := s.parse(ctx, o, m.orderMember, obs)
 	if err != nil {
 		m.Issues = append(m.Issues, err.Error())

@@ -15,7 +15,9 @@ declared:
   - ./migrate
   - ./inventory
   - ./intake
-  - ./report
+  - ./access
+  - ./catalog
+  - ./configuration
   - ./vendors/hillstone
   - ./vendors/paloalto
   - ./vendors/aliyuncloudfw
@@ -34,7 +36,7 @@ declared:
 
 rules:
   - name: domain packages stay free of I/O
-    packages: [., ./traffic, ./query, ./design, ./deploy, ./audit, ./hits, ./converge, ./health, ./migrate, ./inventory, ./intake, ./report, ./vendors/..., ./platform, ./planfile]
+    packages: [., ./traffic, ./query, ./design, ./deploy, ./audit, ./hits, ./converge, ./health, ./migrate, ./inventory, ./intake, ./access, ./catalog, ./vendors/..., ./platform, ./planfile]
     deny: [os, os/exec, io/fs, net, net/http, database/sql, path/filepath, syscall,
            github.com/gatework/net-connector/..., github.com/gatework/go-expect/...]
 
@@ -86,8 +88,16 @@ rules:
     packages: [./health]
     only_local: [., ./converge]
 
-  - name: reports describe evaluations without vendor syntax
-    packages: [./report]
+  - name: the object catalog indexes configuration declarations and references
+    packages: [./catalog]
+    only_local: [., ./traffic]
+
+  - name: configuration archives bind observations to their interpretation context
+    packages: [./configuration]
+    only_local: [., ./traffic, ./platform, ./inventory, ./adapter/filestore, ./adapter/yamlfile]
+
+  - name: access assessments describe evaluations without vendor syntax
+    packages: [./access]
     only_local: [., ./traffic, ./query, ./design, ./inventory, ./intake]
 
   - name: the oracle decides packets from the compiled domain alone, never through the engine it checks

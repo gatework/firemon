@@ -95,13 +95,13 @@ func targetRecords(cfg *firemon.Config, fw *firemon.Firewall) records {
 			s.Source, s.Destination, s.Services, s.ServiceEntries = nil, nil, nil, nil
 			s.NegateSource, s.NegateDestination = false, false
 		}
-		r.add(ItemKindRule, s.ID, []any{s, rule.Position(), rule.Match().String(), rule.Bound().String(), rule.DstDomains().String(), schedules[s.Schedule]})
+		r.add(ItemKindRule, s.ID, []any{s, rule.RuleNumber(), rule.Match().String(), rule.Bound().String(), rule.DstDomains().String(), schedules[s.Schedule]})
 	}
 	for _, p := range fw.PolicyRoutes() {
 		s := p.Spec()
 		s.VirtualRouter = cmp.Or(s.VirtualRouter, cfg.Semantics.DefaultVirtualRouter)
 		s.Source, s.Destination, s.Services = nil, nil, nil
-		entry := []any{s, p.Position(), p.Match().String(), p.Bound().String(), p.DstDomains().String()}
+		entry := []any{s, p.RuleNumber(), p.Match().String(), p.Bound().String(), p.DstDomains().String()}
 		r.add(ItemKindPolicyRoute, s.Policy, entry)
 		r.add(ItemKindPolicyRoute, pbrSource(s), entry)
 	}
@@ -120,11 +120,16 @@ func (r records) nat(cfg *firemon.Config, fw *firemon.Firewall) {
 		if n.Decidable() {
 			s.Source, s.Destination, s.Services = nil, nil, nil
 			s.TranslatedSource.Addresses, s.TranslatedDestination.Addresses = nil, nil
+			// With a single backend, destination translation has no address
+			// offset or pool choice to distinguish on readback.
+			if _, one := n.Translated(firemon.NATKindDestination).Single(); one {
+				s.TranslatedDestination.StaticIP = false
+			}
 		}
-		r.add(ItemKindNAT, s.ID, []any{"dynamic", s, n.Position(), n.Match().String(), n.Bound().String(),
+		r.add(ItemKindNAT, s.ID, []any{"dynamic", s, n.RuleNumber(), n.Match().String(), n.Bound().String(),
 			n.Translated(firemon.NATKindSource).String(), n.Translated(firemon.NATKindDestination).String()})
 	}
-	for i, m := range fw.StaticNATs() {
+	for i, m := range fw.StaticMappings() {
 		s := m.Spec()
 		s.Name = ""
 		s.VirtualRouter = cmp.Or(s.VirtualRouter, cfg.Semantics.DefaultVirtualRouter)

@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/gatework/firemon"
+	"github.com/gatework/netops/parse"
 )
 
 // zone parses: zone "NAME" [l2|tap]
@@ -22,6 +23,7 @@ func (s *state) zone(b block, head *words) {
 	case "tap":
 		mode = firemon.ZoneModeTap
 	}
+	s.networkSource(b, firemon.SourceZone, name)
 	z := s.zones.upsert(name, func() firemon.Zone {
 		vr := DefaultVirtualRouter
 		if mode != firemon.ZoneModeLayer3 {
@@ -50,6 +52,7 @@ func (s *state) zone(b block, head *words) {
 func (s *state) iface(b block, head *words) {
 	name := head.next()
 	// MGT0, MGT1: the dedicated management ports, whatever zone they are in.
+	s.networkSource(b, firemon.SourceInterface, name)
 	i := s.ifaces.upsert(name, func() firemon.Interface { return firemon.Interface{Name: name, Management: isManagementPort(name)} })
 	for _, l := range b.body {
 		w := newWords(l.Text)
@@ -89,6 +92,10 @@ func (s *state) vrouter(b block, head *words) {
 				continue
 			}
 			ok = s.route(vr, kw == "ipv6", w)
+			if ok {
+				r := s.cfg.Routes[len(s.cfg.Routes)-1]
+				s.cfg.AddSource(firemon.SourceRoute, firemon.RouteSourceName(r), l.Text)
+			}
 		case "snatrule", "dnatrule":
 			ok = s.dynamicNAT(vr, kw, w, strings.TrimRight(l.Raw, "\r\n"))
 		case "bnatrule":
@@ -184,7 +191,7 @@ func looksLikeInterface(name string) bool {
 //
 // OPERAND is address-book "X", ip PREFIX or range A B.
 func (s *state) dynamicNAT(vr, kw string, w *words, line string) bool {
-	n := firemon.DynamicNAT{VirtualRouter: vr}
+	n := firemon.NATRuleSpec{VirtualRouter: vr}
 	var t firemon.Translation
 	var place string
 	for !w.done() {
@@ -203,14 +210,14 @@ func (s *state) dynamicNAT(vr, kw string, w *words, line string) bool {
 	} else {
 		n.TranslatedSource = t
 	}
-	at, ok := placementIndex(s.cfg.DynamicNATs, place, func(o firemon.DynamicNAT) (string, bool) {
+	at, ok := placementIndex(s.cfg.NATRules, place, func(o firemon.NATRuleSpec) (string, bool) {
 		return o.ID, s.cfg.Semantics.SameNATTable(n, o)
 	})
 	if !ok {
 		s.natOrderErr = fmt.Errorf("hillstone: %s %s in virtual router %q: invalid placement %q", kw, n.ID, vr, place)
 		return false
 	}
-	s.cfg.DynamicNATs = slices.Insert(s.cfg.DynamicNATs, at, n)
+	s.cfg.NATRules = slices.Insert(s.cfg.NATRules, at, n)
 	s.cfg.AddNATSource(vr, n.TableSide(), n.ID, line)
 	return true
 }
@@ -245,7 +252,7 @@ func placementIndex[T any](rules []T, place string, localID func(T) (string, boo
 	return len(rules), kw == "top"
 }
 
-func (s *state) natClause(n *firemon.DynamicNAT, t *firemon.Translation, w *words) bool {
+func (s *state) natClause(n *firemon.NATRuleSpec, t *firemon.Translation, w *words) bool {
 	switch kw := w.next(); kw {
 	case "id":
 		n.ID = w.next()
@@ -274,7 +281,9 @@ func (s *state) natClause(n *firemon.DynamicNAT, t *firemon.Translation, w *word
 		t.Port = p
 		return ok
 	case "mode":
-		t.PortTranslation = w.next() == "dynamicport"
+		mode := w.next()
+		t.PortTranslation = mode == "dynamicport"
+		t.StaticIP = mode == "static"
 	case "disable":
 		n.Disabled = true
 	case "description":
@@ -294,24 +303,23 @@ func (s *state) natClause(n *firemon.DynamicNAT, t *firemon.Translation, w *word
 	return true
 }
 
-func translation(n *firemon.DynamicNAT, t *firemon.Translation, w *words) bool {
-	port, pat := t.Port, t.PortTranslation
+func translation(n *firemon.NATRuleSpec, t *firemon.Translation, w *words) bool {
 	if w.peek() == "eif-ip" {
 		w.next()
-		*t = firemon.Translation{Mode: firemon.TranslationModeInterface, Interface: n.Egress, Port: port, PortTranslation: pat}
+		t.Mode, t.Interface, t.Addresses = firemon.TranslationModeInterface, n.Egress, nil
 		return true
 	}
 	ref, ok := natOperand(w)
 	if !ok {
 		return false
 	}
-	*t = firemon.Translation{Mode: firemon.TranslationModeAddress, Addresses: []firemon.AddressRef{ref}, Port: port, PortTranslation: pat}
+	t.Mode, t.Interface, t.Addresses = firemon.TranslationModeAddress, "", []firemon.AddressRef{ref}
 	return true
 }
 
 // staticNAT parses: bnatrule id N virtual OPERAND real OPERAND [disable].
 func (s *state) staticNAT(vr string, w *words, line string) bool {
-	m := firemon.StaticNAT{VirtualRouter: vr}
+	m := firemon.StaticMappingSpec{VirtualRouter: vr}
 	var place string
 	for !w.done() {
 		if takeNATPlacement(w, &place) {
@@ -342,14 +350,14 @@ func (s *state) staticNAT(vr string, w *words, line string) bool {
 	if m.ID == "" || (m.Real == firemon.AddressRef{}) || (m.Mapped == firemon.AddressRef{}) {
 		return false
 	}
-	at, ok := placementIndex(s.cfg.StaticNATs, place, func(other firemon.StaticNAT) (string, bool) {
+	at, ok := placementIndex(s.cfg.StaticMappings, place, func(other firemon.StaticMappingSpec) (string, bool) {
 		return other.ID, m.VirtualRouter == other.VirtualRouter
 	})
 	if !ok {
 		s.natOrderErr = fmt.Errorf("hillstone: bnatrule %s in virtual router %q: invalid placement %q", m.ID, vr, place)
 		return false
 	}
-	s.cfg.StaticNATs = slices.Insert(s.cfg.StaticNATs, at, m)
+	s.cfg.StaticMappings = slices.Insert(s.cfg.StaticMappings, at, m)
 	s.cfg.AddNATSource(vr, firemon.NATKindUnset, m.ID, line)
 	return true
 }
@@ -372,4 +380,27 @@ func natOperand(w *words) (firemon.AddressRef, bool) {
 func isManagementPort(name string) bool {
 	rest, ok := strings.CutPrefix(name, "MGT")
 	return ok && rest != "" && strings.Trim(rest, "0123456789") == ""
+}
+
+// networkSource keeps the native object heading and attributes that describe
+// its forwarding or zone membership. Other interface subcommands may carry
+// tunnel or authentication material and do not belong in object lookup.
+func (s *state) networkSource(b block, kind, name string) {
+	lines := make([]parse.Line, 0, len(b.body))
+	for _, l := range b.body {
+		w := newWords(l.Text)
+		first := w.next()
+		switch kind {
+		case firemon.SourceZone:
+			if first == "vrouter" || first == "description" {
+				lines = append(lines, l)
+			}
+		case firemon.SourceInterface:
+			if first == "description" || first == "zone" || (first == "ip" || first == "ipv6") && w.next() == "address" {
+				lines = append(lines, l)
+			}
+		}
+	}
+	b.body = lines
+	s.recordSource(b, kind, name)
 }

@@ -12,8 +12,8 @@ import (
 // might already have matched it.
 type piece struct {
 	space    traffic.Space
-	possible []*firemon.Rule
-	assumed  []*firemon.Rule // rules taken not to match: premises
+	possible []*firemon.SecurityRule
+	assumed  []*firemon.SecurityRule // rules taken not to match: premises
 }
 
 // applicability is whether a rule's zones cover a path.
@@ -81,7 +81,7 @@ func (ev *evaluator) reaches(s traffic.Space) bool {
 // apply evaluates one rule against the undecided pieces of ev's path:
 // it decides what the rule matches, marks what it may match, or records
 // the premise it was taken not to match under (ADR 0017).
-func (e *Engine) apply(ev *evaluator, r *firemon.Rule, at time.Time) {
+func (e *Engine) apply(ev *evaluator, r *firemon.SecurityRule, at time.Time) {
 	p := ev.path
 	applies := zoneApplicability(r, p.From, p.To)
 	if p.AppInferred && !p.AppDecisive && applies != appliesNo && len(r.Applications()) > 0 && ev.reaches(r.Bound()) {
@@ -127,21 +127,21 @@ func (e *Engine) apply(ev *evaluator, r *firemon.Rule, at time.Time) {
 }
 
 // taint marks the parts of every piece an undecidable rule might match.
-func (ev *evaluator) taint(r *firemon.Rule, bound traffic.Space) {
+func (ev *evaluator) taint(r *firemon.SecurityRule, bound traffic.Space) {
 	ev.split(bound, func(pc piece, hit traffic.Space) []piece {
 		return []piece{{space: hit, possible: append(slices.Clip(pc.possible), r), assumed: pc.assumed}}
 	})
 }
 
 // assume marks the parts of every piece a rule was taken not to match.
-func (ev *evaluator) assume(r *firemon.Rule, bound traffic.Space) {
+func (ev *evaluator) assume(r *firemon.SecurityRule, bound traffic.Space) {
 	ev.split(bound, func(pc piece, hit traffic.Space) []piece {
 		return []piece{{space: hit, possible: pc.possible, assumed: append(slices.Clip(pc.assumed), r)}}
 	})
 }
 
 // decide removes the packets r matches from every piece and records them.
-func (ev *evaluator) decide(r *firemon.Rule, match traffic.Space, o Outcome) {
+func (ev *evaluator) decide(r *firemon.SecurityRule, match traffic.Space, o Outcome) {
 	ev.split(match, func(pc piece, hit traffic.Space) []piece {
 		ev.record(r, o, pc, hit)
 		return nil
@@ -201,7 +201,7 @@ func (ev *evaluator) finish(o Outcome) {
 }
 
 // record adds space to the decision of rule r with the same possible set.
-func (ev *evaluator) record(r *firemon.Rule, final Outcome, pc piece, s traffic.Space) {
+func (ev *evaluator) record(r *firemon.SecurityRule, final Outcome, pc piece, s traffic.Space) {
 	possible := pc.possible
 	o := final
 	if !agree(final, possible) {
@@ -221,10 +221,10 @@ func (ev *evaluator) record(r *firemon.Rule, final Outcome, pc piece, s traffic.
 // Deciders returns the possible rules that would change the outcome if
 // they matched: permits when the final outcome is not a permit, denies
 // when it is. The others agree with the decision and cannot change it.
-func (d Decision) Deciders() []*firemon.Rule {
-	var out []*firemon.Rule
+func (d Decision) Deciders() []*firemon.SecurityRule {
+	var out []*firemon.SecurityRule
 	for _, r := range d.Possible {
-		if !agree(d.FallbackOutcome, []*firemon.Rule{r}) {
+		if !agree(d.FallbackOutcome, []*firemon.SecurityRule{r}) {
 			out = append(out, r)
 		}
 	}
@@ -233,10 +233,10 @@ func (d Decision) Deciders() []*firemon.Rule {
 
 // Conditional returns the assumed rules that would change the outcome if
 // their unknown criterion held: the premises worth stating.
-func (d Decision) Conditional() []*firemon.Rule {
-	var out []*firemon.Rule
+func (d Decision) Conditional() []*firemon.SecurityRule {
+	var out []*firemon.SecurityRule
 	for _, r := range d.Assumed {
-		if !agree(d.FallbackOutcome, []*firemon.Rule{r}) {
+		if !agree(d.FallbackOutcome, []*firemon.SecurityRule{r}) {
 			out = append(out, r)
 		}
 	}
@@ -245,7 +245,7 @@ func (d Decision) Conditional() []*firemon.Rule {
 
 // agree reports whether every possible rule would give the same result as
 // the final outcome, so the uncertainty does not change the verdict.
-func agree(final Outcome, possible []*firemon.Rule) bool {
+func agree(final Outcome, possible []*firemon.SecurityRule) bool {
 	permits := final == OutcomePermit
 	if final == OutcomeUnknown {
 		return len(possible) == 0
@@ -261,7 +261,7 @@ func agree(final Outcome, possible []*firemon.Rule) bool {
 func (ev *evaluator) overBudget() bool { return len(ev.pieces) > ev.max }
 
 // inactive reports whether r cannot match under the engine's schedule mode.
-func (e *Engine) inactive(r *firemon.Rule, at time.Time) bool {
+func (e *Engine) inactive(r *firemon.SecurityRule, at time.Time) bool {
 	switch e.schedules {
 	case ScheduleAlwaysActive:
 		return r.Ignored() || r.ExpiredAt(at)
@@ -292,7 +292,7 @@ func (e *Engine) inactive(r *firemon.Rule, at time.Time) bool {
 
 // offSchedule reports a rule a schedule keeps inactive at t that is in
 // force at other times.
-func (e *Engine) offSchedule(r *firemon.Rule, at time.Time) bool {
+func (e *Engine) offSchedule(r *firemon.SecurityRule, at time.Time) bool {
 	return e.schedules == ScheduleAt && r.Scheduled() && !r.Ignored() && !r.ExpiredAt(at)
 }
 
@@ -311,7 +311,7 @@ func (e *Engine) defaultOutcome(p *Path) Outcome {
 	return OutcomeDefault
 }
 
-func zoneApplicability(r *firemon.Rule, from, to string) applicability {
+func zoneApplicability(r *firemon.SecurityRule, from, to string) applicability {
 	scope := r.Scope()
 	if !scope.Allows(from, to) {
 		return appliesNo

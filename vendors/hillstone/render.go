@@ -220,7 +220,7 @@ func renderRule(c design.AddRule) ([]string, error) {
 }
 
 // ruleOptions writes the attributes that do not match traffic.
-func ruleOptions(r firemon.SecurityRule) []string {
+func ruleOptions(r firemon.SecurityRuleSpec) []string {
 	var out []string
 	if r.Name != "" {
 		out = append(out, "  name "+q(r.Name))
@@ -352,7 +352,13 @@ func renderNAT(c design.AddNAT) (do, undo []string, err error) {
 		return nil, nil, fmt.Errorf("hillstone: %s %s: no translation", kind, r.ID)
 	}
 	if kind == "snatrule" {
-		line += " mode " + map[bool]string{true: "dynamicport", false: "dynamicip"}[t.PortTranslation]
+		mode := "dynamicip"
+		if t.PortTranslation {
+			mode = "dynamicport"
+		} else if t.StaticIP {
+			mode = "static"
+		}
+		line += " mode " + mode
 	} else if t.Port != 0 {
 		line += " port " + strconv.Itoa(int(t.Port))
 	}
@@ -367,7 +373,7 @@ func renderNAT(c design.AddNAT) (do, undo []string, err error) {
 }
 
 // renderStaticNAT writes a bnatrule inside its virtual router.
-func renderStaticNAT(m firemon.StaticNAT) (do, undo []string, err error) {
+func renderStaticNAT(m firemon.StaticMappingSpec) (do, undo []string, err error) {
 	virtual, err1 := natOperandText([]firemon.AddressRef{m.Mapped})
 	inside, err2 := natOperandText([]firemon.AddressRef{m.Real})
 	if err := errors.Join(err1, err2); err != nil {

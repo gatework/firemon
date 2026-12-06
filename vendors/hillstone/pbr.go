@@ -73,7 +73,7 @@ func (s *state) pbrLine(r *firemon.PolicyRoute, line string) bool {
 			Site: firemon.UseSitePolicyRoute, ID: r.Policy + "/" + r.ID, Kind: firemon.ObjectKindSchedule, Name: name,
 		})
 	case strings.HasPrefix(kw, "src-") || strings.HasPrefix(kw, "dst-"):
-		var rule firemon.SecurityRule
+		var rule firemon.SecurityRuleSpec
 		if !s.ruleOperand(&rule, kw, w) || len(rule.From)+len(rule.To) > 0 {
 			r.Conditions = append(r.Conditions, other(strings.TrimSpace(line)))
 			return false

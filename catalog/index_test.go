@@ -1,0 +1,134 @@
+package catalog_test
+
+import (
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/gatework/firemon"
+	"github.com/gatework/firemon/catalog"
+	"github.com/gatework/firemon/vendors/hillstone"
+	"github.com/gatework/firemon/vendors/paloalto"
+)
+
+func indexOf(t *testing.T, devices ...catalog.Configuration) *catalog.Index {
+	t.Helper()
+	idx, err := catalog.New(devices...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return idx
+}
+
+func findOne(t *testing.T, idx *catalog.Index, f catalog.Filter) catalog.Object {
+	t.Helper()
+	page := idx.Find(f)
+	if page.Total != 1 || len(page.Objects) != 1 {
+		t.Fatalf("find %+v got %d objects: %+v", f, page.Total, page.Objects)
+	}
+	return page.Objects[0]
+}
+
+func TestSharedLocalAndReferencedBy(t *testing.T) {
+	t.Parallel()
+	cfg, err := new(paloalto.Parser).Parse(`set shared address host ip-netmask 192.0.2.1
+set shared address shared-only ip-netmask 192.0.2.2
+set shared address-group web static [ host missing ]
+set vsys blue address host ip-netmask 198.51.100.1
+set vsys blue address-group web static [ host shared-only ]
+set shared address host description "shared address"
+set vsys blue service-group ports members [ service-https ]
+set vsys blue rulebase security rules allow source web
+set vsys blue rulebase security rules allow service ports
+set vsys blue rulebase security rules allow action allow`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx := indexOf(t, catalog.Configuration{DeviceID: "fw-a", View: "primary", Config: cfg}, catalog.Configuration{DeviceID: "fw-b", View: "primary", Config: cfg})
+	local := findOne(t, idx, catalog.Filter{DeviceID: "fw-a", Scope: catalog.ScopeLocal, Name: "host"})
+	shared := findOne(t, idx, catalog.Filter{DeviceID: "fw-a", Scope: catalog.ScopeShared, Name: "host"})
+	if local.ID.VirtualSystem != "blue" || local.Source.Origin != catalog.OriginDeclared || !slices.Equal(local.Source.Lines, []string{"set vsys blue address host ip-netmask 198.51.100.1"}) ||
+		!shared.Shadowed || len(shared.Source.Lines) != 2 || !strings.HasPrefix(shared.Source.Lines[0], "set shared") {
+		t.Fatalf("scope or native lines lost: local=%+v shared=%+v", local, shared)
+	}
+	for _, check := range []struct {
+		target catalog.ID
+		scope  catalog.Scope
+	}{{local.ID, catalog.ScopeLocal}, {shared.ID, catalog.ScopeShared}} {
+		refs := idx.ReferencedBy(check.target)
+		if len(refs) != 1 || refs[0].From.Name != "web" || refs[0].From.Scope != check.scope || refs[0].From.DeviceID != "fw-a" {
+			t.Fatalf("wrong group referring to %+v: %+v", check.target, refs)
+		}
+	}
+	grp := findOne(t, idx, catalog.Filter{DeviceID: "fw-a", Name: "web", Scope: catalog.ScopeShared})
+	if refs := idx.References(grp.ID); len(refs) != 2 || !slices.ContainsFunc(refs, func(r catalog.Reference) bool { return !r.Resolved && r.To.Name == "missing" }) {
+		t.Fatalf("unknown shared member: %+v", refs)
+	}
+	local.Source.Lines[0] = "changed"
+	again, ok := idx.Lookup(local.ID)
+	if !ok || again.Source.Lines[0] == "changed" {
+		t.Fatal("mutating a result changed the index")
+	}
+	builtIn := findOne(t, idx, catalog.Filter{DeviceID: "fw-a", Kind: catalog.KindService, Name: "service-https"})
+	if builtIn.Source.Origin != catalog.OriginBuiltin || builtIn.Source.Reason == "" {
+		t.Fatalf("predefined service: %+v", builtIn)
+	}
+	page := idx.Find(catalog.Filter{Kind: catalog.KindAddress, Name: "host", Limit: 1})
+	if page.Total != 4 || len(page.Objects) != 1 || page.NextOffset != 1 {
+		t.Fatalf("first page: %+v", page)
+	}
+	next := idx.Find(catalog.Filter{Kind: catalog.KindAddress, Name: "host", Limit: 1, Offset: page.NextOffset})
+	if len(next.Objects) != 1 || next.Objects[0].ID == page.Objects[0].ID {
+		t.Fatalf("unstable page: %+v", next)
+	}
+}
+
+func TestNativeNATTablesAndModes(t *testing.T) {
+	t.Parallel()
+	cfg, err := new(hillstone.Parser).Parse(`address "lan"
+  ip 10.0.0.1/32
+exit
+ip vrouter "red"
+  snatrule id 1 from address-book "lan" to address-book "Any" trans-to ip 192.0.2.1 mode static
+  dnatrule id 1 from address-book "Any" to address-book "lan" trans-to ip 198.51.100.1 port 8080
+  bnatrule id 1 virtual ip 192.0.2.10 real address-book "lan"
+exit
+ip vrouter "blue"
+  snatrule id 1 from address-book "lan" to address-book "Any" trans-to eif-ip mode dynamicport
+exit`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx := indexOf(t, catalog.Configuration{DeviceID: "stone", Config: cfg})
+	page := idx.Find(catalog.Filter{Name: "1", Limit: 10})
+	if page.Total != 4 {
+		t.Fatalf("NAT entries collided: %+v", page)
+	}
+	for _, o := range page.Objects {
+		if o.ID.Table == "" || o.ID.VirtualRouter == "" || len(o.Source.Lines) != 1 || o.RuleNumber != 1 {
+			t.Fatalf("NAT declaration lost: %+v", o)
+		}
+		if strings.Contains(o.Source.Lines[0], "mode static") && o.ID.Kind != catalog.KindStaticNAT {
+			t.Errorf("fixed SNAT: %+v", o)
+		}
+		if strings.Contains(o.Source.Lines[0], "dynamicport") && o.ID.Kind != catalog.KindDynamicNAT {
+			t.Errorf("interface PAT: %+v", o)
+		}
+	}
+	a := findOne(t, idx, catalog.Filter{Name: "lan"})
+	if refs := idx.ReferencedBy(a.ID); len(refs) != 4 {
+		t.Fatalf("NAT match/translation references: %+v", refs)
+	}
+}
+
+func TestSameConfigIdentityAndMissingSource(t *testing.T) {
+	t.Parallel()
+	c := catalog.Configuration{DeviceID: "fw", Config: &firemon.Config{Vendor: firemon.VendorHillstone, Addresses: []firemon.Address{{Name: "legacy"}}}}
+	if _, err := catalog.New(c, c); err == nil {
+		t.Fatal("duplicate configuration identity accepted")
+	}
+	idx := indexOf(t, c)
+	if o := findOne(t, idx, catalog.Filter{Name: "legacy"}); o.Source.Origin != catalog.OriginUnknown || o.Source.Reason == "" {
+		t.Fatalf("invented native source: %+v", o)
+	}
+}

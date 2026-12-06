@@ -13,20 +13,20 @@ import (
 // as it is.
 func TestEngine_ScheduleWorstCase(t *testing.T) {
 	t.Parallel()
-	timed := func(r firemon.SecurityRule) firemon.SecurityRule {
+	timed := func(r firemon.SecurityRuleSpec) firemon.SecurityRuleSpec {
 		r.Schedule = "nights"
 		return r
 	}
 	tests := []struct {
 		name     string
-		rules    []firemon.SecurityRule
+		rules    []firemon.SecurityRuleSpec
 		activity query.Activity
 		want     query.Verdict
 	}{
-		{"partial deny blocks", []firemon.SecurityRule{timed(deny("1", "", "", "", "", "https")), permit("2", "", "", "", "", "https")}, query.ActivityPartial, query.VerdictDenied},
-		{"partial permit does not grant", []firemon.SecurityRule{timed(permit("1", "", "", "", "", "https"))}, query.ActivityPartial, query.VerdictDenied},
-		{"permit in force throughout grants", []firemon.SecurityRule{timed(permit("1", "", "", "", "", "https"))}, query.ActivityAlways, query.VerdictAllowed},
-		{"deny never in force is skipped", []firemon.SecurityRule{timed(deny("1", "", "", "", "", "https")), permit("2", "", "", "", "", "https")}, query.ActivityNever, query.VerdictAllowed},
+		{"partial deny blocks", []firemon.SecurityRuleSpec{timed(deny("1", "", "", "", "", "https")), permit("2", "", "", "", "", "https")}, query.ActivityPartial, query.VerdictDenied},
+		{"partial permit does not grant", []firemon.SecurityRuleSpec{timed(permit("1", "", "", "", "", "https"))}, query.ActivityPartial, query.VerdictDenied},
+		{"permit in force throughout grants", []firemon.SecurityRuleSpec{timed(permit("1", "", "", "", "", "https"))}, query.ActivityAlways, query.VerdictAllowed},
+		{"deny never in force is skipped", []firemon.SecurityRuleSpec{timed(deny("1", "", "", "", "", "https")), permit("2", "", "", "", "", "https")}, query.ActivityNever, query.VerdictAllowed},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -37,7 +37,7 @@ func TestEngine_ScheduleWorstCase(t *testing.T) {
 			}
 			e := query.New(fw, query.Options{
 				Now: func() time.Time { return at }, Schedules: query.ScheduleWorstCase,
-				Activity: func(*firemon.Rule) query.Activity { return tt.activity },
+				Activity: func(*firemon.SecurityRule) query.Activity { return tt.activity },
 			})
 			res, err := e.Query(query.Request{Src: addrs(t, "10.0.0.9"), Dst: addrs(t, "172.16.0.10"), Service: svc(t, "tcp/443"), Strict: true})
 			if err != nil {

@@ -18,11 +18,11 @@ func timedFirewall(t *testing.T) *firemon.Firewall {
 		firemon.Schedule{Name: "odd", Unsupported: "monthly on the last weekday"},
 	)
 	cfg.Rules = append(cfg.Rules,
-		firemon.SecurityRule{ID: "work", Schedule: "work", Action: firemon.ActionPermit},
-		firemon.SecurityRule{ID: "night", Schedule: "night", Action: firemon.ActionDeny},
-		firemon.SecurityRule{ID: "future", Action: firemon.ActionPermit,
+		firemon.SecurityRuleSpec{ID: "work", Schedule: "work", Action: firemon.ActionPermit},
+		firemon.SecurityRuleSpec{ID: "night", Schedule: "night", Action: firemon.ActionDeny},
+		firemon.SecurityRuleSpec{ID: "future", Action: firemon.ActionPermit,
 			Window: firemon.TimeWindow{Start: time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)}},
-		firemon.SecurityRule{ID: "odd", Schedule: "odd", Action: firemon.ActionPermit},
+		firemon.SecurityRuleSpec{ID: "odd", Schedule: "odd", Action: firemon.ActionPermit},
 	)
 	fw, err := firemon.Compile(cfg)
 	if err != nil {
@@ -31,9 +31,9 @@ func timedFirewall(t *testing.T) *firemon.Firewall {
 	return fw
 }
 
-func rules(t *testing.T, fw *firemon.Firewall, ids ...string) []*firemon.Rule {
+func rules(t *testing.T, fw *firemon.Firewall, ids ...string) []*firemon.SecurityRule {
 	t.Helper()
-	out := make([]*firemon.Rule, len(ids))
+	out := make([]*firemon.SecurityRule, len(ids))
 	for i, id := range ids {
 		r, ok := fw.Rule(id)
 		if !ok {
@@ -45,7 +45,7 @@ func rules(t *testing.T, fw *firemon.Firewall, ids ...string) []*firemon.Rule {
 }
 
 // states lists, for each instant, which rules are active.
-func states(times []time.Time, rs []*firemon.Rule) map[string]bool {
+func states(times []time.Time, rs []*firemon.SecurityRule) map[string]bool {
 	out := map[string]bool{}
 	for _, at := range times {
 		key := ""

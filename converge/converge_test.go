@@ -17,7 +17,7 @@ import (
 func TestReviewCancellationAndObservationCutoff(t *testing.T) {
 	t.Parallel()
 	fw, err := firemon.Compile(&firemon.Config{Vendor: firemon.VendorPaloAlto,
-		Rules: []firemon.SecurityRule{{ID: "one", Action: firemon.ActionPermit}}})
+		Rules: []firemon.SecurityRuleSpec{{ID: "one", Action: firemon.ActionPermit}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -43,7 +43,7 @@ func TestAnalyze_HAWithoutRoster(t *testing.T) {
 	t.Parallel()
 	fw, err := firemon.Compile(&firemon.Config{
 		Vendor: firemon.VendorPaloAlto, HAEnabled: true,
-		Rules: []firemon.SecurityRule{{ID: "wide", Action: firemon.ActionPermit}},
+		Rules: []firemon.SecurityRuleSpec{{ID: "wide", Action: firemon.ActionPermit}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -69,7 +69,7 @@ func TestDuplicateObjects(t *testing.T) {
 	cfg := &firemon.Config{
 		Vendor:    firemon.VendorHillstone,
 		Addresses: []firemon.Address{host("web", "192.0.2.10"), host("Host_192.0.2.10", "192.0.2.10"), host("db", "192.0.2.20")},
-		Rules: []firemon.SecurityRule{
+		Rules: []firemon.SecurityRuleSpec{
 			{ID: "1", Action: firemon.ActionPermit, Destination: []firemon.AddressRef{firemon.NamedAddress("web")}},
 			{ID: "2", Action: firemon.ActionPermit, Destination: []firemon.AddressRef{firemon.NamedAddress("Host_192.0.2.10"), firemon.NamedAddress("db")}},
 		},
@@ -91,8 +91,8 @@ func TestDuplicateObjects(t *testing.T) {
 
 func TestMergePreservesInterveningRuleTreatment(t *testing.T) {
 	t.Parallel()
-	rule := func(id string, sources ...string) firemon.SecurityRule {
-		r := firemon.SecurityRule{ID: id, Action: firemon.ActionPermit}
+	rule := func(id string, sources ...string) firemon.SecurityRuleSpec {
+		r := firemon.SecurityRuleSpec{ID: id, Action: firemon.ActionPermit}
 		for _, s := range sources {
 			r.Source = append(r.Source, firemon.InlineAddress(firemon.HostEntry(netip.MustParseAddr(s))))
 		}
@@ -100,7 +100,7 @@ func TestMergePreservesInterveningRuleTreatment(t *testing.T) {
 	}
 	// Moving "later" before "inspected" would let .2 bypass its profile
 	// and log forwarding while the permit verdict stays the same.
-	rules := []firemon.SecurityRule{
+	rules := []firemon.SecurityRuleSpec{
 		rule("first", "192.0.2.1"),
 		rule("inspected", "192.0.2.2"),
 		rule("later", "192.0.2.2", "192.0.2.3"),
@@ -126,11 +126,11 @@ func TestMergePreservesInterveningRuleTreatment(t *testing.T) {
 
 func TestAnalyzeCountsHaveUniqueRulesAndMatchingVendor(t *testing.T) {
 	t.Parallel()
-	rule := func(id, addr string) firemon.SecurityRule {
-		return firemon.SecurityRule{ID: id, Action: firemon.ActionPermit,
+	rule := func(id, addr string) firemon.SecurityRuleSpec {
+		return firemon.SecurityRuleSpec{ID: id, Action: firemon.ActionPermit,
 			Source: []firemon.AddressRef{firemon.InlineAddress(firemon.HostEntry(netip.MustParseAddr(addr)))}}
 	}
-	fw, err := firemon.Compile(&firemon.Config{Vendor: firemon.VendorPaloAlto, Rules: []firemon.SecurityRule{
+	fw, err := firemon.Compile(&firemon.Config{Vendor: firemon.VendorPaloAlto, Rules: []firemon.SecurityRuleSpec{
 		rule("repeated", "192.0.2.1"), rule("repeated", "192.0.2.2"), rule("unique", "192.0.2.3"),
 	}})
 	if err != nil {
@@ -160,7 +160,7 @@ func TestAnalyze_UnrestorableRuleIsReview(t *testing.T) {
 	t.Parallel()
 	cfg := &firemon.Config{
 		Vendor: firemon.VendorHillstone,
-		Rules: []firemon.SecurityRule{
+		Rules: []firemon.SecurityRuleSpec{
 			{ID: "1", Action: firemon.ActionPermit, Disabled: true, Conditions: []firemon.Condition{firemon.Criterion(firemon.ConditionUser, "user alice", "alice")}},
 			{ID: "2", Action: firemon.ActionPermit, Disabled: true},
 		},
@@ -180,33 +180,33 @@ func TestAnalyze_UnrestorableRuleIsReview(t *testing.T) {
 
 func TestCoverageRetainsEarlierOppositeAction(t *testing.T) {
 	t.Parallel()
-	deny := firemon.SecurityRule{ID: "1", Action: firemon.ActionDeny}
-	permit := firemon.SecurityRule{ID: "2", Action: firemon.ActionPermit}
-	target := firemon.SecurityRule{ID: "3", Action: firemon.ActionPermit, Source: []firemon.AddressRef{firemon.InlineAddress(firemon.PrefixEntry(netip.MustParsePrefix("192.0.2.0/24")))}}
+	deny := firemon.SecurityRuleSpec{ID: "1", Action: firemon.ActionDeny}
+	permit := firemon.SecurityRuleSpec{ID: "2", Action: firemon.ActionPermit}
+	target := firemon.SecurityRuleSpec{ID: "3", Action: firemon.ActionPermit, Source: []firemon.AddressRef{firemon.InlineAddress(firemon.PrefixEntry(netip.MustParsePrefix("192.0.2.0/24")))}}
 	for _, tc := range []struct {
 		name   string
-		setup  func(a, b, c *firemon.SecurityRule)
+		setup  func(a, b, c *firemon.SecurityRuleSpec)
 		budget int
 		by     []string
 	}{
-		{"narrow zone", func(a, _, _ *firemon.SecurityRule) { a.From = []string{"trust"} }, 0, []string{"1", "2"}},
-		{"narrow application", func(a, _, _ *firemon.SecurityRule) {
+		{"narrow zone", func(a, _, _ *firemon.SecurityRuleSpec) { a.From = []string{"trust"} }, 0, []string{"1", "2"}},
+		{"narrow application", func(a, _, _ *firemon.SecurityRuleSpec) {
 			a.Conditions = []firemon.Condition{firemon.ApplicationCondition("ssh")}
 		}, 0, []string{"1", "2"}},
-		{"disjoint intra-zone scope", func(a, _, c *firemon.SecurityRule) {
+		{"disjoint intra-zone scope", func(a, _, c *firemon.SecurityRuleSpec) {
 			a.Scope = firemon.ZoneScopeIntra
 			c.From, c.To = []string{"trust"}, []string{"outside"}
 		}, 0, []string{"2"}},
-		{"disjoint inter-zone scope", func(a, _, c *firemon.SecurityRule) {
+		{"disjoint inter-zone scope", func(a, _, c *firemon.SecurityRuleSpec) {
 			a.Scope = firemon.ZoneScopeInter
 			c.From, c.To = []string{"trust"}, []string{"trust"}
 		}, 0, []string{"2"}},
-		{"disjoint applications", func(a, _, c *firemon.SecurityRule) {
+		{"disjoint applications", func(a, _, c *firemon.SecurityRuleSpec) {
 			a.Conditions = []firemon.Condition{firemon.ApplicationCondition("ssh")}
 			c.Conditions = []firemon.Condition{firemon.ApplicationCondition("smtp")}
 		}, 0, []string{"2"}},
-		{"fully hidden deny", func(a, b, _ *firemon.SecurityRule) { a.From = []string{"trust"}; *a, *b = *b, *a }, 0, []string{"2"}},
-		{"fragment budget", func(a, _, _ *firemon.SecurityRule) {
+		{"fully hidden deny", func(a, b, _ *firemon.SecurityRuleSpec) { a.From = []string{"trust"}; *a, *b = *b, *a }, 0, []string{"2"}},
+		{"fragment budget", func(a, _, _ *firemon.SecurityRuleSpec) {
 			a.Source = []firemon.AddressRef{firemon.InlineAddress(firemon.HostEntry(netip.MustParseAddr("192.0.2.1")))}
 			a.Destination = []firemon.AddressRef{firemon.InlineAddress(firemon.HostEntry(netip.MustParseAddr("203.0.113.1")))}
 		}, 1, []string{"1", "2"}},
@@ -215,7 +215,7 @@ func TestCoverageRetainsEarlierOppositeAction(t *testing.T) {
 			t.Parallel()
 			a, b, c := deny, permit, target
 			tc.setup(&a, &b, &c)
-			cfg := &firemon.Config{Vendor: firemon.VendorHillstone, Zones: []firemon.Zone{{Name: "trust"}, {Name: "outside"}}, Rules: []firemon.SecurityRule{a, b, c}}
+			cfg := &firemon.Config{Vendor: firemon.VendorHillstone, Zones: []firemon.Zone{{Name: "trust"}, {Name: "outside"}}, Rules: []firemon.SecurityRuleSpec{a, b, c}}
 			fw, err := firemon.Compile(cfg)
 			if err != nil {
 				t.Fatal(err)

@@ -112,4 +112,14 @@ func TestCollectTopologyForcesLiveReadForEachMember(t *testing.T) {
 			t.Fatalf("invalid topology %s started collection: %d %s %s", entry, code, out, diag)
 		}
 	}
+	// With an environment inventory, inline membership scopes collection as well as search.
+	if err := os.WriteFile(env["FIREMON_CONFIG"], []byte("environment: lab\ntimezone: UTC\nfirewalls:\n  - {name: b}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	code, out, diag = runEnv(t, env, "", "collect", "--json", "--env-file", filepath.Join(home, "missing.env"))
+	var roster struct{ Freshness []struct{ Device string } }
+	if code != cli.ExitError || json.Unmarshal([]byte(out), &roster) != nil || len(roster.Freshness) != 1 || roster.Freshness[0].Device != "b" {
+		t.Fatalf("inline roster: %d %s %s", code, out, diag)
+	}
+
 }

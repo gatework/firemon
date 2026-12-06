@@ -4,7 +4,7 @@ import (
 	"io"
 	"strings"
 
-	"github.com/gatework/firemon/report"
+	"github.com/gatework/firemon/access"
 )
 
 // printMarkdown writes the report as Markdown to paste into a ticket: the
@@ -50,6 +50,7 @@ func printMarkdown(w io.Writer, result searchReport, v reportView) error {
 	for _, f := range rep.Firewalls {
 		printFirewall(p, f, v)
 	}
+	printBridgeChecks(p, result.BridgeChecks, v)
 	input := rep.Notes
 	if !v.verbose {
 		input = warningNotes(input)
@@ -75,7 +76,7 @@ func mdText(s string) string {
 
 // mdFlows writes the flows as a table, a row per firewall each crosses,
 // in the columns of the brief answer.
-func mdFlows(p *printer, rep report.Report) {
+func mdFlows(p *printer, rep access.Assessment) {
 	if len(rep.Flows) == 0 {
 		return
 	}
@@ -95,14 +96,14 @@ func mdFlows(p *printer, rep report.Report) {
 		for _, h := range hops {
 			for _, path := range hopZoneRows(h) {
 				rule := mdDecision(f, path)
-				mdRow(p, append(row, path.Device.Label(), zonePair(path.From, path.To), rule, result))
+				mdRow(p, append(row, path.EvaluatedMember.Label(), zonePair(path.From, path.To), rule, result))
 				row, result = []string{"", "", "", ""}, ""
 			}
 		}
 	}
 }
 
-func mdDecision(f report.Flow, h report.Hop) string {
+func mdDecision(f access.Flow, h access.Hop) string {
 	rule := hopDecisions(h)
 	if pub := f.Publication; pub != nil {
 		label := "当前公网路径 ACL"

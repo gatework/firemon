@@ -42,7 +42,7 @@ func newCatalog(fw *firemon.Firewall, naming Naming) *catalog {
 	for _, r := range cfg.Rules {
 		c.taken[r.ID], c.taken[r.Name] = true, true // rule names may not collide either (PAN-OS merges)
 	}
-	for _, n := range cfg.DynamicNATs {
+	for _, n := range cfg.NATRules {
 		c.taken[n.ID], c.taken[n.Name] = true, true
 	}
 	for name, set := range fw.Addresses() {

@@ -11,11 +11,11 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/gatework/firemon"
+	"github.com/gatework/firemon/access"
 	"github.com/gatework/firemon/design"
 	"github.com/gatework/firemon/intake"
 	"github.com/gatework/firemon/internal/bootstrap"
 	"github.com/gatework/firemon/inventory"
-	"github.com/gatework/firemon/report"
 )
 
 // ticket is one row of a batch file: an access request with its ticket
@@ -132,7 +132,7 @@ func (o *options) batch(cmd *cobra.Command, f checkFlags, format string, inv *in
 			res.Report = &a.rep
 			res.DependsOn, res.dependencyLines = history.dependencies(a)
 			if len(a.plans) > 0 {
-				history.record(a.rep.Report, t)
+				history.record(a.rep.Assessment, t)
 				inv, err = inv.Applied(a.plans)
 				if err != nil {
 					return err
@@ -200,7 +200,7 @@ func (o *options) prepareBatch(cmd *cobra.Command, dir string, inv *inventory.In
 type memberBatch struct {
 	plans   []*design.Plan
 	intents []design.Intent
-	changed []*report.Firewall
+	changed []*access.Firewall
 	lines   []int
 }
 
@@ -215,7 +215,7 @@ func batchMembers(results []ticketResult) map[string]*memberBatch {
 			r := &row.Report.Firewalls[i]
 			r.Scripts = nil
 			p := r.Plan
-			if !usablePlan(p) {
+			if !access.VerifiedMemberPlan(p) {
 				continue
 			}
 			m := members[r.Cluster]

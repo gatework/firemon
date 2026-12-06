@@ -285,12 +285,15 @@ func (b *refBuilder) roots() {
 			b.use(ObjectRef{ObjectKindSchedule, r.Schedule}, u)
 		}
 	}
-	for _, n := range cfg.DynamicNATs {
+	for _, n := range cfg.NATRules {
 		u := Use{UseSiteDynamicNAT, n.ID}
 		b.addresses(slices.Concat(n.Source, n.Destination, n.TranslatedSource.Addresses, n.TranslatedDestination.Addresses), u)
+		if name := n.TranslatedSource.InterfaceAddressObject; name != "" {
+			b.use(b.address(name), u)
+		}
 		b.services(n.Services, u)
 	}
-	for _, m := range cfg.StaticNATs {
+	for _, m := range cfg.StaticMappings {
 		b.addresses([]AddressRef{m.Real, m.Mapped}, Use{UseSiteStaticNAT, m.ID})
 	}
 	for _, p := range cfg.PolicyRoutes {

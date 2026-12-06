@@ -16,7 +16,7 @@ func TestConfig_RuleSource(t *testing.T) {
 		Addresses:     []firemon.Address{{Name: "Any", Predefined: true}},
 		AddressGroups: []firemon.AddressGroup{{Name: "web", Members: []string{"w1", "w2"}}},
 		ServiceGroups: []firemon.ServiceGroup{{Name: "svc", Members: []string{"https", "tcp-8080"}}},
-		Rules: []firemon.SecurityRule{{ID: "7", Source: []firemon.AddressRef{firemon.NamedAddress("w1"), firemon.NamedAddress("Any")},
+		Rules: []firemon.SecurityRuleSpec{{ID: "7", Source: []firemon.AddressRef{firemon.NamedAddress("w1"), firemon.NamedAddress("Any")},
 			Destination: []firemon.AddressRef{firemon.NamedAddress("web")}, Services: []string{"svc"}, Schedule: "work"}},
 	}
 	cfg.AddSource(firemon.SourceAddress, "Any", "address Any predefined", "exit")
@@ -39,7 +39,7 @@ func TestConfig_RuleSource(t *testing.T) {
 
 func TestRuleSourceIncludesDeepGroupMembersOnce(t *testing.T) {
 	t.Parallel()
-	cfg := &firemon.Config{Rules: []firemon.SecurityRule{{ID: "1", Services: []string{"g0"}}}}
+	cfg := &firemon.Config{Rules: []firemon.SecurityRuleSpec{{ID: "1", Services: []string{"g0"}}}}
 	for i := range 12 {
 		name, child := "g"+strconv.Itoa(i), "g"+strconv.Itoa(i+1)
 		cfg.ServiceGroups = append(cfg.ServiceGroups, firemon.ServiceGroup{Name: name, Members: []string{child, "g0"}})

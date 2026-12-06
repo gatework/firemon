@@ -14,33 +14,33 @@ import (
 const maxTrials = 8
 
 // open returns the cheapest verified changes that permit n.
-func (p *Planner) open(ctx context.Context, n need, intent Intent, cat *catalog, at time.Time, plan *Plan) ([]Change, error) {
+func (p *Planner) open(ctx context.Context, n accessGap, intent Intent, cat *catalog, at time.Time, plan *Plan) ([]Change, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	if n.from == "" || n.to == "" {
-		return nil, fmt.Errorf("design: zones of %s are unknown; set the from and to zones", n.region)
+		return nil, fmt.Errorf("design: zones of %s are unknown; set the from and to zones", n.trafficToPermit)
 	}
-	target := n.region.Bounds()
+	target := n.trafficToPermit.Bounds()
 	if changes, err := p.tryExtensions(ctx, n, intent, cat, at, plan); err != nil || len(changes) > 0 {
 		return changes, err
 	}
 	mark := cat.mark()
 	rule := p.newRule(n, target, intent, cat)
 	changes := []Change{rule}
-	if p.verify(append(slices.Clone(cat.created), changes...), intent, []need{n}, at) == nil {
+	if p.verify(append(slices.Clone(cat.created), changes...), intent, []accessGap{n}, at) == nil {
 		return changes, nil
 	}
 	cat.rollback(mark)
 	// The bounding box would reopen conflicting packets: one rule per space.
 	changes = nil
-	for _, s := range n.region.Spaces() {
+	for _, s := range n.trafficToPermit.Spaces() {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		changes = append(changes, p.newRule(n, s, intent, cat))
 	}
-	if err := p.verify(append(slices.Clone(cat.created), changes...), intent, []need{n}, at); err != nil {
+	if err := p.verify(append(slices.Clone(cat.created), changes...), intent, []accessGap{n}, at); err != nil {
 		cat.rollback(mark)
 		return nil, fmt.Errorf("%w for %s -> %s: %w", ErrUnverifiable, n.from, n.to, err)
 	}
@@ -49,13 +49,13 @@ func (p *Planner) open(ctx context.Context, n need, intent Intent, cat *catalog,
 
 // tryExtensions stops at the first proof in cost order. If the trial budget
 // cuts off the search, another existing rule may still be the best choice.
-func (p *Planner) tryExtensions(ctx context.Context, n need, intent Intent, cat *catalog, at time.Time, plan *Plan) ([]Change, error) {
-	target := n.region.Bounds()
+func (p *Planner) tryExtensions(ctx context.Context, n accessGap, intent Intent, cat *catalog, at time.Time, plan *Plan) ([]Change, error) {
+	target := n.trafficToPermit.Bounds()
 	candidates := p.extensions(n, target, intent, cat)
 	if len(candidates) == 0 {
 		return nil, nil
 	}
-	search := CandidateSearch{From: n.from, To: n.to, Traffic: n.region.String(), Total: len(candidates)}
+	search := CandidateSearch{From: n.from, To: n.to, Traffic: n.trafficToPermit.String(), Total: len(candidates)}
 	ranked := candidates[:min(len(candidates), maxTrials)]
 	for _, c := range ranked {
 		m := c.rule.Match()
@@ -68,7 +68,7 @@ func (p *Planner) tryExtensions(ctx context.Context, n need, intent Intent, cat 
 		}
 		mark := cat.mark()
 		change := c.change(cat)
-		err := p.verify(append(slices.Clone(cat.created), change), intent, []need{n}, at)
+		err := p.verify(append(slices.Clone(cat.created), change), intent, []accessGap{n}, at)
 		if err == nil {
 			search.Candidates[i].Selected = true
 			plan.Searches = append(plan.Searches, search)
@@ -87,7 +87,7 @@ func (p *Planner) tryExtensions(ctx context.Context, n need, intent Intent, cat 
 
 // extension is a candidate: add the target's field set to one rule.
 type extension struct {
-	rule  *firemon.Rule
+	rule  *firemon.SecurityRule
 	field Field
 	add   traffic.Space // only the field dimension is used
 	// whole is the requested set of the field on this zone pair; an
@@ -142,11 +142,11 @@ func (x extension) price(cat *catalog) int {
 
 // extensions lists the rules that can absorb target by growing one
 // dimension, cheapest first.
-func (p *Planner) extensions(n need, target traffic.Space, intent Intent, cat *catalog) []extension {
+func (p *Planner) extensions(n accessGap, target traffic.Space, intent Intent, cat *catalog) []extension {
 	var out []extension
 	scope := n.scope.Bounds()
 	for _, r := range p.fw.Rules() {
-		if n.before != nil && r.Position() >= n.before.Position() {
+		if n.firstDenyRule != nil && r.RuleNumber() >= n.firstDenyRule.RuleNumber() {
 			break
 		}
 		if !extendable(r, n.from, n.to, intent) {
@@ -181,5 +181,5 @@ func (p *Planner) extensions(n need, target traffic.Space, intent Intent, cat *c
 }
 
 func (x extension) key() CandidateKey {
-	return CandidateKey{BothEnds: x.field == FieldService, Logs: x.rule.Spec().Log.Enabled(), Cost: x.cost, Position: x.rule.Position()}
+	return CandidateKey{BothEnds: x.field == FieldService, Logs: x.rule.Spec().Log.Enabled(), Cost: x.cost, Position: x.rule.RuleNumber()}
 }

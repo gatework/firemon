@@ -2,18 +2,18 @@ package cli
 
 import (
 	"net/netip"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/spf13/cobra"
 
 	"github.com/gatework/firemon"
+	"github.com/gatework/firemon/access"
 	"github.com/gatework/firemon/design"
 	"github.com/gatework/firemon/intake"
 	"github.com/gatework/firemon/internal/bootstrap"
 	"github.com/gatework/firemon/inventory"
-	"github.com/gatework/firemon/query"
-	"github.com/gatework/firemon/report"
 	"github.com/gatework/firemon/traffic"
 )
 
@@ -23,14 +23,7 @@ func TestMixedPhysicalScopes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg := &firemon.Config{Vendor: firemon.VendorHillstone, Semantics: firemon.Semantics{DefaultVirtualRouter: "vr", InterzoneAction: firemon.ActionDeny, IntrazoneAction: firemon.ActionPermit},
-		VirtualRouters: []firemon.VirtualRouter{{Name: "vr"}},
-		Zones:          []firemon.Zone{{Name: "inside"}, {Name: "outside"}},
-		Interfaces:     []firemon.Interface{{Name: "e1", VirtualRouter: "vr", Zone: "inside", Addresses: []netip.Prefix{netip.MustParsePrefix("10.1.0.1/24")}}, {Name: "e2", VirtualRouter: "vr", Zone: "outside", Addresses: []netip.Prefix{netip.MustParsePrefix("192.0.2.1/24")}}},
-		Routes:         []firemon.Route{{VirtualRouter: "vr", Destination: netip.MustParsePrefix("0.0.0.0/0"), NextHop: netip.MustParseAddr("192.0.2.2")}},
-		Rules: []firemon.SecurityRule{{ID: "10", From: []string{"inside"}, To: []string{"outside"}, Source: []firemon.AddressRef{firemon.InlineAddress(firemon.HostEntry(netip.MustParseAddr("10.1.0.10")))}, Action: firemon.ActionPermit},
-			{ID: "341", From: []string{"outside"}, To: []string{"inside"}, Action: firemon.ActionDeny},
-			{ID: "344", From: []string{"inside"}, To: []string{"outside"}, Action: firemon.ActionDeny}}}
+	cfg := accessScopeConfig()
 	fw, err := firemon.Compile(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -77,7 +70,7 @@ func TestMixedPhysicalScopes(t *testing.T) {
 	}
 	var changed, reported traffic.Region
 	for _, r := range a.rep.Firewalls[0].Planned {
-		rule, found := after.Rule(r.Rule.Rule)
+		rule, found := after.Rule(r.Rule.RuleID)
 		if !found {
 			t.Fatal("planned rule not found on replay")
 		}
@@ -102,64 +95,88 @@ func TestMixedPhysicalScopes(t *testing.T) {
 	}
 }
 
-// Many-to-one upstream NAT can deliver two different clients to identical
-// device-local ACL tuples. A pending client must veto a change to that tuple.
-func TestScopeDeliveryRejectsSharedNATArrival(t *testing.T) {
+func accessScopeConfig() *firemon.Config {
+	return &firemon.Config{Vendor: firemon.VendorHillstone, Semantics: firemon.Semantics{DefaultVirtualRouter: "vr", InterzoneAction: firemon.ActionDeny, IntrazoneAction: firemon.ActionPermit},
+		VirtualRouters: []firemon.VirtualRouter{{Name: "vr"}},
+		Zones:          []firemon.Zone{{Name: "inside"}, {Name: "outside"}},
+		Interfaces:     []firemon.Interface{{Name: "e1", VirtualRouter: "vr", Zone: "inside", Addresses: []netip.Prefix{netip.MustParsePrefix("10.1.0.1/24")}}, {Name: "e2", VirtualRouter: "vr", Zone: "outside", Addresses: []netip.Prefix{netip.MustParsePrefix("192.0.2.1/24")}}},
+		Routes:         []firemon.Route{{VirtualRouter: "vr", Destination: netip.MustParsePrefix("0.0.0.0/0"), NextHop: netip.MustParseAddr("192.0.2.2")}},
+		Rules: []firemon.SecurityRuleSpec{{ID: "10", From: []string{"inside"}, To: []string{"outside"}, Source: []firemon.AddressRef{firemon.InlineAddress(firemon.HostEntry(netip.MustParseAddr("10.1.0.10")))}, Action: firemon.ActionPermit},
+			{ID: "341", From: []string{"outside"}, To: []string{"inside"}, Action: firemon.ActionDeny},
+			{ID: "344", From: []string{"inside"}, To: []string{"outside"}, Action: firemon.ActionDeny}}}
+}
+
+func TestSharedProtectionPlansOnlyDeniedCrossings(t *testing.T) {
 	t.Parallel()
-	cfg := &firemon.Config{Vendor: firemon.VendorPaloAlto, Semantics: firemon.Semantics{InterzoneAction: firemon.ActionDeny}, Zones: []firemon.Zone{{Name: "in"}, {Name: "out"}}}
-	fw, err := firemon.Compile(cfg)
+	p, err := bootstrap.Lookup(firemon.VendorHillstone, time.UTC, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	src, _ := traffic.ParseAddressSet("192.0.2.1")
-	dst, _ := traffic.ParseAddressSet("203.0.113.2")
-	service, _ := traffic.ParseServiceSet("tcp/3030")
-	req := query.Request{Src: src, Dst: dst, Service: service, FromZone: "in", ToZone: "out"}
-	inv, err := inventory.New([]inventory.Member{{Name: "edge", Firewall: fw}}, inventory.Options{})
+	var members []inventory.Member
+	var protections []inventory.Protection
+	fws := map[string]*firemon.Firewall{}
+	platforms := map[string]bootstrap.Platform{}
+	for _, name := range []string{"deny-edge", "permit-edge"} {
+		cfg := accessScopeConfig()
+		if name == "permit-edge" {
+			cfg.Rules[2].Action = firemon.ActionPermit
+		}
+		fw, err := firemon.Compile(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fws[name], platforms[name] = fw, p
+		members = append(members, inventory.Member{Name: name, Firewall: fw, Naming: p.Naming, Capabilities: p.Capabilities})
+		protections = append(protections, inventory.Protection{Firewall: name, Zone: "inside", Networks: []netip.Prefix{netip.MustParsePrefix("10.1.0.0/24")}})
+	}
+	inv, err := inventory.New(members, inventory.Options{Protections: protections})
 	if err != nil {
 		t.Fatal(err)
 	}
-	tr, err := inv.Locate(req)
+	cmd := &cobra.Command{}
+	cmd.SetContext(t.Context())
+	flags := checkFlags{src: "10.1.0.20", dst: "203.0.113.1", service: "22,112", plan: true}
+	a, err := (&options{}).answer(cmd, flags, inv, platforms, fws, intake.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	intent := design.Intent{Src: src, Dst: dst, Service: service, FromZone: "in", ToZone: "out"}
-	plans, err := inv.PlanTrace(tr, intent)
-	if err != nil || len(plans) != 1 || !plans[0].Plan.Ready() {
-		t.Fatalf("translated candidate %v %v", plans, err)
+	if a.rep.NeedsReview || a.rep.Disposition != "verified_change" || len(a.rep.PendingScopes) != 0 || len(a.rep.Firewalls) != 2 {
+		t.Fatalf("unexpected delivery: %s, %d plans, %d devices", a.rep.ReviewReason, len(a.plans), len(a.rep.Firewalls))
 	}
-	translated := req.Space()
-	pending := accessSlice{request: req, space: translated, trace: tr, reason: "下游网关不明"}
-	pending.space.Src, _ = traffic.ParseAddressSet("10.0.0.2")
-	settled := accessSlice{request: req, space: translated, trace: tr, plans: plans}
-	settled.space.Src, _ = traffic.ParseAddressSet("10.0.0.1")
-	d, err := scopePlans(t.Context(), inv, []accessSlice{settled, pending}, intent, true)
-	if err != nil || len(d.plans) != 0 || len(d.pending) != 2 {
-		t.Fatalf("indistinguishable arrivals yielded %d plans and %d pending scopes: %v", len(d.plans), len(d.pending), err)
+	for _, f := range a.rep.Firewalls {
+		if f.EvaluatedMember.Name == "deny-edge" {
+			if !f.Plan.Ready() || len(f.Scripts) != 1 || !strings.Contains(strings.Join(f.Scripts[0].Commands, "\n"), "before 344") || len(f.Scripts[0].Rollback) == 0 || len(f.ChangeScopes) == 0 {
+				t.Fatalf("missing verified change on %s", f.EvaluatedMember.Name)
+			}
+		} else if !access.VerifiedMemberPlan(f.Plan) || len(f.Scripts) != 0 {
+			t.Fatal("permit device should already satisfy the request")
+		}
 	}
-	// The other candidate can also lose its local path entirely to a
-	// zone-binding conflict. Its observed packet still owns the exclusion.
-	conflict := pending
-	conflict.trace = inventory.Trace{Crossings: []inventory.Crossing{{Cluster: "edge", ZoneConflicts: []inventory.ZoneConflict{{Space: translated, BoundZone: "out", RouteZone: "other"}}}}}
-	guarded, err := scopePlans(t.Context(), inv, []accessSlice{settled, conflict}, intent, true)
-	if err != nil || len(guarded.plans) != 0 {
-		t.Fatalf("zone conflict opened through an indistinguishable packet: %v, %v", guarded.plans, err)
+	// Replay only the exported changes and repeat the same fleet query.
+	for i := range members {
+		for _, cp := range a.plans {
+			if cp.Firewall != members[i].Name || !cp.Plan.Ready() {
+				continue
+			}
+			after, err := cp.Plan.ApplyTo(members[i].Firewall)
+			if err != nil {
+				t.Fatal(err)
+			}
+			members[i].Firewall, fws[cp.Firewall] = after, after
+		}
+	}
+	after, err := inventory.New(members, inventory.Options{Protections: protections})
+	if err != nil {
+		t.Fatal(err)
+	}
+	replayed, err := (&options{}).answer(cmd, flags, after, platforms, fws, intake.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if replayed.rep.Disposition != "no_change" || len(replayed.rep.Firewalls) != 2 || len(replayed.rep.Flows) != 1 || replayed.rep.Flows[0].Status != access.FlowAllowed {
+		t.Fatalf("after replay: %s, flows %+v", replayed.rep.Disposition, replayed.rep.Flows)
 	}
 
-	// Failing to isolate a proposed change does not change a known
-	// current denial on the shared rule.
-	req.DstDomains = nil
-	pending.space.Src = req.Src
-	visible := report.Report{}.WithFlowMatrix(tr, map[string]*firemon.Firewall{"edge": fw}, []traffic.AddressSet{req.Src}, []traffic.AddressSet{req.Dst}, req.Service, 1)
-	if len(visible.Flows) != 1 || visible.Flows[0].Status != report.FlowNeedChange {
-		t.Fatal("fixture did not locate a deny")
-	}
-	r := searchReport{Report: visible}
-	d.pendingSlices = []accessSlice{pending}
-	applyScopeDisposition(&r, d)
-	if r.Flows[0].Status != report.FlowNeedChange || r.FlowMatrix.Items[0].Status != report.FlowNeedChange {
-		t.Fatal("withheld change hid a current denial")
-	}
 }
 
 // HTTPS must traverse a downstream device that has no egress route. HTTP
@@ -225,10 +242,10 @@ func TestMixedUnroutedHopWithholdsOnlyItsService(t *testing.T) {
 				t.Fatal(err)
 			}
 			for _, id := range f.Planned {
-				rule, ok := after.Rule(id.Rule.Rule)
+				rule, ok := after.Rule(id.Rule.RuleID)
 				tls, _ := traffic.ParseServiceSet("tcp/443")
 				if !ok || rule.Match().Service.Overlaps(tls) {
-					t.Fatalf("unroutable TLS permitted by %s", id.Rule.Rule)
+					t.Fatalf("unroutable TLS permitted by %s", id.Rule.RuleID)
 				}
 			}
 		}

@@ -14,18 +14,11 @@ import (
 // description D | tag T.
 func (s *state) address(p *path, st statement) {
 	name := p.next()
-	apply, reset := s.claim("address", name)
-	if !apply {
-		return
-	}
 	i, ok := s.addresses[name]
 	if !ok {
 		i = len(s.cfg.Addresses)
 		s.addresses[name] = i
 		s.cfg.Addresses = append(s.cfg.Addresses, firemon.Address{Name: name})
-	}
-	if reset {
-		s.cfg.Addresses[i] = firemon.Address{Name: name}
 	}
 	a := &s.cfg.Addresses[i]
 	switch kind := p.next(); kind {
@@ -87,18 +80,11 @@ func inlineEntry(value string) (firemon.AddressEntry, bool) {
 // dynamic filter EXPR | description D | tag T.
 func (s *state) addressGroup(p *path, st statement) {
 	name := p.next()
-	apply, reset := s.claim("address", name)
-	if !apply {
-		return
-	}
 	i, ok := s.groups[name]
 	if !ok {
 		i = len(s.cfg.AddressGroups)
 		s.groups[name] = i
 		s.cfg.AddressGroups = append(s.cfg.AddressGroups, firemon.AddressGroup{Name: name})
-	}
-	if reset {
-		s.cfg.AddressGroups[i] = firemon.AddressGroup{Name: name}
 	}
 	g := &s.cfg.AddressGroups[i]
 	switch p.next() {
@@ -123,19 +109,11 @@ func (s *state) addressGroup(p *path, st statement) {
 // [source-port P] [override ...] | description D.
 func (s *state) service(p *path, st statement) {
 	name := p.next()
-	apply, reset := s.claim("service", name)
-	if !apply {
-		return
-	}
 	i, ok := s.services[name]
 	if !ok {
 		i = len(s.cfg.Services)
 		s.services[name] = i
 		s.cfg.Services = append(s.cfg.Services, firemon.Service{Name: name})
-	}
-	if reset {
-		s.cfg.Services[i] = firemon.Service{Name: name}
-		delete(s.servicePorts, name)
 	}
 	svc := &s.cfg.Services[i]
 	switch p.next() {
@@ -218,18 +196,11 @@ func portList(text string) ([]traffic.PortRange, error) {
 // serviceGroup parses: service-group NAME members [ MEMBERS ].
 func (s *state) serviceGroup(p *path, st statement) {
 	name := p.next()
-	apply, reset := s.claim("service", name)
-	if !apply {
-		return
-	}
 	i, ok := s.svcGroups[name]
 	if !ok {
 		i = len(s.cfg.ServiceGroups)
 		s.svcGroups[name] = i
 		s.cfg.ServiceGroups = append(s.cfg.ServiceGroups, firemon.ServiceGroup{Name: name})
-	}
-	if reset {
-		s.cfg.ServiceGroups[i] = firemon.ServiceGroup{Name: name}
 	}
 	switch p.next() {
 	case "members":

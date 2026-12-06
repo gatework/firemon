@@ -26,8 +26,8 @@ type Firewall struct {
 	zones       map[string]Zone
 	interfaces  map[string]Interface
 	tables      map[string]*RoutingTable
-	rules       []*Rule
-	ruleByID    map[string]*Rule // first rule of each ID
+	rules       []*SecurityRule
+	ruleByID    map[string]*SecurityRule // first rule of each ID
 	nat         []*NATRule
 	statics     []*StaticMapping
 	pbr         []*PBRRule
@@ -99,10 +99,10 @@ func (fw *Firewall) Config() *Config { return fw.cfg.Clone() }
 func (fw *Firewall) Issues() []Issue { return slices.Clone(fw.issues) }
 
 // Rules returns the security rules in evaluation order.
-func (fw *Firewall) Rules() []*Rule { return slices.Clone(fw.rules) }
+func (fw *Firewall) Rules() []*SecurityRule { return slices.Clone(fw.rules) }
 
 // Rule returns the security rule with the given device ID.
-func (fw *Firewall) Rule(id string) (*Rule, bool) {
+func (fw *Firewall) Rule(id string) (*SecurityRule, bool) {
 	r, ok := fw.ruleByID[id]
 	return r, ok
 }
@@ -134,8 +134,8 @@ func (fw *Firewall) NATRulesFor(side NATKind) []*NATRule {
 	return out
 }
 
-// StaticNATs returns the static NAT mappings in declaration order.
-func (fw *Firewall) StaticNATs() []*StaticMapping { return slices.Clone(fw.statics) }
+// StaticMappings returns the static NAT mappings in declaration order.
+func (fw *Firewall) StaticMappings() []*StaticMapping { return slices.Clone(fw.statics) }
 
 // Bridges reports whether an interface is bound to a layer-2 zone
 // (transparent mode): traffic through it is not located by routing. The
@@ -269,15 +269,15 @@ func (fw *Firewall) compileRules(res *resolver) {
 	for i := range fw.cfg.Schedules {
 		schedules[fw.cfg.Schedules[i].Name] = &fw.cfg.Schedules[i]
 	}
-	fw.rules = make([]*Rule, len(fw.cfg.Rules))
-	fw.ruleByID = make(map[string]*Rule, len(fw.cfg.Rules))
+	fw.rules = make([]*SecurityRule, len(fw.cfg.Rules))
+	fw.ruleByID = make(map[string]*SecurityRule, len(fw.cfg.Rules))
 	seen := make(map[string]bool, len(fw.cfg.Rules))
 	for i, spec := range fw.cfg.Rules {
 		if seen[spec.ID] {
 			fw.issue("rule "+spec.ID, "rule ID declared more than once")
 		}
 		seen[spec.ID] = true
-		r := &Rule{position: i, spec: spec, loc: fw.loc}
+		r := &SecurityRule{ruleIndex: i, spec: spec, loc: fw.loc}
 		var certain bool
 		r.match, r.bound, r.issues, r.destinationDomains, certain = ruleSpace(res, spec)
 		apps := appIssues(spec)
@@ -329,7 +329,7 @@ func (fw *Firewall) compileRules(res *resolver) {
 
 // ruleSpace resolves a rule's operands into its exact match space, an
 // upper bound of what it can match, and the reasons the match is inexact.
-func ruleSpace(res *resolver, spec SecurityRule) (match, bound traffic.Space, issues []Issue, domains destinationDomains, certain bool) {
+func ruleSpace(res *resolver, spec SecurityRuleSpec) (match, bound traffic.Space, issues []Issue, domains destinationDomains, certain bool) {
 	src, dst := res.selector(spec.Source), res.selector(spec.Destination)
 	svc := res.serviceList(spec.Services)
 	if len(spec.ServiceEntries) > 0 {
@@ -376,7 +376,7 @@ func ruleSpace(res *resolver, spec SecurityRule) (match, bound traffic.Space, is
 
 // appIssues are the reasons application matching makes a rule inexact for
 // targets that do not name an application.
-func appIssues(spec SecurityRule) []Issue {
+func appIssues(spec SecurityRuleSpec) []Issue {
 	var out []Issue
 	if apps := spec.Applications(); len(apps) > 0 {
 		out = append(out, Issue{Kind: IssueKindApplication, Reason: "application match " + strings.Join(apps, ",")})
@@ -387,7 +387,7 @@ func appIssues(spec SecurityRule) []Issue {
 	return out
 }
 
-func (fw *Firewall) ruleSemanticIssues(spec SecurityRule) []Issue {
+func (fw *Firewall) ruleSemanticIssues(spec SecurityRuleSpec) []Issue {
 	if spec.Action != ActionPermit && spec.Action != ActionDeny {
 		return []Issue{{Kind: IssueKindAction, Reason: "unknown action"}}
 	}
@@ -395,7 +395,7 @@ func (fw *Firewall) ruleSemanticIssues(spec SecurityRule) []Issue {
 }
 
 func (fw *Firewall) compileNAT(res *resolver) {
-	for _, spec := range fw.cfg.DynamicNATs {
+	for _, spec := range fw.cfg.NATRules {
 		if fw.Semantics().NATOrder == NATOrderSeparate {
 			spec.VirtualRouter = fw.Semantics().NATTableRouter(spec.VirtualRouter)
 		}
@@ -416,6 +416,14 @@ func (fw *Firewall) compileNAT(res *resolver) {
 		n.issues = slices.Concat(src.allProblems(), dst.allProblems(), svc.allProblems(), Criteria(spec.Conditions))
 		n.src, n.issues = fw.translation(res, spec.TranslatedSource, n.issues)
 		n.dst, n.issues = fw.translation(res, spec.TranslatedDestination, n.issues)
+		if spec.TranslatedSource.StaticIP {
+			n.srcMap, n.issues = staticTranslation(res.operands(spec.Source).set, n.src, n.issues)
+		}
+		if spec.TranslatedDestination.StaticIP {
+			if _, host := n.dst.Single(); !host && !n.dst.IsEmpty() {
+				n.dstMap, n.issues = staticTranslation(n.dst, res.operands(spec.Destination).set, n.issues)
+			}
+		}
 		if spec.TranslatedSource.Mode == TranslationModeUnset && spec.TranslatedDestination.Mode == TranslationModeUnset {
 			n.issues = append(n.issues, "no translation")
 		}
@@ -424,7 +432,7 @@ func (fw *Firewall) compileNAT(res *resolver) {
 		}
 		fw.nat = append(fw.nat, n)
 	}
-	for _, spec := range fw.cfg.StaticNATs {
+	for _, spec := range fw.cfg.StaticMappings {
 		if fw.Semantics().NATOrder == NATOrderSeparate {
 			spec.VirtualRouter = fw.Semantics().NATTableRouter(spec.VirtualRouter)
 		}
@@ -442,6 +450,13 @@ func (fw *Firewall) compileNAT(res *resolver) {
 	fw.numberNATRules()
 }
 
+func staticTranslation(internal, mapped traffic.AddressSet, issues []string) (*StaticMapping, []string) {
+	if !sameSize(internal, mapped) {
+		return nil, append(issues, "real and mapped addresses differ in size or are not contiguous")
+	}
+	return &StaticMapping{real: internal, mapped: mapped}, issues
+}
+
 // numberNATRules gives each mapping its physical position, including disabled
 // rules. Separate tables restart for each router and kind of NAT.
 func (fw *Firewall) numberNATRules() {
@@ -456,12 +471,12 @@ func (fw *Firewall) numberNATRules() {
 	counts := make(map[table]int)
 	for _, n := range fw.nat {
 		key := table{fw.Semantics().NATTableRouter(n.spec.VirtualRouter), n.spec.TableSide()}
-		n.position = counts[key]
+		n.ruleIndex = counts[key]
 		counts[key]++
 	}
 	for _, m := range fw.statics {
 		key := table{fw.Semantics().NATTableRouter(m.spec.VirtualRouter), NATKindUnset}
-		m.position = counts[key]
+		m.ruleIndex = counts[key]
 		counts[key]++
 	}
 }
@@ -469,27 +484,27 @@ func (fw *Firewall) numberNATRules() {
 func (fw *Firewall) numberSingleNATList() {
 	type row struct {
 		precedence int
-		position   *int
+		ruleIndex  *int
 		reverse    *int
 	}
 	rows := make([]row, 0, len(fw.nat)+len(fw.statics))
 	byID := make(map[string]int, len(fw.nat))
 	for _, n := range fw.nat {
 		byID[n.spec.ID] = len(rows)
-		rows = append(rows, row{precedence: n.spec.Precedence, position: &n.position})
+		rows = append(rows, row{precedence: n.spec.Precedence, ruleIndex: &n.ruleIndex})
 	}
 	for _, m := range fw.statics {
 		// PAN-OS exposes the reverse translation of a bidirectional rule
 		// at the very same position as its outbound declaration.
 		if i, ok := byID[m.spec.ID]; m.spec.InboundOnly && ok && m.spec.Precedence == rows[i].precedence {
-			rows[i].reverse = &m.position
+			rows[i].reverse = &m.ruleIndex
 			continue
 		}
-		rows = append(rows, row{precedence: m.spec.Precedence, position: &m.position})
+		rows = append(rows, row{precedence: m.spec.Precedence, ruleIndex: &m.ruleIndex})
 	}
 	slices.SortStableFunc(rows, func(a, b row) int { return cmp.Compare(a.precedence, b.precedence) })
 	for i, row := range rows {
-		*row.position = i
+		*row.ruleIndex = i
 		if row.reverse != nil {
 			*row.reverse = i
 		}

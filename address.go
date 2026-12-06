@@ -2,6 +2,7 @@ package firemon
 
 import (
 	"net/netip"
+	"slices"
 
 	"github.com/gatework/firemon/traffic"
 )
@@ -194,6 +195,22 @@ func (d destinationDomains) DstDomains() traffic.DomainSet {
 		names = names.Union(entry.names)
 	}
 	return names
+}
+
+// MatchingDomainPatterns names destination patterns covering the target
+// throughout dst, with the exclusions of their own address groups applied.
+func (d destinationDomains) MatchingDomainPatterns(name string, dst traffic.AddressSet) []string {
+	if d.overstated || name == "" || dst.IsEmpty() {
+		return nil
+	}
+	var patterns []string
+	for _, entry := range d.entries {
+		if !entry.excluded.Overlaps(dst) {
+			patterns = append(patterns, entry.names.MatchingPatterns(name)...)
+		}
+	}
+	slices.Sort(patterns)
+	return slices.Compact(patterns)
 }
 
 // DomainBounds returns the addresses added by the domain and unresolved

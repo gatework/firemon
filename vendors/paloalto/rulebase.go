@@ -50,7 +50,7 @@ func (s *state) rulebase(p *path, st statement) {
 func (s *state) buildSecurityRules() {
 	for _, d := range s.security.drafts {
 		// PAN-OS logs at session end unless the rule says log-end no.
-		r := firemon.SecurityRule{ID: d.name, Name: d.name, Log: firemon.Logging{End: true}}
+		r := firemon.SecurityRuleSpec{ID: d.name, Name: d.name, Log: firemon.Logging{End: true}}
 		for _, attr := range d.attrs {
 			s.securityAttribute(&r, attr)
 		}
@@ -61,7 +61,7 @@ func (s *state) buildSecurityRules() {
 	}
 }
 
-func (s *state) securityAttribute(r *firemon.SecurityRule, attr []string) {
+func (s *state) securityAttribute(r *firemon.SecurityRuleSpec, attr []string) {
 	if len(attr) == 0 {
 		return
 	}
@@ -151,7 +151,7 @@ func inspection(values []string) []string {
 // ordered dynamic NAT, one per translated side.
 func (s *state) buildNATRules() {
 	for i, d := range s.nat.drafts {
-		n := firemon.DynamicNAT{ID: d.name, Name: d.name, Precedence: i + 1}
+		n := firemon.NATRuleSpec{ID: d.name, Name: d.name, Precedence: i + 1}
 		var src, dst firemon.Translation
 		bidirectional := false
 		for _, attr := range d.attrs {
@@ -193,6 +193,7 @@ func (s *state) buildNATRules() {
 				}
 				bidirectional = s.sourceTranslation(&src, values) || bidirectional
 			case "destination-translation", "dynamic-destination-translation":
+				dst.StaticIP = key == "destination-translation"
 				s.destinationTranslation(&dst, values)
 			}
 		}
@@ -204,18 +205,18 @@ func (s *state) buildNATRules() {
 // first-match list, so the rule keeps both translations; a rule without
 // translation exempts traffic. A bi-directional static-ip rule also adds
 // its reverse half as an inbound-only static mapping at the same precedence.
-func (s *state) emitNAT(n firemon.DynamicNAT, src, dst firemon.Translation, bidirectional bool) {
+func (s *state) emitNAT(n firemon.NATRuleSpec, src, dst firemon.Translation, bidirectional bool) {
 	if src.Mode == firemon.TranslationModeUnset && dst.Mode == firemon.TranslationModeUnset {
 		src.Mode, dst.Mode = firemon.TranslationModeNone, firemon.TranslationModeNone
 	}
 	n.TranslatedSource, n.TranslatedDestination = src, dst
-	s.cfg.DynamicNATs = append(s.cfg.DynamicNATs, n)
+	s.cfg.NATRules = append(s.cfg.NATRules, n)
 	if bidirectional && (len(n.Source) != 1 || len(src.Addresses) != 1) {
 		s.cfg.Diagnostics = append(s.cfg.Diagnostics, firemon.Diagnostic{Text: "nat rule " + n.Name + " bi-directional",
 			Reason: "bi-directional static NAT with several or any sources: the reverse mapping is not modelled"})
 	}
 	if bidirectional && len(n.Source) == 1 && len(src.Addresses) == 1 {
-		s.cfg.StaticNATs = append(s.cfg.StaticNATs, firemon.StaticNAT{
+		s.cfg.StaticMappings = append(s.cfg.StaticMappings, firemon.StaticMappingSpec{
 			ID: n.ID, Name: n.Name, Real: n.Source[0], Mapped: src.Addresses[0], Zones: slices.Clone(n.To),
 			Disabled: n.Disabled, Precedence: n.Precedence, InboundOnly: true,
 		})
@@ -234,6 +235,7 @@ func (s *state) sourceTranslation(t *firemon.Translation, values []string) bool 
 		return false
 	}
 	t.PortTranslation = values[0] == "dynamic-ip-and-port"
+	t.StaticIP = values[0] == "static-ip"
 	rest := values[1:]
 	switch rest[0] {
 	case "interface-address":
@@ -247,6 +249,9 @@ func (s *state) sourceTranslation(t *firemon.Translation, values []string) bool 
 			// The interface address is written with the interface mask
 			// (103.24.178.130/28): it is one host, not the subnet.
 			t.Mode = firemon.TranslationModeAddress
+			if _, named := s.hostBits[rest[2]]; named {
+				t.InterfaceAddressObject = rest[2]
+			}
 			t.Addresses = s.operands(s.hostAddresses(rest[2:]))
 		}
 	case "translated-address":
@@ -294,7 +299,7 @@ func (s *state) operands(values []string) []firemon.AddressRef {
 }
 
 // addressAttribute reads a rule's source or destination.
-func (s *state) addressAttribute(r *firemon.SecurityRule, key string, values []string) {
+func (s *state) addressAttribute(r *firemon.SecurityRuleSpec, key string, values []string) {
 	if key == "source" {
 		r.Source = append(r.Source, s.operands(values)...)
 	} else {
@@ -306,7 +311,7 @@ func (s *state) addressAttribute(r *firemon.SecurityRule, key string, values []s
 // externalOperands notes the operands that are external lists or regions:
 // their addresses are not in the configuration, so the side stays
 // undecidable (they do not resolve) and the rule says why.
-func (s *state) externalOperands(r *firemon.SecurityRule, values []string) {
+func (s *state) externalOperands(r *firemon.SecurityRuleSpec, values []string) {
 	for _, v := range anyless(values) {
 		if kind := s.externalKind(v); kind != "" {
 			r.Conditions = append(r.Conditions, firemon.Criterion(firemon.ConditionOther, kind+" "+v, v))

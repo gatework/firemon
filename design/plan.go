@@ -118,8 +118,8 @@ type ExtendRule struct {
 // AddRule inserts a security rule before the rule with ID Before, or at the
 // end of the rulebase when Before is empty.
 type AddRule struct {
-	Rule   firemon.SecurityRule `json:"rule"`
-	Before string               `json:"before,omitempty"`
+	Rule   firemon.SecurityRuleSpec `json:"rule"`
+	Before string                   `json:"before,omitempty"`
 }
 
 // AddNAT inserts a dynamic NAT rule. NAT is first match like security
@@ -129,14 +129,14 @@ type AddRule struct {
 // adds the reverse half of a static source translation (PAN-OS static-ip
 // bi-directional).
 type AddNAT struct {
-	Rule          firemon.DynamicNAT `json:"rule"`
-	Before        string             `json:"before,omitempty"`
-	Bidirectional bool               `json:"bidirectional,omitempty"`
+	Rule          firemon.NATRuleSpec `json:"rule"`
+	Before        string              `json:"before,omitempty"`
+	Bidirectional bool                `json:"bidirectional,omitempty"`
 }
 
 // AddStaticNAT adds a one-to-one mapping (StoneOS bnatrule).
 type AddStaticNAT struct {
-	Mapping firemon.StaticNAT `json:"mapping"`
+	Mapping firemon.StaticMappingSpec `json:"mapping"`
 }
 
 // String describes the change.
@@ -300,12 +300,12 @@ func Merge(plans ...*Plan) *Plan {
 
 // recordRuleEffects identifies denied traffic the change bypasses and rules
 // that would permit the new traffic without a log.
-func (p *Plan) recordRuleEffects(fw *firemon.Firewall, n need, changes []Change) {
+func (p *Plan) recordRuleEffects(fw *firemon.Firewall, n accessGap, changes []Change) {
 	if len(changes) == 0 {
 		return
 	}
 	rules := slices.Clone(n.bypass)
-	slices.SortFunc(rules, func(a, b *firemon.Rule) int { return a.Position() - b.Position() })
+	slices.SortFunc(rules, func(a, b *firemon.SecurityRule) int { return a.RuleNumber() - b.RuleNumber() })
 	for _, r := range rules {
 		if !slices.Contains(p.Bypassed, r.ID()) {
 			p.Bypassed = append(p.Bypassed, r.ID())

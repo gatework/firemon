@@ -10,10 +10,11 @@ import (
 
 // Translation is one part of a path whose addresses or ports NAT changes.
 type Translation struct {
-	Original   traffic.Space
-	Translated traffic.Space
-	source     *firemon.StaticMapping
-	target     *firemon.StaticMapping
+	Original          traffic.Space
+	Translated        traffic.Space
+	source            *firemon.StaticMapping
+	target            *firemon.StaticMapping
+	dynamicSourcePort bool
 }
 
 // PolicyPart projects original packets onto the addresses and services
@@ -31,7 +32,15 @@ func (p *Path) OriginalPart(s traffic.Space) traffic.Space {
 func (p *Path) policyTranslation() Translation {
 	t := Translation{Original: p.Original, Translated: p.Policy}
 	if p.DestinationNAT != nil && !p.Policy.Dst.Equal(p.Original.Dst) {
-		t.target = p.DestinationNAT.Static
+		t.target = p.DestinationNAT.offsetMapping()
+	}
+	return t
+}
+
+func (p *Path) destinationTranslation() Translation {
+	t := Translation{Original: p.Original, Translated: p.Translated}
+	if p.DestinationNAT != nil {
+		t.target = p.DestinationNAT.offsetMapping()
 	}
 	return t
 }
@@ -71,8 +80,17 @@ func (t Translation) project(s traffic.Space, reverse bool) traffic.Space {
 	} else if !t.Original.Dst.Equal(t.Translated.Dst) {
 		s.Dst = t.Translated.Dst
 	}
-	if !t.Original.Service.Equal(t.Translated.Service) {
-		s.Service = rewriteDestinationPorts(s.Service, t.Translated.Service)
+	from, to := t.Original.Service, t.Translated.Service
+	if t.dynamicSourcePort {
+		s.Service = s.Service.WithAnySourcePort()
+		from, to = from.WithAnySourcePort(), to.WithAnySourcePort()
+	}
+	if !from.Equal(to) {
+		s.Service = rewriteDestinationPorts(s.Service, to)
+	}
+	if t.dynamicSourcePort {
+		// Reverse projection recovers the original source-port restrictions.
+		s.Service = s.Service.Intersect(t.Translated.Service)
 	}
 	return s
 }
@@ -93,6 +111,33 @@ func rewriteDestinationPorts(part, target traffic.ServiceSet) traffic.ServiceSet
 	return target.Intersect(possible)
 }
 
+// sourceTranslation composes the destination rewrite with the source NAT
+// decision on this subset of the post-DNAT traffic.
+func (t Translation) sourceTranslation(piece traffic.Space, hit *NATHit) Translation {
+	before, after := t.Original, t.Translated
+	t.Original, t.Translated = piece, piece
+	if t.target != nil {
+		t.Original.Dst = t.target.ToMapped(piece.Dst)
+	} else if !after.Dst.Equal(before.Dst) {
+		t.Original.Dst = before.Dst
+	}
+	if !after.Service.Equal(before.Service) {
+		t.Original.Service = rewriteDestinationPorts(piece.Service, before.Service)
+	}
+	if hit == nil {
+		return t
+	}
+	t.source, t.Translated.Src = hit.offsetMapping(), hit.Translated
+	if t.source != nil {
+		t.Translated.Src = t.source.ToMapped(piece.Src)
+	}
+	if hit.Rule != nil && hit.Rule.Translation(firemon.NATKindSource).PortTranslation {
+		t.dynamicSourcePort = true
+		t.Translated.Service = piece.Service.WithAnySourcePort()
+	}
+	return t
+}
+
 // Translations returns the disjoint original packet spaces rewritten by
 // this path. On a settled path, packets outside those spaces leave unchanged.
 // An uncertain path has no proven outgoing tuple and returns no translations.
@@ -106,7 +151,7 @@ func (p *Path) Translations() []Translation {
 	}
 	base := Translation{Original: p.Original, Translated: after}
 	if p.DestinationNAT != nil {
-		base.target = p.DestinationNAT.Static
+		base.target = p.DestinationNAT.offsetMapping()
 	}
 	if len(p.SourceNAT) == 0 {
 		if !after.Equal(p.Original) {
@@ -117,23 +162,8 @@ func (p *Path) Translations() []Translation {
 	remaining := traffic.NewRegion(after)
 	var changes []Translation
 	add := func(piece traffic.Space, hit *NATHit) {
-		t := base
-		t.Original, t.Translated = piece, piece
-		if base.target != nil {
-			t.Original.Dst = base.target.ToMapped(piece.Dst)
-		} else if !after.Dst.Equal(p.Original.Dst) {
-			t.Original.Dst = p.Original.Dst
-		}
-		if !after.Service.Equal(p.Original.Service) {
-			t.Original.Service = rewriteDestinationPorts(piece.Service, p.Original.Service)
-		}
-		if hit != nil {
-			t.source, t.Translated.Src = hit.Static, hit.Translated
-			if hit.Static != nil {
-				t.Translated.Src = hit.Static.ToMapped(piece.Src)
-			}
-		}
-		if !t.Translated.IsEmpty() && !t.Original.Equal(t.Translated) {
+		t := base.sourceTranslation(piece, hit)
+		if !t.Translated.IsEmpty() && (t.dynamicSourcePort || !t.Original.Equal(t.Translated)) {
 			changes = append(changes, t)
 		}
 	}
@@ -194,11 +224,7 @@ func (p *Path) sourceParts(stage firemon.AddressStage) iter.Seq[Path] {
 // endpoints and the policy view, keeping only evidence for this slice.
 func (p *Path) sourcePart(part traffic.Space, stage firemon.AddressStage) Path {
 	path := *p
-	dnat := Translation{Original: path.Original, Translated: path.Translated}
-	if path.DestinationNAT != nil {
-		dnat.target = path.DestinationNAT.Static
-	}
-	path.Original = dnat.Before(part)
+	path.Original = p.destinationTranslation().Before(part)
 	path.Translated, path.Policy = part, part
 	if stage == firemon.AddressStageOriginal {
 		path.Policy.Dst, path.Policy.Service = path.Original.Dst, path.Original.Service

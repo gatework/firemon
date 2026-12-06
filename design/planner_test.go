@@ -22,7 +22,7 @@ func inline(s string) firemon.AddressRef {
 	return firemon.InlineAddress(firemon.PrefixEntry(prefix(s)))
 }
 
-func lab(rules ...firemon.SecurityRule) *firemon.Config {
+func lab(rules ...firemon.SecurityRuleSpec) *firemon.Config {
 	return &firemon.Config{
 		Vendor: firemon.VendorHillstone,
 		Semantics: firemon.Semantics{
@@ -46,8 +46,8 @@ func lab(rules ...firemon.SecurityRule) *firemon.Config {
 	}
 }
 
-func rule(id string, action firemon.Action, from, to string, src, dst []firemon.AddressRef, services ...string) firemon.SecurityRule {
-	r := firemon.SecurityRule{ID: id, Action: action, Source: src, Destination: dst, Services: services}
+func rule(id string, action firemon.Action, from, to string, src, dst []firemon.AddressRef, services ...string) firemon.SecurityRuleSpec {
+	r := firemon.SecurityRuleSpec{ID: id, Action: action, Source: src, Destination: dst, Services: services}
 	if from != "" {
 		r.From = []string{from}
 	}

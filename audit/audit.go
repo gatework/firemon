@@ -80,12 +80,12 @@ func RunContext(ctx context.Context, fw *firemon.Firewall, opts Options) (Report
 // unscheduled, so it is in effect at every instant. A rule restricted only
 // by applications counts: its five-tuple match is exact, and coverage
 // compares its applications (covers).
-func certain(r *firemon.Rule, at time.Time) bool {
+func certain(r *firemon.SecurityRule, at time.Time) bool {
 	exact := r.Decidable() || (r.DecidableWithout(firemon.IssueKindApplication) && !r.DefaultPorts())
 	return exact && !r.Scheduled() && !r.InactiveAt(at)
 }
 
-func ruleFindings(r *firemon.Rule, at time.Time) []Finding {
+func ruleFindings(r *firemon.SecurityRule, at time.Time) []Finding {
 	spec := r.Spec()
 	var out []Finding
 	switch {
@@ -114,7 +114,7 @@ func ruleFindings(r *firemon.Rule, at time.Time) []Finding {
 // shadowing finds the earlier rules covering r on every zone pair r applies
 // to. It returns nil when part of r remains reachable.
 // sure tells which earlier rules are certain.
-func shadowing(ctx context.Context, r *firemon.Rule, earlier []*firemon.Rule, sure []bool, budget int, at time.Time) (*Finding, bool) {
+func shadowing(ctx context.Context, r *firemon.SecurityRule, earlier []*firemon.SecurityRule, sure []bool, budget int, at time.Time) (*Finding, bool) {
 	if !projectionsCovered(ctx, r, earlier, sure) {
 		return nil, true // some packet of r no earlier rule can match
 	}
@@ -161,14 +161,14 @@ func shadowing(ctx context.Context, r *firemon.Rule, earlier []*firemon.Rule, su
 
 // attributeProof retains the ordered witnesses and possible opposite actions
 // up to the rule where the fallback established complete coverage.
-func attributeProof(f *Finding, r *firemon.Rule, later, proof []*firemon.Rule, remaining traffic.Region, at time.Time) {
-	last := proof[len(proof)-1].Position()
-	witnesses := make(map[*firemon.Rule]bool, len(proof))
+func attributeProof(f *Finding, r *firemon.SecurityRule, later, proof []*firemon.SecurityRule, remaining traffic.Region, at time.Time) {
+	last := proof[len(proof)-1].RuleNumber()
+	witnesses := make(map[*firemon.SecurityRule]bool, len(proof))
 	for _, e := range proof {
 		witnesses[e] = true
 	}
 	for _, e := range later {
-		if e.Position() > last {
+		if e.RuleNumber() > last {
 			return
 		}
 		if witnesses[e] || possibleOpposite(e, r, remaining, at) {
@@ -184,7 +184,7 @@ const possibleShadow = "an earlier opposite action may decide part of the covere
 
 // Even a rule that cannot prove coverage of the entire scope may intercept
 // some applications or zone pairs before the rules which prove coverage.
-func possibleOpposite(e, r *firemon.Rule, remaining traffic.Region, at time.Time) bool {
+func possibleOpposite(e, r *firemon.SecurityRule, remaining traffic.Region, at time.Time) bool {
 	if e.Action() == r.Action() || e.Ignored() || e.ExpiredAt(at) || !remaining.Overlaps(e.Bound()) ||
 		!e.OverlapsApplications(r) || e.Scope() != firemon.ZoneScopeAny && r.Scope() != firemon.ZoneScopeAny && e.Scope() != r.Scope() {
 		return false
@@ -237,7 +237,7 @@ func zonesOverlap(a, b []string) bool {
 // earlier rule names is a packet of r nothing before it matches. Broad
 // rules ("any to any") end here instead of in a region that splits into
 // thousands of pieces.
-func projectionsCovered(ctx context.Context, r *firemon.Rule, earlier []*firemon.Rule, sure []bool) bool {
+func projectionsCovered(ctx context.Context, r *firemon.SecurityRule, earlier []*firemon.SecurityRule, sure []bool) bool {
 	m := r.Match()
 	var src, dst traffic.AddressSet
 	var svc traffic.ServiceSet
@@ -260,7 +260,7 @@ func projectionsCovered(ctx context.Context, r *firemon.Rule, earlier []*firemon
 // covers reports whether e applies to every zone pair r applies to and to
 // every application r matches: e matches any application, or r names
 // applications that e all admits (directly or through a group).
-func covers(e, r *firemon.Rule) bool {
+func covers(e, r *firemon.SecurityRule) bool {
 	if apps := e.Applications(); len(apps) > 0 {
 		rApps := r.Applications()
 		if len(rApps) == 0 {
@@ -276,7 +276,7 @@ func covers(e, r *firemon.Rule) bool {
 }
 
 // zonesCover reports whether e applies to every zone pair r applies to.
-func zonesCover(e, r *firemon.Rule) bool {
+func zonesCover(e, r *firemon.SecurityRule) bool {
 	eFrom, eTo := e.Zones()
 	rFrom, rTo := r.Zones()
 	return zoneSuperset(eFrom, rFrom) && zoneSuperset(eTo, rTo) && r.Scope().Covers(e.Scope())
@@ -325,10 +325,10 @@ func anyFamily(src, dst traffic.AddressSet) bool {
 
 // coveredAnyOrder proves coverage even when the device-order subtraction
 // fragments past the budget. Its witnesses are returned in device order.
-func coveredAnyOrder(ctx context.Context, r *firemon.Rule, earlier []*firemon.Rule, sure []bool, budget int) ([]*firemon.Rule, bool) {
+func coveredAnyOrder(ctx context.Context, r *firemon.SecurityRule, earlier []*firemon.SecurityRule, sure []bool, budget int) ([]*firemon.SecurityRule, bool) {
 	m := r.Match()
 	type candidate struct {
-		rule   *firemon.Rule
+		rule   *firemon.SecurityRule
 		volume float64
 	}
 	var cands []candidate
@@ -338,7 +338,7 @@ func coveredAnyOrder(ctx context.Context, r *firemon.Rule, earlier []*firemon.Ru
 		}
 		if sure[i] && covers(e, r) && e.Match().Overlaps(m) {
 			if e.Match().ContainsSpace(m) {
-				return []*firemon.Rule{e}, true
+				return []*firemon.SecurityRule{e}, true
 			}
 			cands = append(cands, candidate{rule: e, volume: volume(e.Match().Intersect(m))})
 		}
@@ -347,7 +347,7 @@ func coveredAnyOrder(ctx context.Context, r *firemon.Rule, earlier []*firemon.Ru
 		return cmp.Compare(b.volume, a.volume)
 	})
 	remaining := traffic.NewRegion(m)
-	var used []*firemon.Rule
+	var used []*firemon.SecurityRule
 	for _, c := range cands {
 		if ctx.Err() != nil {
 			return nil, false
@@ -368,7 +368,7 @@ func coveredAnyOrder(ctx context.Context, r *firemon.Rule, earlier []*firemon.Ru
 	if !remaining.IsEmpty() {
 		return nil, true
 	}
-	slices.SortFunc(used, func(a, b *firemon.Rule) int { return cmp.Compare(a.Position(), b.Position()) })
+	slices.SortFunc(used, func(a, b *firemon.SecurityRule) int { return cmp.Compare(a.RuleNumber(), b.RuleNumber()) })
 	return used, true
 }
 

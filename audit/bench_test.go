@@ -15,7 +15,7 @@ func BenchmarkRun(b *testing.B) {
 	cfg := &firemon.Config{Vendor: firemon.VendorHillstone}
 	for i := range 2000 {
 		src := netip.PrefixFrom(netip.AddrFrom4([4]byte{10, byte(i >> 8), byte(i), 0}), 24)
-		cfg.Rules = append(cfg.Rules, firemon.SecurityRule{
+		cfg.Rules = append(cfg.Rules, firemon.SecurityRuleSpec{
 			ID: strconv.Itoa(i + 1), Action: firemon.ActionPermit,
 			Source:         []firemon.AddressRef{firemon.InlineAddress(firemon.PrefixEntry(src))},
 			ServiceEntries: []firemon.ServiceEntry{firemon.PortEntry(traffic.ProtocolTCP, traffic.Port(uint16(1000+i%50)))},

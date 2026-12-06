@@ -13,8 +13,8 @@ import (
 
 // largeRules are n permit rules over distinct /24 sources, the shape of a
 // large production rulebase.
-func largeRules(n int) []firemon.SecurityRule {
-	rules := make([]firemon.SecurityRule, 0, n)
+func largeRules(n int) []firemon.SecurityRuleSpec {
+	rules := make([]firemon.SecurityRuleSpec, 0, n)
 	for i := range n {
 		src := netip.PrefixFrom(netip.AddrFrom4([4]byte{10, 0, byte(i >> 8), byte(i)}), 32)
 		r := rule(strconv.Itoa(i+1), firemon.ActionPermit, "trust", "dmz",

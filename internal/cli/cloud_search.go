@@ -22,6 +22,7 @@ import (
 )
 
 type cloudAccessReport struct {
+	TargetKind     string              `json:"target_kind"`
 	Target         cloud.Target        `json:"target"`
 	Intent         cloud.Intent        `json:"intent"`
 	Decision       cloud.Decision      `json:"decision"`
@@ -60,7 +61,7 @@ func (o *options) runCloudAccess(cmd *cobra.Command, search *checkFlags) error {
 		return err
 	}
 	if search != nil && cloudSameEndpoint(in) {
-		return o.printSameCloudEndpoint(cmd, *search, in)
+		return o.printSameCloudEndpoint(cmd, *search, in, "cloud")
 	}
 	noDesign := search != nil && search.noDesign
 	out := stringFlag(cmd, "plan-out")
@@ -93,14 +94,14 @@ func (o *options) runCloudAccess(cmd *cobra.Command, search *checkFlags) error {
 	return r.exit()
 }
 
-func (o *options) printSameCloudEndpoint(cmd *cobra.Command, f checkFlags, req intake.Request) error {
+func (o *options) printSameCloudEndpoint(cmd *cobra.Command, f checkFlags, req intake.Request, targetKind string) error {
 	const verdict = "same-endpoint"
 	flows, err := assessCloudFlows(req, f.flowPage, verdict, unprovenCloudFlow)
 	if err != nil {
 		return err
 	}
 	if o.json {
-		return writeJSON(cmd, cloudSearchReview{Verdict: verdict, Disposition: "no_change", Flows: flows, EvaluatedAt: f.evaluatedAt})
+		return writeJSON(cmd, cloudSearchReview{TargetKind: targetKind, Verdict: verdict, Disposition: "no_change", Flows: flows, EvaluatedAt: f.evaluatedAt})
 	}
 	p := &printer{w: cmd.OutOrStdout()}
 	o.cloudHeading(p, "结论", "无需变更。"+cloudVerdict(verdict))
@@ -170,7 +171,7 @@ func assessCloud(s cloud.Snapshot, i cloud.Intent, verbosity int, rawRules bool,
 	if err != nil {
 		return cloudAccessReport{}, err
 	}
-	r := cloudAccessReport{Target: s.Target, Intent: i, Decision: d, Baseline: key}
+	r := cloudAccessReport{TargetKind: "cloud", Target: s.Target, Intent: i, Decision: d, Baseline: key}
 	if verbosity >= 2 {
 		r.Evidence = &s
 	}
@@ -262,7 +263,11 @@ func (o *options) renderCloudChange(cmd *cobra.Command, s cloud.Snapshot, r *clo
 		}
 	}
 	r.Artifact = base + ".cloudplan"
-	return writeCloudJSON(cmd.Context(), r.Artifact, order)
+	if err := writeCloudJSON(cmd.Context(), r.Artifact, order); err != nil {
+		return err
+	}
+	o.printReviewCommand(cmd, "change", "--show", r.Artifact)
+	return nil
 }
 
 func (o *options) printCloudSearchAccess(cmd *cobra.Command, r cloudAccessReport, view reportView) error {

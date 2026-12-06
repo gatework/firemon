@@ -18,9 +18,9 @@ import (
 func natRoundTrip(fw *firemon.Firewall) (checked int, failures []string) {
 	e := query.New(fw, query.Options{Now: func() time.Time { return at }})
 	find := func(uses []query.NATUse, id string, role query.NATRole, ok func(query.NATUse) bool) bool {
-		return slices.ContainsFunc(uses, func(u query.NATUse) bool { return u.ID == id && u.Role == role && ok(u) })
+		return slices.ContainsFunc(uses, func(u query.NATUse) bool { return u.RuleID == id && u.Role == role && ok(u) })
 	}
-	for _, m := range fw.StaticNATs() {
+	for _, m := range fw.StaticMappings() {
 		if !m.Enabled() {
 			continue
 		}

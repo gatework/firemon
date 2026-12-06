@@ -21,7 +21,7 @@ var (
 
 // verify applies changes to a copy of the configuration and checks the
 // plan's guarantees for each need.
-func (p *Planner) verify(changes []Change, intent Intent, needs []need, at time.Time) error {
+func (p *Planner) verify(changes []Change, intent Intent, needs []accessGap, at time.Time) error {
 	cfg := p.fw.Config()
 	if err := applyChanges(cfg, changes); err != nil {
 		return err
@@ -39,7 +39,7 @@ func (p *Planner) verify(changes []Change, intent Intent, needs []need, at time.
 	}
 	for _, n := range needs {
 		permitted := permittedOn(res, n.from, n.to)
-		if !n.region.SubtractRegion(permitted).IsEmpty() {
+		if !n.trafficToPermit.SubtractRegion(permitted).IsEmpty() {
 			return fmt.Errorf("%w on %s -> %s", ErrNeedNotOpened, n.from, n.to)
 		}
 		for _, s := range n.conflict.Spaces() {
@@ -65,7 +65,7 @@ func (p *Planner) selectorWidensIPv4(space traffic.Space) bool {
 
 // checkScope verifies that every rule's newly matched packets lie inside
 // the intent scope of its zone pair.
-func (p *Planner) checkScope(after *firemon.Firewall, needs []need, intent Intent) error {
+func (p *Planner) checkScope(after *firemon.Firewall, needs []accessGap, intent Intent) error {
 	if err := checkIngressScope(after, needs, intent); err != nil {
 		return err
 	}
@@ -127,7 +127,7 @@ func containsPackets(scope traffic.Region, s traffic.Space) bool {
 
 // A zone-based security rule also applies to other interfaces in the same
 // zone. A scoped permit can be verified only when they are in scope too.
-func checkIngressScope(after *firemon.Firewall, needs []need, intent Intent) error {
+func checkIngressScope(after *firemon.Firewall, needs []accessGap, intent Intent) error {
 	if intent.VirtualRouter == "" && intent.IngressInterface == "" {
 		return nil
 	}
@@ -140,7 +140,7 @@ func checkIngressScope(after *firemon.Firewall, needs []need, intent Intent) err
 			(intent.IngressInterface == "" || intent.IngressInterface == iface.Name) {
 			continue
 		}
-		if slices.ContainsFunc(needs, func(n need) bool { return n.from == iface.Zone }) {
+		if slices.ContainsFunc(needs, func(n accessGap) bool { return n.from == iface.Zone }) {
 			return fmt.Errorf("%w: zone %s also accepts traffic on interface %s in virtual router %s", ErrOutsideIntent, iface.Zone, iface.Name, vr)
 		}
 	}
@@ -149,7 +149,7 @@ func checkIngressScope(after *firemon.Firewall, needs []need, intent Intent) err
 
 // scopeOf returns the intent scope of the zone pair a changed rule is
 // written for.
-func scopeOf(needs []need, r *firemon.Rule) (traffic.Region, bool) {
+func scopeOf(needs []accessGap, r *firemon.SecurityRule) (traffic.Region, bool) {
 	s := r.Spec()
 	if len(s.From) != 1 || len(s.To) != 1 {
 		return traffic.Region{}, false
@@ -185,7 +185,7 @@ func narrowing(k firemon.IssueKind) bool {
 // rules that only add criteria the model cannot see, such as applications,
 // URL categories or users: they block specific applications or users
 // within any traffic, and a permit for the rest is what the intent asks.
-func onlyNarrowDenies(rules []*firemon.Rule) bool {
+func onlyNarrowDenies(rules []*firemon.SecurityRule) bool {
 	for _, r := range rules {
 		if r.Action() != firemon.ActionDeny {
 			return false

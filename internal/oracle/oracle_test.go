@@ -53,7 +53,7 @@ func crossCheck(fw *firemon.Firewall, maxMismatches int) stats {
 // compare evaluates one packet both ways. Packets the engine translates
 // are compared as the policy sees them; packets it cannot pin to one
 // point after translation are skipped.
-func compare(fw *firemon.Firewall, engine *query.Engine, r *firemon.Rule, p oracle.Packet) (msg string, ok, skipped bool) {
+func compare(fw *firemon.Firewall, engine *query.Engine, r *firemon.SecurityRule, p oracle.Packet) (msg string, ok, skipped bool) {
 	res, err := engine.Query(query.Request{
 		// The oracle models application rules as possible matches: compare
 		// with the strict engine (ADR 0017 inference is tested in query).
@@ -106,7 +106,7 @@ func compare(fw *firemon.Firewall, engine *query.Engine, r *firemon.Rule, p orac
 
 // comparePath also checks alternate physical paths sharing a zone. A
 // packet is counted as agreed only when every possible path is comparable.
-func comparePath(fw *firemon.Firewall, r *firemon.Rule, p oracle.Packet, path *query.Path) (msg string, ok, skipped bool) {
+func comparePath(fw *firemon.Firewall, r *firemon.SecurityRule, p oracle.Packet, path *query.Path) (msg string, ok, skipped bool) {
 	if len(path.NATUncertain) > 0 || len(path.Conditions) > 0 {
 		return "", false, true
 	}
@@ -185,7 +185,7 @@ func host(a netip.Addr) traffic.AddressSet {
 	return traffic.NewAddressSet(netip.PrefixFrom(a, a.BitLen()))
 }
 
-func ids(rs []*firemon.Rule) []string {
+func ids(rs []*firemon.SecurityRule) []string {
 	out := make([]string, len(rs))
 	for i, r := range rs {
 		out[i] = r.ID()
@@ -193,7 +193,7 @@ func ids(rs []*firemon.Rule) []string {
 	return out
 }
 
-func name(r *firemon.Rule) string {
+func name(r *firemon.SecurityRule) string {
 	if r == nil {
 		return "default"
 	}
@@ -218,7 +218,7 @@ func zoneNames(fw *firemon.Firewall) []string {
 // each address dimension, their neighbours, and the edges of the first and
 // last service range. Each packet varies one dimension from a packet the
 // rule matches, in each zone pair the rule names first.
-func boundaryPackets(r *firemon.Rule, zones []string) []oracle.Packet {
+func boundaryPackets(r *firemon.SecurityRule, zones []string) []oracle.Packet {
 	m, _ := r.Certain()
 	if m.IsEmpty() {
 		m = r.Bound()

@@ -6,17 +6,17 @@ import (
 	"time"
 
 	"github.com/gatework/firemon"
+	"github.com/gatework/firemon/access"
 	"github.com/gatework/firemon/design"
 	"github.com/gatework/firemon/inventory"
 	"github.com/gatework/firemon/query"
-	"github.com/gatework/firemon/report"
 	"github.com/gatework/firemon/traffic"
 )
 
 func TestLocate_DeclaredSourceZoneKeepsRoutedIngressPolicy(t *testing.T) {
 	t.Parallel()
 	cfg := firewall(t, []link{{"in", "users", "10.0.0.1/24"}, {"svc", "servers", "192.0.2.1/24"}, {"wan", "outside", "198.51.100.1/24"}}, nil,
-		firemon.SecurityRule{ID: "ordinary", From: []string{"users"}, To: []string{"servers"}, Action: firemon.ActionPermit}).Config()
+		firemon.SecurityRuleSpec{ID: "ordinary", From: []string{"users"}, To: []string{"servers"}, Action: firemon.ActionPermit}).Config()
 	cfg.PolicyBindings = []firemon.PolicyBinding{{Policy: "divert", Interface: "in"}}
 	cfg.PolicyRoutes = []firemon.PolicyRoute{{Policy: "divert", ID: "1", Interface: "wan"}}
 	fw, err := firemon.Compile(cfg)
@@ -61,7 +61,7 @@ func TestLocate_Layer3ConflictOnActiveMemberOnly(t *testing.T) {
 	active := firewall(t, append(links, link{"e3", "guests", "10.1.3.1/24"}), nil)
 	inv, err := inventory.New([]inventory.Member{
 		{Name: "a", Cluster: "site", Firewall: standby},
-		{Name: "b", Cluster: "site", Firewall: active, Active: true, Evidence: inventory.Evidence{Source: "snapshot", Snapshot: "b-backup", CollectedAt: now}},
+		{Name: "b", Cluster: "site", Firewall: active, DeclaredRole: inventory.RoleActive, Evidence: inventory.Evidence{Source: "snapshot", Snapshot: "b-backup", CollectedAt: now}},
 	}, inventory.Options{Zones: []inventory.ZoneBinding{{Firewall: "b", Zone: "users", Protected: true, Networks: []netip.Prefix{netip.MustParsePrefix("10.1.0.0/16")}}}})
 	if err != nil {
 		t.Fatal(err)
@@ -87,8 +87,8 @@ func TestLocate_Layer3ConflictOnActiveMemberOnly(t *testing.T) {
 		if err != nil || len(plans) != 1 || !plans[0].Plan.Verified || plans[0].Parts[0].Src.Contains(bad) {
 			t.Fatalf("clean remainder lacks its own proof: %+v %v", plans, err)
 		}
-		flows := report.Flows(tr, nil, []traffic.AddressSet{request("10.1.1.8", "10.2.0.5", "tcp/443").Src, traffic.NewAddressSet(netip.PrefixFrom(bad, 32))}, []traffic.AddressSet{req.Dst}, req.Service)
-		if len(flows) != 2 || flows[0].Status != report.FlowNeedChange || flows[1].Status != report.FlowIndeterminate {
+		flows := access.Flows(tr, nil, []traffic.AddressSet{request("10.1.1.8", "10.2.0.5", "tcp/443").Src, traffic.NewAddressSet(netip.PrefixFrom(bad, 32))}, []traffic.AddressSet{req.Dst}, req.Service)
+		if len(flows) != 2 || flows[0].Status != access.FlowNeedChange || flows[1].Status != access.FlowIndeterminate {
 			t.Fatalf("flow decisions: %+v", flows)
 		}
 	}
@@ -169,8 +169,8 @@ func TestLocate_DomainAnswersKeepTheirOwnRoutes(t *testing.T) {
 		gap.Domain != name || gap.Addresses.Contains(server) || !gap.Addresses.Contains(elsewhere) {
 		t.Fatalf("path %s %s, gap %+v", path.Domain, path.Original.Dst, gap)
 	}
-	fs := report.Flows(tr, nil, []traffic.AddressSet{req.Src}, nil, req.Service)
-	if len(fs) != 1 || fs[0].Dst != name || fs[0].Status != report.FlowIndeterminate || len(fs[0].Hops) != 1 {
+	fs := access.Flows(tr, nil, []traffic.AddressSet{req.Src}, nil, req.Service)
+	if len(fs) != 1 || fs[0].Dst != name || fs[0].Status != access.FlowIndeterminate || len(fs[0].Hops) != 1 {
 		t.Fatalf("named flow %+v", fs)
 	}
 	req.Resolved[name] = []netip.Addr{server}
@@ -197,7 +197,7 @@ func threeZoneBridge(t *testing.T) *firemon.Firewall {
 			{Name: "x24", Zone: "l2-trust"}, {Name: "x25", Zone: "l2-untrust"}, {Name: "x26", Zone: "l2-dmz"},
 			{Name: "MGT0", Zone: "mgt", VirtualRouter: "mgt-vr", Addresses: []netip.Prefix{netip.MustParsePrefix("192.0.2.203/24")}},
 		},
-		Rules: []firemon.SecurityRule{
+		Rules: []firemon.SecurityRuleSpec{
 			{ID: "1", Action: firemon.ActionPermit, From: []string{"l2-trust"}, To: []string{"l2-dmz"}},
 		},
 	}
@@ -217,7 +217,7 @@ func TestInventory_ZoneBindingsLocateTheFarEnd(t *testing.T) {
 		}
 		return out
 	}
-	members := []inventory.Member{{Name: "fw1", Firewall: threeZoneBridge(t), Active: true}}
+	members := []inventory.Member{{Name: "fw1", Firewall: threeZoneBridge(t), DeclaredRole: inventory.RoleActive}}
 	zones := []inventory.ZoneBinding{
 		{Firewall: "fw1", Zone: "l2-trust", Networks: pfx("10.50.0.0/16"), Protected: true},
 		{Firewall: "fw1", Zone: "l2-dmz", Networks: pfx("10.99.0.0/16")},
@@ -256,7 +256,7 @@ func TestInventory_ZoneBindingsLocateTheFarEnd(t *testing.T) {
 func TestInventory_PlanAggregatesAFirewall(t *testing.T) {
 	t.Parallel()
 	fw := bridge(t)
-	inv, err := inventory.New([]inventory.Member{{Name: "fw1", Firewall: fw, Active: true}}, inventory.Options{
+	inv, err := inventory.New([]inventory.Member{{Name: "fw1", Firewall: fw, DeclaredRole: inventory.RoleActive}}, inventory.Options{
 		Now: func() time.Time { return now },
 		Zones: []inventory.ZoneBinding{
 			{Firewall: "fw1", Zone: "l2-trust", Networks: []netip.Prefix{netip.MustParsePrefix("10.50.0.0/16")}, Protected: true},
@@ -292,9 +292,8 @@ func TestInventory_PlanAggregatesAFirewall(t *testing.T) {
 	}
 }
 
-// Networks of equal length that different firewalls declare are not
-// ambiguous; only addresses two firewalls both declare are.
-func TestInventory_AmbiguousOnlyWhenShared(t *testing.T) {
+// Equal-length declarations share protection only for their intersection.
+func TestInventory_SharedProtection(t *testing.T) {
 	t.Parallel()
 	bind := func(fw, n string) inventory.ZoneBinding {
 		return inventory.ZoneBinding{Firewall: fw, Zone: "l2-trust", Networks: []netip.Prefix{netip.MustParsePrefix(n)}, Protected: true}
@@ -305,12 +304,12 @@ func TestInventory_AmbiguousOnlyWhenShared(t *testing.T) {
 		t.Fatal(err)
 	}
 	tr, err := inv.Locate(request("10.40.1.1,10.50.1.1", "203.0.113.208", "tcp/443"))
-	if err != nil || len(tr.Ambiguous) != 0 {
-		t.Fatalf("different networks: ambiguous %v %v", tr.Ambiguous, err)
+	if err != nil || len(tr.Ambiguous)+len(tr.SharedProtection) != 0 {
+		t.Fatalf("different networks: %+v %v", tr, err)
 	}
 	tr, err = inv.Locate(request("10.99.0.5", "203.0.113.208", "tcp/443"))
-	if err != nil || len(tr.Ambiguous) != 1 || tr.Ambiguous[0] != "10.99.0.5" {
-		t.Fatalf("a shared network: ambiguous %v %v", tr.Ambiguous, err)
+	if err != nil || len(tr.Ambiguous) != 0 || len(tr.SharedProtection) != 1 || tr.SharedProtection[0] != "10.99.0.5" {
+		t.Fatalf("shared network: %+v %v", tr, err)
 	}
 }
 
@@ -355,7 +354,7 @@ func TestLocate_EqualRankBindingsKeepCleanRemainder(t *testing.T) {
 func TestLocate_VirtualRouterOwnership(t *testing.T) {
 	t.Parallel()
 	cfg := firewall(t, []link{{"a", "red-in", "10.0.0.1/24"}, {"b", "red-out", "192.0.2.1/24"}, {"c", "blue-in", "10.0.0.1/24"}, {"d", "blue-out", "192.0.2.1/24"}}, nil,
-		firemon.SecurityRule{ID: "red", From: []string{"red-in"}, To: []string{"red-out"}, Action: firemon.ActionPermit}).Config()
+		firemon.SecurityRuleSpec{ID: "red", From: []string{"red-in"}, To: []string{"red-out"}, Action: firemon.ActionPermit}).Config()
 	cfg.Semantics.DefaultVirtualRouter = "red"
 	cfg.VirtualRouters = []firemon.VirtualRouter{{Name: "red"}, {Name: "blue"}}
 	for i := range cfg.Interfaces {
@@ -417,6 +416,146 @@ func TestLocate_UnknownZoneNeverEstablishesIntrazonePermit(t *testing.T) {
 		tr, err := inv.Locate(req)
 		if err != nil || tr.Verdict != query.VerdictIndeterminate || len(tr.Crossings) != 1 || len(tr.Crossings[0].Crossed) != 0 || !tr.Crossings[0].ZoneConflicts[0].UnknownZone {
 			t.Fatalf("inventory: %+v, %v", tr, err)
+		}
+	}
+}
+
+func TestUnresolvedBridgePolicyChecksUseDeclaredExit(t *testing.T) {
+	t.Parallel()
+	inv, err := inventory.New([]inventory.Member{{Name: "bridge", Firewall: threeZoneBridge(t)}}, inventory.Options{Zones: []inventory.ZoneBinding{
+		{Firewall: "bridge", Zone: "l2-trust", Protected: true, Networks: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/24")}},
+		{Firewall: "bridge", Zone: "l2-dmz", Networks: []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := request("10.0.0.9", "192.0.2.1", "tcp/9091").ForDestinationDomain("app.example", traffic.AddressSet{})
+	trace, err := inv.Locate(req)
+	if err != nil || len(trace.ZoneGaps) != 1 || len(trace.Crossings) != 0 || trace.Verdict != query.VerdictIndeterminate {
+		t.Fatalf("unexpected trace %+v, %v", trace, err)
+	}
+	checks, err := inv.BridgePolicyChecks(trace.ZoneGaps[0], req)
+	if err != nil || len(checks) != 1 || len(checks[0].Paths) != 1 {
+		t.Fatalf("checks %+v, %v", checks, err)
+	}
+	p := checks[0].Paths[0]
+	if p.From != "l2-trust" || p.To != "l2-dmz" || p.Domain != "app.example" || p.Verdict != query.VerdictAllowed || p.Decisions[0].Rule.ID() != "1" {
+		t.Fatalf("unexpected conditional policy %+v", p)
+	}
+}
+
+func TestLocate_ExcludePeersBothDirections(t *testing.T) {
+	t.Parallel()
+	prefix := func(s string) []netip.Prefix { return []netip.Prefix{netip.MustParsePrefix(s)} }
+	inside := inventory.ZoneBinding{Firewall: "inside", Zone: "l2-trust", Protected: true, Networks: prefix("10.0.0.0/16")}
+	edge := inside
+	edge.Firewall = "edge"
+	edge.Networks = prefix("10.0.1.0/24")
+	edge.ExcludePeers = prefix("192.0.2.0/24")
+	zones := []inventory.ZoneBinding{inside, edge}
+	for _, name := range []string{"inside", "edge"} {
+		zones = append(zones, inventory.ZoneBinding{Firewall: name, Zone: "l2-untrust", Networks: prefix("0.0.0.0/0")})
+	}
+	inv, err := inventory.New([]inventory.Member{{Name: "inside", Firewall: bridge(t)}, {Name: "edge", Firewall: bridge(t)}}, inventory.Options{Zones: zones})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, reverse := range []bool{false, true} {
+		src, dst := "10.0.1.5", "192.0.2.5,203.0.113.5"
+		if reverse {
+			src, dst = dst, src
+		}
+		tr, err := inv.Locate(request(src, dst, "tcp/22"))
+		if err != nil || len(tr.Crossings) != 2 {
+			t.Fatalf("crossings: %+v, %v", tr, err)
+		}
+		for _, c := range tr.Crossings {
+			if len(c.Parts) != 1 {
+				t.Fatalf("%s parts: %+v", c.Cluster, c.Parts)
+			}
+			peer := c.Parts[0].Dst
+			if reverse {
+				peer = c.Parts[0].Src
+			}
+			want := "192.0.2.5"
+			if c.Cluster == "edge" {
+				want = "203.0.113.5"
+			}
+			if peer.String() != want {
+				t.Errorf("%s peer = %s, want %s", c.Cluster, peer, want)
+			}
+		}
+	}
+}
+
+func TestLocate_ExternalZoneExcludesPrivatePeers(t *testing.T) {
+	t.Parallel()
+	prefix := func(s string) []netip.Prefix { return []netip.Prefix{netip.MustParsePrefix(s)} }
+	inv, err := inventory.New([]inventory.Member{{Name: "edge", Firewall: bridge(t)}}, inventory.Options{Zones: []inventory.ZoneBinding{
+		{Firewall: "edge", Zone: "l2-trust", Protected: true, Networks: prefix("10.250.0.0/16")},
+		{Firewall: "edge", Zone: "l2-untrust", Networks: prefix("0.0.0.0/0"), Exclude: prefix("10.0.0.0/8")},
+		{Firewall: "edge", Zone: "l2-untrust", Networks: prefix("10.20.30.0/24")},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const local = "10.250.1.5"
+	const peers = "10.21.0.5,10.20.30.5,203.0.113.5"
+	for _, reverse := range []bool{false, true} {
+		src, dst := local, peers
+		if reverse {
+			src, dst = dst, src
+		}
+		tr, err := inv.Locate(request(src, dst, "tcp/22"))
+		if err != nil || len(tr.Crossings) != 1 || len(tr.ZoneGaps) != 0 {
+			t.Fatalf("trace %+v: %v", tr, err)
+		}
+		var got traffic.AddressSet
+		for _, p := range tr.Crossings[0].Parts {
+			if reverse {
+				got = got.Union(p.Src)
+			} else {
+				got = got.Union(p.Dst)
+			}
+		}
+		want := request(local, "10.20.30.5,203.0.113.5", "tcp/22").Dst
+		if !got.Equal(want) {
+			t.Fatalf("assigned peers %s, want %s", got, want)
+		}
+	}
+}
+
+func TestLocate_ExternalExclusionScopedToProtectedZone(t *testing.T) {
+	t.Parallel()
+	fw := firewall(t, []link{{"eth1", "office", "10.1.0.1/24"}, {"eth2", "dmz", "10.2.0.1/24"}}, []route{{"10.0.0.0/8", "10.1.0.254"}})
+	prefix := func(s string) []netip.Prefix { return []netip.Prefix{netip.MustParsePrefix(s)} }
+	inv, err := inventory.New([]inventory.Member{{Name: "edge", Firewall: fw}}, inventory.Options{Zones: []inventory.ZoneBinding{
+		{Firewall: "edge", Zone: "office", Protected: true, Networks: prefix("10.1.0.0/24")},
+		{Firewall: "edge", Zone: "dmz", Protected: true, Networks: prefix("10.2.0.0/24")},
+		{Firewall: "edge", Networks: prefix("0.0.0.0/0"), Exclude: prefix("10.0.0.0/8"), ForProtectedZone: "office"},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, reverse := range []bool{false, true} {
+		src, dst := "10.3.0.5", "10.1.0.5,10.2.0.5"
+		if reverse {
+			src, dst = dst, src
+		}
+		tr, err := inv.Locate(request(src, dst, "tcp/3306"))
+		if err != nil || len(tr.Crossings) != 1 {
+			t.Fatalf("crossings: %v, %v", names(tr), err)
+		}
+		c := tr.Crossings[0]
+		if len(c.Parts) != 1 {
+			t.Fatalf("assigned %+v", c.Parts)
+		}
+		local := c.Parts[0].Dst
+		if reverse {
+			local = c.Parts[0].Src
+		}
+		if local.String() != "10.2.0.5" {
+			t.Fatalf("assigned %s", local)
 		}
 	}
 }

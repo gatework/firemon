@@ -11,11 +11,11 @@ import (
 func (o *options) bindOperationFlags(root *cobra.Command) {
 	f := pflag.NewFlagSet("sources", pflag.ContinueOnError)
 	f.StringVar(&o.snapshotID, "snapshot", "", "设备环境中的固定配置快照 ID")
-	f.StringVar(&o.file, "device-config", "", "单台设备导出的运行配置文件，可直接离线核查")
-	f.StringVar(&o.vendor, "vendor", "", "设备厂商：hillstone 或 paloalto")
-	f.StringVar(&o.inventoryFile, "topology", "", "防火墙 HA 集群与安全区域归属 YAML")
-	f.StringVar(&o.book, "predefined-service", "", "设备上实际的预定义服务表（JSON），覆盖厂商默认值（见 predefined-service 命令）")
-	f.StringVar(&o.timezone, "timezone", "", "设备时区，用于时间计划，IANA 名称（默认取 $FIREMON_TIMEZONE、配置文件或本机时区）")
+	f.StringVar(&o.file, "device-config", "", "单台设备导出的运行配置`文件`，可直接离线核查")
+	f.StringVar(&o.vendor, "vendor", "", "设备`厂商`，可选 hillstone 或 paloalto")
+	f.StringVar(&o.inventoryFile, "topology", "", "记录防火墙 HA 集群与安全区域归属的 YAML `文件`")
+	f.StringVar(&o.book, "predefined-service", "", "设备上实际的预定义服务表 JSON `文件`，覆盖厂商默认值（见 config --services）")
+	f.StringVar(&o.timezone, "timezone", "", "时间计划采用的 IANA `时区`名称（默认取 $FIREMON_TIMEZONE、配置文件或本机时区）")
 	bind := func(c *cobra.Command, names ...string) {
 		for _, name := range names {
 			c.PersistentFlags().AddFlag(f.Lookup(name))
@@ -34,7 +34,7 @@ func (o *options) bindOperationFlags(root *cobra.Command) {
 
 func (o *options) bindSources(c *cobra.Command, bind func(*cobra.Command, ...string)) {
 	switch c.CommandPath() {
-	case "firemon parse", "firemon audit", "firemon migrate", "firemon predefined-service",
+	case "firemon parse", "firemon objects", "firemon audit", "firemon migrate", "firemon predefined-service",
 		"firemon search", "firemon block", "firemon nat", "firemon health", "firemon usage", "firemon converge":
 		o.read.BindPersistent(c)
 		bind(c, "device-config", "snapshot", "vendor", "timezone", "predefined-service")
@@ -53,7 +53,7 @@ func (o *options) bindSources(c *cobra.Command, bind func(*cobra.Command, ...str
 		bind(c, "snapshot", "timezone", "predefined-service")
 	}
 	switch c.CommandPath() {
-	case "firemon collect", "firemon search", "firemon block", "firemon converge", "firemon nat", "firemon health", "firemon usage", "firemon zones suggest":
+	case "firemon collect", "firemon objects", "firemon search", "firemon block", "firemon converge", "firemon nat", "firemon health", "firemon usage", "firemon zones suggest":
 		bind(c, "topology")
 	case "firemon hits collect":
 		o.read.Bind(c)

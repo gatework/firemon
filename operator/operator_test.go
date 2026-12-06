@@ -159,6 +159,14 @@ func TestArtifactOperations(t *testing.T) {
 	if out := call("parse", map[string]any{"device-config": "edge.conf", "vendor": "hillstone"}); out["status"] != "ok" {
 		t.Fatal(out)
 	}
+	if out := call("objects", map[string]any{"device-config": "edge.conf", "vendor": "hillstone", "kind": "service"}); out["status"] != "ok" || out["schema"] != "firemon.objects.v2" {
+		t.Fatal(out)
+	}
+	for operation, schema := range map[string]string{"search.plan": "firemon.search.v2", "change.show_file": "firemon.change.show.v2"} {
+		if out := call(operation, nil); out["status"] != "invalid" || out["schema"] != schema {
+			t.Errorf("%s: %v", operation, out)
+		}
+	}
 	if out := call("predefined-service", map[string]any{"vendor": "hillstone"}); out["status"] != "ok" {
 		t.Fatal(out)
 	}

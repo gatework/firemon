@@ -15,6 +15,7 @@ import (
 	"github.com/gatework/firemon/adapter/filestore"
 	"github.com/gatework/firemon/converge"
 	"github.com/gatework/firemon/internal/workflow"
+	"github.com/gatework/firemon/query"
 	"github.com/gatework/firemon/traffic"
 	cloud "github.com/gatework/firemon/vendors/aliyuncloudfw"
 )
@@ -147,7 +148,7 @@ func (o *options) cloudHits(cmd *cobra.Command) error {
 	return p.err
 }
 
-func (o *options) cloudNAT(cmd *cobra.Command, addr traffic.AddressSet) error {
+func (o *options) cloudNAT(cmd *cobra.Command, addr traffic.AddressSet, scope query.Request) error {
 	if err := cloudFlags(cmd, "ip", "service", "src", "dst", "verbose"); err != nil {
 		return err
 	}
@@ -164,7 +165,7 @@ func (o *options) cloudNAT(cmd *cobra.Command, addr traffic.AddressSet) error {
 	var matches []cloud.NATMapping
 	var incomplete []string
 	for _, m := range s.NATMappings {
-		match, complete := cloudMappingMatches(m, addr, stringFlag(cmd, "src"), stringFlag(cmd, "dst"), stringFlag(cmd, "service"))
+		match, complete := cloudMappingMatches(m, addr, scope)
 		if !complete {
 			incomplete = append(incomplete, m.ID)
 		} else if match {
@@ -173,10 +174,11 @@ func (o *options) cloudNAT(cmd *cobra.Command, addr traffic.AddressSet) error {
 	}
 	if o.json {
 		err = writeJSON(cmd, struct {
+			TargetKind string             `json:"target_kind"`
 			Target     cloud.Target       `json:"target"`
 			Mappings   []cloud.NATMapping `json:"mappings"`
 			Incomplete []string           `json:"incomplete,omitempty"`
-		}{s.Target, matches, incomplete})
+		}{"cloud", s.Target, matches, incomplete})
 	} else {
 		p := &printer{w: cmd.OutOrStdout()}
 		p.f("NAT 网关 %s　地址 %s　匹配 %d 项转换\n", s.Target.ResourceID, addr.String(), len(matches))
@@ -198,7 +200,7 @@ func (o *options) cloudNAT(cmd *cobra.Command, addr traffic.AddressSet) error {
 	return err
 }
 
-func cloudMappingMatches(m cloud.NATMapping, addr traffic.AddressSet, src, dst, service string) (bool, bool) {
+func cloudMappingMatches(m cloud.NATMapping, addr traffic.AddressSet, scope query.Request) (bool, bool) {
 	internal := m.InternalIP
 	snat := strings.EqualFold(m.Kind, "snat")
 	if snat {
@@ -214,26 +216,16 @@ func cloudMappingMatches(m cloud.NATMapping, addr traffic.AddressSet, src, dst, 
 	if !addr.Overlaps(local) && !addr.Overlaps(public) {
 		return false, true
 	}
-	limit, side := dst, public
+	limit, side := scope.Dst, public
 	if snat {
-		limit, side = src, local
+		limit, side = scope.Src, local
 	}
-	if limit != "" {
-		a, err := traffic.ParseAddressSet(limit)
-		if err != nil {
-			return false, false
-		}
-		if !a.Overlaps(side) {
-			return false, true
-		}
+	if !limit.IsEmpty() && !limit.Overlaps(side) {
+		return false, true
 	}
-	if !snat && service != "" && !strings.EqualFold(m.Protocol, "any") {
-		req, err := traffic.ParseServiceSet(service)
-		if err != nil {
-			return false, false
-		}
-		outer, knownOuter := mappingService(addr, public, req, m.Protocol, m.ExternalPort)
-		inner, knownInner := mappingService(addr, local, req, m.Protocol, m.InternalPort)
+	if !snat && !scope.Service.IsEmpty() && !strings.EqualFold(m.Protocol, "any") {
+		outer, knownOuter := mappingService(addr, public, scope.Service, m.Protocol, m.ExternalPort)
+		inner, knownInner := mappingService(addr, local, scope.Service, m.Protocol, m.InternalPort)
 		return outer || inner, knownOuter && knownInner
 	}
 	return true, true
@@ -264,7 +256,7 @@ func (o *options) inspectionModel(cmd *cobra.Command) (workflow.Loaded, error) {
 func (o *options) cloudPending(cmd *cobra.Command, reason string) error {
 	var err error
 	if o.json {
-		err = writeJSON(cmd, map[string]string{"status": "pending", "reason": reason})
+		err = writeJSON(cmd, map[string]string{"target_kind": "cloud", "status": "pending", "reason": reason})
 	} else {
 		_, err = fmt.Fprintln(cmd.OutOrStdout(), "需核实　"+reason)
 	}

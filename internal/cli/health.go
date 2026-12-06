@@ -25,7 +25,7 @@ func newHealthCmd(o *options) *cobra.Command {
 		Short: "评估策略健康分，定位优先处理的配置问题",
 		Long: "从设备环境或固定配置快照审查策略。按独立防火墙或 HA 集群评分，每个集群注明实际评估的物理成员。\n" +
 			"汇总无效策略、过宽放通、日志缺失、闲置对象和解析问题，并给出沿用本次配置来源的处理命令。用 -v 查看各项扣分的占比和权重。",
-		Example: "  firemon health --environment lab --select id=edge-a --offline -v\n  firemon health --environment lab --snapshot ID --topology fleet.yml --format markdown",
+		Example: "  firemon audit --score --environment lab --select id=edge-a --offline -v\n  firemon audit --score --environment lab --snapshot ID --topology fleet.yml --format markdown",
 		Args:    usageArgs(cobra.NoArgs),
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if o.file == "" && o.fixedSet == nil && o.profile == nil {
@@ -207,12 +207,12 @@ func quoteArgument(value string) string {
 // healthCommand keeps the inputs that determine the review. Parse accepts one
 // configuration, so select the evaluated member's actual file or saved snapshot.
 func (o *options) healthCommand(pr health.Priority, member inventory.Device) string {
-	command := "converge"
-	if pr.Worst.Factor == health.FactorUnreadable {
-		command = "parse"
+	args := []string{"firemon", "audit", "--candidates"}
+	inspect := pr.Worst.Factor == health.FactorUnreadable
+	if inspect {
+		args = []string{"firemon", "config", "--inspect"}
 	}
-	args := []string{"firemon", command}
-	args = o.reviewSourceArgs(args, command == "parse", pr.Cluster, member)
+	args = o.reviewSourceArgs(args, inspect, pr.Cluster, member)
 	return strings.Join(append(args, "-v"), " ")
 }
 
@@ -232,7 +232,7 @@ func (o *options) reviewSourceArgs(args []string, memberOnly bool, cluster strin
 		add("--timezone", o.timezone)
 	}
 	add("--predefined-service", o.book)
-	if o.hitsDirectory != "" && (args[1] == "converge" || args[1] == "hits") {
+	if o.hitsDirectory != "" && (args[1] == "audit" || args[1] == "hits") {
 		add("--hits-dir", o.hitsDirectory)
 	}
 	environment := o.read.Environment

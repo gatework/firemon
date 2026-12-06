@@ -7,28 +7,28 @@ import (
 	"time"
 
 	"github.com/gatework/firemon"
+	"github.com/gatework/firemon/access"
 	"github.com/gatework/firemon/design"
 	"github.com/gatework/firemon/inventory"
 	"github.com/gatework/firemon/query"
-	"github.com/gatework/firemon/report"
 	"github.com/gatework/firemon/traffic"
 )
 
 // natLab: the edge publishes 203.0.113.10:443 as 10.2.0.9:8443, a server
 // behind core. Core only sees the translated packet.
-func natLab(t *testing.T, coreRules ...firemon.SecurityRule) *inventory.Inventory {
+func natLab(t *testing.T, coreRules ...firemon.SecurityRuleSpec) *inventory.Inventory {
 	t.Helper()
 	core := firewall(t,
 		[]link{{"c0", "transit", "10.0.0.2/30"}, {"c1", "users", "10.1.0.1/16"}, {"c2", "servers", "10.2.0.1/16"}},
 		[]route{{"0.0.0.0/0", "10.0.0.1"}}, coreRules...)
 	cfg := edgeConfig()
-	cfg.DynamicNATs = []firemon.DynamicNAT{{
+	cfg.NATRules = []firemon.NATRuleSpec{{
 		ID: "pub", From: []string{"internet"}, Destination: []firemon.AddressRef{firemon.InlineAddress(firemon.HostEntry(netip.MustParseAddr("203.0.113.10")))},
 		Services: []string{"any"},
 		TranslatedDestination: firemon.Translation{Mode: firemon.TranslationModeAddress,
 			Addresses: []firemon.AddressRef{firemon.InlineAddress(firemon.HostEntry(netip.MustParseAddr("10.2.0.9")))}, Port: 8443},
 	}}
-	cfg.Rules = []firemon.SecurityRule{{ID: "in", From: []string{"internet"}, To: []string{"inside"}, Action: firemon.ActionPermit}}
+	cfg.Rules = []firemon.SecurityRuleSpec{{ID: "in", From: []string{"internet"}, To: []string{"inside"}, Action: firemon.ActionPermit}}
 	edge, err := firemon.Compile(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -58,17 +58,116 @@ func edgeConfig() *firemon.Config {
 	}
 }
 
+func TestFleetNATFollowsTheArrivingSourceToTheNextHop(t *testing.T) {
+	t.Parallel()
+	allow := firemon.SecurityRuleSpec{ID: "pass", Action: firemon.ActionPermit}
+	core := firewall(t, []link{{"uplink", "transit", "10.0.0.2/30"}, {"lan", "users", "10.1.0.1/24"}},
+		[]route{{"0.0.0.0/0", "10.0.0.1"}}, allow).Config()
+	core.Semantics.NATOrder = firemon.NATOrderSingle
+	edge := edgeConfig()
+	edge.Rules = []firemon.SecurityRuleSpec{allow}
+	host := func(ip string) []firemon.AddressRef {
+		return []firemon.AddressRef{firemon.InlineAddress(firemon.HostEntry(netip.MustParseAddr(ip)))}
+	}
+	core.NATRules = []firemon.NATRuleSpec{{ID: "translate-seven", Source: host("10.1.0.7"),
+		TranslatedSource: firemon.Translation{Mode: firemon.TranslationModeAddress, Addresses: host("10.0.0.2")}}}
+	edge.NATRules = []firemon.NATRuleSpec{{ID: "public", From: []string{"inside"}, To: []string{"internet"},
+		TranslatedSource: firemon.Translation{Mode: firemon.TranslationModeAddress, Addresses: host("203.0.113.2")}}}
+	var members []inventory.Member
+	for _, x := range []struct {
+		name string
+		cfg  *firemon.Config
+	}{{"core", core}, {"edge", edge}} {
+		fw, err := firemon.Compile(x.cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		members = append(members, inventory.Member{Name: x.name, Firewall: fw})
+	}
+	inv, err := inventory.New(members, inventory.Options{Protections: []inventory.Protection{
+		{Firewall: "core", Zone: "users", Networks: []netip.Prefix{netip.MustParsePrefix("10.1.0.0/24")}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ ip, rule string }{{"10.1.0.5", "public"}, {"10.1.0.7", "translate-seven"}} {
+		addr, _ := traffic.ParseAddressSet(tc.ip)
+		for _, dst := range []string{"", "192.0.2.9"} {
+			req := query.Request{}
+			if dst != "" {
+				req.Dst, _ = traffic.ParseAddressSet(dst)
+			}
+			result, err := inv.LookupNAT(t.Context(), inventory.NATQuery{Address: addr, Destination: req.Dst})
+			if err != nil {
+				t.Fatal(err)
+			}
+			hits := map[string]bool{}
+			for _, r := range result.Mappings {
+				for _, u := range r.Entries {
+					if len(u.FirstMatches) > 0 {
+						hits[u.RuleID] = true
+					}
+				}
+			}
+			if len(hits) != 1 || !hits[tc.rule] {
+				t.Errorf("source %s destination %q: %v, want %s", tc.ip, dst, hits, tc.rule)
+			}
+		}
+	}
+}
+
+func TestFleetNATDistinguishesRouteTiesAndTenantRoutes(t *testing.T) {
+	t.Parallel()
+	fw := edgeConfig()
+	fw.NATRules = []firemon.NATRuleSpec{{ID: "egress", From: []string{"inside"}, To: []string{"internet"},
+		TranslatedSource: firemon.Translation{Mode: firemon.TranslationModeInterface, Interface: "e0"}}}
+	fw.VirtualRouters = append(fw.VirtualRouters, firemon.VirtualRouter{Name: "empty"})
+	fw.Semantics.DefaultVirtualRouter = "empty"
+	model, err := firemon.Compile(fw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote := firewall(t, []link{{"remote", "remote", "172.16.20.1/24"}}, nil)
+	addr, _ := traffic.ParseAddressSet("10.0.0.2")
+	for _, tc := range []struct {
+		second    *firemon.Firewall
+		confirmed bool
+	}{{remote, true}, {model, false}} {
+		inv, err := inventory.New([]inventory.Member{{Name: "first", Firewall: model}, {Name: "second", Firewall: tc.second}}, inventory.Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		result, err := inv.LookupNAT(t.Context(), inventory.NATQuery{Address: addr, IncludeRules: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		seen := false
+		for _, row := range result.RuleEvidence {
+			for _, u := range row.Entries {
+				seen = true
+				if u.VirtualRouter != "vr" || u.ConfirmedMatch != tc.confirmed ||
+					!tc.confirmed && (u.State != query.NATStatePossible || len(u.FirstMatches) != 0) {
+					t.Fatalf("confirmed=%t: %+v", tc.confirmed, u)
+				}
+			}
+		}
+		if !seen {
+			t.Fatalf("non-default router was skipped, confirmed=%t", tc.confirmed)
+		}
+	}
+}
+
 func TestLocate_HandsTranslatedTrafficOn(t *testing.T) {
 	t.Parallel()
-	toServer := firemon.SecurityRule{ID: "srv", From: []string{"transit"}, To: []string{"servers"}, Action: firemon.ActionPermit,
+	toServer := firemon.SecurityRuleSpec{ID: "srv", From: []string{"transit"}, To: []string{"servers"}, Action: firemon.ActionPermit,
 		Destination:    []firemon.AddressRef{firemon.InlineAddress(firemon.HostEntry(netip.MustParseAddr("10.2.0.9")))},
 		ServiceEntries: []firemon.ServiceEntry{firemon.PortEntry(6, portRange(8443))}}
 	for _, tt := range []struct {
 		name  string
-		rules []firemon.SecurityRule
+		rules []firemon.SecurityRuleSpec
 		want  query.Verdict
 	}{
-		{"core permits the translated server port", []firemon.SecurityRule{toServer}, query.VerdictAllowed},
+		{"core permits the translated server port", []firemon.SecurityRuleSpec{toServer}, query.VerdictAllowed},
 		{"core denies it by default", nil, query.VerdictPartial},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -106,7 +205,7 @@ func TestLocate_HandsTranslatedTrafficOn(t *testing.T) {
 // Without NAT the chain changes nothing but the order.
 func TestLocate_ChainKeepsUntranslatedTraffic(t *testing.T) {
 	t.Parallel()
-	webOut := firemon.SecurityRule{ID: "web", From: []string{"users"}, To: []string{"transit"}, Action: firemon.ActionPermit}
+	webOut := firemon.SecurityRuleSpec{ID: "web", From: []string{"users"}, To: []string{"transit"}, Action: firemon.ActionPermit}
 	tr, err := lab(t, webOut).Locate(request("10.1.0.5", "203.0.113.208", "tcp/443"))
 	if err != nil {
 		t.Fatal(err)
@@ -166,18 +265,18 @@ func TestLocate_NATRetainsUntranslatedService(t *testing.T) {
 	t.Parallel()
 	cfg := edgeConfig()
 	cfg.Services = append(cfg.Services, firemon.Service{Name: "https", Entries: []firemon.ServiceEntry{firemon.PortEntry(6, traffic.Port(443))}})
-	cfg.DynamicNATs = []firemon.DynamicNAT{{ID: "publish", From: []string{"internet"}, Services: []string{"https"},
+	cfg.NATRules = []firemon.NATRuleSpec{{ID: "publish", From: []string{"internet"}, Services: []string{"https"},
 		Destination: []firemon.AddressRef{firemon.InlineAddress(firemon.HostEntry(netip.MustParseAddr("10.2.0.20")))},
 		TranslatedDestination: firemon.Translation{Mode: firemon.TranslationModeAddress, Port: 8443,
 			Addresses: []firemon.AddressRef{firemon.InlineAddress(firemon.HostEntry(netip.MustParseAddr("10.2.0.9")))}}}}
-	cfg.Rules = []firemon.SecurityRule{{ID: "public", Action: firemon.ActionPermit}}
+	cfg.Rules = []firemon.SecurityRuleSpec{{ID: "public", Action: firemon.ActionPermit}}
 	edge, err := firemon.Compile(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	core := firewall(t, []link{{"c0", "transit", "10.0.0.2/30"}, {"c1", "servers", "10.2.0.1/16"}},
 		[]route{{"0.0.0.0/0", "10.0.0.1"}},
-		firemon.SecurityRule{ID: "web", Action: firemon.ActionPermit, ServiceEntries: []firemon.ServiceEntry{firemon.PortEntry(6, traffic.Port(8443))}})
+		firemon.SecurityRuleSpec{ID: "web", Action: firemon.ActionPermit, ServiceEntries: []firemon.ServiceEntry{firemon.PortEntry(6, traffic.Port(8443))}})
 	inv, err := inventory.New([]inventory.Member{{Name: "core", Firewall: core}, {Name: "edge", Firewall: edge}}, inventory.Options{
 		Protections: []inventory.Protection{{Firewall: "edge", Zone: "internet", Networks: []netip.Prefix{netip.MustParsePrefix("198.51.100.0/24")}}},
 	})
@@ -203,8 +302,8 @@ func TestLocate_NATRetainsUntranslatedService(t *testing.T) {
 	if !seen.SubtractRegion(want).IsEmpty() || !want.SubtractRegion(seen).IsEmpty() {
 		t.Fatalf("core receives %s, want %s", seen, want)
 	}
-	flows := report.Flows(tr, nil, []traffic.AddressSet{req.Src}, []traffic.AddressSet{req.Dst}, req.Service)
-	if len(flows) != 1 || flows[0].Status != report.FlowNeedChange {
+	flows := access.Flows(tr, nil, []traffic.AddressSet{req.Src}, []traffic.AddressSet{req.Dst}, req.Service)
+	if len(flows) != 1 || flows[0].Status != access.FlowNeedChange {
 		t.Fatalf("downstream denial of the untranslated service lost: %+v", flows)
 	}
 }
@@ -217,7 +316,7 @@ func TestLocate_NATPartitionsTranslatedDestinationsByGateway(t *testing.T) {
 	host := func(s string) firemon.AddressRef {
 		return firemon.InlineAddress(firemon.HostEntry(netip.MustParseAddr(s)))
 	}
-	cfg.DynamicNATs = []firemon.DynamicNAT{{
+	cfg.NATRules = []firemon.NATRuleSpec{{
 		ID: "pool", From: []string{"internet"}, Destination: []firemon.AddressRef{host("203.0.113.10")}, Services: []string{"any"},
 		TranslatedDestination: firemon.Translation{Mode: firemon.TranslationModeAddress, Addresses: []firemon.AddressRef{host("10.2.0.9"), host("10.3.0.9")}, Port: 8443},
 	}}
@@ -262,7 +361,7 @@ func TestLocate_NATPartitionsTranslatedDestinationsByGateway(t *testing.T) {
 // on the receiving device is independent of the originating VR name.
 func TestLocate_PolicyNextHopWithoutNAT(t *testing.T) {
 	t.Parallel()
-	permit := firemon.SecurityRule{ID: "permit", Action: firemon.ActionPermit}
+	permit := firemon.SecurityRuleSpec{ID: "permit", Action: firemon.ActionPermit}
 	cfg := firewall(t, []link{{"lan", "users", "10.1.0.1/24"}, {"wan", "outside", "198.51.100.1/30"}, {"link", "transit", "192.0.2.1/30"}}, []route{{"0.0.0.0/0", "198.51.100.2"}}, permit).Config()
 	cfg.Services = []firemon.Service{{Name: "https", Entries: []firemon.ServiceEntry{firemon.PortEntry(6, traffic.Port(443))}}}
 	cfg.PolicyBindings = []firemon.PolicyBinding{{Policy: "inspect", Interface: "lan"}}
@@ -292,7 +391,7 @@ func TestLocate_PolicyNextHopWithoutNAT(t *testing.T) {
 				core.Routes = nil
 			}
 			if tc.loop {
-				core.Rules = []firemon.SecurityRule{permit}
+				core.Rules = []firemon.SecurityRuleSpec{permit}
 				// The edge forwards the returning packets over the same PBR gateway.
 				loopConfig := edge.Config()
 				loopConfig.PolicyBindings = append(loopConfig.PolicyBindings, firemon.PolicyBinding{Policy: "inspect", Interface: "link"})
@@ -319,9 +418,9 @@ func TestLocate_PolicyNextHopWithoutNAT(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			flows := report.Flows(tr, nil, []traffic.AddressSet{req.Src}, []traffic.AddressSet{req.Dst}, req.Service)
+			flows := access.Flows(tr, nil, []traffic.AddressSet{req.Src}, []traffic.AddressSet{req.Dst}, req.Service)
 			if tc.loop || tc.duplicate {
-				if tr.Verdict != query.VerdictIndeterminate || len(flows) != 1 || flows[0].Status != report.FlowIndeterminate {
+				if tr.Verdict != query.VerdictIndeterminate || len(flows) != 1 || flows[0].Status != access.FlowIndeterminate {
 					t.Fatalf("unresolved forwarding reported as a settled flow: %v %+v", tr.Verdict, flows)
 				}
 				for _, c := range tr.Crossings {
@@ -331,7 +430,7 @@ func TestLocate_PolicyNextHopWithoutNAT(t *testing.T) {
 				}
 				return
 			}
-			if tr.Verdict != query.VerdictPartial || len(tr.Crossings) != 2 || len(flows) != 1 || flows[0].Status != report.FlowNeedChange {
+			if tr.Verdict != query.VerdictPartial || len(tr.Crossings) != 2 || len(flows) != 1 || flows[0].Status != access.FlowNeedChange {
 				t.Fatalf("downstream denial missing: %v %+v", tr.Verdict, flows)
 			}
 			for _, c := range tr.Crossings {
@@ -358,10 +457,10 @@ func TestUnknownSourceNATStopsAtGateway(t *testing.T) {
 	host := func(s string) firemon.AddressRef {
 		return firemon.InlineAddress(firemon.HostEntry(netip.MustParseAddr(s)))
 	}
-	cfg.DynamicNATs = []firemon.DynamicNAT{{ID: "unresolved", Source: []firemon.AddressRef{host("203.0.113.5")},
+	cfg.NATRules = []firemon.NATRuleSpec{{ID: "unresolved", Source: []firemon.AddressRef{host("203.0.113.5")},
 		TranslatedSource: firemon.Translation{Mode: firemon.TranslationModeAddress, Addresses: []firemon.AddressRef{host("2001:db8::7")}}}}
-	rule := firemon.SecurityRule{ID: "permit", Action: firemon.ActionPermit}
-	cfg.Rules = []firemon.SecurityRule{rule}
+	rule := firemon.SecurityRuleSpec{ID: "permit", Action: firemon.ActionPermit}
+	cfg.Rules = []firemon.SecurityRuleSpec{rule}
 	edge, err := firemon.Compile(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -379,9 +478,9 @@ func TestUnknownSourceNATStopsAtGateway(t *testing.T) {
 		t.Fatal(err)
 	}
 	known, unknown := request("203.0.113.6", "10.2.0.9", "tcp/443"), request("203.0.113.5", "10.2.0.9", "tcp/443")
-	flows := report.Flows(tr, nil, []traffic.AddressSet{unknown.Src, known.Src}, []traffic.AddressSet{r.Dst}, r.Service)
-	if len(flows) != 2 || flows[0].Status != report.FlowIndeterminate || len(flows[0].Hops) != 1 || flows[0].Hops[0].Cluster != "edge" ||
-		flows[1].Status != report.FlowAllowed || len(flows[1].Hops) != 2 {
+	flows := access.Flows(tr, nil, []traffic.AddressSet{unknown.Src, known.Src}, []traffic.AddressSet{r.Dst}, r.Service)
+	if len(flows) != 2 || flows[0].Status != access.FlowIndeterminate || len(flows[0].Hops) != 1 || flows[0].Hops[0].Cluster != "edge" ||
+		flows[1].Status != access.FlowAllowed || len(flows[1].Hops) != 2 {
 		t.Fatalf("reported hops for unknown and known sources: %+v", flows)
 	}
 	for _, c := range tr.Crossings {

@@ -78,7 +78,7 @@ func TestV2_InterfaceAddressIsTheHost(t *testing.T) {
 set rulebase nat rules out source-translation dynamic-ip-and-port interface-address interface ethernet1/2
 set rulebase nat rules out source-translation dynamic-ip-and-port interface-address ip 198.51.100.146/28
 `)
-	got := cfg.DynamicNATs[0].TranslatedSource.Addresses
+	got := cfg.NATRules[0].TranslatedSource.Addresses
 	if len(got) != 1 || got[0].Entry.Prefix.String() != "198.51.100.146/32" {
 		t.Fatalf("interface address %+v", got)
 	}
@@ -88,14 +88,17 @@ set rulebase nat rules out source-translation dynamic-ip-and-port interface-addr
 // address object written with the interface mask; it is still one host.
 func TestNAT_InterfaceAddressObjectIsHost(t *testing.T) {
 	t.Parallel()
-	cfg, _ := compileSet(t, `set address wan-ip ip-netmask 198.51.100.146/28
+	cfg, fw := compileSet(t, `set address wan-ip ip-netmask 198.51.100.146/28
 set rulebase nat rules out from inside to outside source any destination any service any
 set rulebase nat rules out source-translation dynamic-ip-and-port interface-address interface ethernet1/2
 set rulebase nat rules out source-translation dynamic-ip-and-port interface-address ip wan-ip
 `)
-	got := cfg.DynamicNATs[0].TranslatedSource.Addresses
+	got := cfg.NATRules[0].TranslatedSource.Addresses
 	if len(got) != 1 || !got[0].IsInline() || got[0].Entry.Prefix.String() != "198.51.100.146/32" {
 		t.Fatalf("interface address %+v", got)
+	}
+	if lines := fw.NATObjectSource(fw.NATRules()[0], nil); !slices.Equal(lines, []string{"set address wan-ip ip-netmask 198.51.100.146/28"}) {
+		t.Fatalf("missing native interface address definition: %v", lines)
 	}
 }
 
@@ -358,7 +361,7 @@ set rulebase security rules any action allow`)
 	}
 	svc := traffic.PortService(traffic.ProtocolTCP, traffic.Port(22))
 	engine := query.New(fw, query.Options{})
-	mapping := fw.StaticNATs()[0]
+	mapping := fw.StaticMappings()[0]
 	for _, test := range []struct {
 		src, dst string
 		want     query.NATState
@@ -384,6 +387,67 @@ set rulebase security rules any action allow`)
 			}
 		} else if p.DestinationNAT == nil || p.DestinationNAT.Static != mapping || !uses[i].Translated.Equal(host("2001:db8:2::a")) {
 			t.Fatalf("%s literal mapping: %+v, %+v", test.dst, p, uses[i])
+		}
+	}
+}
+
+func TestNATLookupStaticOffsetAndDynamicPool(t *testing.T) {
+	t.Parallel()
+	_, fw := compileSet(t, `set zone trust network layer3 ethernet1/1
+set zone untrust network layer3 ethernet1/2
+set network virtual-router default interface [ ethernet1/1 ethernet1/2 ]
+set network interface ethernet ethernet1/1 layer3 ip 10.0.0.1/24
+set network interface ethernet ethernet1/2 layer3 ip 198.51.100.1/24
+set rulebase nat rules pair from trust
+set rulebase nat rules pair to untrust
+set rulebase nat rules pair source 10.0.0.16/29
+set rulebase nat rules pair source-translation static-ip translated-address 198.51.100.96/29
+set rulebase nat rules pair source-translation static-ip bi-directional yes
+set rulebase nat rules publish from untrust
+set rulebase nat rules publish to untrust
+set rulebase nat rules publish destination 198.51.100.32/29
+set rulebase nat rules publish destination-translation translated-address 10.0.0.64/29
+set rulebase nat rules publish destination-translation translated-port 8080
+set rulebase nat rules pool from trust
+set rulebase nat rules pool to untrust
+set rulebase nat rules pool source 10.0.0.48/29
+set rulebase nat rules pool source-translation dynamic-ip-and-port translated-address 198.51.100.120/29`)
+	e := query.New(fw, query.Options{})
+	for _, tc := range []struct {
+		ip, id          string
+		role            query.NATRole
+		result, initial string
+	}{
+		{"10.0.0.18", "pair", query.NATRoleOutbound, "198.51.100.98", "10.0.0.18"},
+		{"198.51.100.98", "pair", query.NATRolePool, "198.51.100.98", "10.0.0.18"},
+		{"198.51.100.98", "pair", query.NATRoleInbound, "10.0.0.18", "198.51.100.98"},
+		{"10.0.0.18", "pair", query.NATRolePublished, "10.0.0.18", "198.51.100.98"},
+		{"198.51.100.35", "publish", query.NATRoleInbound, "10.0.0.67", "198.51.100.35"},
+		{"10.0.0.67", "publish", query.NATRolePublished, "10.0.0.67", "198.51.100.35"},
+		{"10.0.0.50", "pool", query.NATRoleOutbound, "198.51.100.120/29", "10.0.0.50"},
+	} {
+		addr, err := traffic.ParseAddressSet(tc.ip)
+		if err != nil {
+			t.Fatal(err)
+		}
+		found := false
+		for _, u := range e.NATLookup(addr, traffic.ServiceSet{}) {
+			if u.RuleID != tc.id || u.Role != tc.role {
+				continue
+			}
+			for _, m := range u.FirstMatches {
+				first := m.Before.Src
+				if u.Side == firemon.NATKindDestination {
+					first = m.Before.Dst
+				}
+				if m.Address.String() != tc.result || first.String() != tc.initial {
+					t.Errorf("%s/%s: before %s, translated %s", tc.ip, tc.role, first, m.Address)
+				}
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("no confirmed %s for %s", tc.role, tc.ip)
 		}
 	}
 }

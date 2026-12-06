@@ -173,7 +173,7 @@ func TestSearch_BatchRuleIDs(t *testing.T) {
 			Firewalls []struct {
 				Planned []struct {
 					Rule struct {
-						Rule string `json:"rule"`
+						RuleID string `json:"rule_id"`
 					} `json:"rule"`
 				} `json:"planned"`
 			} `json:"firewalls"`
@@ -186,10 +186,10 @@ func TestSearch_BatchRuleIDs(t *testing.T) {
 	for _, r := range results {
 		for _, f := range r.Report.Firewalls {
 			for _, p := range f.Planned {
-				if ids[p.Rule.Rule] {
-					t.Fatalf("rule ID %s planned twice", p.Rule.Rule)
+				if ids[p.Rule.RuleID] {
+					t.Fatalf("rule ID %s planned twice", p.Rule.RuleID)
 				}
-				ids[p.Rule.Rule] = true
+				ids[p.Rule.RuleID] = true
 			}
 		}
 	}
@@ -207,8 +207,9 @@ func TestSearch_MixedSourceOutputLevels(t *testing.T) {
 	var ticket struct {
 		Firewalls []struct {
 			Rules []struct {
-				ID    string   `json:"rule"`
-				Lines []string `json:"configuration_lines"`
+				ID      string   `json:"rule_id"`
+				Lines   []string `json:"configuration_lines"`
+				Objects []string `json:"object_configuration_lines"`
 			}
 			Scripts []struct{ Commands, Rollback []string }
 		}
@@ -271,8 +272,8 @@ func TestSearch_MixedSourceOutputLevels(t *testing.T) {
 				pad   string
 				lines []string
 			}{
-				{"配置原文 · 策略 " + device.Rules[0].ID, "    ", device.Rules[0].Lines},
-				{"配置原文 · 策略 " + device.Rules[1].ID, "    ", device.Rules[1].Lines},
+				{"配置原文 · 策略 " + device.Rules[0].ID, "    ", slices.Concat(device.Rules[0].Objects, device.Rules[0].Lines)},
+				{"配置原文 · 策略 " + device.Rules[1].ID, "    ", slices.Concat(device.Rules[1].Objects, device.Rules[1].Lines)},
 				{"变更命令：lab-pa1", "  ", script.Commands},
 				{"回退命令：lab-pa1", "  ", script.Rollback},
 			} {
@@ -366,16 +367,16 @@ func TestAddressUsageShowsDisabledRule(t *testing.T) {
 	code, out, diag = run(t, "", append(args, "--json")...)
 	var devices []struct {
 		Rules []struct {
-			Rule     string
-			Position int
-			Disabled bool
+			RuleID     string `json:"rule_id"`
+			RuleNumber int    `json:"rule_number"`
+			Disabled   bool
 		}
 	}
 	if code != cli.ExitOK || json.Unmarshal(resultJSON(t, "usage", out), &devices) != nil || len(devices) != 1 {
 		t.Fatalf("usage JSON: %d %s", code, diag)
 	}
 	for _, rule := range devices[0].Rules {
-		if rule.Rule == "7" && rule.Position == 3 && rule.Disabled {
+		if rule.RuleID == "7" && rule.RuleNumber == 3 && rule.Disabled {
 			return
 		}
 	}
@@ -426,7 +427,7 @@ func TestSearch_CurrentPermitWithWiderRequest(t *testing.T) {
 
 func TestSnapshotDeadlineUsesRecordedZone(t *testing.T) {
 	t.Parallel()
-	env, id := importFirewallFiles(t, "clock", hillstoneConf)
+	env, id := importFirewallDir(t, firewallFiles(t, "clock", hillstoneConf), "--timezone", "America/New_York")
 	settings := filepath.Join(t.TempDir(), "firemon.yml")
 	if err := os.WriteFile(settings, []byte("timezone: America/New_York\nenvironment: lab\nsnapshot: "+id+"\n"), 0600); err != nil {
 		t.Fatal(err)

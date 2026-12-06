@@ -13,9 +13,9 @@ import (
 
 func newCollectCmd(o *options) *cobra.Command {
 	cmd := &cobra.Command{
-		Use: "collect", Short: "通过 SSH 采集防火墙当前运行配置", Args: usageArgs(cobra.NoArgs),
+		Use: "collect [--select 设备]", Short: "通过 SSH 采集防火墙当前运行配置", Args: usageArgs(cobra.NoArgs),
 		Long: "每次都登录所选防火墙，读取并保存运行配置，供 search 核查策略。\n" +
-			"有设备环境时，采集清单中支持的防火墙。独立使用时，从 swtele.yml 的 inventory 匹配 Firemon 拓扑中登记的成员。\n" +
+			"firemon.yml 内嵌 firewalls 时，只采集其中登记的成员；其余情况按设备环境选择支持的防火墙。独立使用时，从 swtele.yml 的 inventory 匹配 Firemon 拓扑中登记的成员。\n" +
 			"用 --select 限定设备，-p 指定同时登录的设备数。采集结束后显示本次快照目录。采集云策略表时用 --cloud-target。\n\n" +
 			"配置环境示例（mgmt 为管理地址，platform 可填 palo_alto 或 hillstone）\n" +
 			"~/.gatework/environments/lab.yml\n  inventory: lab-devices.yml\n" +
@@ -38,7 +38,7 @@ func newCollectCmd(o *options) *cobra.Command {
 var errCollectIncomplete = errors.New("部分设备未完成采集")
 
 func (o *options) collectFirewalls(cmd *cobra.Command) error {
-	configs, targets, err := o.openFirewallFleet(cmd.Context(), o.topologyProfile != nil || cmd.Flags().Changed("topology"))
+	configs, targets, err := o.openFirewallFleet(cmd.Context(), o.inlineTopology || o.topologyProfile != nil || cmd.Flags().Changed("topology"), false)
 	if err != nil {
 		return err
 	}

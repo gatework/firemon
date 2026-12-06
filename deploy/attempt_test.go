@@ -39,7 +39,7 @@ func issueForTest(t *testing.T, root string, vendor firemon.Vendor, raw string, 
 	}
 	target := labDevice
 	target.Platform = vendor.PlatformKey()
-	b := planfile.Binding{Target: target, Zone: "UTC", Port: 22}
+	b := planfile.Binding{Target: target, TimeZone: "UTC", SSHPort: 22}
 	e, err := planfile.SealBoundContext(t.Context(), fw, p, plan, change.Meta{Created: now}, false, b)
 	if err != nil {
 		t.Fatal(err)

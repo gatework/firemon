@@ -20,7 +20,7 @@ func ExampleCompile() {
 			Name:    "dns-udp",
 			Entries: []firemon.ServiceEntry{firemon.PortEntry(traffic.ProtocolUDP, traffic.Port(53))},
 		}},
-		Rules: []firemon.SecurityRule{{
+		Rules: []firemon.SecurityRuleSpec{{
 			ID: "allow-dns", From: []string{"inside"}, To: []string{"outside"},
 			Destination: []firemon.AddressRef{firemon.NamedAddress("dns")},
 			Services:    []string{"dns-udp"}, Action: firemon.ActionPermit,

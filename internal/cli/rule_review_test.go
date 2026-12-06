@@ -9,8 +9,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/gatework/firemon/access"
 	"github.com/gatework/firemon/internal/cli"
-	"github.com/gatework/firemon/report"
 )
 
 // Current policies keep their device syntax. Object definitions are available in detailed tickets.
@@ -79,7 +79,7 @@ func TestSearchRuleReview(t *testing.T) {
 	code, out, diag := run(t, "", "search", "--file", batch, fixtureDeviceConfig, hillstoneConf, "--timezone", "UTC", "--json")
 	var rows []struct {
 		Report struct {
-			Firewalls []struct{ Planned []report.PlannedRule }
+			Firewalls []struct{ Planned []access.PlannedRule }
 		}
 	}
 	if err := json.Unmarshal(resultJSON(t, "search", out), &rows); err != nil || code != cli.ExitNotAllowed || len(rows) != 2 || len(rows[1].Report.Firewalls) != 1 || len(rows[1].Report.Firewalls[0].Planned) != 1 {
@@ -87,7 +87,7 @@ func TestSearchRuleReview(t *testing.T) {
 	}
 	modified := rows[1].Report.Firewalls[0].Planned[0]
 	added := modified.AddedMembers["source"]
-	if modified.Kind != "modify" || modified.Original == nil || modified.Rule.Rule != modified.Original.Rule || len(modified.Original.Source) != 1 || len(modified.Rule.Source) != 2 || len(added) != 1 || !slices.Equal(added[0].Values, []string{"10.0.0.6"}) {
+	if modified.Kind != "modify" || modified.Original == nil || modified.Rule.RuleID != modified.Original.RuleID || len(modified.Original.Source) != 1 || len(modified.Rule.Source) != 2 || len(added) != 1 || !slices.Equal(added[0].Values, []string{"10.0.0.6"}) {
 		t.Fatalf("incorrect before/after evidence: %+v", modified)
 	}
 }
@@ -114,13 +114,13 @@ func TestReviewNestedGroupsAndInsertionAnchor(t *testing.T) {
 	args := []string{"block", fixtureDeviceConfig, path, "--src", "198.51.100.8", "--dst", "172.16.0.10", "--service", "tcp/443", "--name", "TICKET", "--timezone", "UTC"}
 	code, out, diag := run(t, "", append(args, "--json")...)
 	var rows []struct {
-		Planned []report.PlannedRule `json:"planned_rules"`
+		Planned []access.PlannedRule `json:"planned_rules"`
 	}
 	if err := json.Unmarshal(resultJSON(t, "block", out), &rows); err != nil || code != cli.ExitNotAllowed || len(rows) != 1 || len(rows[0].Planned) != 1 {
 		t.Fatalf("missing anchor JSON: %v %d %s", err, code, diag)
 	}
 	pr := rows[0].Planned[0]
-	if pr.Anchor == nil || pr.Before != pr.Anchor.Rule || pr.Anchor.Name != "web-in" || len(pr.Anchor.Destination) != 1 || pr.Anchor.Destination[0].Name != "group-11" {
+	if pr.Anchor == nil || pr.Before != pr.Anchor.RuleID || pr.Anchor.Name != "web-in" || len(pr.Anchor.Destination) != 1 || pr.Anchor.Destination[0].Name != "group-11" {
 		t.Fatalf("inserted before the wrong original rule: %+v", pr)
 	}
 	for _, flags := range [][]string{nil, {"-v"}} {
@@ -173,7 +173,7 @@ exit
 		t.Fatal(err)
 	}
 	for _, src := range []string{"10.0.0.6", "10.0.0.5,10.0.0.6"} {
-		args := []string{"search", fixtureDeviceConfig, path, "--src", src, "--dst", "203.0.113.208", "--service", "tcp/80", "--timezone", "UTC"}
+		args := []string{"search", fixtureDeviceConfig, path, "--src", src, "--dst", "203.0.113.208", "--service", "tcp/80,tcp/8080", "--timezone", "UTC"}
 		code, raw, diag := run(t, "", append(args, "--json")...)
 		var ticket struct {
 			Firewalls []struct {
@@ -206,7 +206,7 @@ exit
 				}
 			}
 			want := expectedNativeText(strings.Split(strings.TrimSuffix(original, "\n"), "\n"), pad)
-			if src == "10.0.0.6" && strings.Contains(out, "本次命中流量") {
+			if src == "10.0.0.6" && strings.Contains(out, "命中流量") {
 				t.Errorf("%v: the modification baseline did not match any requested packet", flags)
 			}
 			beforeFields := strings.Contains(out, "修改前源地址：10.0.0.5")
@@ -299,9 +299,8 @@ func TestSearchShowsRequestedTupleBesideEachRule(t *testing.T) {
 			} {
 				_, afterHeading, head := strings.Cut(body, match.heading)
 				context, _, raw := strings.Cut(afterHeading, match.firstLine)
-				_, caption, labelled := strings.Cut(context, "本次命中流量")
-				_, actual, _ := strings.Cut(caption, "\n")
-				if !head || !raw || !labelled || !strings.Contains(actual, match.tuple) ||
+				_, actual, labelled := strings.Cut(context, "命中流量：")
+				if !head || !raw || !labelled || !strings.HasPrefix(actual, match.tuple+"\n") ||
 					strings.Count(actual, " → ") != 1 || strings.Contains(actual, "/28") {
 					t.Errorf("%s %v: %s must precede its native block with only %s; got %q", format, page, match.heading, match.tuple, context)
 				}
@@ -319,10 +318,18 @@ func TestSearchShowsRequestedTupleBesideEachRule(t *testing.T) {
 		if code != cli.ExitNotAllowed || diag != "" || !strings.Contains(business, "访问判定") {
 			t.Fatalf("%s: business result %d %s%s", format, code, business, diag)
 		}
-		for _, hidden := range []string{"本次命中流量", "配置原文", "命中放通策略", "命中拒绝策略", "set rulebase", "变更命令"} {
+		for _, hidden := range []string{"命中流量", "配置原文", "命中放通策略", "命中拒绝策略", "set rulebase", "变更命令"} {
 			if strings.Contains(business, hidden) {
 				t.Errorf("%s: business result includes %q\n%s", format, hidden, business)
 			}
 		}
+	}
+}
+
+func TestSearchDefaultIncludesNativeObjectDefinitions(t *testing.T) {
+	t.Parallel()
+	code, out, diag := run(t, "", "search", fixtureDeviceConfig, hillstoneConf, "--src", "198.51.100.8", "--dst", "172.16.0.10", "--service", "tcp/443")
+	if code != cli.ExitOK || !strings.Contains(out, "address \"web-servers\"\n") || !strings.Contains(out, "service \"TCP_8080\"\n") {
+		t.Fatalf("missing native policy dependencies: %d %s%s", code, out, diag)
 	}
 }

@@ -133,11 +133,11 @@ func LoadPlan(ctx context.Context, root, digest string) (*StoredPlan, error) {
 }
 
 func (p *StoredPlan) platform() (bootstrap.Platform, error) {
-	loc, err := time.LoadLocation(p.Zone)
+	loc, err := time.LoadLocation(p.TimeZone)
 	if err != nil {
 		return bootstrap.Platform{}, err
 	}
-	return bootstrap.Lookup(p.Document.Vendor(), loc, p.Services)
+	return bootstrap.Lookup(p.Document.Vendor(), loc, p.ServiceOverrides)
 }
 
 func (p *StoredPlan) request(ctx context.Context, root string, open deploy.Opener, guard deploy.Guard, platform bootstrap.Platform, at time.Time) (deploy.Request, error) {

@@ -73,6 +73,7 @@ func TestCounterExportRetainsUnconfirmedRows(t *testing.T) {
 	o := options{deps: &Deps{Getenv: func(string) string { return "" }, Stdout: &out}}
 	root := o.root(t.Context())
 	ncli.Configure(root)
+	bindResultSchemas(root)
 	root.SetOut(&out)
 	cmd, rest, err := root.Find([]string{"hits", "collect"})
 	if err != nil || len(rest) != 0 || cmd.CommandPath() != "firemon hits collect" {
@@ -91,7 +92,7 @@ func TestCounterExportRetainsUnconfirmedRows(t *testing.T) {
 			Unconfirmed bool
 		}
 	}
-	if err := json.Unmarshal(out.Bytes(), &doc); err != nil || doc.Schema != "firemon.hits.collect.v1" || len(doc.Freshness) != 1 || doc.Freshness[0].Device.ID != "edge" || doc.Freshness[0].Failure != failure.CodeClosed || doc.Freshness[0].Receipt.Source != cache.SourceCollected || !doc.Result.Unconfirmed || len(doc.Result.Counters) != 1 || doc.Result.Counters[0].Hits != 7 {
+	if err := json.Unmarshal(out.Bytes(), &doc); err != nil || doc.Schema != "firemon.hits.collect.v2" || len(doc.Freshness) != 1 || doc.Freshness[0].Device.ID != "edge" || doc.Freshness[0].Failure != failure.CodeClosed || doc.Freshness[0].Receipt.Source != cache.SourceCollected || !doc.Result.Unconfirmed || len(doc.Result.Counters) != 1 || doc.Result.Counters[0].Hits != 7 {
 		t.Fatalf("lost diagnostic counters: %s %v", out.Bytes(), err)
 	}
 	if _, err := hits.Decode(&out, time.Time{}, time.Time{}); !errors.Is(err, hits.ErrFormat) {
@@ -115,7 +116,7 @@ func TestCounterExportRetainsUnconfirmedRows(t *testing.T) {
 		strings.Replace(export, `"edge"`, `"other"`, 1),
 		strings.Replace(export, `"policy_hits"`, `"routes"`, 1),
 		strings.Replace(export, `"complete"`, `"partial"`, 1),
-		strings.Replace(export, "firemon.hits.collect.v1", "firemon.health.v1", 1),
+		strings.Replace(export, "firemon.hits.collect.v2", "firemon.health.v2", 1),
 	} {
 		if _, err := hits.Decode(strings.NewReader(received), time.Time{}, time.Time{}); !errors.Is(err, hits.ErrFormat) {
 			t.Fatalf("accepted foreign or incomplete evidence: %v", err)

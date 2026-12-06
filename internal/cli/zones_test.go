@@ -37,6 +37,8 @@ func TestZonesSuggest_InventoryYAML(t *testing.T) {
 	active := fmt.Sprintf("  - name: %q\n    cluster: %q\n    role: active\n", second, cluster)
 	pair := topology(active + standby)
 	env, id := importFirewallDir(t, dir)
+	pairID := importSnapshot(t, env, dir, "--topology", pair)
+	standbyID := importSnapshot(t, env, dir, "--topology", topology(standby))
 	for _, tc := range []struct {
 		name    string
 		args    []string
@@ -44,9 +46,9 @@ func TestZonesSuggest_InventoryYAML(t *testing.T) {
 		roles   []string
 	}{
 		{"filename pair", []string{"--snapshot", id}, base, []string{"", ""}},
-		{"backup with inventory", []string{"--snapshot", id, "--topology", pair}, cluster, []string{"backup", "active"}},
+		{"backup with inventory", []string{"--snapshot", pairID}, cluster, []string{"backup", "active"}},
 		{"stored snapshots", []string{"--offline", "--topology", pair}, cluster, []string{"backup", "active"}},
-		{"only the standby is present", []string{"--snapshot", id, "--topology", topology(standby), "--select", first}, cluster, []string{"backup"}},
+		{"only the standby is present", []string{"--snapshot", standbyID, "--select", first}, cluster, []string{"backup"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

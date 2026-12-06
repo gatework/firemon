@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/gatework/firemon"
+	"github.com/gatework/firemon/access"
 	"github.com/gatework/firemon/audit"
 	"github.com/gatework/firemon/converge"
 	"github.com/gatework/firemon/design"
@@ -12,7 +13,6 @@ import (
 	"github.com/gatework/firemon/inventory"
 	"github.com/gatework/firemon/migrate"
 	"github.com/gatework/firemon/query"
-	"github.com/gatework/firemon/report"
 	"github.com/gatework/firemon/traffic"
 )
 
@@ -20,13 +20,13 @@ import (
 // typed values of the domain packages; anything missing falls back to the
 // English identifier.
 
-var statusText = map[report.Status]string{
-	report.StatusUnset:         "不经过任何防火墙",
-	report.StatusFullMatch:     "完全命中",
-	report.StatusPartialMatch:  "部分命中",
-	report.StatusNeedNew:       "需要新增策略",
-	report.StatusBlocked:       "需要新增策略",
-	report.StatusIndeterminate: "需确认",
+var statusText = map[access.Status]string{
+	access.StatusUnset:         "不经过任何防火墙",
+	access.StatusFullMatch:     "完全命中",
+	access.StatusPartialMatch:  "部分命中",
+	access.StatusNeedNew:       "需要新增策略",
+	access.StatusBlocked:       "需要新增策略",
+	access.StatusIndeterminate: "需确认",
 }
 
 var verdictText = map[query.Verdict]string{
@@ -51,13 +51,13 @@ var relationText = map[traffic.Relation]string{
 	traffic.RelationDisjoint: "不相交",
 }
 
-var reasonText = map[report.Reason]string{
-	report.ReasonSeveralDimensions: "需修改多个维度",
-	report.ReasonWider:             "其余维度宽于需求，扩展会放通需求外流量",
-	report.ReasonZoneAny:           "区域为 any，修改会影响其他区域",
-	report.ReasonScheduled:         "带时间表",
-	report.ReasonUndecidable:       "含无法离线判定的条件",
-	report.ReasonAfterDeny:         "位于拒绝策略之后，修改无效",
+var reasonText = map[access.Reason]string{
+	access.ReasonSeveralDimensions: "需修改多个维度",
+	access.ReasonWider:             "其余维度宽于需求，扩展会放通需求外流量",
+	access.ReasonZoneAny:           "区域为 any，修改会影响其他区域",
+	access.ReasonScheduled:         "带时间表",
+	access.ReasonUndecidable:       "含无法离线判定的条件",
+	access.ReasonAfterDeny:         "位于拒绝策略之后，修改无效",
 }
 
 var noteText = map[intake.Code]string{

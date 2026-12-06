@@ -6,8 +6,8 @@ import (
 	"strings"
 
 	"github.com/gatework/firemon"
+	"github.com/gatework/firemon/access"
 	"github.com/gatework/firemon/design"
-	"github.com/gatework/firemon/report"
 )
 
 // ruleObjectSet keeps object definitions local to the evaluated device and ticket.
@@ -39,10 +39,10 @@ func newRuleObjectSet(plan *design.Plan) *ruleObjectSet {
 }
 
 // printBefore lists members before their group, so each definition precedes its use.
-func (s *ruleObjectSet) printBefore(p *printer, indent string, r report.RuleDetail, planned bool) {
+func (s *ruleObjectSet) printBefore(p *printer, indent string, r access.RuleDetail, planned bool) {
 	started := false
-	var visit func(kind, label string, obj report.Object)
-	visit = func(kind, label string, obj report.Object) {
+	var visit func(kind, label string, obj access.Object)
+	visit = func(kind, label string, obj access.Object) {
 		if obj.Name == "" || obj.Reference != "" || wildcardObject(obj) {
 			return
 		}
@@ -71,7 +71,7 @@ func (s *ruleObjectSet) printBefore(p *printer, indent string, r report.RuleDeta
 		}
 		p.f("%s  %s %s = %s\n", indent, label, obj.Name, objectDefinition(obj))
 	}
-	for _, list := range [][]report.Object{r.Source, r.Destination} {
+	for _, list := range [][]access.Object{r.Source, r.Destination} {
 		for _, obj := range list {
 			visit(firemon.SourceAddress, "地址", obj)
 		}
@@ -84,7 +84,7 @@ func (s *ruleObjectSet) printBefore(p *printer, indent string, r report.RuleDeta
 	}
 }
 
-func objectDefinition(o report.Object) string {
+func objectDefinition(o access.Object) string {
 	if o.Missing {
 		return "配置中未定义"
 	}
@@ -96,7 +96,7 @@ func objectDefinition(o report.Object) string {
 }
 
 // ruleReferences names the previously displayed definitions and keeps inline values in the rule.
-func ruleReferences(objects []report.Object, negate bool) string {
+func ruleReferences(objects []access.Object, negate bool) string {
 	parts := make([]string, 0, len(objects))
 	for _, obj := range objects {
 		parts = append(parts, ruleReference(obj))
@@ -108,7 +108,7 @@ func ruleReferences(objects []report.Object, negate bool) string {
 	return text
 }
 
-func ruleReference(o report.Object) string {
+func ruleReference(o access.Object) string {
 	switch {
 	case o.Reference == "cycle":
 		return o.Name + "（循环引用，无法完整解析）"
@@ -128,7 +128,7 @@ func ruleReference(o report.Object) string {
 
 // Only conventional wildcard values can stay inline. Some devices declare
 // Any as IPv4-only or even reuse the name for a restricted object.
-func wildcardObject(o report.Object) bool {
+func wildcardObject(o access.Object) bool {
 	if !strings.EqualFold(o.Name, "any") || o.Missing || o.Group || len(o.Members) != 0 {
 		return false
 	}

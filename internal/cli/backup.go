@@ -8,13 +8,16 @@ import (
 	"net/netip"
 
 	"github.com/gatework/firemon"
+	"github.com/gatework/netops/cache"
+	"github.com/gatework/netops/config"
 	"github.com/gatework/netops/parse"
 
 	"os"
 
-	"regexp"
 	"slices"
 	"strings"
+
+	"github.com/gatework/firemon/configuration"
 
 	"errors"
 
@@ -24,11 +27,7 @@ import (
 	"github.com/gatework/firemon/internal/bootstrap"
 	"github.com/gatework/firemon/internal/workflow"
 	"github.com/gatework/firemon/inventory"
-)
-
-var (
-	// haBase is the cluster part of "<base>-FW<nn>" or "<base>FW<nn>".
-	haBase = regexp.MustCompile(`^(.+?)-?FW0*\d+$`)
+	"github.com/gatework/netops/device"
 )
 
 // backupAddress reads the management address from a <name>-<IP>.txt backup label.
@@ -90,10 +89,19 @@ func isDir(path string) bool {
 
 // backupMember is one firewall configuration of a backup directory.
 type backupMember struct {
-	name, host string
-	loaded     workflow.Loaded
-	platform   bootstrap.Platform
-	ha         bool
+	views             []*firemon.Config
+	view, observation string
+	name, host        string
+	loaded            workflow.Loaded
+	platform          bootstrap.Platform
+	ha                bool
+}
+
+func (m backupMember) catalogViews() []*firemon.Config {
+	if len(m.views) > 0 {
+		return m.views
+	}
+	return []*firemon.Config{m.loaded.Config}
 }
 
 // inventory binds the selected firewall models to HA clusters and zone ownership.
@@ -107,81 +115,147 @@ func (o *options) inventory(cmd *cobra.Command) (*inventory.Inventory, map[strin
 		return nil, nil, err
 	}
 	clusters := pairByName(members, topology)
-	fleet := make([]fleetMember, 0, len(members))
 	invMembers := make([]inventory.Member, 0, len(members))
 	platforms := map[string]bootstrap.Platform{}
 	described := 0
 	for _, m := range members {
-		fm := fleetMember{name: m.name, cluster: clusters[m.name]}
-		if fw, ok := topology[m.name]; ok {
-			described++
-			fm.active, fm.roleDeclared = fw.Active(), fw.Role != ""
+		fw, listed := topology[m.name]
+		if listed {
+			declared := true
+			if o.pinned != nil {
+				addr, _ := netip.ParseAddr(m.host)
+				member, _ := o.pinned.MemberByHost(addr)
+				declared = member.TopologyDeclared
+			}
+			if declared {
+				described++
+			}
 		}
-		fleet = append(fleet, fm)
 		platforms[m.name] = m.platform
 		invMembers = append(invMembers, inventory.Member{
-			Name: m.name, Cluster: fm.cluster, Firewall: m.loaded.Firewall, Naming: m.platform.Naming, Active: fm.active, Host: m.host, Capabilities: m.platform.Capabilities, Evidence: m.loaded.Evidence, RoleDeclared: fm.roleDeclared,
+			Name: m.name, Cluster: clusters[m.name], Host: m.host, DeclaredRole: fw.Membership().DeclaredRole,
+			Firewall: m.loaded.Firewall, Evidence: m.loaded.Evidence, DeclaredOwnershipOnly: fw.DeclaredOwnershipOnly,
+			Naming: m.platform.Naming, Capabilities: m.platform.Capabilities,
 		})
 	}
 	if described < len(members) {
 		p := &printer{w: cmd.ErrOrStderr()}
 		p.f("提示：从设备证据载入 %d 台防火墙（%d 个集群）；设备清单文件描述其中 %d 台的区域绑定，其余按各自路由判定归属\n",
-			len(members), countClusters(fleet), described)
+			len(members), countClusters(invMembers), described)
 		if p.err != nil {
 			return nil, nil, p.err
 		}
 	}
-	warnInventory(cmd.ErrOrStderr(), fleet, invMembers, zones)
-	inv, err := inventory.New(invMembers, inventory.Options{Now: o.deps.Now, Zones: zones})
+	warnInventory(cmd.ErrOrStderr(), invMembers, zones)
+	opts := inventory.Options{Now: o.deps.Now, Zones: zones, CoverageGaps: slices.Clone(o.policyGaps)}
+	if o.pinned != nil {
+		for _, gap := range o.pinned.Inventory.CoverageGaps() {
+			if gap.ClusterID != "" && isFleetLookup(cmd) {
+				continue // policyMembers already scoped cluster gaps to this selection.
+			}
+			if gap.Member == "" || slices.Contains(o.missingConfigs, gap.Member) {
+				opts.CoverageGaps = append(opts.CoverageGaps, gap)
+			}
+		}
+	}
+	if o.topology != nil {
+		opts.IgnoreOwnershipRoutes = o.topology.IgnoreOwnershipRoutes
+		opts.ExcludeRouteOwnership = o.topology.ExcludeRouteOwnership
+	}
+	inv, err := inventory.New(invMembers, opts)
 	return inv, platforms, err
 }
 
 // firewallMembers reads the pinned set or the current environment with the same selectors.
 func (o *options) firewallMembers(cmd *cobra.Command) ([]backupMember, error) {
 	if o.fixedSet != nil {
-		rows, err := o.fixedMembers()
-		if err != nil {
-			return nil, err
-		}
-		out := make([]backupMember, 0, len(rows))
-		for _, m := range rows {
-			loaded, p, err := o.readMember(cmd.Context(), m.Device.Mgmt)
-			if err != nil {
-				return nil, err
-			}
-			o.fleetEvidence = append(o.fleetEvidence, fixedEvidence(o.fixedSet, m, loaded))
-			out = append(out, backupMember{name: m.Device.ID, host: m.Device.Mgmt.String(), loaded: loaded, platform: p, ha: loaded.Config.HAEnabled})
-		}
-		return out, nil
+		return o.fixedFirewallMembers(cmd)
 	}
 	if o.fleetProfile() == nil {
-		if o.canSearchArchive(cmd) {
+		if o.canLookupArchive(cmd) {
 			o.read.Offline = true
 			members, err := o.archivedFirewallMembers(cmd)
 			if err != nil || members != nil {
 				return members, err
 			}
 		}
-		if cmd.CommandPath() == "firemon search" {
+		if isFleetLookup(cmd) {
 			return nil, &usageError{errors.New("还没有可查询的防火墙配置，请先运行 firemon collect")}
 		}
 		return nil, &usageError{errors.New("请用 --environment 指定环境，或用 --snapshot 选择已导入的配置")}
 	}
-	configs, targets, err := o.openFirewallFleet(cmd.Context(), o.topologyProfile != nil)
+	configs, targets, err := o.openFirewallFleet(cmd.Context(), o.topologyProfile != nil, isFleetLookup(cmd))
 	if err != nil {
 		return nil, err
 	}
 	out := make([]backupMember, 0, len(targets))
+	allowPartial := o.read.Offline && isFleetLookup(cmd) && !o.cloudInput()
+	var firstMissing *evidenceReadError
 	for _, target := range targets {
 		reader := *o
 		reader.profile = o.fleetProfile()
 		loaded, p, err := reader.loadDevice(cmd.Context(), configs, target.device)
 		if err != nil {
+			if missing, ok := errors.AsType[*evidenceReadError](err); allowPartial && ok && errors.Is(err, config.ErrNotArchived) {
+				if firstMissing == nil {
+					firstMissing = missing
+				}
+				o.missingConfigs = append(o.missingConfigs, missing.freshness.Device)
+				o.fleetEvidence = append(o.fleetEvidence, *missing.freshness)
+				continue
+			}
 			return nil, err
 		}
 		o.fleetEvidence = append(o.fleetEvidence, *reader.evidence)
 		o.readErr = errors.Join(o.readErr, reader.readErr)
 		out = append(out, backupMember{name: target.name, host: target.device.Mgmt.String(), loaded: loaded, platform: p, ha: loaded.Config.HAEnabled})
+	}
+	if len(out) == 0 && firstMissing != nil {
+		return nil, firstMissing
+	}
+	return out, nil
+}
+
+func (o *options) fixedFirewallMembers(cmd *cobra.Command) ([]backupMember, error) {
+	rows, err := o.fixedMembers()
+	if err != nil {
+		return nil, err
+	}
+	fleetLookup := isFleetLookup(cmd)
+	policy := make(map[string]bool)
+	if fleetLookup {
+		devices := make([]device.Device, len(o.pinned.Members))
+		for i, m := range o.pinned.Members {
+			devices[i] = m.Device
+		}
+		entries, err := o.policyMembers(o.pinned.Topology.Firewalls, devices)
+		if err != nil {
+			return nil, err
+		}
+		for _, entry := range entries {
+			policy[entry.Name] = true
+		}
+	}
+	out := make([]backupMember, 0, len(rows))
+	for _, m := range rows {
+		pinned, _ := o.pinned.MemberByHost(m.Device.Mgmt)
+		if fleetLookup && !policy[pinned.Topology.Name] {
+			continue
+		}
+		if pinned.Config == nil {
+			o.missingConfigs = append(o.missingConfigs, m.Device.ID)
+			o.fleetEvidence = append(o.fleetEvidence, readEvidence{identity: m.Device, Device: m.Device.ID, Environment: o.pinned.Environment, View: m.Device.Labels["view"], Source: cache.SourceUnavailable})
+			continue
+		}
+		loaded, p, err := o.readMember(cmd.Context(), m.Device.Mgmt)
+		if err != nil {
+			return nil, err
+		}
+		o.fleetEvidence = append(o.fleetEvidence, fixedEvidence(o.fixedSet, m, loaded))
+		out = append(out, backupMember{name: pinned.Topology.Name, host: m.Device.Mgmt.String(), loaded: loaded, platform: p, ha: loaded.Config.HAEnabled})
+	}
+	if len(out) == 0 && len(o.missingConfigs) == 0 && len(o.policyGaps) == 0 {
+		return nil, &usageError{errors.New("快照中没有符合条件的主防火墙")}
 	}
 	return out, nil
 }
@@ -316,30 +390,46 @@ func resolveTopologyMember(fw yamlfile.Firewall, members []memberIdentity, byAdd
 }
 
 // singleTopology restricts the declared zone bindings to the reviewed physical member.
-func (o *options) singleTopology(name, host string) (string, []inventory.ZoneBinding, error) {
+func (o *options) singleTopology(name, host string) (inventory.Membership, []inventory.ZoneBinding, error) {
+	member := inventory.Membership{Name: name}
 	entries, err := o.topologyEntries()
 	if err != nil {
-		return "", nil, err
+		return member, nil, err
 	}
-	var selected yamlfile.File
-	if host != "" {
-		matched, err := matchBackupMembers([]backupMember{{name: name, host: host}}, entries)
-		if err != nil {
-			return "", nil, &usageError{err}
+	var fw yamlfile.Firewall
+	if host == "" {
+		i := slices.IndexFunc(entries, func(f yamlfile.Firewall) bool { return f.Name == name })
+		if i < 0 {
+			return member, nil, nil
 		}
-		if fw, ok := matched[0]; ok {
-			name = fw.Name
-			selected.Firewalls = append(selected.Firewalls, fw)
-		}
+		fw = entries[i]
 	} else {
-		for _, fw := range entries {
-			if fw.Name == name {
-				selected.Firewalls = append(selected.Firewalls, fw)
-			}
+		matched, err := matchTopologyMembers([]memberIdentity{{name: name, host: host}}, entries)
+		if err != nil {
+			return member, nil, &usageError{err}
+		}
+		var found bool
+		if fw, found = matched[0]; !found {
+			return member, nil, nil
 		}
 	}
+	if o.pinned != nil && host != "" {
+		addr, _ := netip.ParseAddr(host)
+		if m, ok := o.pinned.MemberByHost(addr); ok && !m.TopologyDeclared {
+			return member, nil, nil
+		}
+	}
+	topology := yamlfile.File{Firewalls: entries}
+	roster, err := topology.Roster()
+	if err != nil {
+		return member, nil, err
+	}
+	if !roster.PolicyCandidate(fw.Name) {
+		return member, nil, &usageError{fmt.Errorf("设备 %s 未登记为集群主设备，无法用于策略核查", fw.Name)}
+	}
+	selected := yamlfile.File{Firewalls: []yamlfile.Firewall{fw}}
 	zones, err := selected.ZoneBindings()
-	return name, zones, err
+	return fw.Membership(), zones, err
 }
 
 // pairByName returns each member's cluster: the inventory file's when it
@@ -351,9 +441,8 @@ func pairByName(members []backupMember, topology map[string]yamlfile.Firewall) m
 		if _, ok := topology[m.name]; ok || !m.ha {
 			continue
 		}
-		host := strings.TrimSuffix(m.name, "-"+m.host)
-		if b := haBase.FindStringSubmatch(host); b != nil {
-			bases[b[1]] = append(bases[b[1]], m.name)
+		if base := configuration.HAClusterName(m.name, m.host); base != "" {
+			bases[base] = append(bases[base], m.name)
 		}
 	}
 	out := map[string]string{}
@@ -371,10 +460,10 @@ func pairByName(members []backupMember, topology map[string]yamlfile.Firewall) m
 	return out
 }
 
-func countClusters(fleet []fleetMember) int {
+func countClusters(fleet []inventory.Member) int {
 	seen := map[string]bool{}
 	for _, fm := range fleet {
-		seen[cmp.Or(fm.cluster, fm.name)] = true
+		seen[cmp.Or(fm.Cluster, fm.Name)] = true
 	}
 	return len(seen)
 }

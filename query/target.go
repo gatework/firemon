@@ -169,11 +169,25 @@ type view struct {
 // skips rules for other applications and uses application default ports
 // for application-default services; a domain target matches the rule's
 // domain patterns by name and its addresses through the resolution.
-func (e *Engine) ruleView(r *firemon.Rule, p *Path) view {
+func (e *Engine) ruleView(r *firemon.SecurityRule, p *Path) view {
 	apps := p.matchApps()
 	named := len(apps) > 0 || p.AppUnidentified
 	v := view{match: r.Match(), bound: r.Bound(), decidable: r.DecidableFor(p.Domain != "", named)}
 	v.certain, _ = r.Certain()
+	var covered, possible traffic.AddressSet
+	if p.Domain != "" {
+		covered, possible = r.DomainBounds(p.Domain)
+		// Screen the destination before user and application premises.
+		// Literal IPs and unresolved object members remain candidates.
+		v.bound.Dst = v.match.Dst.Union(possible)
+		if !v.bound.Dst.Overlaps(p.Policy.Dst) {
+			return view{skip: true}
+		}
+		if !p.DomainResolved {
+			// A premise applies to the name as a whole until DNS fixes its IP.
+			v.bound.Dst = p.Policy.Dst
+		}
+	}
 	unknownApp := false
 	if named {
 		if !r.MatchesAnyApplication(apps) {
@@ -213,7 +227,6 @@ func (e *Engine) ruleView(r *firemon.Rule, p *Path) view {
 		}
 		return v
 	}
-	covered, possible := r.DomainBounds(p.Domain)
 	return domainView(v, covered, possible, p.DomainResolved, p.Policy.Dst)
 }
 
@@ -231,7 +244,7 @@ func (p *Path) matchApps() []string {
 
 // appPortsView applies a rule's application-default service to a port-only
 // request. Inside that service, application identification remains unknown.
-func appPortsView(v view, r *firemon.Rule, ports traffic.ServiceSet, p *Path) view {
+func appPortsView(v view, r *firemon.SecurityRule, ports traffic.ServiceSet, p *Path) view {
 	if v.bound.Overlaps(p.Policy) && !p.Policy.Service.Intersect(v.bound.Service).Subtract(ports).IsEmpty() &&
 		!slices.ContainsFunc(p.AppPorts, func(a AppPorts) bool { return a.Rule == r }) {
 		p.AppPorts = append(p.AppPorts, AppPorts{Rule: r, Ports: ports})

@@ -71,7 +71,7 @@ func (p *Planner) verifyAccess(after *firemon.Firewall, claim accessProof, at ti
 	}
 	for _, n := range claim.opened {
 		permitted := permittedOn(res, n.from, n.to)
-		if !n.region.SubtractRegion(permitted).IsEmpty() {
+		if !n.trafficToPermit.SubtractRegion(permitted).IsEmpty() {
 			return fmt.Errorf("%w on %s -> %s", ErrNeedNotOpened, n.from, n.to)
 		}
 		for _, s := range n.conflict.Spaces() {

@@ -133,7 +133,7 @@ func expandAppGroups(groups map[string][]string) map[string][]string {
 // through its own list or a group it names. A rule without applications
 // admits every application; with apps empty (unidentified traffic) only
 // such a rule matches.
-func (r *Rule) MatchesAnyApplication(apps []string) bool {
+func (r *SecurityRule) MatchesAnyApplication(apps []string) bool {
 	if len(r.apps) == 0 {
 		return true
 	}
@@ -147,7 +147,7 @@ func (r *Rule) MatchesAnyApplication(apps []string) bool {
 
 // OverlapsApplications reports whether two rules admit a common application,
 // including members of distinct application groups.
-func (r *Rule) OverlapsApplications(other *Rule) bool {
+func (r *SecurityRule) OverlapsApplications(other *SecurityRule) bool {
 	return len(other.apps) == 0 || r.MatchesAnyApplication(other.appSet)
 }
 
@@ -164,7 +164,7 @@ func (fw *Firewall) KnowsApplication(app string) bool {
 // RuleServices resolves the service operands of r, including the default
 // services of the supplied applications that r admits. An incomplete
 // object or application book yields the known subset and false.
-func (fw *Firewall) RuleServices(r *Rule, apps []string) (traffic.ServiceSet, bool) {
+func (fw *Firewall) RuleServices(r *SecurityRule, apps []string) (traffic.ServiceSet, bool) {
 	spec := r.Spec()
 	var set traffic.ServiceSet
 	exact := true

@@ -30,7 +30,7 @@ func newHitsCmd(o *options) *cobra.Command {
 		Use:     "collect [--environment 环境 | --host 地址 --vendor 厂商 --name 成员名]",
 		Short:   "读取指定物理成员的策略命中计数",
 		Long:    "直连设备时，比对采集前后的配置指纹并按 --name 归档。使用共享环境时，按 --select 选择物理成员，读取厂商默认策略集的计数（PAN-OS 为 vsys1 安全规则）。--offline 只读缓存，--live 强制刷新；JSON 附采集时间和回执。",
-		Example: "  firemon hits collect --host 192.0.2.10 --vendor paloalto --name edge-a\n  firemon hits collect --environment lab --select site=dc1 --offline --json",
+		Example: "  firemon hits --collect --host 192.0.2.10 --vendor paloalto --name edge-a\n  firemon hits --collect --environment lab --select site=dc1 --offline --json",
 		Args: func(cmd *cobra.Command, args []string) error {
 			if name == "" {
 				return usageArgs(cobra.NoArgs)(cmd, args)
@@ -51,7 +51,7 @@ func newHitsCmd(o *options) *cobra.Command {
 				return o.environmentHits(cmd, verbose)
 			}
 			if o.read.Offline {
-				return &usageError{errors.New("请用 --environment 选择缓存，或用 hits show --name 查看本地归档")}
+				return &usageError{errors.New("请用 --environment 选择缓存，或用 hits --show 查看本地归档")}
 			}
 			if name == "" || o.device.host == "" || o.vendor == "" {
 				return &usageError{errors.New("请用 --environment 选择共享环境，或用 --name、--host 和 --vendor 指定直连成员")}
@@ -63,15 +63,15 @@ func newHitsCmd(o *options) *cobra.Command {
 		Use:     "import --file 计数文件 --name 成员名",
 		Short:   "从 JSON 或 CSV 文件归档策略命中计数",
 		Long:    "CSV 需要表头 rule,hits，可选列为 last_hit、first_hit、reset 和 taken。时间使用 RFC 3339。taken 是设备采集时刻，导入时间单独记录。JSON 可保留设备身份、配置指纹和计数起点。",
-		Example: "  firemon hits import --name edge-a --file edge-a-counters.csv",
+		Example: "  firemon hits --import edge-a-counters.csv --name edge-a",
 		Args:    snapshotArgs(&name, "file"),
 		RunE:    func(cmd *cobra.Command, _ []string) error { return o.saveHits(cmd, name, file, verbose) },
 	}
-	imp.Flags().StringVar(&file, "file", "", "策略命中计数文件，支持 CSV、快照 JSON 及 hits collect/import/show 的 JSON 输出")
+	imp.Flags().StringVar(&file, "file", "", "策略命中计数文件，支持 CSV、快照 JSON 及 hits 命令的 JSON 输出")
 	show := &cobra.Command{
 		Use:     "show --name 成员名",
 		Short:   "查看该成员最近归档的计数及观察时间",
-		Example: "  firemon hits show --name edge-a -v",
+		Example: "  firemon hits --show edge-a -v",
 		Args:    snapshotArgs(&name),
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			snap, err := filestore.ReadLatestHits(cmd.Context(), o.store, name, netconnector.PrivateFiles{})

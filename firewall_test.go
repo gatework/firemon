@@ -42,13 +42,13 @@ func sampleConfig() *firemon.Config {
 		Schedules: []firemon.Schedule{{Name: "q4", Windows: []firemon.TimeWindow{{
 			Start: time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC), End: time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC),
 		}}}},
-		Rules: []firemon.SecurityRule{
+		Rules: []firemon.SecurityRuleSpec{
 			{ID: "1", From: []string{"untrust"}, To: []string{"trust"}, Destination: []firemon.AddressRef{firemon.NamedAddress("web")}, Services: []string{"HTTPS"}, Action: firemon.ActionPermit},
 			{ID: "2", Source: []firemon.AddressRef{firemon.NamedAddress("cdn")}, Action: firemon.ActionPermit},
 			{ID: "3", Source: []firemon.AddressRef{firemon.NamedAddress("loop-a")}, Action: firemon.ActionDeny},
 			{ID: "4", Source: []firemon.AddressRef{firemon.NamedAddress("lan")}, Schedule: "q4", Action: firemon.ActionPermit},
 		},
-		StaticNATs: []firemon.StaticNAT{{
+		StaticMappings: []firemon.StaticMappingSpec{{
 			ID: "1", Real: firemon.InlineAddress(firemon.RangeEntry(netip.MustParseAddr("10.0.0.10"), netip.MustParseAddr("10.0.0.13"))),
 			Mapped: firemon.InlineAddress(firemon.PrefixEntry(mustPrefix("198.51.100.4/30"))),
 		}},
@@ -119,7 +119,7 @@ func TestStaticMapping(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m := fw.StaticNATs()[0]
+	m := fw.StaticMappings()[0]
 	if !m.Enabled() {
 		t.Fatal(m.Issues())
 	}
@@ -174,31 +174,31 @@ func TestNATNativeTablePositions(t *testing.T) {
 	t.Parallel()
 	cfg := sampleConfig()
 	translation := firemon.Translation{Mode: firemon.TranslationModeAddress, Addresses: []firemon.AddressRef{firemon.NamedAddress("web")}}
-	cfg.DynamicNATs = []firemon.DynamicNAT{
+	cfg.NATRules = []firemon.NATRuleSpec{
 		{ID: "pair", Precedence: 40, VirtualRouter: "a", TranslatedSource: translation},
 		{ID: "disabled", Precedence: 10, VirtualRouter: "b", TranslatedSource: translation, Disabled: true},
 		{ID: "publish", Precedence: 25, VirtualRouter: "a", TranslatedDestination: translation},
 		{ID: "egress", Precedence: 50, VirtualRouter: "a", TranslatedSource: translation},
 	}
-	m := cfg.StaticNATs[0]
+	m := cfg.StaticMappings[0]
 	m.ID, m.Precedence, m.VirtualRouter = "standalone", 20, "a"
 	reverse := m
 	reverse.ID, reverse.Precedence, reverse.InboundOnly = "pair", 40, true
-	cfg.StaticNATs = []firemon.StaticNAT{m, reverse}
+	cfg.StaticMappings = []firemon.StaticMappingSpec{m, reverse}
 	for _, test := range []struct {
 		order     firemon.NATOrder
 		positions [6]int // four dynamic, two static, in their declaration order
 	}{
-		{firemon.NATOrderSeparate, [6]int{0, 0, 0, 1, 0, 1}},
-		{firemon.NATOrderSingle, [6]int{3, 0, 2, 4, 1, 3}},
+		{firemon.NATOrderSeparate, [6]int{1, 1, 1, 2, 1, 2}},
+		{firemon.NATOrderSingle, [6]int{4, 1, 3, 5, 2, 4}},
 	} {
 		cfg.Semantics.NATOrder = test.order
 		fw, err := firemon.Compile(cfg)
 		if err != nil {
 			t.Fatal(err)
 		}
-		d, s := fw.NATRules(), fw.StaticNATs()
-		got := [6]int{d[0].Position(), d[1].Position(), d[2].Position(), d[3].Position(), s[0].Position(), s[1].Position()}
+		d, s := fw.NATRules(), fw.StaticMappings()
+		got := [6]int{d[0].RuleNumber(), d[1].RuleNumber(), d[2].RuleNumber(), d[3].RuleNumber(), s[0].RuleNumber(), s[1].RuleNumber()}
 		if got != test.positions {
 			t.Errorf("%s physical positions %v, want %v", test.order, got, test.positions)
 		}

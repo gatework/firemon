@@ -48,17 +48,16 @@ type PolicyBinding struct {
 type PBRRule struct {
 	destinationDomains
 
-	position int
-	spec     PolicyRoute
-	match    traffic.Space
-	bound    traffic.Space
-	egresses []Egress
-	issues   []Issue
+	ruleIndex int
+	spec      PolicyRoute
+	match     traffic.Space
+	bound     traffic.Space
+	egresses  []Egress
+	issues    []Issue
 }
 
-// Position returns the zero-based position in the policy routes of the
-// configuration.
-func (p *PBRRule) Position() int { return p.position }
+// RuleNumber returns the one-based ordinal in the native rule table.
+func (p *PBRRule) RuleNumber() int { return p.ruleIndex + 1 }
 
 // Spec returns the declarative entry. Its slices are shared and read-only.
 func (p *PBRRule) Spec() PolicyRoute { return p.spec }
@@ -114,7 +113,7 @@ func (fw *Firewall) PolicyRoutesFor(zone, iface string) []*PBRRule {
 
 func (fw *Firewall) compilePolicyRoutes(res *resolver) {
 	for i, spec := range fw.cfg.PolicyRoutes {
-		p := &PBRRule{position: i, spec: spec}
+		p := &PBRRule{ruleIndex: i, spec: spec}
 		p.compileMatch(res)
 		p.egresses = fw.policyEgresses(spec)
 		if len(p.egresses) == 0 {

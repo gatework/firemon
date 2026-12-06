@@ -513,7 +513,8 @@
             "name": "web-01"
           }
         ],
-        "port": 8080
+        "port": 8080,
+        "static_ip": true
       },
       "precedence": 1
     },
@@ -558,7 +559,8 @@
               "prefix": "198.51.100.11/32"
             }
           }
-        ]
+        ],
+        "static_ip": true
       },
       "precedence": 3
     }
@@ -752,6 +754,27 @@
     "address:web-02": [
       "set address web-02 ip-netmask 172.16.0.11/32"
     ],
+    "interface-binding:ethernet1/1": [
+      "set zone untrust network layer3 [ ethernet1/1 ]",
+      "set network virtual-router default interface [ ethernet1/1 ethernet1/2 ethernet1/3.100 ]"
+    ],
+    "interface-binding:ethernet1/2": [
+      "set zone trust network layer3 ethernet1/2",
+      "set network virtual-router default interface [ ethernet1/1 ethernet1/2 ethernet1/3.100 ]"
+    ],
+    "interface-binding:ethernet1/3.100": [
+      "set zone dmz network layer3 ethernet1/3.100",
+      "set network virtual-router default interface [ ethernet1/1 ethernet1/2 ethernet1/3.100 ]"
+    ],
+    "interface:ethernet1/1": [
+      "set network interface ethernet ethernet1/1 layer3 ip \"office uplink\""
+    ],
+    "interface:ethernet1/2": [
+      "set network interface ethernet ethernet1/2 layer3 ip 10.0.0.1/24"
+    ],
+    "interface:ethernet1/3.100": [
+      "set network interface ethernet ethernet1/3 layer3 units ethernet1/3.100 ip 172.16.0.1/24"
+    ],
     "nat:dnat-web": [
       "set rulebase nat rules dnat-web from untrust",
       "set rulebase nat rules dnat-web to untrust",
@@ -776,6 +799,16 @@
       "set rulebase nat rules static-web destination any",
       "set rulebase nat rules static-web source-translation static-ip translated-address 198.51.100.11",
       "set rulebase nat rules static-web source-translation static-ip bi-directional yes"
+    ],
+    "route:\"default\"/\"ipv4\"/\"default\"": [
+      "set network virtual-router default routing-table ip static-route default destination 0.0.0.0/0",
+      "set network virtual-router default routing-table ip static-route default nexthop ip-address isp-gw",
+      "set network virtual-router default routing-table ip static-route default interface ethernet1/1",
+      "set network virtual-router default routing-table ip static-route default metric 10"
+    ],
+    "route:\"default\"/\"ipv4\"/\"lab\"": [
+      "set network virtual-router default routing-table ip static-route lab destination 192.168.50.0/24",
+      "set network virtual-router default routing-table ip static-route lab nexthop next-vr test"
     ],
     "rule:Allow updates": [
       "set rulebase security rules \"Allow updates\" from trust",
@@ -845,6 +878,18 @@
     ],
     "service:tcp-multi": [
       "set service tcp-multi protocol tcp port 7020,15672,5672"
+    ],
+    "zone:dmz": [
+      "set zone dmz network layer3 ethernet1/3.100"
+    ],
+    "zone:trust": [
+      "set zone trust network layer3 ethernet1/2"
+    ],
+    "zone:untrust": [
+      "set zone untrust network layer3 [ ethernet1/1 ]"
     ]
+  },
+  "declarations": {
+    "virtual_system": "vsys1"
   }
 }

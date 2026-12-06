@@ -7,10 +7,10 @@ import (
 	"slices"
 
 	"github.com/gatework/firemon"
+	"github.com/gatework/firemon/access"
 	"github.com/gatework/firemon/design"
 	"github.com/gatework/firemon/inventory"
 	"github.com/gatework/firemon/query"
-	"github.com/gatework/firemon/report"
 )
 
 type batchRule struct{ cluster, id string }
@@ -24,7 +24,7 @@ type batchNAT struct {
 
 type priorRule struct {
 	ticket ticket
-	change report.PlannedRule
+	change access.PlannedRule
 }
 
 type batchHistory struct {
@@ -41,13 +41,13 @@ func (h batchHistory) dependencies(a answer) ([]string, []int) {
 	}
 	for _, fw := range a.rep.Firewalls {
 		for _, change := range fw.Planned {
-			for _, prev := range h.rules[batchRule{fw.Cluster, change.Rule.Rule}] {
+			for _, prev := range h.rules[batchRule{fw.Cluster, change.Rule.RuleID}] {
 				needed[prev.ticket.Line] = prev.ticket
 			}
 		}
 		for _, path := range fw.Paths {
 			for _, n := range path.NAT {
-				if prev, ok := h.nat[batchNAT{batchRule{fw.Cluster, n.Rule}, n.VirtualRouter, n.Side, n.Static}]; ok {
+				if prev, ok := h.nat[batchNAT{batchRule{fw.Cluster, n.RuleID}, n.VirtualRouter, n.Side, n.Static}]; ok {
 					needed[prev.Line] = prev
 				}
 			}
@@ -76,13 +76,13 @@ func (h batchHistory) permitOrigins(c inventory.Crossing, needed map[int]ticket)
 	}
 }
 
-func (h batchHistory) record(rep report.Report, t ticket) {
+func (h batchHistory) record(rep access.Assessment, t ticket) {
 	for _, fw := range rep.Firewalls {
 		if !fw.Plan.Ready() {
 			continue
 		}
 		for _, pr := range fw.Planned {
-			key := batchRule{fw.Cluster, pr.Rule.Rule}
+			key := batchRule{fw.Cluster, pr.Rule.RuleID}
 			h.rules[key] = append(h.rules[key], priorRule{t, pr})
 		}
 		for _, c := range fw.Plan.Changes {

@@ -51,8 +51,8 @@ func (k PlanKind) MarshalText() ([]byte, error) { return []byte(k.String()), nil
 // the ID of the rule that followed it (empty: it was last), so that a
 // rollback restores it in place.
 type DeleteRule struct {
-	Rule firemon.SecurityRule `json:"rule"`
-	Next string               `json:"next,omitempty"`
+	Rule firemon.SecurityRuleSpec `json:"rule"`
+	Next string                   `json:"next,omitempty"`
 }
 
 // DeleteAddress removes an address object.
@@ -136,7 +136,7 @@ var ErrInUse = errors.New("design: still in use")
 func applyCleanup(cfg *firemon.Config, ch Change) (ok bool, err error) {
 	switch c := ch.(type) {
 	case DeleteRule:
-		i := slices.IndexFunc(cfg.Rules, func(r firemon.SecurityRule) bool { return r.ID == c.Rule.ID })
+		i := slices.IndexFunc(cfg.Rules, func(r firemon.SecurityRuleSpec) bool { return r.ID == c.Rule.ID })
 		if i < 0 {
 			return true, fmt.Errorf("%w %q", ErrUnknownRule, c.Rule.ID)
 		}
@@ -182,7 +182,7 @@ func remove[T any](list *[]T, name string, key func(T) string) error {
 }
 
 func reduce(cfg *firemon.Config, c ReduceRule) error {
-	i := slices.IndexFunc(cfg.Rules, func(r firemon.SecurityRule) bool { return r.ID == c.RuleID })
+	i := slices.IndexFunc(cfg.Rules, func(r firemon.SecurityRuleSpec) bool { return r.ID == c.RuleID })
 	if i < 0 {
 		return fmt.Errorf("%w %q", ErrUnknownRule, c.RuleID)
 	}

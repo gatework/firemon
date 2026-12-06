@@ -320,7 +320,7 @@ func (s *Store) save(ctx context.Context, snap Snapshot, expected *string) (_ Sn
 	if newer {
 		return s.Load(ctx, snap.Device)
 	}
-	config, err := json.Marshal(storedConfig{Config: *snap.Config, ServiceBook: snap.ServiceBook, RuleSourceVersion: ruleSourceVersion})
+	config, err := EncodeModel(snap.Config, snap.ServiceBook)
 	if err != nil {
 		return Snapshot{}, fmt.Errorf("filestore: encode configuration: %w", err)
 	}
@@ -464,16 +464,11 @@ func (s *Store) loadStale(ctx context.Context, m manifest) (Snapshot, error) {
 	if err != nil {
 		return Snapshot{}, err
 	}
-	var old struct {
-		TimeZone    string              `json:"time_zone"`
-		Services    []firemon.Service   `json:"services"`
-		ServiceBook firemon.ServiceBook `json:"predefined_services"`
+	zone, book, err := DecodeParserInputs(body)
+	if err != nil {
+		return Snapshot{}, err
 	}
-	if err := json.Unmarshal(body, &old); err != nil {
-		return Snapshot{}, fmt.Errorf("%w: %w", ErrCorrupt, err)
-	}
-	m.TimeZone = cmp.Or(m.TimeZone, old.TimeZone)
-	m.ServiceBook = collectedServices(old.ServiceBook, old.Services)
+	m.TimeZone, m.ServiceBook = cmp.Or(m.TimeZone, zone), book
 	if recovered, ok := s.recovered(ctx, &m, body); ok {
 		return recovered, nil
 	}

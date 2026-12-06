@@ -3,12 +3,12 @@ package cli
 import (
 	"strings"
 
-	"github.com/gatework/firemon/report"
+	"github.com/gatework/firemon/access"
 )
 
 // printDeviceWorkflow keeps the decision, native snapshot and executable change
 // together, with the same ordering in terminal output and Markdown tickets.
-func printDeviceWorkflow(p *printer, f report.Firewall, v reportView) {
+func printDeviceWorkflow(p *printer, f access.Firewall, v reportView) {
 	if v.detail {
 		v.objects = newRuleObjectSet(f.Plan)
 	}
@@ -17,7 +17,7 @@ func printDeviceWorkflow(p *printer, f report.Firewall, v reportView) {
 			printFirewallDetails(out, f, v)
 			return
 		}
-		if note := runningSaveWarning(report.Device(f).Evidence); note != "" {
+		if note := runningSaveWarning(access.Device(f).Evidence); note != "" {
 			out.f("  配置依据：%s\n", note)
 		}
 		for _, conflict := range f.ZoneConflicts {
@@ -26,6 +26,10 @@ func printDeviceWorkflow(p *printer, f report.Firewall, v reportView) {
 	})
 	if !v.access || v.detail {
 		printExistingRules(p, f, v)
+	}
+	if f.Candidate != nil && !v.access {
+		v.nativeBlock(p, "  ", "候选放通配置（已在本设备配置上验证，实际路径待确认）", f.Candidate.Commands)
+		v.nativeBlock(p, "  ", "候选配置的回退命令", f.Candidate.Rollback)
 	}
 	if v.access {
 		return
@@ -55,7 +59,7 @@ func printDeviceWorkflow(p *printer, f report.Firewall, v reportView) {
 }
 
 // printDeviceScripts nests each vendor script under its device and direction.
-func printDeviceScripts(p *printer, f report.Firewall, v reportView) {
+func printDeviceScripts(p *printer, f access.Firewall, v reportView) {
 	label := firewallLabel(f)
 	if len(f.Scripts) > 0 && len(f.ScriptTicketLines) > 0 {
 		rows := make([]string, len(f.ScriptTicketLines))
@@ -129,11 +133,20 @@ func (v reportView) nativeLines(p *printer, indent string, lines []string) {
 }
 
 // matchedRequests places the client-side tuples next to the rule that decided them.
-func (v reportView) matchedRequests(p *printer, indent string, requests []report.AccessScope) {
+func (v reportView) matchedRequests(p *printer, indent string, requests []access.Scope) {
 	if len(requests) == 0 {
 		return
 	}
-	const caption = "本次命中流量（源 → 目的，协议/端口）"
+	const caption = "命中流量"
+	if len(requests) == 1 {
+		line := accessScopeText(requests[0])
+		if v.markdown {
+			p.f("\n%s：%s\n", caption, mdText(line))
+		} else {
+			p.f("%s  %s：%s\n", indent, caption, line)
+		}
+		return
+	}
 	if v.markdown {
 		p.f("\n%s\n\n", caption)
 	} else {
@@ -153,5 +166,28 @@ func (v reportView) matchedRequests(p *printer, indent string, requests []report
 	}
 	if visible < len(requests) {
 		p.f("%s  共 %d 个命中范围，已列出前 %d 个。用 -v 或 --json 查看全部。\n", indent, len(requests), visible)
+	}
+}
+
+func printBridgeChecks(p *printer, checks []access.BridgePolicyCheck, v reportView) {
+	for _, c := range checks {
+		title := c.Device + "：透明转发区域待确认"
+		if v.markdown {
+			p.f("\n### %s\n\n", mdText(title))
+		} else {
+			p.f("\n■ %s\n", title)
+		}
+		deviceProse(p, v.markdown, func(out *printer) {
+			out.f("  %s\n", accessScopeText(c.Scope))
+			if c.Policy != nil {
+				out.f("  若流量从 %s 到 %s：%s。\n", c.From, c.To, firewallVerdict(*c.Policy))
+			}
+		})
+		if c.Policy != nil {
+			if v.detail {
+				v.objects = newRuleObjectSet(nil)
+			}
+			printExistingRules(p, *c.Policy, v)
+		}
 	}
 }

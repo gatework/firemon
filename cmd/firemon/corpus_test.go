@@ -115,7 +115,7 @@ func (p binaryProbe) json(t *testing.T, result any, report string, args ...strin
 		Generated string
 		Result    json.RawMessage
 	}
-	if json.Unmarshal(out, &doc) != nil || doc.Schema != "firemon."+report+".v1" || doc.Generated == "" || json.Unmarshal(doc.Result, result) != nil {
+	if json.Unmarshal(out, &doc) != nil || doc.Schema != "firemon."+report+".v2" || doc.Generated == "" || json.Unmarshal(doc.Result, result) != nil {
 		return -1
 	}
 	return code
@@ -137,7 +137,7 @@ func (p binaryProbe) run(t *testing.T, args ...string) ([]byte, int) {
 }
 
 // importMember archives one configuration under a synthetic physical identity.
-func (p binaryProbe) importMember(t *testing.T, path, platform, name string) string {
+func (p binaryProbe) importMember(t *testing.T, path, platform, name string, flags ...string) string {
 	t.Helper()
 	backups := filepath.Join(p.work, "import")
 	profiles := filepath.Join(p.work, ".gatework", "environments")
@@ -164,7 +164,8 @@ func (p binaryProbe) importMember(t *testing.T, path, platform, name string) str
 		}
 	}
 	var r struct{ Snapshot string }
-	if p.json(t, &r, "cache.import", "cache", "import", backups, "--environment", "lab") != 0 || r.Snapshot == "" {
+	args := append([]string{"cache", "import", backups, "--environment", "lab"}, flags...)
+	if p.json(t, &r, "cache.import", args...) != 0 || r.Snapshot == "" {
 		t.Fatal("importing configuration snapshot failed")
 	}
 	return r.Snapshot

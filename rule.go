@@ -107,9 +107,9 @@ type Logging struct {
 // Enabled reports whether the rule logs anything.
 func (l Logging) Enabled() bool { return l.Start || l.End || l.Deny }
 
-// SecurityRule is one entry of the ordered security rulebase. Empty zone,
+// SecurityRuleSpec is one entry of the ordered security rulebase. Empty zone,
 // address, service and application lists mean "any".
-type SecurityRule struct {
+type SecurityRuleSpec struct {
 	// ID is the device identifier: the Hillstone rule id, or the PAN-OS rule
 	// name.
 	ID          string `json:"id"`
@@ -157,12 +157,12 @@ type SecurityRule struct {
 
 // Applications returns the applications the rule matches on; none means
 // any application.
-func (r SecurityRule) Applications() []string {
+func (r SecurityRuleSpec) Applications() []string {
 	return ConditionValues(r.Conditions, ConditionApplication)
 }
 
 // ActiveAt reports whether the rule's inline window allows t.
-func (r SecurityRule) ActiveAt(t time.Time) bool { return r.Window.Contains(t) }
+func (r SecurityRuleSpec) ActiveAt(t time.Time) bool { return r.Window.Contains(t) }
 
 // RuleGroup is a named folder of security rules (Hillstone aggregate
 // policy). Its ID shares the rule ID space but it matches no traffic.

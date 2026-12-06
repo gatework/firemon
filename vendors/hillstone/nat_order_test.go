@@ -130,8 +130,8 @@ func TestNAT_FirstMatchInOrder(t *testing.T) {
 				t.Fatalf("path %+v", p)
 			}
 			h := p.SourceNAT[0]
-			if h.Rule.Spec().ID != tt.rule || h.Position != tt.position || h.Translated.String() != tt.translated {
-				t.Fatalf("NAT %s at %d -> %s", h.Rule.Spec().ID, h.Position, h.Translated)
+			if h.Rule.Spec().ID != tt.rule || h.RuleNumber != tt.position+1 || h.Translated.String() != tt.translated {
+				t.Fatalf("NAT %s at %d -> %s", h.Rule.Spec().ID, h.RuleNumber, h.Translated)
 			}
 			if tt.skippedRule != "" && (len(p.NATSkipped) != 1 || p.NATSkipped[0].String() != tt.skippedRule) {
 				t.Fatalf("skipped %v", p.NATSkipped)
@@ -180,16 +180,16 @@ func TestNAT_OrderIsLocalToRouterAndKind(t *testing.T) {
 			var got []string
 			for _, n := range fw.NATRules() {
 				if n.Spec().VirtualRouter == "red" {
-					if n.Position() != len(got) {
-						t.Fatalf("position of %s is %d", n.Spec().ID, n.Position())
+					if n.RuleNumber() != len(got)+1 {
+						t.Fatalf("position of %s is %d", n.Spec().ID, n.RuleNumber())
 					}
 					got = append(got, n.Spec().ID)
 				}
 			}
-			for _, m := range fw.StaticNATs() {
+			for _, m := range fw.StaticMappings() {
 				if m.Spec().VirtualRouter == "red" {
-					if m.Position() != len(got) {
-						t.Fatalf("position of %s is %d", m.Spec().ID, m.Position())
+					if m.RuleNumber() != len(got)+1 {
+						t.Fatalf("position of %s is %d", m.Spec().ID, m.RuleNumber())
 					}
 					got = append(got, m.Spec().ID)
 				}

@@ -43,10 +43,10 @@ func (o *options) bindCloudCommands(root *cobra.Command) {
 	for _, path := range []string{"collect", "search", "block", "nat", "parse", "audit", "converge", "hits collect", "change"} {
 		cmd, _, _ := root.Find(strings.Fields(path))
 		if cmd.Flag("journal") == nil {
-			cmd.Flags().String("journal", "", "云策略表的观测与执行记录目录（默认使用环境目录）")
+			cmd.Flags().String("journal", "", "云策略表的观测与执行记录`目录`（默认使用环境目录）")
 		}
-		cmd.Flags().StringVar(&o.cloudTarget, "cloud-target", "", "拓扑中阿里云策略表的 ID，按账号、地域、边界和方向核查")
-		cmd.Flags().StringVar(&o.cloudSnapshot, "cloud-snapshot", "", "固定的阿里云策略表观测文件（collect --snapshot-out 导出）")
+		cmd.Flags().StringVar(&o.cloudTarget, "cloud-target", "", "拓扑中阿里云策略表的 `ID`，按账号、地域、边界和方向核查")
+		cmd.Flags().StringVar(&o.cloudSnapshot, "cloud-snapshot", "", "固定的阿里云策略表观测`文件`（collect --snapshot-out 导出）")
 		if cmd.Flag("topology") == nil {
 			cmd.Flags().StringVar(&o.inventoryFile, "topology", "", "包含 cloud_targets 的防火墙拓扑 YAML")
 		}

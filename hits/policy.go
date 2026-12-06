@@ -27,14 +27,14 @@ func (s Snapshot) CountersFor(member, reviewed *firemon.Firewall) []Counter {
 	}
 	return slices.DeleteFunc(slices.Clone(s.Counters), func(c Counter) bool {
 		a, b := source[c.Rule], target[c.Rule]
-		if a == nil || b == nil || a.Position() != b.Position() {
+		if a == nil || b == nil || a.RuleNumber() != b.RuleNumber() {
 			return true
 		}
 		for _, pos := range changed {
-			if pos > a.Position() {
+			if pos+1 > a.RuleNumber() {
 				break
 			}
-			if pos == a.Position() || couldIntercept(before[pos], a) || couldIntercept(after[pos], b) {
+			if pos+1 == a.RuleNumber() || couldIntercept(before[pos], a) || couldIntercept(after[pos], b) {
 				return true
 			}
 		}
@@ -43,7 +43,7 @@ func (s Snapshot) CountersFor(member, reviewed *firemon.Firewall) []Counter {
 }
 
 // changedRulePositions compares the aligned prefixes once for all counters.
-func changedRulePositions(member, reviewed *firemon.Firewall, before, after []*firemon.Rule) []int {
+func changedRulePositions(member, reviewed *firemon.Firewall, before, after []*firemon.SecurityRule) []int {
 	var checked, sharedInputs bool
 	var changed []int
 	for i := range min(len(before), len(after)) {
@@ -69,7 +69,7 @@ func changedRulePositions(member, reviewed *firemon.Firewall, before, after []*f
 	return changed
 }
 
-func couldIntercept(earlier, rule *firemon.Rule) bool {
+func couldIntercept(earlier, rule *firemon.SecurityRule) bool {
 	if earlier.Ignored() || !earlier.Bound().Overlaps(rule.Bound()) {
 		return false
 	}
@@ -84,8 +84,8 @@ func couldIntercept(earlier, rule *firemon.Rule) bool {
 	return meet(from, targetFrom) && meet(to, targetTo)
 }
 
-func uniqueRules(policy []*firemon.Rule) map[string]*firemon.Rule {
-	rules := make(map[string]*firemon.Rule, len(policy))
+func uniqueRules(policy []*firemon.SecurityRule) map[string]*firemon.SecurityRule {
+	rules := make(map[string]*firemon.SecurityRule, len(policy))
 	for _, r := range policy {
 		if _, seen := rules[r.ID()]; seen {
 			rules[r.ID()] = nil

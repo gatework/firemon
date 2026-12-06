@@ -55,12 +55,12 @@ func sameRule(t *testing.T, base string, p *design.Plan, script design.Script) {
 	if err := design.Apply(predicted, p.Changes); err != nil {
 		t.Fatal(err)
 	}
-	find := func(cfg *firemon.Config) firemon.DynamicNAT {
-		i := slices.IndexFunc(cfg.DynamicNATs, func(n firemon.DynamicNAT) bool { return n.ID == p.NAT.Rule })
+	find := func(cfg *firemon.Config) firemon.NATRuleSpec {
+		i := slices.IndexFunc(cfg.NATRules, func(n firemon.NATRuleSpec) bool { return n.ID == p.NAT.Rule })
 		if i < 0 {
 			t.Fatalf("rule %s missing", p.NAT.Rule)
 		}
-		n := cfg.DynamicNATs[i]
+		n := cfg.NATRules[i]
 		n.Precedence = 0
 		return n
 	}

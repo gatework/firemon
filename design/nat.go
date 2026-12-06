@@ -124,6 +124,17 @@ func (s NATStatus) String() string {
 // MarshalText implements encoding.TextMarshaler.
 func (s NATStatus) MarshalText() ([]byte, error) { return []byte(s.String()), nil }
 
+// UnmarshalText decodes the status of an assessed translation.
+func (s *NATStatus) UnmarshalText(text []byte) error {
+	for status := NATStatusUnset; status <= NATStatusConflict; status++ {
+		if string(text) == status.String() {
+			*s = status
+			return nil
+		}
+	}
+	return fmt.Errorf("design: unknown NAT status %q", text)
+}
+
 // NATOutcome reports the NAT part of a plan.
 type NATOutcome struct {
 	Status NATStatus `json:"status"`
@@ -468,7 +479,7 @@ func (p *Planner) publications(n natPlan) []netip.Addr {
 			found[a] = struct{}{}
 		}
 	}
-	for _, m := range p.fw.StaticNATs() {
+	for _, m := range p.fw.StaticMappings() {
 		if m.Enabled() && m.InVirtualRouter(n.req.VirtualRouter) && m.Real().Equal(n.intent.Dst) {
 			if a, ok := hostOf(m.Mapped()); ok && sameNATFamily(m.Mapped(), n.intent.Dst) {
 				found[a] = struct{}{}
@@ -483,7 +494,7 @@ func (p *Planner) natRule(n natPlan, cat *catalog, addr netip.Addr, reused bool)
 	single := p.fw.Semantics().NATOrder == firemon.NATOrderSingle
 	vr := cmp.Or(n.intent.VirtualRouter, p.fw.Semantics().DefaultVirtualRouter)
 	var (
-		r     firemon.DynamicNAT
+		r     firemon.NATRuleSpec
 		match traffic.Space
 		out   NATOutcome
 		err   error
@@ -497,7 +508,7 @@ func (p *Planner) natRule(n natPlan, cat *catalog, addr netip.Addr, reused bool)
 		if single {
 			return p.staticPAN(n, cat, addr, reused)
 		}
-		m := firemon.StaticNAT{ID: p.nextStaticID(vr), VirtualRouter: vr, Real: inlineHost(mustHost(n.intent.Dst)), Mapped: inlineHost(addr)}
+		m := firemon.StaticMappingSpec{ID: p.nextStaticID(vr), VirtualRouter: vr, Real: inlineHost(mustHost(n.intent.Dst)), Mapped: inlineHost(addr)}
 		return NATOutcome{Status: NATStatusAdded, Rule: m.ID, Address: addr.String(), Reused: reused}, AddStaticNAT{Mapping: m}, nil
 	case NATModeUnset:
 		err = fmt.Errorf("%w: no mode", errNATUnplanned)
@@ -521,14 +532,14 @@ func (p *Planner) natRule(n natPlan, cat *catalog, addr netip.Addr, reused bool)
 
 // sourceRule builds a source NAT rule matching exactly the intent, on its
 // egress, to addr or to the egress interface address.
-func (p *Planner) sourceRule(n natPlan, cat *catalog, addr netip.Addr, reused, single bool) (firemon.DynamicNAT, traffic.Space, NATOutcome, error) {
+func (p *Planner) sourceRule(n natPlan, cat *catalog, addr netip.Addr, reused, single bool) (firemon.NATRuleSpec, traffic.Space, NATOutcome, error) {
 	path := n.paths[0]
 	egress := cmp.Or(n.intent.NAT.Interface, path.Egress)
 	if egress == "" {
-		return firemon.DynamicNAT{}, traffic.Space{}, NATOutcome{}, fmt.Errorf("%w: the egress interface is unknown; set it", errNATUnplanned)
+		return firemon.NATRuleSpec{}, traffic.Space{}, NATOutcome{}, fmt.Errorf("%w: the egress interface is unknown; set it", errNATUnplanned)
 	}
 	name := "NAT_" + n.intent.Name
-	r := firemon.DynamicNAT{
+	r := firemon.NATRuleSpec{
 		Source:      refs(cat.oneAddress(cat.addressNames(n.intent.Src), n.intent.Src, name+"_src")),
 		Destination: refs(cat.oneAddress(cat.addressNames(n.intent.Dst), n.intent.Dst, name+"_dst")),
 		Services:    cat.oneService(cat.serviceNames(n.intent.Service), n.intent.Service, name+"_svc"),
@@ -548,12 +559,12 @@ func (p *Planner) sourceRule(n natPlan, cat *catalog, addr netip.Addr, reused, s
 
 // destinationRule builds a destination NAT rule publishing the server at
 // addr on the published service.
-func (p *Planner) destinationRule(n natPlan, cat *catalog, addr netip.Addr, reused, single bool, vr string) (firemon.DynamicNAT, traffic.Space, NATOutcome) {
-	r := firemon.DynamicNAT{
+func (p *Planner) destinationRule(n natPlan, cat *catalog, addr netip.Addr, reused, single bool, vr string) (firemon.NATRuleSpec, traffic.Space, NATOutcome) {
+	r := firemon.NATRuleSpec{
 		Source:                refs(cat.oneAddress(cat.addressNames(n.intent.Src), n.intent.Src, "NAT_"+n.intent.Name+"_src")),
 		Destination:           []firemon.AddressRef{inlineHost(addr)},
 		Services:              cat.oneService(cat.serviceNames(n.service), n.service, "NAT_"+n.intent.Name+"_svc"),
-		TranslatedDestination: firemon.Translation{Mode: firemon.TranslationModeAddress, Addresses: []firemon.AddressRef{inlineHost(mustHost(n.intent.Dst))}},
+		TranslatedDestination: firemon.Translation{Mode: firemon.TranslationModeAddress, Addresses: []firemon.AddressRef{inlineHost(mustHost(n.intent.Dst))}, StaticIP: !n.postRouting},
 	}
 	if n.intent.NAT.Port != 0 {
 		r.TranslatedDestination.Port, _ = singlePort(n.intent.Service)
@@ -572,10 +583,10 @@ func (p *Planner) destinationRule(n natPlan, cat *catalog, addr netip.Addr, reus
 func (p *Planner) staticPAN(n natPlan, cat *catalog, addr netip.Addr, reused bool) (NATOutcome, Change, error) {
 	server := mustHost(n.intent.Dst)
 	outside := n.paths[0].From
-	r := firemon.DynamicNAT{
+	r := firemon.NATRuleSpec{
 		From: []string{p.zoneOf(n.intent.Dst, n.req.VirtualRouter)}, To: []string{outside},
 		Source:           []firemon.AddressRef{inlineHost(server)},
-		TranslatedSource: firemon.Translation{Mode: firemon.TranslationModeAddress, Addresses: []firemon.AddressRef{inlineHost(addr)}},
+		TranslatedSource: firemon.Translation{Mode: firemon.TranslationModeAddress, Addresses: []firemon.AddressRef{inlineHost(addr)}, StaticIP: true},
 	}
 	r.Name = n.intent.Name
 	r.ID = p.nextNATID(r, cat, true)
@@ -589,7 +600,7 @@ func (p *Planner) staticPAN(n natPlan, cat *catalog, addr netip.Addr, reused boo
 // natPlacement returns the first rule of the new rule's NAT list that may
 // match some of its traffic: the new rule goes in front of it so that it
 // matches first. Empty means the end of the list.
-func (p *Planner) natPlacement(r firemon.DynamicNAT, match traffic.Space, single bool) string {
+func (p *Planner) natPlacement(r firemon.NATRuleSpec, match traffic.Space, single bool) string {
 	for _, e := range p.fw.NATRules() {
 		spec := e.Spec()
 		if spec.Disabled || !p.fw.Semantics().SameNATTable(spec, r) {
@@ -617,7 +628,7 @@ func zonesMeet(a, b []string) bool {
 
 // nextNATID returns a free identifier: the next number of the rule's NAT
 // list on vendors with numeric IDs, a unique name otherwise.
-func (p *Planner) nextNATID(r firemon.DynamicNAT, cat *catalog, single bool) string {
+func (p *Planner) nextNATID(r firemon.NATRuleSpec, cat *catalog, single bool) string {
 	if !p.fw.Semantics().NumericRuleIDs || single {
 		var base string
 		switch {
@@ -650,7 +661,7 @@ func (p *Planner) nextNATID(r firemon.DynamicNAT, cat *catalog, single bool) str
 
 func (p *Planner) nextStaticID(vr string) string {
 	highest := 0
-	for _, m := range p.fw.StaticNATs() {
+	for _, m := range p.fw.StaticMappings() {
 		if p.fw.Semantics().NATTableRouter(m.Spec().VirtualRouter) != vr {
 			continue
 		}
