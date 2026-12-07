@@ -94,6 +94,17 @@ func (fw *Firewall) Location() *time.Location { return fw.loc }
 // Config returns a deep copy of the declarative configuration.
 func (fw *Firewall) Config() *Config { return fw.cfg.Clone() }
 
+// EvaluationGaps returns diagnostics that prevent proofs on this view.
+func (fw *Firewall) EvaluationGaps() []Diagnostic {
+	var out []Diagnostic
+	for _, d := range fw.cfg.Diagnostics {
+		if d.BlocksEvaluation() {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
 // Issues returns every construct that cannot be evaluated exactly, in
 // declaration order.
 func (fw *Firewall) Issues() []Issue { return slices.Clone(fw.issues) }

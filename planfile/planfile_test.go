@@ -14,6 +14,7 @@ import (
 
 	"github.com/gatework/netops/change"
 	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/evidence"
 
 	"github.com/gatework/firemon"
 	"github.com/gatework/firemon/converge"
@@ -22,6 +23,41 @@ import (
 	"github.com/gatework/firemon/platform"
 	"github.com/gatework/firemon/traffic"
 )
+
+func TestHistoricalReviewInspection(t *testing.T) {
+	t.Parallel()
+	at := time.Date(2026, time.November, 26, 3, 0, 0, 0, time.UTC)
+	ip := netip.MustParseAddr("192.0.2.5")
+	body, err := json.Marshal(map[string]any{
+		"model": firemon.ModelVersion - 1, "vendor": "hillstone", "expected": evidence.DigestString("old result"),
+		"steps": []design.Step{{At: at}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := change.Envelope{Schema: change.SchemaVersion, Kind: "firemon.policy", Change: body, Meta: change.Meta{ID: "historical", Created: at},
+		Target: device.Device{ID: firemon.ManagementID(ip), Mgmt: ip, Platform: "hillstone"},
+		Script: change.Script{Commands: change.Commands("rule id 9")}, Baseline: evidence.DigestString("old baseline")}
+	unsigned, err := json.Marshal(e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.Digest = evidence.DigestOf(unsigned)
+	wire, err := json.Marshal(e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc, err := planfile.Inspect(wire)
+	if err != nil || doc.Digest() != e.Digest || doc.ModelVersion() != firemon.ModelVersion-1 {
+		t.Fatalf("historical review could not be inspected: %v", err)
+	}
+	if _, err := planfile.Decode(wire); !errors.Is(err, planfile.ErrModelVersion) {
+		t.Fatalf("historical review decoded for execution: %v", err)
+	}
+	if _, _, err := doc.ReplayContext(t.Context(), nil, platform.Platform{}, at); !errors.Is(err, planfile.ErrModelVersion) {
+		t.Fatalf("historical review reached replay: %v", err)
+	}
+}
 
 func TestReviewedChanges(t *testing.T) {
 	t.Parallel()

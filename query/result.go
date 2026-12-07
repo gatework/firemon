@@ -132,6 +132,9 @@ type Path struct {
 	// for zone-pair evaluations without path discovery.
 	VirtualRouter       string
 	EgressVirtualRouter string
+	// RoutedEgress indicates an egress selected by a non-connected route
+	// or policy-based forwarding, including same-interface routing.
+	RoutedEgress bool
 	// IngressPrefixLen and EgressPrefixLen are the shortest prefix lengths
 	// of the routes that reach the sources and the destinations on this
 	// path; 0 means a default route, -1 that a zone was given instead.
@@ -233,6 +236,8 @@ func (p *Path) Region(o Outcome) traffic.Region {
 
 // Result is the evaluation of one request.
 type Result struct {
+	// ConfigurationGaps identify a view without a complete policy or forwarding model.
+	ConfigurationGaps []firemon.Diagnostic
 	// UnknownZones lists requested zones absent from this configuration.
 	UnknownZones []string
 	Request      Request

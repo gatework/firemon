@@ -274,7 +274,7 @@ func flowOf(t inventory.Trace, fws map[string]*firemon.Firewall, src, dst traffi
 		f.Status = FlowAllowed
 	default:
 		for _, in := range t.Inside {
-			if in.Domain == domain && in.Src.ContainsSet(src) && in.Dst.ContainsSet(dst) {
+			if in.Domain == domain && in.Traffic(f.space.Service).ContainsSpace(f.space) {
 				f.Inside = &Inside{Cluster: in.Cluster, Zone: in.Zone, Traffic: f.Src + " -> " + f.Dst}
 				f.Status = FlowNoFirewall
 				return f, true

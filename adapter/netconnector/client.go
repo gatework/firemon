@@ -227,6 +227,23 @@ func (c *Client) RunningConfig(ctx context.Context) (string, error) {
 	return text, err
 }
 
+// RunningConfigWithRole reads the running configuration and the current HA
+// role on one connection. A role error leaves a successful configuration read
+// available, with an unknown role and no role observation time.
+func (c *Client) RunningConfigWithRole(ctx context.Context) (string, firemon.HARole, time.Time, error) {
+	var text string
+	var observation roleObservation
+	err := c.with(ctx, func(ctx context.Context, s *connector.Session) error {
+		var err error
+		text, err = readConfig(ctx, s, c.vendor)
+		if err == nil {
+			observation = observeRole(ctx, s, c.roleCommand, c.readRole)
+		}
+		return err
+	})
+	return text, observation.role, observation.at, errors.Join(err, observation.err)
+}
+
 type configSource interface {
 	Config(ctx context.Context) (string, error)
 	Show(ctx context.Context, command string) (string, error)
@@ -285,15 +302,14 @@ func (c *Client) with(ctx context.Context, run func(context.Context, *connector.
 
 // session adapts one connector session to apply.Session.
 type session struct {
-	s                                *connector.Session
-	vendor                           firemon.Vendor
-	parse                            ContextParser
-	roleCommand                      string
-	readRole                         func(string, string) firemon.HARole
-	raw                              string
-	firewall                         *firemon.Firewall
-	observedAt                       time.Time
-	commitAttempted, commitConfirmed bool
+	s           *connector.Session
+	vendor      firemon.Vendor
+	parse       ContextParser
+	roleCommand string
+	readRole    func(string, string) firemon.HARole
+	raw         string
+	firewall    *firemon.Firewall
+	observedAt  time.Time
 }
 
 // Read observes the device on every call. Identical bytes on this session
@@ -337,15 +353,17 @@ func (s *session) Write(ctx context.Context, cmd change.Command) error {
 	return s.s.Write(ctx, cmd)
 }
 
-// Commit submits one candidate transaction and returns its device acknowledgement.
+// Commit refuses a candidate submission through the current connector. The
+// PAN-OS driver's guarded read detects pending edits at read time, but its
+// commit procedure has no device-native configuration or commit lock.
 func (s *session) Commit(ctx context.Context, body []string) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("netconnector: candidate commit: %w", err)
+	}
 	if s.vendor != firemon.VendorPaloAlto || len(body) == 0 {
 		return failure.New(failure.CodeInvalid, "netconnector: invalid candidate batch")
 	}
-	s.commitAttempted = true
-	_, err := s.s.Commit(ctx, body, driver.CommitOptions{})
-	s.commitConfirmed = err == nil
-	return err
+	return failure.Wrap(failure.CodeUnsupported, "netconnector: candidate commit", deploy.ErrCandidateIsolation).Because("candidate_isolation_unavailable")
 }
 
 // Device returns the target to which this connection was opened.
@@ -353,50 +371,42 @@ func (s *session) Device() device.Device { return s.s.Device() }
 
 // Role observes the HA state on the same session that will write.
 func (s *session) Role(ctx context.Context) (firemon.HARole, error) {
-	prompt := s.s.Prompt()
-	state := s.s.State()
-	// Keep the driver's login guard, and check the latest read's prompt for
-	// a member that subsequently lost its writable role.
-	if inspector, ok := driver.As[driver.LoginInspector](s.s.Driver()); state.Writable && ok {
-		var err error
-		state, err = inspector.AfterLogin("", prompt)
-		if err != nil {
-			return firemon.HARoleUnknown, err
-		}
+	state, err := latestLoginState(s.s)
+	if err != nil {
+		return firemon.HARoleUnknown, err
 	}
 	if !state.Writable {
 		role := firemon.HARoleUnknown
 		if s.readRole != nil {
-			role = s.readRole(prompt, "")
+			role = s.readRole(s.s.Prompt(), "")
 		}
 		return role, failure.New(failure.CodeUnsupported, "netconnector: deploy").Because("ha_" + state.Role)
 	}
-	if s.readRole == nil {
-		if state.Role != "" {
-			// Both supported drivers mark a named HA role writable only on an active member.
-			return firemon.HARoleActive, nil
-		}
-		return firemon.HARoleUnknown, nil
-	}
-	if role := s.readRole(prompt, ""); role != firemon.HARoleUnknown || s.roleCommand == "" {
-		return role, nil
-	}
-	out, err := s.s.Show(ctx, s.roleCommand)
-	if err != nil {
-		return firemon.HARoleUnknown, err
-	}
-	return s.readRole(prompt, out), nil
+	observation := observeRole(ctx, s.s, s.roleCommand, s.readRole)
+	return observation.role, observation.err
 }
 
 // Save persists a running configuration after an exact readback.
 func (s *session) Save(ctx context.Context) error { return s.s.Save(ctx) }
 
-// CommitState records the outcome of an attempted candidate commit.
+// CommitState describes the platform transaction mode and records whether a
+// candidate submission reached the device. The current connector cannot
+// acquire PAN-OS candidate isolation, so no commit is attempted.
 func (s *session) CommitState() (bool, bool, bool) {
-	return s.vendor == firemon.VendorPaloAlto, s.commitAttempted, s.commitConfirmed
+	return s.vendor == firemon.VendorPaloAlto, false, false
 }
 
 // Readback returns the last configuration read on this connection.
 func (s *session) Readback() (*firemon.Firewall, string, time.Time) {
 	return s.firewall, s.raw, s.observedAt
+}
+
+func latestLoginState(s *connector.Session) (driver.LoginState, error) {
+	state := s.State()
+	// Keep the driver's login guard, and check the latest read's prompt for
+	// a member that subsequently lost its writable role.
+	if inspector, ok := driver.As[driver.LoginInspector](s.Driver()); state.Writable && ok {
+		return inspector.AfterLogin("", s.Prompt())
+	}
+	return state, nil
 }

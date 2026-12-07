@@ -44,7 +44,8 @@ func TestBinaryPilot(t *testing.T) {
 			}
 			for _, ticket := range []pilotTicket{
 				{"permit", "10.0.0.7", "80", 0, "allowed", "permit", "23", ""},
-				{"explicit-deny", "10.0.0.5", "80", 3, "need-change", "deny", "22", "rule id 24 before 22"},
+				{"explicit-deny", "10.0.0.5", "80", 4, "need-change", "deny", "22", ""},
+				{"override-deny", "10.0.0.5", "80", 3, "need-change", "deny", "22", "rule id 24 before 22"},
 				{"default-deny", "10.0.0.7", "443", 3, "need-change", "default-deny", "", "rule id 24"},
 				{"unknown-application", "10.0.0.8", "80", 4, "indeterminate", "unknown", "23", ""},
 			} {
@@ -141,7 +142,8 @@ func checkPANPilot(t *testing.T, p binaryProbe, mode string) {
 		}
 		for _, ticket := range []pilotTicket{
 			{"permit", plane.network + "7", "80", 0, "allowed", "permit", "allow-web", ""},
-			{"explicit-deny", plane.network + "5", "80", 3, "need-change", "deny", "host-block", "move rulebase security rules T700 before host-block"},
+			{"explicit-deny", plane.network + "5", "80", 4, "need-change", "deny", "host-block", ""},
+			{"override-deny", plane.network + "5", "80", 3, "need-change", "deny", "host-block", "move rulebase security rules T700 before host-block"},
 			{"default-deny", plane.network + "7", "443", 3, "need-change", "default-deny", "", ""},
 			{"unknown-application", plane.network + "8", "80", 4, "indeterminate", "unknown", "allow-web", ""},
 		} {
@@ -192,8 +194,12 @@ func (ticket pilotTicket) check(t *testing.T, p binaryProbe, inventory, id, poli
 		}
 		Firewalls []pilotFirewall
 	}
-	code := p.json(t, &result, "search", "search", "--no-settings", "--strict", "--environment", "lab", "--topology", inventory, "--snapshot", id,
-		"--src", ticket.src, "--dst", path.dst, "--service", ticket.port, "--name", "T700", "--plan-out", dir)
+	args := []string{"search", "--no-settings", "--strict", "--environment", "lab", "--topology", inventory, "--snapshot", id,
+		"--src", ticket.src, "--dst", path.dst, "--service", ticket.port, "--name", "T700", "--plan-out", dir}
+	if ticket.name == "override-deny" {
+		args = append(args, "--override-deny")
+	}
+	code := p.json(t, &result, "search", args...)
 	if code != ticket.code || result.NeedsReview != (ticket.code == 4) || len(result.Firewalls) != 1 || len(result.Flows) != 1 {
 		t.Fatalf("search exit %d, review %t, firewalls %d, flows %d", code, result.NeedsReview, len(result.Firewalls), len(result.Flows))
 	}
@@ -237,7 +243,7 @@ func (ticket pilotTicket) check(t *testing.T, p binaryProbe, inventory, id, poli
 	if ticket.deciding != "" {
 		wantIDs = append(wantIDs, ticket.deciding)
 	}
-	if ticket.code == 4 {
+	if ticket.outcome == "unknown" {
 		wantIDs = append(wantIDs, path.possible)
 		if len(fw.Undecided) != 1 || fw.Undecided[0].RuleID != path.possible || fw.Undecided[0].Action != "deny" || !slices.Contains(fw.Undecided[0].Reasons, "application") {
 			t.Fatalf("missing possible application-based deny: %+v", fw.Undecided)

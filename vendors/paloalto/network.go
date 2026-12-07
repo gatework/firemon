@@ -61,7 +61,7 @@ func (s *state) network(p *path, st statement) {
 	case "logical-router":
 		s.logicalRouter(p, st)
 	case "shared-gateway":
-		s.diagnose(st, "shared gateways are not supported")
+		s.diagnoseImpact(st, "shared gateways are not supported", firemon.DiagnosticForwarding)
 	}
 }
 
@@ -106,7 +106,7 @@ func (s *state) iface(p *path, st statement) {
 		if p, ok := interfaceAddress(v); ok && p.Addr().Is4() {
 			i.Addresses = append(i.Addresses, p)
 		} else if ok {
-			s.diagnose(st, "IPv6 interface address under IPv4 ip")
+			s.diagnoseImpact(st, "IPv6 interface address under IPv4 ip", firemon.DiagnosticForwarding)
 		} else {
 			s.ifaceRefs[name] = append(s.ifaceRefs[name], v)
 		}
@@ -265,7 +265,7 @@ func (s *state) staticRoute(key routeKey, p *path, st statement) {
 		r.Distance, err = parseUint32(p.scalar())
 	}
 	if err != nil {
-		s.diagnose(st, "invalid static route attribute")
+		s.diagnoseImpact(st, "invalid static route attribute", firemon.DiagnosticForwarding)
 	}
 }
 

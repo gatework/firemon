@@ -64,6 +64,9 @@ func PlanContext(ctx context.Context, fw *firemon.Firewall, rep Report, sel Sele
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if gaps := fw.EvaluationGaps(); len(gaps) > 0 {
+		return nil, fmt.Errorf("%w: %s", ErrPolicyChanged, gaps[0].Reason)
+	}
 	now := opts.Now
 	if now == nil {
 		now = time.Now
@@ -357,7 +360,11 @@ func sameDecisions(ctx context.Context, before, after *query.Engine, r *firemon.
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		a, b := before.Evaluate(pair.from, pair.to, r.Bound(), at), after.Evaluate(pair.from, pair.to, r.Bound(), at)
+		a := before.EvaluateContext(ctx, pair.from, pair.to, r.Bound(), at)
+		b := after.EvaluateContext(ctx, pair.from, pair.to, r.Bound(), at)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if a.Incomplete || b.Incomplete {
 			return fmt.Errorf("converge: verification of rule %s exceeded the budget", r.ID())
 		}

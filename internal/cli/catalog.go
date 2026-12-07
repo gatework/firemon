@@ -48,11 +48,7 @@ func newObjectsCmd(o *options) *cobra.Command {
 					return &usageError{err}
 				}
 			}
-			inputs, err := o.catalogInputs(cmd)
-			if err != nil {
-				return err
-			}
-			index, err := catalog.New(inputs...)
+			index, err := o.catalogIndex(cmd)
 			if err != nil {
 				return err
 			}
@@ -164,13 +160,23 @@ func compactNames(values ...string) []string {
 	return out
 }
 
-func (o *options) catalogInputs(cmd *cobra.Command) ([]catalog.Configuration, error) {
-	var inputs []catalog.Configuration
-	add := func(id, view, observation string, configs []*firemon.Config) {
-		for _, c := range configs {
-			inputs = append(inputs, catalog.Configuration{DeviceID: id, View: view, ObservationID: observation, Config: c})
-		}
+type catalogInputs struct {
+	raw      []catalog.Configuration
+	compiled []catalog.CompiledConfiguration
+}
+
+func (i *catalogInputs) add(id, view, observation string, configs []*firemon.Config, fw *firemon.Firewall) {
+	if fw != nil && len(configs) == 1 {
+		i.compiled = append(i.compiled, catalog.CompiledConfiguration{DeviceID: id, View: view, ObservationID: observation, Firewall: fw})
+		return
 	}
+	for _, cfg := range configs {
+		i.raw = append(i.raw, catalog.Configuration{DeviceID: id, View: view, ObservationID: observation, Config: cfg})
+	}
+}
+
+func (o *options) catalogIndex(cmd *cobra.Command) (*catalog.Index, error) {
+	var inputs catalogInputs
 	switch {
 	case o.pinned != nil:
 		rows, err := o.fixedMembers()
@@ -183,7 +189,7 @@ func (o *options) catalogInputs(cmd *cobra.Command) ([]catalog.Configuration, er
 				o.missingConfigs = append(o.missingConfigs, row.Device.ID)
 				continue
 			}
-			add(row.Device.ID, row.Device.Labels["view"], o.pinned.ID, m.Views)
+			inputs.add(row.Device.ID, row.Device.Labels["view"], o.pinned.ID, m.Views, m.Firewall)
 		}
 	case o.file != "":
 		p, raw, err := o.sourcePlatform(cmd.Context())
@@ -198,38 +204,39 @@ func (o *options) catalogInputs(cmd *cobra.Command) ([]catalog.Configuration, er
 		if len(views) > 0 {
 			id = cmp.Or(id, views[0].Hostname)
 		}
-		add(cmp.Or(id, filepath.Base(o.file)), "", string(evidence.DigestString(raw)), views)
+		inputs.add(cmp.Or(id, filepath.Base(o.file)), "", string(evidence.DigestString(raw)), views, nil)
 	case o.fleetProfile() != nil:
-		return o.catalogFleet(cmd)
+		if err := o.catalogFleet(cmd, &inputs); err != nil {
+			return nil, err
+		}
 	case o.single():
 		l, _, err := o.load(cmd.Context())
 		if err != nil {
 			return nil, err
 		}
-		add(cmp.Or(l.Host, l.Config.Hostname), "", l.Evidence.Fingerprint, []*firemon.Config{l.Config})
+		inputs.add(cmp.Or(l.Host, l.Config.Hostname), "", l.Evidence.Fingerprint, []*firemon.Config{l.Config}, l.Firewall)
 	default:
 		members, err := o.firewallMembers(cmd)
 		if err != nil {
 			return nil, err
 		}
 		for _, m := range members {
-			add(m.name, m.view, m.observation, m.catalogViews())
+			inputs.add(cmp.Or(m.id, m.name), m.view, m.observation, m.catalogViews(), m.loaded.Firewall)
 		}
 	}
-	return inputs, nil
+	return catalog.NewWithCompiled(inputs.raw, inputs.compiled...)
 }
 
-func (o *options) catalogFleet(cmd *cobra.Command) ([]catalog.Configuration, error) {
+func (o *options) catalogFleet(cmd *cobra.Command, inputs *catalogInputs) error {
 	ctx := cmd.Context()
 	topology, err := o.topologyEntries()
 	if err != nil {
-		return nil, err
+		return err
 	}
 	configs, targets, err := o.openFirewallFleet(ctx, len(topology) > 0, false)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	var out []catalog.Configuration
 	for _, target := range targets {
 		reader := *o
 		reader.profile = o.fleetProfile()
@@ -238,7 +245,7 @@ func (o *options) catalogFleet(cmd *cobra.Command) ([]catalog.Configuration, err
 		if err != nil {
 			missing, ok := errors.AsType[*evidenceReadError](err)
 			if !ok || !o.read.Offline || !errors.Is(err, config.ErrNotArchived) {
-				return nil, err
+				return err
 			}
 			o.missingConfigs = append(o.missingConfigs, d.ID)
 			o.fleetEvidence = append(o.fleetEvidence, *missing.freshness)
@@ -248,7 +255,7 @@ func (o *options) catalogFleet(cmd *cobra.Command) ([]catalog.Configuration, err
 		if l.Config == nil {
 			views, err = p.ParseViewsContext(ctx, l.Raw)
 			if err != nil {
-				return nil, fmt.Errorf("%s: %w", d.Label(), err)
+				return fmt.Errorf("%s: %w", d.Label(), err)
 			}
 			if reader.evidence.Failure == failure.CodeInvalid {
 				reader.evidence.Failure = ""
@@ -256,9 +263,7 @@ func (o *options) catalogFleet(cmd *cobra.Command) ([]catalog.Configuration, err
 		}
 		o.fleetEvidence = append(o.fleetEvidence, *reader.evidence)
 		o.readErr = errors.Join(o.readErr, reader.readErr)
-		for _, view := range views {
-			out = append(out, catalog.Configuration{DeviceID: d.ID, View: d.Labels["view"], ObservationID: string(reader.evidence.Digest), Config: view})
-		}
+		inputs.add(d.ID, d.Labels["view"], string(reader.evidence.Digest), views, l.Firewall)
 	}
-	return out, nil
+	return nil
 }

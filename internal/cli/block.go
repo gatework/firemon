@@ -3,6 +3,8 @@ package cli
 import (
 	"cmp"
 	"errors"
+	"maps"
+	"slices"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -66,19 +68,20 @@ type blockRequest struct {
 
 // blockResult is the JSON form of one firewall's block.
 type blockResult struct {
-	Disposition  string               `json:"disposition"`
-	ReviewReason string               `json:"review_reason,omitempty"`
-	Artifact     string               `json:"artifact,omitempty"`
-	Cluster      string               `json:"cluster"`
-	Firewall     string               `json:"firewall"`
-	Target       string               `json:"target"`
-	Evidence     inventory.Evidence   `json:"evidence"`
-	Members      []string             `json:"members"`
-	BlockedBy    []string             `json:"blocked_by,omitempty"`
-	BlockedRules []access.RuleDetail  `json:"blocked_rules,omitempty"`
-	PlannedRules []access.PlannedRule `json:"planned_rules,omitempty"`
-	Plan         *design.Plan         `json:"plan,omitempty"`
-	Script       *design.Script       `json:"script,omitempty"`
+	Disposition  string                 `json:"disposition"`
+	ReviewReason string                 `json:"review_reason,omitempty"`
+	CoverageGap  *inventory.CoverageGap `json:"coverage_gap,omitempty"`
+	Artifact     string                 `json:"artifact,omitempty"`
+	Cluster      string                 `json:"cluster"`
+	Firewall     string                 `json:"firewall"`
+	Target       string                 `json:"target"`
+	Evidence     inventory.Evidence     `json:"evidence"`
+	Members      []string               `json:"members"`
+	BlockedBy    []string               `json:"blocked_by,omitempty"`
+	BlockedRules []access.RuleDetail    `json:"blocked_rules,omitempty"`
+	PlannedRules []access.PlannedRule   `json:"planned_rules,omitempty"`
+	Plan         *design.Plan           `json:"plan,omitempty"`
+	Script       *design.Script         `json:"script,omitempty"`
 }
 
 func (o *options) block(cmd *cobra.Command, req blockRequest) error {
@@ -114,12 +117,9 @@ func (o *options) block(cmd *cobra.Command, req blockRequest) error {
 		}
 		out = append(out, r)
 	}
-	for _, gap := range inv.CoverageGaps() {
-		if gap.Reason == inventory.MissingActiveMember {
-			out = append(out, blockResult{Cluster: gap.ClusterID, Target: gap.ClusterID, Members: inv.Members(gap.ClusterID), Disposition: "review", ReviewReason: missingActiveText})
-			undecided++
-		}
-	}
+	missing := blockCoverageGaps(inv)
+	out = append(out, missing...)
+	undecided += len(missing)
 	if o.json {
 		if err := writeJSON(cmd, out); err != nil {
 			return err
@@ -135,6 +135,22 @@ func (o *options) block(cmd *cobra.Command, req blockRequest) error {
 	default:
 		return nil
 	}
+}
+
+func blockCoverageGaps(inv *inventory.Inventory) []blockResult {
+	gaps := make(map[string]inventory.CoverageGap)
+	for _, gap := range inv.CoverageGaps() {
+		if inv.Firewall(gap.ClusterID) == nil && (gaps[gap.ClusterID].Reason == "" || gap.Reason == inventory.UnconfirmedHARole) {
+			gaps[gap.ClusterID] = gap
+		}
+	}
+	var out []blockResult
+	for _, cluster := range slices.Sorted(maps.Keys(gaps)) {
+		gap := gaps[cluster]
+		out = append(out, blockResult{Cluster: cluster, Target: cmp.Or(cluster, "设备清单"), Members: inv.Members(cluster),
+			Disposition: "review", ReviewReason: coverageGapText(gap), CoverageGap: &gap})
+	}
+	return out
 }
 
 func (o *options) planBlock(cmd *cobra.Command, intent design.Intent, dir string, target fleetCluster) (blockResult, error) {

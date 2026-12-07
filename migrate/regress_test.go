@@ -32,6 +32,9 @@ set rulebase qos rules class1 destination any
 	if got := item(res, migrate.ItemKindExternal, "qos class1"); got.Fidelity != migrate.FidelityUntranslatable {
 		t.Fatalf("external policy, including one with no named object: %+v", got)
 	}
+	if !containsReview(res, migrate.ReviewExternalPolicy, "qos class1") {
+		t.Fatalf("omitting an external traffic policy must require review: %+v", res.ReviewIssues)
+	}
 	internal, _ := traffic.ParseAddressSet("10.0.0.1")
 	external, _ := traffic.ParseAddressSet("192.0.2.1")
 	mappings := back.StaticMappings()
@@ -41,6 +44,9 @@ set rulebase qos rules class1 destination any
 	res, _, back = translate(t, firemon.VendorPaloAlto, firemon.VendorHillstone, src+"set rulebase nat rules one-to-one from internal\n", migrate.Mapping{})
 	if got := item(res, migrate.ItemKindNAT, "one-to-one"); got.Fidelity != migrate.FidelityUntranslatable || !back.StaticMappings()[0].Spec().Disabled {
 		t.Fatalf("the target cannot express the source zone restriction: %+v", got)
+	}
+	if !containsReview(res, migrate.ReviewNAT, "one-to-one") {
+		t.Fatalf("losing an active bidirectional NAT must require review: %+v", res.ReviewIssues)
 	}
 }
 

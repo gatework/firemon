@@ -1,6 +1,7 @@
 package inventory
 
 import (
+	"context"
 	"slices"
 
 	"github.com/gatework/firemon"
@@ -8,7 +9,7 @@ import (
 	"github.com/gatework/firemon/traffic"
 )
 
-func (inv *Inventory) lookupNAT(m *member, ctx routingContext, addr traffic.AddressSet, scope query.Request, placement natPlacement) []query.NATUse {
+func (inv *Inventory) lookupNAT(call context.Context, m *member, ctx routingContext, addr traffic.AddressSet, scope query.Request, placement natPlacement) ([]query.NATUse, error) {
 	opts := query.NATLookupOptions{VirtualRouter: ctx.vr, Source: scope.Src, Destination: scope.Dst}
 	if !placement.standalone {
 		opts.Origins = placement.origins.at(ctx)
@@ -17,10 +18,10 @@ func (inv *Inventory) lookupNAT(m *member, ctx routingContext, addr traffic.Addr
 	if len(inv.bindings[ctx]) > 0 {
 		opts.AddressZones = inv.natLookupZones(m, ctx, addr)
 		opts.Bind = func(req query.Request) ([]query.Request, bool) {
-			return inv.natRequests(m, ctx, req)
+			return inv.natRequests(call, m, ctx, req)
 		}
 	}
-	return m.engine.NATLookupIn(addr, scope.Service, opts)
+	return m.engine.NATLookupInContext(call, addr, scope.Service, opts)
 }
 
 type natArrivals map[routingContext][]query.NATArrival
@@ -39,7 +40,7 @@ type natPlacement struct {
 	origins, destinations natArrivals
 }
 
-func (inv *Inventory) placeNAT(addr traffic.AddressSet, scope query.Request) (natPlacement, error) {
+func (inv *Inventory) placeNAT(call context.Context, addr traffic.AddressSet, scope query.Request) (natPlacement, error) {
 	if only := inv.solePolicyMember(); only != nil && !inv.declared(only.cluster) {
 		return natPlacement{standalone: true}, nil
 	}
@@ -56,7 +57,7 @@ func (inv *Inventory) placeNAT(addr traffic.AddressSet, scope query.Request) (na
 	if from.Dst.IsEmpty() {
 		from.Dst = traffic.AnyAddress()
 	}
-	if err := inv.natOrigins(from, placement.origins); err != nil {
+	if err := inv.natOrigins(call, from, placement.origins); err != nil {
 		return placement, err
 	}
 
@@ -71,13 +72,17 @@ func (inv *Inventory) placeNAT(addr traffic.AddressSet, scope query.Request) (na
 	if !to.Src.IsEmpty() {
 		// A named client may reach a wildcard DNAT or exemption on its own
 		// egress firewall, even when no device owns the remote destination.
-		if err := inv.natOrigins(to, placement.destinations); err != nil {
+		if err := inv.natOrigins(call, to, placement.destinations); err != nil {
 			return placement, err
 		}
 	} else {
 		to.Src = traffic.AnyAddress()
 	}
-	for _, peer := range inv.peerParts(to.Src) {
+	peers, err := inv.peerParts(call, to.Src)
+	if err != nil {
+		return placement, err
+	}
+	for _, peer := range peers {
 		owners, unowned := inv.natOwners(to.Dst, peer, to.VirtualRouter)
 		for _, o := range owners {
 			r := to
@@ -139,12 +144,16 @@ func (inv *Inventory) natOwners(addr, peer traffic.AddressSet, vr string) ([]nat
 }
 
 // Only a physical next-hop handoff can extend source ownership to a transit firewall.
-func (inv *Inventory) natOrigins(scope query.Request, origins natArrivals) error {
+func (inv *Inventory) natOrigins(call context.Context, scope query.Request, origins natArrivals) error {
 	if scope.Src.IsEmpty() {
 		return nil
 	}
 	work := clusterAssignments{}
-	for _, peers := range inv.peerParts(scope.Dst) {
+	parts, err := inv.peerParts(call, scope.Dst)
+	if err != nil {
+		return err
+	}
+	for _, peers := range parts {
 		owners, _ := inv.natOwners(scope.Src, peers, scope.VirtualRouter)
 		for _, o := range owners {
 			p := Part{Src: o.set, Dst: peers, VirtualRouter: o.vr}
@@ -165,13 +174,13 @@ func (inv *Inventory) natOrigins(scope query.Request, origins natArrivals) error
 	}
 	var trace Trace
 	for _, cluster := range sortedKeys(work) {
-		c, err := inv.evaluate(cluster, work[cluster], scope)
+		c, err := inv.evaluate(call, cluster, work[cluster], scope)
 		if err != nil {
 			return err
 		}
 		trace.Crossings = append(trace.Crossings, c)
 	}
-	if err := inv.followPaths(&trace, work, scope); err != nil {
+	if err := inv.followPaths(call, &trace, work, scope); err != nil {
 		return err
 	}
 	for _, c := range trace.Crossings {
@@ -225,7 +234,7 @@ func (inv *Inventory) natLookupZones(m *member, ctx routingContext, addr traffic
 	return zones
 }
 
-func (inv *Inventory) natRequests(m *member, ctx routingContext, req query.Request) ([]query.Request, bool) {
+func (inv *Inventory) natRequests(call context.Context, m *member, ctx routingContext, req query.Request) ([]query.Request, bool) {
 	src, dst := inv.zonesOf(ctx, req.Src), inv.zonesOf(ctx, req.Dst)
 	if len(dst) > query.DefaultMaxPaths/len(src) {
 		return nil, true
@@ -235,7 +244,7 @@ func (inv *Inventory) natRequests(m *member, ctx routingContext, req query.Reque
 	for _, s := range src {
 		for _, d := range dst {
 			p := Part{Src: s.set, Dst: d.set, FromZone: s.zone, ToZone: d.zone, VirtualRouter: ctx.vr}
-			clean, issues, err := inv.boundParts(m, p, req, OwnershipDeclared)
+			clean, issues, err := inv.boundParts(call, m, p, req, OwnershipDeclared)
 			conflict = conflict || len(issues) > 0 || err != nil
 			for _, c := range clean {
 				out = append(out, c.request(req))

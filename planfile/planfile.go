@@ -55,6 +55,7 @@ type recipe struct {
 	Vendor   firemon.Vendor  `json:"vendor"`
 	Expected evidence.Digest `json:"expected"`
 	Active   bool            `json:"require_active,omitempty"`
+	Bypassed []string        `json:"bypassed_denies,omitempty"`
 	Steps    []design.Step   `json:"steps,omitempty"`
 	Findings []string        `json:"findings,omitempty"`
 	Analyzed time.Time       `json:"analyzed,omitzero"`
@@ -66,8 +67,8 @@ func (r *recipe) Validate() error {
 	if r == nil || !r.Vendor.Valid() || !r.Expected.Valid() {
 		return fmt.Errorf("%w: invalid vendor or expected fingerprint", ErrReview)
 	}
-	if r.Model != firemon.ModelVersion {
-		return fmt.Errorf("%w: reviewed with %d, current %d", ErrModelVersion, r.Model, firemon.ModelVersion)
+	if r.Model <= 0 || r.Model > firemon.ModelVersion {
+		return fmt.Errorf("%w: unsupported model %d", ErrModelVersion, r.Model)
 	}
 	if (len(r.Steps) == 0) == (len(r.Findings) == 0) || (len(r.Findings) == 0) != r.Analyzed.IsZero() {
 		return fmt.Errorf("%w: expected access steps or a dated cleanup selection", ErrReview)
@@ -172,6 +173,9 @@ func (r *recipe) prove(ctx context.Context, m model, at time.Time) (*design.Plan
 	if evidence.Digest(p.ExpectedFingerprint()) != r.Expected {
 		return nil, design.Script{}, fmt.Errorf("%w: predicted configuration", ErrReview)
 	}
+	if !slices.Equal(p.Bypassed, r.Bypassed) {
+		return nil, design.Script{}, fmt.Errorf("%w: affected deny rules", ErrReview)
+	}
 	s, err := m.platform.Render(p)
 	if err == nil {
 		err = ctx.Err()
@@ -220,7 +224,8 @@ func seal(ctx context.Context, fw *firemon.Firewall, platform platform.Platform,
 	if err := p.VerifyBeforeContext(ctx, fw, meta.Created); err != nil {
 		return change.Envelope{}, err
 	}
-	r := &recipe{Binding: binding, Source: source, Model: firemon.ModelVersion, Vendor: fw.Vendor(), Expected: evidence.Digest(p.ExpectedFingerprint()), Active: active || fw.HAEnabled(), Steps: p.Steps()}
+	r := &recipe{Binding: binding, Source: source, Model: firemon.ModelVersion, Vendor: fw.Vendor(), Expected: evidence.Digest(p.ExpectedFingerprint()),
+		Active: active || fw.HAEnabled(), Bypassed: slices.Clone(p.Bypassed), Steps: p.Steps()}
 	r.Findings, r.Analyzed = p.CleanupSelection()
 	if meta.ID == "" {
 		meta.ID = "firemon-" + string(r.Expected)
@@ -262,6 +267,19 @@ type Document struct {
 
 // Decode opens a single forward Firemon envelope without contacting a device.
 func Decode(data []byte) (*Document, error) {
+	d, err := Inspect(data)
+	if err != nil {
+		return nil, err
+	}
+	if err := d.CheckModel(); err != nil {
+		return nil, err
+	}
+	return d, nil
+}
+
+// Inspect verifies the original envelope, including historical reviews whose
+// policy model is too old for execution.
+func Inspect(data []byte) (*Document, error) {
 	if !json.Valid(data) {
 		return nil, fmt.Errorf("%w: invalid JSON document", ErrReview)
 	}
@@ -313,8 +331,22 @@ func (d *Document) Digest() evidence.Digest { return d.digest }
 // Vendor identifies the parser required by the reviewed plan.
 func (d *Document) Vendor() firemon.Vendor { return d.recipe.Vendor }
 
+// ModelVersion reports the interpretation used when the plan was reviewed.
+func (d *Document) ModelVersion() int { return d.recipe.Model }
+
+// CheckModel requires a review under the current policy interpretation.
+func (d *Document) CheckModel() error {
+	if model := d.ModelVersion(); model != firemon.ModelVersion {
+		return fmt.Errorf("%w: reviewed with %d, current %d", ErrModelVersion, model, firemon.ModelVersion)
+	}
+	return nil
+}
+
 // RequireActive reports whether execution needs positive HA role evidence.
 func (d *Document) RequireActive() bool { return d.recipe.Active }
+
+// BypassedDenies returns the explicit rules bypassed by the reviewed traffic.
+func (d *Document) BypassedDenies() []string { return slices.Clone(d.recipe.Bypassed) }
 
 // Script returns the command and rollback sequences as reviewed, including device transaction boundaries.
 func (d *Document) Script() change.Script { return d.plan.Script() }
@@ -333,6 +365,9 @@ func (d *Document) Replay(fw *firemon.Firewall, platform platform.Platform, at t
 
 // ReplayContext reproduces the approved change against the baseline and honors cancellation.
 func (d *Document) ReplayContext(ctx context.Context, fw *firemon.Firewall, platform platform.Platform, at time.Time) (*design.Plan, design.Script, error) {
+	if err := d.CheckModel(); err != nil {
+		return nil, design.Script{}, err
+	}
 	if fw == nil || at.IsZero() || evidence.Digest(fw.Fingerprint()) != d.Baseline() {
 		return nil, design.Script{}, fmt.Errorf("%w: baseline or execution time", ErrReview)
 	}

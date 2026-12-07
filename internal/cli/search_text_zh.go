@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"cmp"
 	"fmt"
 	"strings"
 	"time"
@@ -118,6 +119,10 @@ func (v reportView) summary(r searchReport) string {
 }
 
 // issueText translates access proof gaps for the operator.
+func coverageGapText(gap inventory.CoverageGap) string {
+	return issueText(access.ReviewIssue{Code: access.IncompleteEvidence, Detail: cmp.Or(gap.Detail, gap.Reason), Member: gap.Member, ClusterID: gap.ClusterID})
+}
+
 func issueText(issue access.ReviewIssue) string {
 	labels := map[access.IssueCode]string{
 		access.UnlocatedDomain: reviewDomain, access.UnknownOwnership: reviewCoverage,
@@ -159,6 +164,8 @@ func issueText(issue access.ReviewIssue) string {
 		switch issue.Detail {
 		case inventory.MissingActiveMember:
 			message = missingActiveText
+		case inventory.UnconfirmedHARole:
+			message = "同次采集未确认唯一活动成员，请核对主备配置与角色观测"
 		case "historical_context_unavailable":
 			message = "归档缺少核查所需的历史拓扑和解析上下文"
 		case "historical_model_version_unavailable":

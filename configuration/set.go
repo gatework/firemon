@@ -40,6 +40,8 @@ type Target struct {
 	TimeZone             string
 	PreferDeviceTimeZone bool
 	Services             firemon.ServiceBook
+	// HA is the role read on the same session as a collected configuration.
+	HA inventory.HAObservation
 }
 
 // Scope contains expected identities, including members without usable evidence.
@@ -95,6 +97,9 @@ func (s *SnapshotSet) MemberByHost(host netip.Addr) (Member, bool) {
 	return Member{}, false
 }
 
+// UsesObservedRoles reports whether the snapshot was collected with HA role probes.
+func (s *SnapshotSet) UsesObservedRoles() bool { return s.Origin == "collect" && s.ModelVersion >= 16 }
+
 // Validate the snapshot identity before resolving any paths.
 func (a Archive) check() error {
 	if a.CacheDir == "" || a.Environment == "" {
@@ -140,15 +145,16 @@ type viewRef struct {
 }
 
 type modelRef struct {
-	Views            []viewRef           `json:"views,omitempty"`
-	TopologyDeclared bool                `json:"topology_declared,omitempty"`
-	DeviceID         string              `json:"device_id"`
-	Topology         yamlfile.Firewall   `json:"topology"`
-	TimeZone         string              `json:"timezone,omitempty"`
-	Services         firemon.ServiceBook `json:"service_overrides,omitempty"`
-	Digest           string              `json:"model_sha256,omitempty"`
-	Fingerprint      string              `json:"fingerprint,omitempty"`
-	Issue            string              `json:"issue,omitempty"`
+	Views            []viewRef               `json:"views,omitempty"`
+	TopologyDeclared bool                    `json:"topology_declared,omitempty"`
+	DeviceID         string                  `json:"device_id"`
+	Topology         yamlfile.Firewall       `json:"topology"`
+	TimeZone         string                  `json:"timezone,omitempty"`
+	Services         firemon.ServiceBook     `json:"service_overrides,omitempty"`
+	Digest           string                  `json:"model_sha256,omitempty"`
+	Fingerprint      string                  `json:"fingerprint,omitempty"`
+	Issue            string                  `json:"issue,omitempty"`
+	HA               inventory.HAObservation `json:"ha_observation,omitzero"`
 }
 
 func (s *SnapshotSet) inventory() error {
@@ -158,30 +164,34 @@ func (s *SnapshotSet) inventory() error {
 		return err
 	}
 	var fleet []inventory.Member
+	var expected []inventory.Membership
 	var selected yamlfile.File
 	for _, m := range s.Members {
+		f := m.Topology
+		member := f.Membership()
+		member.DeviceID, member.Host = m.Device.ID, m.Device.Mgmt.String()
+		member.ObservedHA = m.Evidence.HA
+		expected = append(expected, member)
 		if m.Config == nil {
 			continue
 		}
-		f := m.Topology
-		if !roster.PolicyCandidate(f.Name) {
+		if !s.UsesObservedRoles() && !roster.PolicyCandidate(f.Name) {
 			continue
 		}
 		selected.Firewalls = append(selected.Firewalls, f)
-		fleet = append(fleet, inventory.Member{Name: f.Name, Host: m.Device.Mgmt.String(), Cluster: f.Cluster, DeclaredRole: f.Membership().DeclaredRole,
+		fleet = append(fleet, inventory.Member{Name: f.Name, ID: m.Device.ID, Host: m.Device.Mgmt.String(), Cluster: f.Cluster, DeclaredRole: member.DeclaredRole,
 			DeclaredOwnershipOnly: f.DeclaredOwnershipOnly, HA: m.Config.HAEnabled, Firewall: m.Firewall, Evidence: m.Evidence, Naming: m.Platform.Naming, Capabilities: m.Platform.Capabilities})
 	}
 	zones, err := selected.ZoneBindings()
 	if err != nil {
 		return err
 	}
-	gaps := s.policyGaps(roster)
-	for _, cluster := range roster.Clusters() {
-		if roster.Primary(cluster) == "" {
-			gaps = append(gaps, inventory.CoverageGap{ClusterID: cluster, Reason: inventory.MissingActiveMember})
-		}
+	gaps := s.Gaps
+	if !s.UsesObservedRoles() {
+		gaps = s.policyGaps(roster)
 	}
-	s.Inventory, err = inventory.New(fleet, inventory.Options{Zones: zones, CoverageGaps: gaps, IgnoreOwnershipRoutes: s.Topology.IgnoreOwnershipRoutes, ExcludeRouteOwnership: s.Topology.ExcludeRouteOwnership})
+	s.Inventory, err = inventory.New(fleet, inventory.Options{ExpectedMembers: expected, Zones: zones, CoverageGaps: gaps, SealedRoles: s.UsesObservedRoles(),
+		IgnoreOwnershipRoutes: s.Topology.IgnoreOwnershipRoutes, ExcludeRouteOwnership: s.Topology.ExcludeRouteOwnership})
 	return err
 }
 

@@ -336,7 +336,7 @@ func TestHybridReviewSuppressesPhysicalChanges(t *testing.T) {
 	if err := os.WriteFile(snapshot, []byte(strings.Replace(string(cloud), `"protected": true`, `"protected": false`, 1)), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	args := []string{"search", "--device-config", path, "--src", "10.0.0.4", "--dst", "203.0.113.80", "--service", "443"}
+	args := []string{"search", "--device-config", path, "--src", "10.0.0.4", "--dst", "203.0.113.80", "--service", "443", "--override-deny"}
 	code, out, diag := runEnv(t, env, "", args...)
 	if code != 3 || !strings.Contains(out, "回退命令") {
 		t.Fatalf("physical control exit %d\n%s\n%s", code, out, diag)

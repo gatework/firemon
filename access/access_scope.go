@@ -74,7 +74,7 @@ func placementCuts(t inventory.Trace, request traffic.Space, domain string) iter
 			}
 		}
 		for _, in := range t.Inside {
-			if in.Domain == domain && !yield(traffic.Space{Src: in.Src, Dst: in.Dst, Service: request.Service}) {
+			if in.Domain == domain && !yield(in.Traffic(request.Service)) {
 				return
 			}
 		}
@@ -162,7 +162,7 @@ func ClientCoverage(t inventory.Trace, request traffic.Space, domain, applicatio
 	changed := make(map[string]traffic.Region)
 	for _, in := range t.Inside {
 		if in.Domain == domain {
-			missing = missing.Subtract(traffic.Space{Src: in.Src, Dst: in.Dst, Service: request.Service})
+			missing = missing.Subtract(in.Traffic(request.Service))
 		}
 	}
 	arrivals := arrivalsFor(t, request, domain)

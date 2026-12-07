@@ -23,30 +23,23 @@ func (o *options) openFirewallFleet(ctx context.Context, useTopology, primaryOnl
 	if err != nil {
 		return nil, nil, err
 	}
-	configs, err := netconnector.OpenConfigurations(ctx, o.deps.layout(), *o.fleetProfile())
+	configs, err := netconnector.OpenRoleConfigurations(ctx, o.deps.layout(), *o.fleetProfile())
 	if err != nil {
 		return nil, nil, err
 	}
 	devices := configs.Inventory.All()
-	var entries []yamlfile.Firewall
-	if useTopology || primaryOnly {
-		entries, err = o.topologyEntries()
-		if err != nil {
-			return nil, nil, err
+	entries, err := o.fleetTopology(devices, useTopology, primaryOnly)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(entries) == 0 && len(o.policyGaps) > 0 {
+		if err := o.rememberRoster(nil, devices); err != nil {
+			return nil, nil, &usageError{err}
 		}
-		if primaryOnly && len(entries) > 0 {
-			entries, err = o.policyMembers(entries, devices)
-			if err != nil {
-				return nil, nil, err
-			}
-			if len(entries) == 0 && len(o.policyGaps) > 0 {
-				return configs, nil, nil
-			}
-			useTopology = true
-		}
+		return configs, nil, nil
 	}
 	var bindings map[int]yamlfile.Firewall
-	if useTopology {
+	if useTopology || len(entries) > 0 {
 		bindings, err = bindTopologyDevices(devices, entries)
 		if err != nil {
 			return nil, nil, &usageError{err}
@@ -69,7 +62,61 @@ func (o *options) openFirewallFleet(ctx context.Context, useTopology, primaryOnl
 	if len(targets) == 0 && len(o.policyGaps) == 0 {
 		return nil, nil, &usageError{fmt.Errorf("设备清单中没有符合选择条件的防火墙，请核对 --select、--exclude 和设备平台")}
 	}
+	if err := o.rememberRoster(targets, devices); err != nil {
+		return nil, nil, &usageError{err}
+	}
 	return configs, targets, nil
+}
+
+func (o *options) fleetTopology(devices []device.Device, useTopology, primaryOnly bool) ([]yamlfile.Firewall, error) {
+	if !useTopology && !primaryOnly {
+		return nil, nil
+	}
+	entries, err := o.topologyEntries()
+	if err != nil || len(entries) == 0 || !primaryOnly || o.read.Live {
+		return entries, err
+	}
+	return o.policyMembers(entries, devices)
+}
+
+func (o *options) rememberRoster(targets []firewallTarget, devices []device.Device) error {
+	if o.topology == nil {
+		return nil
+	}
+	cluster := map[string]string{}
+	for _, f := range o.topology.Firewalls {
+		cluster[f.Name] = f.Membership().ClusterName()
+	}
+	selected := map[string]bool{}
+	for _, t := range targets {
+		selected[cluster[t.name]] = true
+	}
+	for _, gap := range o.policyGaps {
+		selected[gap.ClusterID] = true
+	}
+	bindings, err := topologyDeviceBindings(devices, o.topology.Firewalls)
+	if err != nil {
+		return err
+	}
+	physical := map[string]device.Device{}
+	for i, f := range bindings {
+		physical[f.Name] = devices[i]
+	}
+	o.expectedMembers = nil
+	o.expectedDevices = nil
+	for _, f := range o.topology.Firewalls {
+		m := f.Membership()
+		if selected[m.ClusterName()] {
+			d := physical[f.Name]
+			m.DeviceID, m.Host = d.ID, f.Host
+			if d.Mgmt.IsValid() {
+				m.Host = d.Mgmt.String()
+				o.expectedDevices = append(o.expectedDevices, d)
+			}
+			o.expectedMembers = append(o.expectedMembers, m)
+		}
+	}
+	return nil
 }
 
 func bindTopologyDevices(devices []device.Device, entries []yamlfile.Firewall) (map[int]yamlfile.Firewall, error) {

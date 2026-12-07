@@ -60,9 +60,13 @@ func (inv *Inventory) SuggestZones() []Suggestion {
 		m := inv.primary(cluster)
 		if m == nil {
 			// A standby can provide zone evidence without supplying policy.
-			m = inv.byName[group.members[0].Name]
+			for _, entry := range group.members {
+				if m = inv.byName[entry.Name]; m != nil {
+					break
+				}
+			}
 		}
-		if !m.fw.Bridges() || inv.declared(cluster) {
+		if m == nil || !m.fw.Bridges() || inv.declared(cluster) {
 			continue
 		}
 		s := suggestFor(m.fw)

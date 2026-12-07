@@ -28,7 +28,7 @@ func TestSearch_Operations(t *testing.T) {
 		want   []string
 		absent string
 	}{
-		{"a rule placed before a deny carries its risk", []string{"search", "-v", "--src", "203.0.113.9", "--dst", "10.0.0.5", "--service", "tcp/80"}, cli.ExitNotAllowed, []string{"风险："}, ""},
+		{"a rule placed before a deny carries its risk", []string{"search", "-v", "--src", "203.0.113.9", "--dst", "10.0.0.5", "--service", "tcp/80", "--override-deny"}, cli.ExitNotAllowed, []string{"风险："}, ""},
 		{"temporary access expires on the device", []string{"search", "--src", "10.0.0.5", "--dst", "203.0.113.208", "--service", "tcp/80", "--until", "2026-12-31", "-vv"},
 			cli.ExitNotAllowed, []string{"expire-time 12/31/2026 23:59:00", "时间：有效期 至 2026-12-31"}, ""},
 		{"an end in the past is refused", []string{"search", "--src", "10.0.0.5", "--dst", "203.0.113.208", "--service", "tcp/80", "--until", "2026-01-01"}, cli.ExitUsage, []string{"已经过去"}, ""},
@@ -202,7 +202,7 @@ func TestSearch_BatchRuleIDs(t *testing.T) {
 // block-bad. The proposal for the latter must never look like current access.
 func TestSearch_MixedSourceOutputLevels(t *testing.T) {
 	t.Parallel()
-	args := []string{"search", fixtureDeviceConfig, paloaltoConf, "--src", "203.0.113.9,192.0.2.7", "--dst", "198.51.100.80", "--service", "80", "--name", "REQ-MIXED"}
+	args := []string{"search", fixtureDeviceConfig, paloaltoConf, "--src", "203.0.113.9,192.0.2.7", "--dst", "198.51.100.80", "--service", "80", "--name", "REQ-MIXED", "--override-deny"}
 	code, out, diag := run(t, "", append(args, "--json")...)
 	var ticket struct {
 		Firewalls []struct {
@@ -480,6 +480,8 @@ func TestSearchAccessAndChangeViews(t *testing.T) {
 			flags := []string{"--format", format}
 			if access {
 				flags = append(flags, "--no-design")
+			} else {
+				flags = append(flags, "--override-deny")
 			}
 			code, out, diag := run(t, "", slices.Concat(args, flags)...)
 			if code != cli.ExitNotAllowed || diag != "" {

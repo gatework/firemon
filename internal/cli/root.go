@@ -10,8 +10,10 @@ import (
 
 	"github.com/gatework/firemon"
 	"github.com/gatework/firemon/configuration"
+	"github.com/gatework/firemon/intake"
 	"github.com/gatework/firemon/inventory"
 	"github.com/gatework/netops/cli/cachecmd"
+	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/store/snapshot"
 
 	nbootstrap "github.com/gatework/netops/bootstrap"
@@ -84,7 +86,15 @@ func Run(ctx context.Context, args []string, deps Deps) (exitCode int) {
 	if o.readErr != nil && (err == nil || errors.Is(err, errNotAllowed) || errors.Is(err, errUndecided)) {
 		err = o.readErr
 	}
-	if read, ok := errors.AsType[*evidenceReadError](err); ok {
+	if input, ok := errors.AsType[*intake.InputError](err); ok {
+		jsonOutput, _ := cmd.Flags().GetBool("json")
+		format, _ := cmd.Flags().GetString("format")
+		if (jsonOutput || format == "json") && !errors.Is(input, intake.ErrAmbiguousService) {
+			err = errors.Join(err, writeResult(cmd, struct {
+				Notes []intake.Note `json:"notes"`
+			}{input.Notes}, nil))
+		}
+	} else if read, ok := errors.AsType[*evidenceReadError](err); ok {
 		jsonOutput, _ := cmd.Flags().GetBool("json")
 		format, _ := cmd.Flags().GetString("format")
 		dump, _ := cmd.Flags().GetBool("dump")
@@ -161,6 +171,9 @@ type options struct {
 	fleetEvidence    []readEvidence
 	missingConfigs   []string
 	policyGaps       []inventory.CoverageGap
+	fleetReviewGaps  []inventory.CoverageGap
+	expectedMembers  []inventory.Membership
+	expectedDevices  []device.Device
 	read             ncli.ReadOptions
 	readErr          error
 	profile          *nbootstrap.Environment
@@ -314,6 +327,7 @@ func (o *options) load(ctx context.Context) (workflow.Loaded, bootstrap.Platform
 		return workflow.Loaded{}, p, err
 	}
 	src := workflow.Source{Platform: p, File: o.file, Host: o.device.host, Now: o.deps.Now}
+	var role inventory.HAObservation
 	if o.file == "" {
 		if o.read.Offline {
 			return workflow.Loaded{}, p, &usageError{errors.New("--offline 需要配置备份、快照或环境缓存")}
@@ -322,11 +336,16 @@ func (o *options) load(ctx context.Context) (workflow.Loaded, bootstrap.Platform
 		if err != nil {
 			return workflow.Loaded{}, p, err
 		}
-		raw, err = client.RunningConfig(ctx)
-		if err != nil {
+		if o.read.Live {
+			raw, role.Role, role.ObservedAt, err = client.RunningConfigWithRole(ctx)
+		} else {
+			raw, err = client.RunningConfig(ctx)
+		}
+		if err != nil && raw == "" {
 			return workflow.Loaded{}, p, err
 		}
 	}
 	loaded, err := o.parseSource(ctx, src, raw, o.timezone)
+	loaded.Evidence.HA = role
 	return loaded, p, err
 }

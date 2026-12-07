@@ -2,6 +2,7 @@ package design
 
 import (
 	"cmp"
+	"context"
 	"errors"
 	"fmt"
 	"slices"
@@ -21,7 +22,7 @@ var (
 
 // verify applies changes to a copy of the configuration and checks the
 // plan's guarantees for each need.
-func (p *Planner) verify(changes []Change, intent Intent, needs []accessGap, at time.Time) error {
+func (p *Planner) verify(ctx context.Context, changes []Change, intent Intent, needs []accessGap, at time.Time) error {
 	cfg := p.fw.Config()
 	if err := applyChanges(cfg, changes); err != nil {
 		return err
@@ -33,19 +34,24 @@ func (p *Planner) verify(changes []Change, intent Intent, needs []accessGap, at 
 	if err := p.checkScope(after, needs, intent); err != nil {
 		return err
 	}
-	res, err := p.engine(after, intent).Query(intent.Request(at))
+	res, err := p.engine(after, intent).QueryContext(ctx, intent.proofRequest(at))
 	if err != nil {
 		return err
 	}
+	if res.Incomplete || len(res.ConfigurationGaps) > 0 {
+		return ErrUnverifiable
+	}
+	return checkAccessGaps(res, needs)
+}
+
+func checkAccessGaps(res *query.Result, needs []accessGap) error {
 	for _, n := range needs {
-		permitted := permittedOn(res, n.from, n.to)
-		if !n.trafficToPermit.SubtractRegion(permitted).IsEmpty() {
+		anyPermit, allPermit := policyPermits(res, n.from, n.to)
+		if !n.trafficToPermit.SubtractRegion(allPermit).IsEmpty() {
 			return fmt.Errorf("%w on %s -> %s", ErrNeedNotOpened, n.from, n.to)
 		}
-		for _, s := range n.conflict.Spaces() {
-			if !permitted.Intersect(s).IsEmpty() {
-				return fmt.Errorf("%w on %s -> %s", ErrConflictOpened, n.from, n.to)
-			}
+		if slices.ContainsFunc(n.conflict.Spaces(), anyPermit.Overlaps) {
+			return fmt.Errorf("%w on %s -> %s", ErrConflictOpened, n.from, n.to)
 		}
 	}
 	return nil
@@ -162,39 +168,21 @@ func scopeOf(needs []accessGap, r *firemon.SecurityRule) (traffic.Region, bool) 
 	return traffic.Region{}, false
 }
 
-// permittedOn returns the permitted policy space of one zone pair.
-func permittedOn(res *query.Result, from, to string) traffic.Region {
-	var out traffic.Region
+// policyPermits distinguishes a permit on any path from a permit on every
+// path carrying the same policy packet between these zones.
+func policyPermits(res *query.Result, from, to string) (anyPermit, allPermit traffic.Region) {
+	var allowed, unsettled traffic.Region
 	for i := range res.Paths {
 		path := &res.Paths[i]
 		if path.From != from || path.To != to {
 			continue
 		}
-		out = out.Union(path.Region(query.OutcomePermit))
+		permit := path.Region(query.OutcomePermit)
+		allowed = allowed.Union(permit)
+		unsettled = unsettled.Union(traffic.NewRegion(path.Policy).SubtractRegion(permit))
 	}
-	return out
+	return allowed, allowed.SubtractRegion(unsettled)
 }
 
 // narrowing reports issue kinds that only narrow a rule within its
 // address and service match.
-func narrowing(k firemon.IssueKind) bool {
-	return k == firemon.IssueKindApplication || k == firemon.IssueKindURLCategory || k == firemon.IssueKindUser
-}
-
-// onlyNarrowDenies reports whether the rules that may match first are deny
-// rules that only add criteria the model cannot see, such as applications,
-// URL categories or users: they block specific applications or users
-// within any traffic, and a permit for the rest is what the intent asks.
-func onlyNarrowDenies(rules []*firemon.SecurityRule) bool {
-	for _, r := range rules {
-		if r.Action() != firemon.ActionDeny {
-			return false
-		}
-		for _, is := range r.Issues() {
-			if !narrowing(is.Kind) {
-				return false
-			}
-		}
-	}
-	return len(rules) > 0
-}

@@ -2,6 +2,7 @@ package intake
 
 import (
 	"errors"
+	"fmt"
 	"slices"
 
 	"github.com/gatework/firemon"
@@ -22,6 +23,15 @@ var (
 	// ErrAmbiguousService reports conflicting definitions for one requested name.
 	ErrAmbiguousService = errors.New("intake: service name has conflicting definitions")
 )
+
+// InputError retains the invalid items alongside the parse errors.
+type InputError struct {
+	Notes []Note
+	cause error
+}
+
+func (e *InputError) Error() string { return e.cause.Error() }
+func (e *InputError) Unwrap() error { return e.cause }
 
 // Options tells Parse how to read names. The zero value reads only
 // addresses, ports and protocols.
@@ -56,8 +66,8 @@ func (r Request) Scope() firemon.Scope {
 	return firemon.Scope{Src: r.Src, Dst: r.Dst, Service: r.Service, DstDomains: r.DstDomains, Applications: r.Applications}
 }
 
-// Parse reads the source, destination and service fields. An invalid or
-// ambiguous item fails the request. The returned notes identify how each
+// Parse reads the source, destination and service fields. An invalid,
+// unsupported or ambiguous item fails the request. The returned notes identify how each
 // item was handled even when a field yields nothing usable.
 func Parse(src, dst, service string, opts Options) (Request, error) {
 	var folded []Note
@@ -82,10 +92,18 @@ func Parse(src, dst, service string, opts Options) (Request, error) {
 		req.Service = traffic.AnyService()
 	}
 	var errs []error
-	if slices.ContainsFunc(req.Notes, func(n Note) bool { return n.Code == CodeAmbiguousService }) {
-		errs = append(errs, ErrInvalidItem, ErrAmbiguousService)
-	} else if slices.ContainsFunc(req.Notes, func(n Note) bool { return n.Code == CodeInvalid || n.Code == CodeUnknownApplication }) {
-		errs = append(errs, ErrInvalidItem)
+	var rejected []Note
+	for _, n := range req.Notes {
+		switch n.Code {
+		case CodeAmbiguousService:
+			errs = append(errs, fmt.Errorf("%w: %s %q: %w", ErrInvalidItem, n.Field, n.Input, ErrAmbiguousService))
+			rejected = append(rejected, n)
+		case CodeInvalid, CodeUnsupported, CodeUnknownApplication:
+			errs = append(errs, fmt.Errorf("%w: %s %q (%s)", ErrInvalidItem, n.Field, n.Input, n.Code))
+			rejected = append(rejected, n)
+		case CodeUnset, CodeMasked, CodeMask, CodeShortRange, CodeWildcard, CodeDomain, CodeDefaultTCP, CodeInheritedProtocol,
+			CodeServiceName, CodeApplication, CodeDuplicate, CodeFullWidth, CodeNetworkHost:
+		}
 	}
 	if req.Src.IsEmpty() {
 		errs = append(errs, ErrNoSource)
@@ -99,5 +117,9 @@ func Parse(src, dst, service string, opts Options) (Request, error) {
 	if !req.Src.IsEmpty() && !req.Dst.IsEmpty() && len(req.DstDomains) == 0 && !req.Src.SharesFamily(req.Dst) {
 		errs = append(errs, ErrFamilyMismatch)
 	}
-	return req, errors.Join(errs...)
+	err := errors.Join(errs...)
+	if len(rejected) > 0 {
+		err = &InputError{Notes: rejected, cause: err}
+	}
+	return req, err
 }

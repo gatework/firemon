@@ -50,7 +50,10 @@ func (inv *Inventory) LookupNAT(ctx context.Context, request NATQuery) (NATResul
 		return NATResult{}, errors.New("inventory: NAT lookup requires an address")
 	}
 	scope := query.Request{Src: request.Source, Dst: request.Destination, Service: request.Service, VirtualRouter: request.VirtualRouter}
-	placement, err := inv.placeNAT(request.Address, scope)
+	placement, err := inv.placeNAT(ctx, request.Address, scope)
+	if errors.Is(err, errEvaluationLimit) {
+		return NATResult{Mappings: []MemberNATResult{}, CoverageGaps: []CoverageGap{{Reason: EvaluationLimit, Detail: err.Error()}}}, nil
+	}
 	if err != nil {
 		return NATResult{}, err
 	}
@@ -63,6 +66,11 @@ func (inv *Inventory) LookupNAT(ctx context.Context, request NATQuery) (NATResul
 			continue
 		}
 		m := inv.primary(cluster)
+		if gaps := m.fw.EvaluationGaps(); len(gaps) > 0 {
+			result.CoverageGaps = append(result.CoverageGaps, CoverageGap{ClusterID: cluster, Member: m.name,
+				Reason: IncompleteConfiguration, VirtualSystem: m.fw.VirtualSystem(), Detail: gaps[0].Reason, Evidence: m.evidence})
+			continue
+		}
 		routers := query.NATLookupRouters(m.fw)
 		if scope.VirtualRouter != "" {
 			if !slices.Contains(routers, scope.VirtualRouter) {
@@ -85,7 +93,10 @@ func (inv *Inventory) collectMemberNAT(ctx context.Context, result *NATResult, m
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		entries := inv.lookupNAT(m, m.context(vr), request.Address, scope, placement)
+		entries, err := inv.lookupNAT(ctx, m, m.context(vr), request.Address, scope, placement)
+		if err != nil {
+			return err
+		}
 		for _, entry := range entries {
 			entry.ObjectLines = m.fw.NATObjectSource(entry.Rule, entry.Static)
 			for _, match := range entry.FirstMatches {

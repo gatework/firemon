@@ -26,11 +26,13 @@ type Result struct {
 	DisabledDenies []string `json:"disabled_denies,omitempty"`
 	// DisabledNATs lists active source translations the target omits or keeps disabled.
 	DisabledNATs []string `json:"disabled_nats,omitempty"`
+	// ReviewIssues explains which fidelity differences affect cutover.
+	ReviewIssues []ReviewIssue `json:"review_issues,omitempty"`
 }
 
 // NeedsReview reports whether the generated commands require operator intervention before cutover.
 func (r Result) NeedsReview() bool {
-	return len(r.DisabledDenies) != 0 || len(r.DisabledNATs) != 0 || r.ReadbackIssue != ""
+	return len(r.ReviewIssues) != 0 || len(r.DisabledDenies) != 0 || len(r.DisabledNATs) != 0 || r.ReadbackIssue != ""
 }
 
 // Count returns the number of items of a fidelity.

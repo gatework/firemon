@@ -169,43 +169,7 @@ func (d *Deployer) execute(ctx context.Context, req Request, p *checkedPlan) (Re
 	journal := d.journal.Execution(p.meta.ID, p.target.ID)
 	opErr, closeErr := d.open(ctx, func(ctx context.Context, s Session) error {
 		step := &progress{store: d.journal, journal: journal, receipt: &r, session: s, plan: p, publication: req.Publication}
-		p.checkTarget = func(fw *firemon.Firewall, haEnabled bool) error {
-			if err := p.plan.VerifyBeforeContext(ctx, fw, p.now()); err != nil {
-				return failure.Wrap(failure.CodeDrifted, "deploy", err)
-			}
-			p.requireActive = p.requireActive || haEnabled
-			return step.active(ctx, req.Device, p.requireActive)
-		}
-		p.verifyResult = func(fw *firemon.Firewall) error { return p.plan.VerifyResultContext(ctx, fw, p.now()) }
-		transport, err := p.transport(s, req.UnversionedPAN, &r)
-		if err != nil {
-			return err
-		}
-		step.read = transport.Read
-		rec, err := apply.Run(ctx, apply.Request[*firemon.Firewall]{
-			Mode: apply.ModeExecute, Plan: p, Session: transport, Journal: step, Now: d.now,
-		})
-		if rec.Status != "" {
-			r.Record = rec
-		}
-		if p.verified == transport.normalized {
-			p.observed = transport.raw
-		}
-		if p.verified == nil {
-			if r.Snapshot == Pending {
-				r.Snapshot = Unconfirmed
-			}
-			if r.Archive == Pending {
-				r.Archive = Unconfirmed
-			}
-			return err
-		}
-		if err == nil {
-			err = step.save(ctx, req.Device, p.requireActive)
-		}
-		// The verified running state is observed independently of a startup
-		// save or the local journal checkpoint. Publish it even if either failed.
-		return errors.Join(err, step.publish(ctx, r.Persistence))
+		return d.runSession(ctx, req, step)
 	})
 	if r.Record.Status == "" {
 		if opErr == nil {
@@ -217,7 +181,7 @@ func (d *Deployer) execute(ctx context.Context, req Request, p *checkedPlan) (Re
 	if r.Record.Stage == "save" {
 		r.Record.Unconfirmed = true
 	}
-	r.ReportUnconfirmed = closeErr != nil
+	r.ReportUnconfirmed = r.ReportUnconfirmed || closeErr != nil
 	r.Record, closeErr = apply.Finalize(ctx, journal, r.Record, closeErr)
 	r.ReportUnconfirmed = r.ReportUnconfirmed || r.Record.Unconfirmed
 	r.Interrupted = failure.Cancelled(opErr)
@@ -229,6 +193,61 @@ func (d *Deployer) execute(ctx context.Context, req Request, p *checkedPlan) (Re
 		closeErr = errors.Join(closeErr, err)
 	}
 	return r, errors.Join(opErr, closeErr)
+}
+
+func (d *Deployer) runSession(ctx context.Context, req Request, step *progress) (runErr error) {
+	p, r := step.plan, step.receipt
+	p.checkTarget = func(fw *firemon.Firewall, haEnabled bool) error {
+		if err := p.plan.VerifyBeforeContext(ctx, fw, p.now()); err != nil {
+			return failure.Wrap(failure.CodeDrifted, "deploy", err)
+		}
+		p.requireActive = p.requireActive || haEnabled
+		return step.active(ctx, req.Device, p.requireActive)
+	}
+	p.verifyResult = func(fw *firemon.Firewall) error { return p.plan.VerifyResultContext(ctx, fw, p.now()) }
+	transport, err := p.transport(step.session, req.UnversionedPAN, r)
+	if err != nil {
+		return err
+	}
+	step.transport = transport
+	defer func() {
+		if err := transport.closeCandidate(ctx); err != nil {
+			r.ReportUnconfirmed = true
+			runErr = errors.Join(runErr, err)
+		}
+	}()
+	if transport.candidateBody != nil {
+		if err := p.guardCandidate(ctx, transport); err != nil {
+			return err
+		}
+	}
+	rec, err := apply.Run(ctx, apply.Request[*firemon.Firewall]{
+		Mode: apply.ModeExecute, Plan: p, Session: transport, Journal: step, Now: d.now,
+	})
+	if rec.Status != "" {
+		r.Record = rec
+	}
+	if p.verified == transport.normalized {
+		p.observed = transport.raw
+	}
+	if p.verified == nil {
+		if r.Snapshot == Pending {
+			r.Snapshot = Unconfirmed
+		}
+		if r.Archive == Pending {
+			r.Archive = Unconfirmed
+		}
+		if r.ObjectIndex == Pending {
+			r.ObjectIndex = Unconfirmed
+		}
+		return err
+	}
+	if err == nil {
+		err = step.save(ctx, req.Device, p.requireActive)
+	}
+	// The verified running state is observed independently of a startup
+	// save or the local journal checkpoint. Publish it even if either failed.
+	return errors.Join(err, step.publish(ctx, r.Persistence))
 }
 
 // checkedPlan adapts a design plan to apply.Plan.
@@ -314,17 +333,8 @@ func (p *checkedPlan) Commands() []change.Command {
 
 // Precheck implements apply.Plan: the device must still be the baseline.
 func (p *checkedPlan) Precheck(fw *firemon.Firewall) (change.Readiness, error) {
-	if fw == nil {
-		return 0, firemon.ErrInvalidConfig
-	}
-	if fw.Vendor().PlatformKey() != p.target.Platform {
-		return 0, failure.New(failure.CodeInvalid, "deploy: running configuration belongs to a different platform")
-	}
-	if fw.Fingerprint() != p.plan.Baseline {
-		return 0, failure.Wrap(failure.CodeDrifted, "deploy", ErrDrift)
-	}
-	if fw.VirtualSystem() != "" {
-		return 0, failure.New(failure.CodeInvalid, "deploy: change commands require the default virtual system")
+	if err := p.checkConfig(fw); err != nil {
+		return 0, err
 	}
 	if err := p.checkTarget(fw, fw.HAEnabled()); err != nil {
 		return 0, err
@@ -348,6 +358,37 @@ func (p *checkedPlan) Verify(_, fw *firemon.Firewall) (evidence.Digest, error) {
 	}
 	p.verified = fw
 	return fingerprint(fw.Fingerprint()), nil
+}
+
+// A read-only namespace and baseline check still applies to transports that
+// do not support candidate writes.
+func (p *checkedPlan) guardCandidate(ctx context.Context, s *readSession) error {
+	if _, ok := s.Session.(GuardedCandidateSession); !ok {
+		fw, err := s.Read(ctx)
+		if err != nil {
+			return err
+		}
+		if err := p.checkConfig(fw); err != nil {
+			return err
+		}
+	}
+	return s.lockCandidate(ctx)
+}
+
+func (p *checkedPlan) checkConfig(fw *firemon.Firewall) error {
+	if fw == nil {
+		return firemon.ErrInvalidConfig
+	}
+	if fw.Vendor().PlatformKey() != p.target.Platform {
+		return failure.New(failure.CodeInvalid, "deploy: running configuration belongs to a different platform")
+	}
+	if fw.Fingerprint() != p.plan.Baseline {
+		return failure.Wrap(failure.CodeDrifted, "deploy", ErrDrift)
+	}
+	if fw.VirtualSystem() != "" {
+		return failure.New(failure.CodeInvalid, "deploy: change commands require the default virtual system")
+	}
+	return nil
 }
 
 // fingerprint returns a firemon fingerprint as a digest, hashing it when it

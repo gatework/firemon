@@ -40,7 +40,7 @@ firemon audit --plan --environment lab --offline --cluster LAB-EDGE --output ./c
 
 The inventory locates each part of the request by protected networks, zone bindings and routing. The report identifies the HA member whose configuration was assessed, the first deciding rule for each part, NAT, and traffic that needs confirmation. An L3 binding that conflicts with a determinate route requires confirmation for the affected addresses.
 
-For missing access, the planner prices each eligible existing rule by the actual new objects, group members and rule references. At equal cost it prefers matching endpoints, logging, then device order. It verifies the selected change against the exact traffic and requested schedule. A new rule logs at session start and end by default. Use `--no-log` to disable logging or `log_setting` to select a PAN-OS forwarding profile.
+For missing access, the planner prices each eligible existing rule by the actual new objects, group members and rule references. At equal cost it prefers matching endpoints, logging, then device order. It verifies the selected change against the exact traffic and requested schedule. Explicit business denies require `--override-deny` for a single request. The approval binds the affected deny IDs, traffic and any requested validity window. An unresolved condition on a potentially matching deny requires review. A new rule logs at session start and end by default. Use `--no-log` to disable logging or `log_setting` to select a PAN-OS forwarding profile.
 
 A five-tuple is identified as the standard application of its ports (tcp/22 is SSH), and rules for other applications do not match it. Rules by user, URL category or domain name, and scheduled rules inactive at the query time, are taken not to match. Each such assumption is listed under 前提 together with what it would change (ADR 0017). Use `--service app:SSH` when the application is different, `--user` and `--url-category` to settle those criteria, or `--strict` for the conservative reading. The default text and Markdown reports list each matched permit or deny rule in device order, with its original configuration and the client source, destination and service that matched it. Each device section then shows proposed edits or insertions, risks, and verified forward and rollback commands. Terminal command blocks have a four-space margin and preserve native indentation. Markdown and exported scripts retain the original command text. A request with both verified changes and unresolved flows lists the affected traffic separately.
 
@@ -55,6 +55,8 @@ firemon search --format markdown ...       # paste into the ticket; --format jso
 ```
 
 In a batch, a later ticket may use a verified rule or translation from an earlier ticket, including an earlier ticket with a pending scope. Its verdict names the prerequisites in `depends_on`. Each device gets one combined script replayed against its original baseline. In JSON the first contributing row carries the script and its `script_ticket_lines`, using the physical CSV line numbers. Each contributing row names the same device approval in `artifact` when exported.
+
+An unsupported address or service rejects the entire request or CSV row. Valid rows continue independently. In JSON, `resolutions` describes exact client traffic on the evaluated device and names the deciding or proposed rule. The strategy can be `satisfied`, `extend_rule`, `new_rule`, `review_required`, `no_firewall`, or `nat_change`. A read-only query can also return `change_required`. The field covers the full request on every flow page.
 
 Every planned change is graded for risk:
 - any address, or a network wider than /16;
@@ -129,6 +131,8 @@ Each run reads the current configurations over SSH with up to eight simultaneous
 
 A failed read returns a nonzero exit status even when an older configuration is available. The next search can use each successful observation immediately.
 
+For an HA group, `search --live` selects the unique active member from roles observed on the configuration sessions. An incomplete roster or ambiguous roles require review. A collected snapshot preserves those observations for offline analysis. File imports use the declared roles. `snapshot --show` displays the roster and both role sources.
+
 With a Firemon topology and a standalone `swtele.yml`, Firemon uses the device inventory named by swtele's `inventory` setting. It collects only the physical members listed in the topology, including HA peers. It matches stable device IDs, hostnames or management addresses, including the `name-IP` form. Credentials come from the process environment or the private `~/.gatework/.env` file (mode `0600`). Set `NC_DEVICE_USERNAME` and `NC_DEVICE_PASSWORD`, or their platform-specific equivalents. The default SSH policy verifies the host key against `~/.ssh/known_hosts`.
 
 To select a separate environment, use `--environment lab`, set `environment: lab` in `firemon.yml`, or export `GATEWORK_ENVIRONMENT=lab`. Firemon also recognizes `~/.gatework/environments/default.yml`. Collection includes all supported firewalls in that environment. Use `--topology FILE` to collect only registered members, or narrow the selection with `--select` and `--exclude`.
@@ -199,7 +203,7 @@ Built-in services differ by vendor, model and release. `firemon config --service
 
 Addresses accept `10.0.0.1`, `10.0.0.0/24`, `10.0.0.1-10.0.0.9` and `any`; services accept `tcp/443`, `udp/53`, `tcp/8000-8010`, `icmp`, `icmp/8`, `89` and `any`, comma separated. Transparent (layer-2) firewalls take zones from the inventory bindings, or from `--from-zone` and `--to-zone`, because routing cannot derive them.
 
-`migrate` summarizes fidelity, disabled deny rules and target readback on the first screen. Exit 4 asks for review of a disabled deny or a readback issue. Use `-v` for each difference, `-vv` for the complete command sequence, or `--json` for the structured report. With any output mode, `--output DIR` saves both the full script and the detailed report.
+`migrate` summarizes fidelity, effective policy differences and target readback on the first screen. Exit 4 requires human review of material differences such as HA, default actions, forwarding, security policy or NAT. Use `-v` for each difference, `-vv` for the complete command sequence, or `--json` for the structured report. With any output mode, `--output DIR` saves both the full script and the detailed report.
 
 ## Reviewed deployments
 
@@ -221,7 +225,9 @@ From a configured lab environment, use an imported PAN-OS snapshot to generate a
 )
 ```
 
-`change --plan --plan-file FILE` reviews the exported change against the selected evidence and stores the plan. Inspect it with `change --show DIGEST`. During the change window use `change --apply DIGEST --confirm DIGEST` and retain the execution ID for `change --verify EXECUTION_ID`. Execution checks physical identity, required HA role, current configuration, and the exact reviewed commands. The receipt distinguishes dispatch, readback, persistence and uncertainty.
+`change --plan --plan-file FILE` reviews the exported change against the selected evidence and stores the plan. Inspect it with `change --show DIGEST`. Model 16 approvals use the current interpretation of forwarding and policy evidence. Earlier approvals and receipts stay readable. Applying a change requires a fresh review under the current model.
+
+During the change window, StoneOS operators can use `change --apply DIGEST --confirm DIGEST` and retain the execution ID for `change --verify EXECUTION_ID`. Execution checks physical identity, required HA role, current configuration and the exact reviewed commands. PAN-OS candidate execution requires device-native isolation and a clean candidate. With the bundled connector, review the generated commands for a manual PAN-OS change and collect the running configuration afterwards. The receipt reports writes, readback, persistence, configuration publication and object index readiness.
 
 The seven operational workflows and their acceptance criteria are described in the [运维生命周期与验收](docs/operations-lifecycle.md).
 

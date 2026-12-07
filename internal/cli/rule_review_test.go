@@ -30,7 +30,7 @@ func TestSearchRuleReview(t *testing.T) {
 		{"allowed", []string{fixtureDeviceConfig, hillstoneConf, "--src", "198.51.100.8,198.51.100.9", "--dst", "172.16.0.10", "--service", "tcp/443"}, cli.ExitOK,
 			[]string{`dst-addr "web-servers"`, `service "web"`},
 			[]string{"地址 web-servers = 172.16.0.10、172.16.0.20-172.16.0.29", "服务组 web = HTTP、HTTPS、TCP_8080", "服务 TCP_8080 = tcp/8080", "ID：1  名称：web-in  顺序：第 2 条", "应用：任意", "时间：永久", "日志：会话结束"}},
-		{"explicit deny and new policy", []string{fixtureDeviceConfig, paloaltoConf, "--src", "192.0.2.7", "--dst", "10.0.0.9", "--service", "tcp/443", "--name", "REQ-9"}, cli.ExitNotAllowed,
+		{"explicit deny and new policy", []string{fixtureDeviceConfig, paloaltoConf, "--src", "192.0.2.7", "--dst", "10.0.0.9", "--service", "tcp/443", "--name", "REQ-9", "--override-deny"}, cli.ExitNotAllowed,
 			[]string{"新增策略 REQ-9", "新策略排在拒绝策略 block-bad 之前", "set rulebase security rules block-bad source 192.0.2.0/24"},
 			[]string{"ID：block-bad  名称：block-bad  顺序：第 1 条", "服务 service-https = tcp/443", "日志：会话开始+会话结束"}},
 		{"existing policy extension", []string{fixtureDeviceConfig, hillstoneConf, "--file", batch}, cli.ExitNotAllowed,
@@ -286,7 +286,7 @@ func TestSearchShowsRequestedTupleBesideEachRule(t *testing.T) {
 	args := []string{"search", fixtureDeviceConfig, path, "--src", "10.0.0.5,10.0.0.19", "--dst", "172.16.0.20,172.16.0.60", "--service", "tcp/80,tcp/443", "--timezone", "UTC"}
 	for _, format := range []string{"text", "markdown"} {
 		for _, page := range [][]string{nil, {"--flow-page", "2"}} {
-			code, body, diag := run(t, "", slices.Concat(args, []string{"--format", format}, page)...)
+			code, body, diag := run(t, "", slices.Concat(args, []string{"--format", format, "--override-deny"}, page)...)
 			if code != cli.ExitNotAllowed || diag != "" {
 				t.Fatalf("%s %v: %d %s%s", format, page, code, body, diag)
 			}

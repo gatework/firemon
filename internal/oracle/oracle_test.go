@@ -383,3 +383,79 @@ func TestOracle_Corpus(t *testing.T) {
 		return r.agreed > 0 && mismatches == 0
 	})
 }
+
+func TestOracle_CompoundSpace(t *testing.T) {
+	t.Parallel()
+	v4 := netip.MustParseAddr("10.0.0.1")
+	v6 := netip.MustParseAddr("fd00::1")
+	window := firemon.TimeWindow{Start: at.Add(-time.Hour), End: at.Add(time.Hour)}
+	fw, err := firemon.Compile(&firemon.Config{
+		Vendor:    firemon.VendorHillstone,
+		Semantics: firemon.Semantics{InterzoneAction: firemon.ActionDeny},
+		AddressGroups: []firemon.AddressGroup{
+			{Name: "clients", Members: []string{"nested"}},
+			{Name: "nested", Entries: []firemon.AddressEntry{firemon.HostEntry(v4), firemon.HostEntry(v6)}},
+			{Name: "incomplete", Members: []string{"incomplete"}},
+		},
+		Rules: []firemon.SecurityRuleSpec{
+			{ID: "1", Action: firemon.ActionDeny, Window: window, Source: []firemon.AddressRef{firemon.NamedAddress("clients")},
+				ServiceEntries: []firemon.ServiceEntry{{Protocol: traffic.ProtocolTCP, Src: traffic.Port(3010), Dst: traffic.Port(443)}}},
+			{ID: "2", Action: firemon.ActionDeny, Source: []firemon.AddressRef{firemon.NamedAddress("incomplete")},
+				ServiceEntries: []firemon.ServiceEntry{{Protocol: traffic.ProtocolUDP, Src: traffic.AnyPort, Dst: traffic.Port(53)}}},
+			{ID: "3", Action: firemon.ActionPermit, Source: []firemon.AddressRef{firemon.NamedAddress("clients")}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srcs := []netip.Addr{v4, v4.Next(), v6, v6.Next()}
+	dsts := []netip.Addr{netip.MustParseAddr("198.51.100.9"), netip.MustParseAddr("2001:db8::9")}
+	var space traffic.Space
+	for _, src := range srcs {
+		space.Src = space.Src.Union(host(src))
+	}
+	for _, dst := range dsts {
+		space.Dst = space.Dst.Union(host(dst))
+	}
+	space.Service = traffic.AnyService()
+	engine := query.New(fw, query.Options{})
+	for _, when := range []time.Time{at, at.Add(2 * time.Hour)} {
+		path := engine.EvaluateApplicationContext(t.Context(), "inside", "outside", space, "", when)
+		for _, src := range srcs {
+			for _, dst := range dsts {
+				if src.Is4() != dst.Is4() {
+					continue
+				}
+				for _, svc := range []struct {
+					proto    traffic.Protocol
+					src, dst uint16
+				}{{traffic.ProtocolTCP, 3010, 443}, {traffic.ProtocolTCP, 3011, 443}, {traffic.ProtocolUDP, 3010, 53}} {
+					pkt := oracle.Packet{Src: src, Dst: dst, Protocol: svc.proto, SrcPort: svc.src, DstPort: svc.dst, From: path.From, To: path.To}
+					checkPartitionDecision(t, fw, path, pkt, when)
+				}
+			}
+		}
+	}
+}
+
+func checkPartitionDecision(t *testing.T, fw *firemon.Firewall, path query.Path, pkt oracle.Packet, when time.Time) {
+	t.Helper()
+	packet := traffic.Space{Src: host(pkt.Src), Dst: host(pkt.Dst), Service: pkt.Service()}
+	want := oracle.Decide(fw, pkt, when)
+	action := outcome(want)
+	if !want.Settled() {
+		action = query.OutcomeUnknown
+	}
+	matches := 0
+	for _, d := range path.Decisions {
+		if d.Space.ContainsSpace(packet) {
+			matches++
+			if d.Rule != want.Rule || d.Outcome != action || !slices.Equal(ids(d.Possible), ids(want.Possible)) {
+				t.Errorf("packet %+v at %v: got %v/%s want %v/%s", pkt, when, name(d.Rule), d.Outcome, name(want.Rule), action)
+			}
+		}
+	}
+	if matches != 1 {
+		t.Errorf("got %d regions for packet %+v at %v", matches, pkt, when)
+	}
+}

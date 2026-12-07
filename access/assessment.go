@@ -88,6 +88,7 @@ type Assessment struct {
 	Trace inventory.Trace `json:"-"`
 
 	PendingScopes    []Scope       `json:"pending_scopes,omitempty"`
+	Resolutions      []Resolution  `json:"resolutions,omitempty"`
 	Notes            []intake.Note `json:"notes,omitempty"`
 	Excluded         Excluded      `json:"excluded"`
 	SharedProtection []string      `json:"shared_protection,omitempty"`

@@ -14,6 +14,7 @@ import (
 	"github.com/gatework/firemon"
 	"github.com/gatework/firemon/adapter/yamlfile"
 	"github.com/gatework/firemon/configuration"
+	"github.com/gatework/firemon/inventory"
 	"github.com/gatework/netops/cache"
 	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/evidence"
@@ -90,6 +91,36 @@ type readFunc func(context.Context, device.Device, cache.Mode) (archive.Observat
 
 func (f readFunc) Read(ctx context.Context, d device.Device, mode cache.Mode) (archive.Observation, error) {
 	return f(ctx, d, mode)
+}
+
+func TestCollectedSnapshotKeepsObservedActiveMember(t *testing.T) {
+	t.Parallel()
+	at := time.Date(2026, time.November, 26, 3, 0, 0, 0, time.UTC)
+	reader := readFunc(func(_ context.Context, target device.Device, _ cache.Mode) (archive.Observation, error) {
+		return archive.Observation{Text: "hostname " + target.ID + "\n", RecordedAt: at, Receipt: &cache.Receipt{Device: target, Source: cache.SourceCollected}}, nil
+	})
+	targets := []configuration.Target{
+		{Device: device.Device{ID: "east", Platform: "hillstone", Mgmt: netip.MustParseAddr("192.0.2.10")},
+			Topology: yamlfile.Firewall{Name: "east", Cluster: "pair", Role: "active"},
+			HA:       inventory.HAObservation{Role: firemon.HARoleStandby, ObservedAt: at.Add(time.Second)}},
+		{Device: device.Device{ID: "west", Platform: "hillstone", Mgmt: netip.MustParseAddr("192.0.2.11")},
+			Topology: yamlfile.Firewall{Name: "west", Cluster: "pair", Role: "backup"},
+			HA:       inventory.HAObservation{Role: firemon.HARoleActive, ObservedAt: at.Add(time.Second)}},
+	}
+	a := configuration.Archive{CacheDir: t.TempDir(), Environment: "lab", Now: func() time.Time { return at }}
+	s, err := configuration.Collect(t.Context(), a, configuration.CollectionRequest{Scope: configuration.Scope{Targets: targets}}, reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sealed, err := a.OpenSnapshotSet(t.Context(), s.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	devices := sealed.Inventory.Devices("pair")
+	if len(devices) != 2 || devices[0].ID != "west" || !devices[0].Evaluated || devices[0].DeclaredRole != inventory.RoleBackup ||
+		devices[0].Evidence.HA != targets[1].HA || len(sealed.Inventory.CoverageGaps()) != 0 {
+		t.Fatalf("sealed roles %+v, gaps %+v", devices, sealed.Inventory.CoverageGaps())
+	}
 }
 
 func TestCollectUsesOnlyFreshObservations(t *testing.T) {

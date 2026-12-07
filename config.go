@@ -7,18 +7,36 @@ import (
 	"time"
 )
 
+// DiagnosticImpact identifies the part of the configuration a diagnostic affects.
+type DiagnosticImpact string
+
+// Diagnostic impacts identify the affected part of the configuration model.
+const (
+	DiagnosticInformational DiagnosticImpact = "informational"
+	DiagnosticObject        DiagnosticImpact = "object"
+	DiagnosticPolicy        DiagnosticImpact = "policy"
+	DiagnosticForwarding    DiagnosticImpact = "forwarding"
+)
+
 // Diagnostic reports a configuration line the parser did not understand, or
 // understood but cannot model. Line is one-based; zero means not tied to a line.
 type Diagnostic struct {
-	Line   int    `json:"line,omitempty"`
-	Text   string `json:"text,omitempty"`
-	Reason string `json:"reason"`
+	Line   int              `json:"line,omitempty"`
+	Text   string           `json:"text,omitempty"`
+	Reason string           `json:"reason"`
+	Impact DiagnosticImpact `json:"impact,omitempty"`
+}
+
+// BlocksEvaluation reports missing rule or forwarding evidence whose affected
+// packets cannot be bounded by the parsed view.
+func (d Diagnostic) BlocksEvaluation() bool {
+	return d.Impact == DiagnosticPolicy || d.Impact == DiagnosticForwarding
 }
 
 // ModelVersion numbers the shape of Config and what its fingerprint
 // covers. It changes whenever either does: a configuration stored by an
 // older version is parsed again from its text rather than trusted.
-const ModelVersion = 15
+const ModelVersion = 16
 
 // Config is the declarative configuration of one firewall as produced by a
 // vendor parser. Order is significant for Rules, NATRules and

@@ -147,6 +147,12 @@ type candidateBatch struct {
 	calls      int
 	lines      []string
 	readErr    error
+	lockErr    error
+	cleanErr   error
+	closeErr   error
+	locked     bool
+	checked    bool
+	closed     int
 }
 
 func (s *candidateBatch) Read(context.Context) (*firemon.Firewall, error) {
@@ -158,7 +164,33 @@ func (s *candidateBatch) Read(context.Context) (*firemon.Firewall, error) {
 func (s *candidateBatch) Write(context.Context, change.Command) error {
 	return errors.New("unexpected per-line candidate acknowledgement")
 }
+
+func (s *candidateBatch) LockCandidate(context.Context) (deploy.CandidateTransaction, error) {
+	if s.lockErr != nil {
+		return nil, s.lockErr
+	}
+	s.locked, s.checked = true, false
+	return s, nil
+}
+
+func (s *candidateBatch) CheckClean(context.Context) error {
+	if !s.locked {
+		return errors.New("candidate inspected without isolation")
+	}
+	s.checked = s.cleanErr == nil
+	return s.cleanErr
+}
+
+func (s *candidateBatch) Close(ctx context.Context) error {
+	s.closed++
+	s.locked = false
+	return errors.Join(ctx.Err(), s.closeErr)
+}
+
 func (s *candidateBatch) Commit(_ context.Context, lines []string) error {
+	if !s.locked || !s.checked {
+		return errors.New("unisolated or unchecked submission")
+	}
 	s.calls++
 	s.lines = slices.Clone(lines)
 	s.cfg = s.after.Clone()
@@ -203,6 +235,56 @@ func nativeFixture(t *testing.T, root string) (*workflow.StoredPlan, *candidateB
 	return p, s
 }
 
+func TestNativeCommitRequiresDeviceIsolation(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	p, s := nativeFixture(t, root)
+	legacy := struct {
+		deploy.Session
+		deploy.CandidateSession
+	}{Session: s, CandidateSession: s}
+	guard := testGuard(t)
+	connect := func(bootstrap.Platform) (deploy.Opener, deploy.Guard, *deploy.Publication, error) {
+		return func(ctx context.Context, run func(context.Context, deploy.Session) error) (error, error) {
+			return run(ctx, legacy), nil
+		}, guard, nil, nil
+	}
+	r, err := workflow.RunChange(t.Context(), root, p, "", p.Document.Digest(), connect, func() time.Time { return now })
+	if failure.Primary(err) != failure.CodeUnsupported || s.calls != 0 || r.Record.Sent() || r.Writes != deploy.Skipped {
+		t.Fatalf("unisolated candidate reached submission: writes %s, commits %d, err %v", r.Writes, s.calls, err)
+	}
+}
+
+func TestNativeCommitRejectsBusyOrDirtyCandidate(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name              string
+		lockErr, cleanErr error
+		wantCode          failure.Code
+		wantRelease       int
+	}{
+		{name: "owned by another administrator", lockErr: failure.New(failure.CodeLocked, "candidate"), wantCode: failure.CodeLocked},
+		{name: "uncommitted changes", cleanErr: failure.New(failure.CodeBusy, "candidate"), wantCode: failure.CodeBusy, wantRelease: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			root := t.TempDir()
+			p, s := nativeFixture(t, root)
+			s.lockErr, s.cleanErr = tc.lockErr, tc.cleanErr
+			guard := testGuard(t)
+			connect := func(bootstrap.Platform) (deploy.Opener, deploy.Guard, *deploy.Publication, error) {
+				return func(ctx context.Context, run func(context.Context, deploy.Session) error) (error, error) {
+					return run(ctx, s), nil
+				}, guard, nil, nil
+			}
+			r, err := workflow.RunChange(t.Context(), root, p, "", p.Document.Digest(), connect, func() time.Time { return now })
+			if failure.Primary(err) != tc.wantCode || s.closed != tc.wantRelease || s.calls != 0 || r.Record.Sent() || r.Writes != deploy.Skipped {
+				t.Fatalf("candidate check got writes %s, attempts %d, releases %d, error %v", r.Writes, s.calls, s.closed, err)
+			}
+		})
+	}
+}
+
 func TestNativeCommitReadbackRecovery(t *testing.T) {
 	t.Parallel()
 	root := t.TempDir()
@@ -219,7 +301,7 @@ func TestNativeCommitReadbackRecovery(t *testing.T) {
 	}
 	r, err := run("")
 	commands := p.Document.Script().Commands
-	if err == nil || s.calls != 1 || !r.NativeCommit || r.Record.Acked != 1 || !slices.Equal(r.Record.Commands, []string{"commit"}) || len(s.lines) != len(commands)-1 || s.saves != 0 || r.Persistence != deploy.Confirmed {
+	if err == nil || s.calls != 1 || s.closed != 1 || s.locked || !r.NativeCommit || r.Record.Acked != 1 || !slices.Equal(r.Record.Commands, []string{"commit"}) || len(s.lines) != len(commands)-1 || s.saves != 0 || r.Persistence != deploy.Confirmed {
 		t.Fatalf("apply %+v, commits %d lines %d, error %v", r, s.calls, len(s.lines), err)
 	}
 	for i, line := range s.lines {

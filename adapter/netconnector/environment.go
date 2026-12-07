@@ -12,9 +12,25 @@ import (
 	"github.com/gatework/netops/device"
 )
 
+// RoleConfigurations reads managed firewall configurations and live HA evidence.
+type RoleConfigurations struct {
+	*ncboot.Configurations
+	env     nboot.Env
+	profile nboot.Environment
+}
+
 // OpenConfigurations opens the shared configuration source for firewall reads.
 func OpenConfigurations(ctx context.Context, env nboot.Env, profile nboot.Environment) (*ncboot.Configurations, error) {
 	return ncboot.OpenConfigurations(ctx, env, profile)
+}
+
+// OpenRoleConfigurations also supports the collection of same-session HA roles.
+func OpenRoleConfigurations(ctx context.Context, env nboot.Env, profile nboot.Environment) (*RoleConfigurations, error) {
+	source, err := OpenConfigurations(ctx, env, profile)
+	if err != nil {
+		return nil, err
+	}
+	return &RoleConfigurations{Configurations: source, env: env, profile: profile}, nil
 }
 
 // SelectFirewall resolves one supported inventory member before any connection.

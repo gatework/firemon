@@ -2,6 +2,7 @@ package inventory_test
 
 import (
 	"net/netip"
+	"slices"
 	"testing"
 	"time"
 
@@ -80,6 +81,24 @@ func TestSuggestZones(t *testing.T) {
 	}
 	if len(tr.Crossings) != 0 {
 		t.Fatalf("crossings %v", names(tr))
+	}
+}
+
+func TestSuggestZonesWithMissingMembers(t *testing.T) {
+	t.Parallel()
+	inv, err := inventory.New([]inventory.Member{{
+		Name: "backup", Cluster: "site", DeclaredRole: inventory.RoleBackup, Firewall: bridged(t),
+	}}, inventory.Options{ExpectedMembers: []inventory.Membership{
+		{Name: "active", Cluster: "site", DeclaredRole: inventory.RoleActive},
+		{Name: "missing"},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := inv.SuggestZones()
+	if len(got) != 1 || got[0].Cluster != "site" || got[0].EvaluatedMember != "backup" ||
+		!slices.Equal(got[0].Members, []string{"active", "backup"}) {
+		t.Fatalf("suggestions %+v", got)
 	}
 }
 

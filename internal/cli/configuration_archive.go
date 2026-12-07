@@ -8,6 +8,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/gatework/firemon/configuration"
+	"github.com/gatework/firemon/inventory"
 	ncli "github.com/gatework/netops/cli"
 	"github.com/gatework/netops/cli/cachecmd"
 	"github.com/gatework/netops/device"
@@ -107,12 +108,13 @@ func (o *options) importConfiguration(cmd *cobra.Command, args []string) error {
 
 type checkedConfiguration struct {
 	snapshot.Member
-	Name        string `json:"firewall"`
-	Cluster     string `json:"cluster,omitempty"`
-	Role        string `json:"role,omitempty"`
-	Integrity   string `json:"integrity"`
-	Fingerprint string `json:"fingerprint,omitempty"`
-	TimeZone    string `json:"timezone,omitempty"`
+	Name        string                  `json:"firewall"`
+	Cluster     string                  `json:"cluster,omitempty"`
+	Role        string                  `json:"role,omitempty"`
+	ObservedHA  inventory.HAObservation `json:"ha_observation,omitzero"`
+	Integrity   string                  `json:"integrity"`
+	Fingerprint string                  `json:"fingerprint,omitempty"`
+	TimeZone    string                  `json:"timezone,omitempty"`
 }
 
 func (o *options) showConfigurationSet(cmd *cobra.Command, args []string, shared func(*cobra.Command, []string) error) error {
@@ -140,9 +142,9 @@ func (o *options) showConfigurationSet(cmd *cobra.Command, args []string, shared
 		Members      []checkedConfiguration `json:"members"`
 		Gaps         []configuration.Gap    `json:"gaps,omitempty"`
 	}{Manifest: source.Manifest, ID: fixed.ID, Origin: fixed.Origin, ModelVersion: fixed.ModelVersion, ImportedAt: fixed.ImportedAt, Gaps: fixed.Gaps}
-	table := term.NewTable("设备", "地址", "状态", "集群", "主备角色", "原文校验")
+	table := term.NewTable("设备", "地址", "状态", "集群", "登记角色", "观测角色", "原文校验")
 	for _, m := range fixed.Members {
-		row := checkedConfiguration{Member: m.Member, Name: m.Topology.Name, Cluster: m.Topology.Cluster, Role: m.Topology.Role, Integrity: "unavailable"}
+		row := checkedConfiguration{Member: m.Member, Name: m.Topology.Name, Cluster: m.Topology.Cluster, Role: m.Topology.Role, ObservedHA: m.Evidence.HA, Integrity: "unavailable"}
 		if m.Raw != "" {
 			row.Integrity = "verified"
 		}
@@ -151,7 +153,11 @@ func (o *options) showConfigurationSet(cmd *cobra.Command, args []string, shared
 			row.Fingerprint = m.Firewall.Fingerprint()
 		}
 		doc.Members = append(doc.Members, row)
-		table.Add(m.Device.ID, m.Device.Mgmt.String(), m.Status, row.Cluster, row.Role, row.Integrity)
+		observed := ""
+		if row.ObservedHA.Valid() {
+			observed = string(row.ObservedHA.Role)
+		}
+		table.Add(m.Device.ID, m.Device.Mgmt.String(), m.Status, row.Cluster, row.Role, observed, row.Integrity)
 	}
 	if o.json {
 		return ncli.WriteCommandResult(cmd, doc, nil)

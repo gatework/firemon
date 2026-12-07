@@ -88,6 +88,9 @@ func (p *Planner) PlanContext(ctx context.Context, intent Intent) (*Plan, error)
 }
 
 func (p *Planner) plan(ctx context.Context, intent Intent) (*Plan, error) {
+	if gaps := p.fw.EvaluationGaps(); len(gaps) > 0 {
+		return p.unsettled(intent, gaps[0].Reason), nil
+	}
 	if why := p.normalizeExpiry(&intent, p.now()); why != "" {
 		return p.unsettled(intent, why), nil
 	}
@@ -98,7 +101,7 @@ func (p *Planner) plan(ctx context.Context, intent Intent) (*Plan, error) {
 		return p.unsettled(intent, "cannot prove NAT for this conditional request"), nil
 	}
 	at := p.now()
-	out, changes, access := p.planNAT(intent, at)
+	out, changes, access := p.planNAT(ctx, intent, at)
 	plan := &Plan{Kind: PlanKindAccess, Intent: intent, Baseline: p.fw.Fingerprint(), NAT: &out}
 	switch out.Status {
 	case NATStatusNeedsAddress, NATStatusIndeterminate:
@@ -145,7 +148,7 @@ func (p *Planner) planAccess(ctx context.Context, intent Intent) (*Plan, error) 
 	if why != "" {
 		return p.unsettled(intent, why), nil
 	}
-	res, err := p.engine(p.fw, intent).Query(intent.Request(at))
+	res, err := p.engine(p.fw, intent).QueryContext(ctx, intent.proofRequest(at))
 	if err != nil {
 		return nil, err
 	}
@@ -198,7 +201,7 @@ func (p *Planner) planAccess(ctx context.Context, intent Intent) (*Plan, error) 
 	}
 	if len(ruleChanges) > 0 {
 		plan.Changes = slices.Concat(cat.created, ruleChanges)
-		err := p.verify(plan.Changes, intent, opened, at)
+		err := p.verify(ctx, plan.Changes, intent, opened, at)
 		plan.Verified, plan.VerifyError = err == nil, errorText(err)
 		if plan.Verified {
 			plan.access = []accessProof{{intent: cloneIntent(intent), opened: opened, full: plan.Status == StatusChange}}
@@ -402,6 +405,14 @@ func (p *Planner) dropPortless(n *accessGap, plan *Plan, intent Intent) {
 }
 
 func (p *Planner) classify(n *accessGap, d query.Decision, intent Intent, plan *Plan) {
+	if r := possibleDeny(d); r != nil {
+		// Authorizing an explicit exception does not establish that an
+		// unresolved identity, application or object matches the request.
+		n.keeps = append(n.keeps, d.Space.Spaces()...)
+		plan.Unknown = append(plan.Unknown, d.Space.String()+": deny rule "+r.ID()+" has unresolved match conditions")
+		plan.Conflicts = append(plan.Conflicts, Conflict{RuleID: r.ID(), From: n.from, To: n.to, Space: d.Space, Text: d.Space.String()})
+		return
+	}
 	outcome := d.Outcome
 	switch {
 	case outcome == query.OutcomeUnknown && onlyPermits(d.Possible):
@@ -415,16 +426,14 @@ func (p *Planner) classify(n *accessGap, d query.Decision, intent Intent, plan *
 	switch outcome {
 	case query.OutcomeDefault:
 		n.opens = append(n.opens, d.Space.Spaces()...)
-		p.narrowDenies(n, d, intent, plan)
 	case query.OutcomeDeny:
-		if !catchAll(d.Rule) && !intent.Override {
+		if !intent.Override && !p.finalCatchAll(d.Rule) {
 			n.keeps = append(n.keeps, d.Space.Spaces()...)
 			plan.Conflicts = append(plan.Conflicts, Conflict{RuleID: d.Rule.ID(), From: n.from, To: n.to, Space: d.Space, Text: d.Space.String()})
 			return
 		}
 		n.opens = append(n.opens, d.Space.Spaces()...)
 		n.goBefore(d.Rule)
-		p.narrowDenies(n, d, intent, plan)
 	case query.OutcomeUnknown:
 		// A rule that may match first could decide all of it, as an
 		// application deny on a port no application claims (ADR 0017).
@@ -434,23 +443,15 @@ func (p *Planner) classify(n *accessGap, d query.Decision, intent Intent, plan *
 	}
 }
 
-// narrowDenies handles the deny rules that match applications, URL
-// categories or users and come before the decision: an override places the
-// new rules before them too, since the traffic asked for may be exactly
-// what they block (SSH denied by application before tcp/22 is permitted);
-// otherwise the plan warns that they still come first.
-func (p *Planner) narrowDenies(n *accessGap, d query.Decision, intent Intent, plan *Plan) {
-	if !onlyNarrowDenies(d.Possible) {
-		return
+func possibleDeny(d query.Decision) *firemon.SecurityRule {
+	for _, rules := range [][]*firemon.SecurityRule{d.Possible, d.Assumed} {
+		for _, r := range rules {
+			if r.Action() == firemon.ActionDeny {
+				return r
+			}
+		}
 	}
-	if !intent.Override {
-		plan.Warnings = append(plan.Warnings, d.Space.String()+": deny rules "+ruleIDs(d.Possible)+
-			" that match applications, URL categories or users still come first")
-		return
-	}
-	for _, r := range d.Possible {
-		n.goBefore(r)
-	}
+	return nil
 }
 
 // goBefore places the need's new rules before deny rule r, when r comes
@@ -481,16 +482,23 @@ func ruleIDs(rules []*firemon.SecurityRule) string {
 	return strings.Join(ids, ",")
 }
 
-// catchAll reports whether a deny rule is a final "deny everything" rule:
-// every zone, every service, and every address of a family on both sides.
-// Narrower denies are deliberate and become conflicts.
-func catchAll(r *firemon.SecurityRule) bool {
+// finalCatchAll identifies the terminal default-style deny. Other explicit
+// denies require an authorized exception.
+func (p *Planner) finalCatchAll(r *firemon.SecurityRule) bool {
 	m, s := r.Match(), r.Spec()
 	anyFamily := func(a traffic.AddressSet) bool {
 		return a.ContainsSet(traffic.AnyIPv4()) || a.ContainsSet(traffic.AnyIPv6())
 	}
-	return anyFamily(m.Src) && anyFamily(m.Dst) && m.Service.IsAny() &&
-		len(s.From) == 0 && len(s.To) == 0 && s.Scope == firemon.ZoneScopeAny
+	if !r.Decidable() || r.Scheduled() || !anyFamily(m.Src) || !anyFamily(m.Dst) || !m.Service.IsAny() ||
+		len(s.From) != 0 || len(s.To) != 0 || s.Scope != firemon.ZoneScopeAny {
+		return false
+	}
+	for _, later := range p.fw.Rules()[r.RuleNumber():] {
+		if !later.Ignored() {
+			return false
+		}
+	}
+	return true
 }
 
 // extendable reports whether growing r cannot affect other zone pairs and

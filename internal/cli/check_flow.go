@@ -2,6 +2,7 @@ package cli
 
 import (
 	"cmp"
+	"fmt"
 	"slices"
 	"strings"
 	"time"
@@ -377,7 +378,12 @@ func haLine(f access.Firewall) string {
 	for _, d := range f.Devices[1:] {
 		others = append(others, d.Label())
 	}
-	return "HA 集群 " + f.Cluster + "，其他登记成员 " + strings.Join(others, "、")
+	line := "HA 集群 " + f.Cluster + "，其他登记成员 " + strings.Join(others, "、")
+	if d := f.Devices[0]; d.Evidence.HA.Valid() {
+		line += fmt.Sprintf("，评估成员声明 %s，观测 %s（%s）",
+			cmp.Or(string(d.DeclaredRole), "未声明"), d.Evidence.HA.Role, d.Evidence.HA.ObservedAt.Format(time.RFC3339))
+	}
+	return line
 }
 
 // printPlannedRule puts new objects before their first use, then shows the change.

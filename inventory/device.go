@@ -7,19 +7,33 @@ import (
 	"net/netip"
 	"strings"
 	"time"
+
+	"github.com/gatework/firemon"
 )
+
+// HAObservation describes a role confirmed on the configuration's device session.
+type HAObservation struct {
+	Role       firemon.HARole `json:"role,omitempty"`
+	ObservedAt time.Time      `json:"observed_at,omitzero"`
+}
+
+// Valid reports whether the role and observation time are available.
+func (h HAObservation) Valid() bool {
+	return !h.ObservedAt.IsZero() && (h.Role == firemon.HARoleActive || h.Role == firemon.HARoleStandby)
+}
 
 // Evidence identifies the configuration used to evaluate a device. A file
 // import has an import time; only a device observation has a collection time.
 type Evidence struct {
-	SnapshotID  string    `json:"snapshot_id,omitempty"`
-	Persistence string    `json:"persistence,omitempty"`
-	Source      string    `json:"source"`
-	Snapshot    string    `json:"snapshot,omitempty"`
-	File        string    `json:"file,omitempty"`
-	CollectedAt time.Time `json:"collected_at,omitzero"`
-	ImportedAt  time.Time `json:"imported_at,omitzero"`
-	Fingerprint string    `json:"fingerprint"`
+	SnapshotID  string        `json:"snapshot_id,omitempty"`
+	Persistence string        `json:"persistence,omitempty"`
+	Source      string        `json:"source"`
+	Snapshot    string        `json:"snapshot,omitempty"`
+	File        string        `json:"file,omitempty"`
+	CollectedAt time.Time     `json:"collected_at,omitzero"`
+	ImportedAt  time.Time     `json:"imported_at,omitzero"`
+	Fingerprint string        `json:"fingerprint"`
+	HA          HAObservation `json:"ha_observation,omitzero"`
 }
 
 func (m Member) evidence() (Evidence, error) {
@@ -38,6 +52,7 @@ func (m Member) evidence() (Evidence, error) {
 // Device identifies one member to an operator: its name and management
 // address, the way tickets and change windows name firewalls.
 type Device struct {
+	ID string `json:"id,omitempty"`
 	// Name is the member name; Host its management address, empty when
 	// unknown.
 	Name string `json:"name"`
@@ -76,7 +91,11 @@ func (inv *Inventory) Devices(cluster string) []Device {
 	var out []Device
 	for _, entry := range inv.roster.Members(cluster) {
 		m := inv.byName[entry.Name]
-		d := Device{Name: m.name, Host: m.host, HA: m.ha, DeclaredRole: entry.DeclaredRole, Evaluated: p == m, Evidence: m.evidence}
+		d := Device{ID: entry.DeviceID, Name: entry.Name, Host: entry.Host, DeclaredRole: entry.DeclaredRole,
+			HA: entry.Cluster != "" || entry.DeclaredRole != RoleUnspecified, Evidence: Evidence{HA: entry.ObservedHA}}
+		if m != nil {
+			d.Host, d.HA, d.Evaluated, d.Evidence = m.host, m.ha, p == m, m.evidence
+		}
 		if d.Evaluated {
 			out = append([]Device{d}, out...)
 			continue

@@ -248,22 +248,9 @@ func (b *importBatch) add(ctx context.Context, verify *backup.Verification, t Ta
 	case !r.Matches(t.Device):
 		row.Status, row.Reason = "identity_conflict", "identity_conflict"
 	}
-	var raw string
-	if row.Status == "available" {
-		var err error
-		raw, r, err = verify.Read(ctx, t.Device.Mgmt)
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if err != nil || r.Status != backup.StatusAvailable || len(raw) == 0 || !utf8.ValidString(raw) {
-			row.Status, row.Reason = "invalid", cmp.Or(r.Reason, "file_unreadable")
-			raw = ""
-		} else if b.set.Origin == "collect" && (r.TimeBasis != "observation" || r.Source != "collected" || r.Digest == "" || r.CapturedAt.IsZero()) {
-			row.Status, row.Reason = "invalid", "unconfirmed_collection"
-			raw = ""
-		} else {
-			row.ObservedAt, row.TimeBasis, row.Digest = r.CapturedAt.UTC(), r.TimeBasis, evidence.DigestString(raw)
-		}
+	raw, r, err := readImportSource(ctx, verify, &row, t.Device.Mgmt, r, b.set.Origin == "collect")
+	if err != nil {
+		return err
 	}
 	m := Member{Member: row, Topology: t.Topology, TopologyDeclared: t.topologyDeclared, Raw: raw}
 	ref := modelRef{DeviceID: t.Device.ID, Topology: t.Topology, TopologyDeclared: t.topologyDeclared}
@@ -273,6 +260,9 @@ func (b *importBatch) add(ctx context.Context, verify *backup.Verification, t Ta
 		ref, err = buildModel(ctx, &m, t)
 		if err != nil {
 			return err
+		}
+		if b.set.Origin == "collect" && t.HA.Valid() && !t.HA.ObservedAt.Before(row.ObservedAt) {
+			ref.HA, m.Evidence.HA = t.HA, t.HA
 		}
 		for _, view := range m.Views {
 			digest, err := b.saveModel(ctx, view, m.Platform.Services)
@@ -301,6 +291,27 @@ func (b *importBatch) add(ctx context.Context, verify *backup.Verification, t Ta
 	return nil
 }
 
+func readImportSource(ctx context.Context, verify *backup.Verification, row *snapshot.Member, host netip.Addr, r backup.Record, collected bool) (string, backup.Record, error) {
+	var raw string
+	if row.Status == "available" {
+		var err error
+		raw, r, err = verify.Read(ctx, host)
+		if err := ctx.Err(); err != nil {
+			return "", r, err
+		}
+		if err != nil || r.Status != backup.StatusAvailable || len(raw) == 0 || !utf8.ValidString(raw) {
+			row.Status, row.Reason = "invalid", cmp.Or(r.Reason, "file_unreadable")
+			raw = ""
+		} else if collected && (r.TimeBasis != "observation" || r.Source != "collected" || r.Digest == "" || r.CapturedAt.IsZero()) {
+			row.Status, row.Reason = "invalid", "unconfirmed_collection"
+			raw = ""
+		} else {
+			row.ObservedAt, row.TimeBasis, row.Digest = r.CapturedAt.UTC(), r.TimeBasis, evidence.DigestString(raw)
+		}
+	}
+	return raw, r, nil
+}
+
 func (b *importBatch) saveModel(ctx context.Context, cfg *firemon.Config, book firemon.ServiceBook) (string, error) {
 	body, err := filestore.EncodeModel(cfg, book)
 	if err != nil {
@@ -318,7 +329,7 @@ func (s *SnapshotSet) append(m Member, issue string) {
 		issue = cmp.Or(m.Reason, m.Status)
 	}
 	if issue != "" {
-		s.Gaps = append(s.Gaps, Gap{Member: m.Device.ID, Reason: issue})
+		s.Gaps = append(s.Gaps, Gap{ClusterID: m.Topology.Membership().ClusterName(), Member: m.Device.ID, Reason: issue})
 	}
 	s.Members = append(s.Members, m)
 	s.Topology.Firewalls = append(s.Topology.Firewalls, m.Topology)
@@ -327,7 +338,7 @@ func (s *SnapshotSet) append(m Member, issue string) {
 func (s *SnapshotSet) bindEvidence() {
 	for i := range s.Members {
 		m := &s.Members[i]
-		m.Evidence = inventory.Evidence{Source: "snapshot", SnapshotID: s.ID, ImportedAt: s.ImportedAt}
+		m.Evidence = inventory.Evidence{Source: "snapshot", SnapshotID: s.ID, ImportedAt: s.ImportedAt, HA: m.Evidence.HA}
 		if m.TimeBasis == "observation" {
 			m.Evidence.CollectedAt = m.ObservedAt
 		}
@@ -426,6 +437,9 @@ func (s *SnapshotSet) restoreMember(ctx context.Context, st *store.Store, raw *s
 		}
 		m.Topology = ref.Topology
 		m.TopologyDeclared = ref.TopologyDeclared
+		if ref.HA.Valid() && row.Status == "available" && row.TimeBasis == "observation" && !ref.HA.ObservedAt.Before(row.ObservedAt) {
+			m.Evidence.HA = ref.HA
+		}
 	}
 	if row.Status == "available" {
 		m.Raw, _, err = raw.ReadConfig(ctx, row.Device.Mgmt)

@@ -9,8 +9,10 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/gatework/firemon"
 	"github.com/gatework/firemon/adapter/netconnector"
 	"github.com/gatework/firemon/deploy"
+	"github.com/gatework/firemon/inventory"
 	"github.com/gatework/netops/cache"
 	"github.com/gatework/netops/cli/cachecmd"
 	"github.com/gatework/netops/device"
@@ -77,23 +79,24 @@ type readEvidence struct {
 	archive.Observation
 	identity device.Device
 
-	Device           string       `json:"device"`
-	Environment      string       `json:"environment,omitempty"`
-	BackupBatch      string       `json:"backup_batch,omitempty"`
-	SnapshotDir      string       `json:"snapshot_dir,omitempty"`
-	BatchGeneratedAt time.Time    `json:"batch_generated_at,omitzero"`
-	View             string       `json:"view,omitempty"`
-	Persistence      string       `json:"persistence,omitempty"`
-	Source           cache.Source `json:"source"`
-	ModelFingerprint string       `json:"model_fingerprint,omitempty"`
-	Failure          failure.Code `json:"failure,omitempty"`
+	Device           string                  `json:"device"`
+	Environment      string                  `json:"environment,omitempty"`
+	BackupBatch      string                  `json:"backup_batch,omitempty"`
+	SnapshotDir      string                  `json:"snapshot_dir,omitempty"`
+	BatchGeneratedAt time.Time               `json:"batch_generated_at,omitzero"`
+	View             string                  `json:"view,omitempty"`
+	Persistence      string                  `json:"persistence,omitempty"`
+	Source           cache.Source            `json:"source"`
+	ModelFingerprint string                  `json:"model_fingerprint,omitempty"`
+	Failure          failure.Code            `json:"failure,omitempty"`
+	HA               inventory.HAObservation `json:"ha_observation,omitzero"`
 }
 
 func (o *options) loadEnvironment(ctx context.Context) (workflow.Loaded, bootstrap.Platform, error) {
 	var empty workflow.Loaded
 	var p bootstrap.Platform
 	env := o.deps.layout()
-	configs, err := netconnector.OpenConfigurations(ctx, env, *o.profile)
+	configs, err := netconnector.OpenRoleConfigurations(ctx, env, *o.profile)
 	if err != nil {
 		return empty, p, err
 	}
@@ -110,6 +113,10 @@ func (o *options) loadEnvironment(ctx context.Context) (workflow.Loaded, bootstr
 
 type configurationReader interface {
 	Read(ctx context.Context, d device.Device, mode cache.Mode) (archive.Observation, error)
+}
+
+type roleConfigurationReader interface {
+	ReadWithRole(ctx context.Context, member device.Device, command string, interpret func(string, string) firemon.HARole) (archive.Observation, firemon.HARole, time.Time, error)
 }
 
 func (o *options) loadDevice(ctx context.Context, configs configurationReader, found device.Device) (workflow.Loaded, bootstrap.Platform, error) {
@@ -132,8 +139,15 @@ func (o *options) loadConfiguration(ctx context.Context, configs configurationRe
 			View: found.Labels["view"], Source: cache.SourceUnavailable, Failure: failure.CodeUnconfirmed}}
 	}
 	defer func() { _ = publication.close() }()
-	obs, err := configs.Read(ctx, found, mode)
+	var obs archive.Observation
+	var role inventory.HAObservation
+	if reader, ok := configs.(roleConfigurationReader); mode == cache.ModeLive && ok {
+		obs, role.Role, role.ObservedAt, err = reader.ReadWithRole(ctx, found, p.HAStateCommand, p.HARole)
+	} else {
+		obs, err = configs.Read(ctx, found, mode)
+	}
 	row := publication.readEvidence(obs, err)
+	row.HA = role
 	if err != nil && obs.Text == "" {
 		return empty, p, &evidenceReadError{err, row}
 	}
@@ -153,6 +167,7 @@ func (o *options) loadConfiguration(ctx context.Context, configs configurationRe
 		// the single-policy parser cannot interpret its scope.
 		loaded = workflow.Loaded{Raw: obs.Text, Host: found.Mgmt.String()}
 	}
+	loaded.Evidence.HA = role
 	persistence, checkErr := publication.checkRead(ctx, obs, err)
 	if checkErr != nil {
 		row.Failure = failure.CodeUnconfirmed

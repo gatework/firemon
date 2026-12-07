@@ -2,6 +2,7 @@ package design
 
 import (
 	"cmp"
+	"context"
 	"fmt"
 	"slices"
 	"time"
@@ -12,7 +13,7 @@ import (
 )
 
 // verifyMappingScope checks where a new NAT rule actually takes effect.
-func (n natPlan) verifyMappingScope(before, after *firemon.Firewall, id string, at time.Time) error {
+func (n natPlan) verifyMappingScope(ctx context.Context, before, after *firemon.Firewall, id string, at time.Time) error {
 	static := n.intent.NAT.Mode == NATModeStatic
 	if !static && n.intent.IngressInterface == "" && n.intent.FromZone == "" && n.intent.ToZone == "" && (n.postRouting || len(after.VirtualRouters()) <= 1) {
 		return nil
@@ -22,13 +23,13 @@ func (n natPlan) verifyMappingScope(before, after *firemon.Firewall, id string, 
 		return fmt.Errorf("%w: mapping has no known ingress interface", errNATUnplanned)
 	}
 	if static {
-		return n.staticScope(before, after, names, at)
+		return n.staticScope(ctx, before, after, names, at)
 	}
 	e := query.New(after, query.Options{})
 	q := n.req
 	q.FromZone, q.ToZone, q.VirtualRouter, q.Strict = "", "", "", true
 	for _, iface := range names {
-		paths, err := checkedPaths(e, iface, q)
+		paths, err := checkedPaths(ctx, e, iface, q)
 		if err != nil {
 			return err
 		}
@@ -84,7 +85,7 @@ func (n natPlan) ingresses(fw *firemon.Firewall) []string {
 
 // A one-to-one mapping publishes every port of the host. The security policy
 // must still deny clients and services outside the request.
-func (n natPlan) staticScope(before, after *firemon.Firewall, names []string, at time.Time) error {
+func (n natPlan) staticScope(ctx context.Context, before, after *firemon.Firewall, names []string, at time.Time) error {
 	timed := slices.DeleteFunc(after.Rules(), func(r *firemon.SecurityRule) bool { return !r.Scheduled() || r.Ignored() })
 	instants, err := after.PolicyTimes(at, "", timed)
 	if err != nil {
@@ -93,7 +94,7 @@ func (n natPlan) staticScope(before, after *firemon.Firewall, names []string, at
 	oldEngine, newEngine := query.New(before, query.Options{}), query.New(after, query.Options{})
 	for _, iface := range names {
 		for _, instant := range instants {
-			if err := n.checkStaticPaths(oldEngine, newEngine, iface, query.Request{At: instant, Strict: true}); err != nil {
+			if err := n.checkStaticPaths(ctx, oldEngine, newEngine, iface, query.Request{At: instant, Strict: true}); err != nil {
 				return err
 			}
 		}
@@ -101,13 +102,13 @@ func (n natPlan) staticScope(before, after *firemon.Firewall, names []string, at
 	return nil
 }
 
-func (n natPlan) checkStaticPaths(before, after *query.Engine, iface string, q query.Request) error {
+func (n natPlan) checkStaticPaths(ctx context.Context, before, after *query.Engine, iface string, q query.Request) error {
 	family := traffic.AnyIPv4()
 	if n.public.Intersect(family).IsEmpty() {
 		family = traffic.AnyIPv6()
 	}
 	q.Src, q.Dst, q.Service = family, n.public, traffic.AnyService()
-	inbound, err := checkedPaths(after, iface, q)
+	inbound, err := checkedPaths(ctx, after, iface, q)
 	if err != nil {
 		return err
 	}
@@ -120,11 +121,12 @@ func (n natPlan) checkStaticPaths(before, after *query.Engine, iface string, q q
 		return nil // The outbound rewrite follows routing and security policy.
 	}
 	q.Src, q.Dst = n.intent.Dst, family
-	return n.checkDisplacedDestination(before, after, iface, q)
+	return n.checkDisplacedDestination(ctx, before, after, iface, q)
 }
 
-func checkedPaths(engine *query.Engine, iface string, q query.Request) ([]query.Path, error) {
-	res, err := engine.QueryFromInterface(q, iface)
+func checkedPaths(ctx context.Context, engine *query.Engine, iface string, q query.Request) ([]query.Path, error) {
+	q.IngressInterface = iface
+	res, err := engine.QueryContext(ctx, q)
 	if err != nil {
 		return nil, err
 	}
@@ -154,8 +156,8 @@ func (n natPlan) exposesOutside(path query.Path) bool {
 
 // In a single first-match NAT list, the new outbound source translation can
 // displace a destination translation and send permitted packets elsewhere.
-func (n natPlan) checkDisplacedDestination(before, after *query.Engine, iface string, q query.Request) error {
-	previous, err := checkedPaths(before, iface, q)
+func (n natPlan) checkDisplacedDestination(ctx context.Context, before, after *query.Engine, iface string, q query.Request) error {
+	previous, err := checkedPaths(ctx, before, iface, q)
 	if err != nil {
 		return err
 	}
@@ -164,7 +166,7 @@ func (n natPlan) checkDisplacedDestination(before, after *query.Engine, iface st
 			continue
 		}
 		q.Src, q.Dst, q.Service = path.Original.Src, path.Original.Dst, path.Original.Service
-		changed, err := checkedPaths(after, iface, q)
+		changed, err := checkedPaths(ctx, after, iface, q)
 		if err != nil {
 			return err
 		}

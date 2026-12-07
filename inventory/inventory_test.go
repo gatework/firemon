@@ -143,6 +143,22 @@ func TestNew_RejectsDuplicates(t *testing.T) {
 	}
 }
 
+func TestStandbyBindingWithoutPrimaryConfig(t *testing.T) {
+	t.Parallel()
+	fw := firewall(t, []link{{"inside", "trust", "192.0.2.1/24"}}, nil)
+	inv, err := inventory.New([]inventory.Member{{Name: "backup", Cluster: "site", DeclaredRole: inventory.RoleBackup, Firewall: fw}}, inventory.Options{
+		ExpectedMembers: []inventory.Membership{{Name: "active", Cluster: "site", DeclaredRole: inventory.RoleActive}},
+		Zones: []inventory.ZoneBinding{{Firewall: "backup", Zone: "trust", Protected: true,
+			Networks: []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if inv.Firewall("site") != nil || inv.MemberFirewall("backup") != fw || len(inv.CoverageGaps()) != 1 {
+		t.Fatalf("missing primary lost backup or established policy: %v", inv.CoverageGaps())
+	}
+}
+
 func TestBackupCannotSupplyPolicyForItsCluster(t *testing.T) {
 	t.Parallel()
 	fw := firewall(t, nil, nil)
@@ -278,5 +294,49 @@ func TestDevice_Label(t *testing.T) {
 		if got := tt.d.Label(); got != tt.want {
 			t.Errorf("%+v: got %q, want %q", tt.d, got, tt.want)
 		}
+	}
+}
+
+func TestObservedHAFailover(t *testing.T) {
+	t.Parallel()
+	fw := firewall(t, []link{{"inside", "trust", "192.0.2.1/24"}}, nil)
+	roster := []inventory.Membership{
+		{Name: "east", Cluster: "edge", DeclaredRole: inventory.RoleActive, DeviceID: "e", Host: "203.0.113.1"},
+		{Name: "west", Cluster: "edge", DeclaredRole: inventory.RoleBackup, DeviceID: "w", Host: "203.0.113.2"},
+	}
+	for _, tc := range []struct {
+		name, active string
+		live         bool
+		east, west   firemon.HARole
+		missingWest  bool
+	}{
+		{name: "live failover", active: "west", live: true, east: firemon.HARoleStandby, west: firemon.HARoleActive},
+		{name: "offline declaration", active: "east", east: firemon.HARoleStandby, west: firemon.HARoleActive},
+		{name: "both active", live: true, east: firemon.HARoleActive, west: firemon.HARoleActive},
+		{name: "no active", live: true, east: firemon.HARoleStandby, west: firemon.HARoleStandby},
+		{name: "missing backup observation", live: true, east: firemon.HARoleActive, missingWest: true},
+		{name: "stale declaration without role", live: true, east: firemon.HARoleActive},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			members := make([]inventory.Member, 0, len(roster))
+			for i, r := range roster {
+				if i == 1 && tc.missingWest {
+					continue
+				}
+				role := [...]firemon.HARole{tc.east, tc.west}[i]
+				members = append(members, inventory.Member{Name: r.Name, Cluster: r.Cluster, ID: r.DeviceID, Host: r.Host,
+					DeclaredRole: r.DeclaredRole, Firewall: fw, Evidence: inventory.Evidence{HA: inventory.HAObservation{Role: role, ObservedAt: now}}})
+			}
+			inv, err := inventory.New(members, inventory.Options{ExpectedMembers: roster, Live: tc.live})
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, gaps := inv.Devices("edge"), inv.CoverageGaps()
+			if len(got) != 2 || tc.active != "" && (!got[0].Evaluated || got[0].Name != tc.active) ||
+				tc.active == "" && (got[0].Evaluated || got[1].Evaluated || len(gaps) != 1 || gaps[0].Reason != inventory.UnconfirmedHARole) {
+				t.Errorf("members %+v, gaps %+v", got, gaps)
+			}
+		})
 	}
 }

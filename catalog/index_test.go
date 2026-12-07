@@ -132,3 +132,46 @@ func TestSameConfigIdentityAndMissingSource(t *testing.T) {
 		t.Fatalf("invented native source: %+v", o)
 	}
 }
+
+func TestForwardingAndExternalReferences(t *testing.T) {
+	t.Parallel()
+	cfg, err := new(paloalto.Parser).Parse(`set vsys blue address branch ip-netmask 192.0.2.1
+set vsys blue address-group offices static [ branch ]
+set vsys blue schedule night schedule-type recurring daily 01:00-02:00
+set vsys blue rulebase pbf rules backup source offices
+set vsys blue rulebase pbf rules backup schedule night
+set vsys blue rulebase qos rules shape destination offices
+set vsys blue rulebase qos rules shape service missing-service
+set vsys blue rulebase dos rules throttle source offices`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx := indexOf(t, catalog.Configuration{DeviceID: "edge", View: "active", ObservationID: "save-1", Config: cfg})
+	offices := findOne(t, idx, catalog.Filter{Name: "offices"})
+	refs := idx.ReferencedBy(offices.ID)
+	if len(refs) != 3 {
+		t.Fatalf("policy forwarding, QoS and DoS should each reference offices: %+v", refs)
+	}
+	for _, ref := range refs {
+		if !ref.Resolved || ref.From.DeviceID != "edge" || ref.From.VirtualSystem != "blue" || ref.From.View != "active" {
+			t.Fatalf("reference lost its resolution or scope: %+v", ref)
+		}
+		user, ok := idx.Lookup(ref.From)
+		if !ok || user.ObservationID != "save-1" {
+			t.Fatalf("reference user lost its observation: %+v", user)
+		}
+	}
+	night := findOne(t, idx, catalog.Filter{Name: "night"})
+	if users := idx.ReferencedBy(night.ID); len(users) != 1 || users[0].From.Name != "backup" || users[0].Role != "schedule" {
+		t.Fatalf("the schedule should reference the forwarding rule: %+v", users)
+	}
+	qos := findOne(t, idx, catalog.Filter{Name: "qos shape"})
+	if refs := idx.References(qos.ID); !slices.ContainsFunc(refs, func(r catalog.Reference) bool {
+		return !r.Resolved && r.To.Kind == catalog.KindService && r.To.Name == "missing-service"
+	}) {
+		t.Fatalf("unresolved QoS operand disappeared: %+v", refs)
+	}
+	if !firemon.ReferencesOf(cfg).Live(firemon.ObjectRef{Kind: firemon.ObjectKindAddress, Name: "branch"}) {
+		t.Fatal("reference graph should protect members of a group used by policy forwarding")
+	}
+}

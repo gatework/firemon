@@ -92,6 +92,7 @@ func (a *Analyzer) analyze(ctx context.Context, request query.Request, intent *d
 	if request.Resolved == nil {
 		request.Resolved = a.options.Resolved
 	}
+	ctx = query.WithWorkBudget(ctx, 0)
 	gaps := a.inventory.CoverageGaps()
 	designing := intent != nil && len(gaps) == 0 && len(a.options.MissingConfigurations) == 0
 	var desired design.Intent
@@ -110,6 +111,9 @@ func (a *Analyzer) analyze(ctx context.Context, request query.Request, intent *d
 	if err != nil {
 		return Proposal{}, err
 	}
+	if query.WorkExhausted(ctx) {
+		coverage = limitedCoverage(located, trace)
+	}
 	firewalls := make(map[string]*firemon.Firewall)
 	for _, name := range a.inventory.Clusters() {
 		firewalls[name] = a.inventory.Firewall(name)
@@ -124,9 +128,17 @@ func (a *Analyzer) analyze(ctx context.Context, request query.Request, intent *d
 	if err != nil {
 		return Proposal{}, err
 	}
-	if len(gaps) > 0 || len(a.options.MissingConfigurations) > 0 {
-		result.CoverageGaps = gaps
-		result.MissingConfigurations = slices.Clone(a.options.MissingConfigurations)
+	recordMissingConfigs(&result, gaps, a.options.MissingConfigurations)
+	result.Resolutions, err = resolutions(ctx, result, located, coverage, desired.NAT != nil)
+	if err != nil {
+		return Proposal{}, err
+	}
+	return Proposal{Assessment: result, Intent: desired, Plans: coverage.plans, OwnershipCandidates: ownershipCandidates(result, trace, proposed)}, ctx.Err()
+}
+
+func recordMissingConfigs(result *Assessment, gaps []inventory.CoverageGap, missing []string) {
+	if len(gaps) > 0 || len(missing) > 0 {
+		result.MissingConfigurations = slices.Clone(missing)
 		for _, gap := range gaps {
 			if gap.Member != "" && !slices.Contains(result.MissingConfigurations, gap.Member) {
 				result.MissingConfigurations = append(result.MissingConfigurations, gap.Member)
@@ -138,7 +150,6 @@ func (a *Analyzer) analyze(ctx context.Context, request query.Request, intent *d
 			result.ReviewReason = ReviewIssue{Code: IncompleteEvidence, Detail: gaps[0].Reason, ClusterID: gaps[0].ClusterID}
 		}
 	}
-	return Proposal{Assessment: result, Intent: desired, Plans: coverage.plans, OwnershipCandidates: ownershipCandidates(result, trace, proposed)}, ctx.Err()
 }
 
 func (a *Analyzer) locate(ctx context.Context, request query.Request, intent design.Intent, designing bool) (inventory.Trace, query.Request, []inventory.ClusterPlan, error) {
@@ -150,10 +161,10 @@ func (a *Analyzer) locate(ctx context.Context, request query.Request, intent des
 		if err != nil {
 			return inventory.Trace{}, request, nil, err
 		}
-		trace, publicRequest, err := locatePublished(a.inventory, request, *intent.NAT, plans)
+		trace, publicRequest, err := locatePublished(ctx, a.inventory, request, *intent.NAT, plans)
 		return trace, publicRequest, plans, err
 	}
-	trace, err := a.inventory.Locate(request)
+	trace, err := a.inventory.LocateContext(ctx, request)
 	if err != nil || !designing {
 		return trace, request, nil, err
 	}
@@ -182,7 +193,7 @@ func (a *Analyzer) bridgeChecks(ctx context.Context, request query.Request, trac
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		checks, err := a.inventory.BridgePolicyChecks(gap, request)
+		checks, err := a.inventory.BridgePolicyChecksContext(ctx, gap, request)
 		if err != nil {
 			return nil, err
 		}

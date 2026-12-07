@@ -21,9 +21,9 @@ import (
 	"github.com/gatework/firemon/vendors/paloalto"
 )
 
-// Rehearse a committed change and its rollback on one scripted PAN-OS
-// session. Only the independent running readback may change the verdict.
-func TestClient_PANOSApplyRollbackReadback(t *testing.T) {
+// Observe externally applied changes and a rollback from one PAN-OS session.
+// Only the independent running readback changes the verdict.
+func TestClient_PANOSRunningPolicyReadback(t *testing.T) {
 	t.Parallel()
 	const op = "\r\nadmin@fw(active)> "
 	const cfg = "\r\n[edit]\r\nadmin@fw(active)# "
@@ -48,16 +48,8 @@ func TestClient_PANOSApplyRollbackReadback(t *testing.T) {
 			reply("show system info\n", "sw-version: 10.2.4"+op),
 		}
 	}
-	commit := func(lines []string) []connectortest.Step {
-		steps := []connectortest.Step{reply("configure\n", "Entering configuration mode"+cfg)}
-		for _, s := range lines {
-			steps = append(steps, reply(s+"\n", cfg))
-		}
-		return append(steps, reply("commit\n", "Configuration committed successfully"+cfg), reply("exit\n", op))
-	}
-	reverse := []string{"delete rulebase security rules rehearsal"}
 	open := []connectortest.Step{connectortest.Send(op), reply("set cli pager off\n", op)}
-	script := slices.Concat(open, capture(nil), commit(body), capture(body), commit(reverse), capture(nil), []connectortest.Step{connectortest.Hangup("exit\n")})
+	script := slices.Concat(open, capture(nil), capture(body), capture(nil), []connectortest.Step{connectortest.Hangup("exit\n")})
 	cli, err := netconnector.New(firemon.VendorPaloAlto, "192.0.2.1", connectortest.NewDialer(t, script),
 		credential.Static{Username: "operator", Password: secret.New("fixture")}, 0, 0, paloalto.New(paloalto.Options{}).Parse)
 	if err != nil {
@@ -74,7 +66,7 @@ func TestClient_PANOSApplyRollbackReadback(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			p := query.New(fw, query.Options{}).Evaluate("trust", "dmz", space, time.Now())
+			p := query.New(fw, query.Options{}).EvaluateContext(ctx, "trust", "dmz", space, time.Now())
 			observed, _, at := s.Readback()
 			if p.Verdict != want || observed != fw || at.IsZero() {
 				t.Fatalf("readback got %s want %s (evidence %v)", p.Verdict, want, at)
@@ -82,14 +74,8 @@ func TestClient_PANOSApplyRollbackReadback(t *testing.T) {
 			return fw.Fingerprint()
 		}
 		before := read(query.VerdictDenied)
-		if err := commitPolicy(ctx, s, body); err != nil {
-			return err
-		}
 		if active := read(query.VerdictAllowed); active == before {
 			t.Fatal("configuration fingerprint unchanged on apply")
-		}
-		if err := commitPolicy(ctx, s, reverse); err != nil {
-			return err
 		}
 		if after := read(query.VerdictDenied); after != before {
 			t.Fatal("rollback fingerprint differs from original")
@@ -99,19 +85,4 @@ func TestClient_PANOSApplyRollbackReadback(t *testing.T) {
 	if err := errors.Join(opErr, closeErr); err != nil {
 		t.Fatal(err)
 	}
-}
-
-// commitPolicy submits one candidate batch and checks the device's commit confirmation.
-func commitPolicy(ctx context.Context, s deploy.Session, lines []string) error {
-	candidate, ok := s.(deploy.CandidateSession)
-	if !ok {
-		return errors.New("candidate batch capability missing")
-	}
-	if err := candidate.Commit(ctx, lines); err != nil {
-		return err
-	}
-	if _, _, ok := s.CommitState(); !ok {
-		return errors.New("candidate commit unconfirmed")
-	}
-	return nil
 }

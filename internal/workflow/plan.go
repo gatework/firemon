@@ -33,6 +33,9 @@ type approval struct {
 
 // StorePlan publishes an authenticated envelope and, when available, its source model.
 func StorePlan(ctx context.Context, root string, doc *planfile.Document, b planfile.Binding, cfg *firemon.Config) error {
+	if err := doc.CheckModel(); err != nil {
+		return err
+	}
 	if err := doc.CheckBinding(b); err != nil {
 		return err
 	}
@@ -89,6 +92,15 @@ func StorePlan(ctx context.Context, root string, doc *planfile.Document, b planf
 
 // LoadPlan verifies the approved identity and the stored baseline before use.
 func LoadPlan(ctx context.Context, root, digest string) (*StoredPlan, error) {
+	return loadPlan(ctx, root, digest, false)
+}
+
+// InspectPlan opens an approved envelope and its binding for historical readback.
+func InspectPlan(ctx context.Context, root, digest string) (*StoredPlan, error) {
+	return loadPlan(ctx, root, digest, true)
+}
+
+func loadPlan(ctx context.Context, root, digest string, inspect bool) (*StoredPlan, error) {
 	if !evidence.Digest(digest).Valid() {
 		return nil, planfile.ErrReview
 	}
@@ -101,7 +113,7 @@ func LoadPlan(ctx context.Context, root, digest string) (*StoredPlan, error) {
 	if err := st.ReadJSON(ctx, key+"/approval.json", 64<<20, &a); err != nil {
 		return nil, err
 	}
-	doc, err := planfile.Decode(a.Envelope)
+	doc, err := planfile.Inspect(a.Envelope)
 	if err != nil {
 		return nil, err
 	}
@@ -111,6 +123,16 @@ func LoadPlan(ctx context.Context, root, digest string) (*StoredPlan, error) {
 	if err := doc.CheckBinding(a.Binding); err != nil {
 		return nil, err
 	}
+	if err := doc.CheckModel(); err != nil {
+		if inspect {
+			return &StoredPlan{Binding: a.Binding, Document: doc}, nil
+		}
+		return nil, err
+	}
+	return loadPlanBaseline(ctx, st, key, a, doc)
+}
+
+func loadPlanBaseline(ctx context.Context, st *store.Store, key string, a approval, doc *planfile.Document) (*StoredPlan, error) {
 	var cfg firemon.Config
 	if err := st.ReadJSON(ctx, key+"/baseline.json", 256<<20, &cfg); errors.Is(err, store.ErrNotFound) && !a.ModelStored {
 		return &StoredPlan{Binding: a.Binding, Document: doc}, nil
@@ -118,9 +140,11 @@ func LoadPlan(ctx context.Context, root, digest string) (*StoredPlan, error) {
 		return nil, err
 	}
 	if cfg.TimeZone != "" {
-		if cfg.Location, err = time.LoadLocation(cfg.TimeZone); err != nil {
+		loc, err := time.LoadLocation(cfg.TimeZone)
+		if err != nil {
 			return nil, err
 		}
+		cfg.Location = loc
 	}
 	fw, err := firemon.Compile(&cfg)
 	if err != nil {

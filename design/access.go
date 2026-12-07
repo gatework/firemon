@@ -34,13 +34,13 @@ func (p *Planner) ObserveAccess(ctx context.Context, intent Intent) (policy *que
 		return nil, "", errors.New(why)
 	}
 	if intent.NAT == nil || intent.NAT.Mode == NATModeUnset {
-		policy, err = p.engine(p.fw, window).Query(window.Request(at))
+		policy, err = p.engine(p.fw, window).QueryContext(ctx, window.proofRequest(at))
 		return policy, "", errors.Join(err, ctx.Err())
 	}
 	if len(intent.Applications)+len(intent.DstDomains)+len(intent.Users)+len(intent.URLCategories) != 0 {
 		return nil, "cannot prove NAT for this conditional request", nil
 	}
-	n, policy, out := p.observeNAT(window, at)
+	n, policy, out := p.observeNAT(ctx, window, at)
 	if out.Status != NATStatusSatisfied {
 		natIssue = out.Reason
 		if out.Status == NATStatusUnset {
@@ -58,27 +58,16 @@ func (p *Planner) ObserveAccess(ctx context.Context, intent Intent) (policy *que
 // holds: each zone pair the plan opened permits what it opened and keeps
 // its conflicts closed, and a full proof needs the whole request allowed.
 // The planner must be built on after; at is the instant of the proof.
-func (p *Planner) verifyAccess(after *firemon.Firewall, claim accessProof, at time.Time) error {
-	res, err := p.engine(after, claim.intent).Query(claim.intent.Request(at))
+func (p *Planner) verifyAccess(ctx context.Context, after *firemon.Firewall, claim accessProof, at time.Time) error {
+	res, err := p.engine(after, claim.intent).QueryContext(ctx, claim.intent.proofRequest(at))
 	if err != nil {
 		return err
 	}
-	if res.Incomplete {
+	if res.Incomplete || len(res.ConfigurationGaps) > 0 {
 		return fmt.Errorf("%w: incomplete evaluation", ErrPlanChanged)
 	}
 	if claim.full && res.Verdict != query.VerdictAllowed {
 		return fmt.Errorf("%w: request is no longer fully permitted", ErrPlanChanged)
 	}
-	for _, n := range claim.opened {
-		permitted := permittedOn(res, n.from, n.to)
-		if !n.trafficToPermit.SubtractRegion(permitted).IsEmpty() {
-			return fmt.Errorf("%w on %s -> %s", ErrNeedNotOpened, n.from, n.to)
-		}
-		for _, s := range n.conflict.Spaces() {
-			if !permitted.Intersect(s).IsEmpty() {
-				return fmt.Errorf("%w on %s -> %s", ErrConflictOpened, n.from, n.to)
-			}
-		}
-	}
-	return nil
+	return checkAccessGaps(res, claim.opened)
 }

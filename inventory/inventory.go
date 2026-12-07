@@ -21,6 +21,8 @@ var ErrDuplicate = errors.New("inventory: duplicate firewall name")
 // Member is one firewall of the inventory.
 type Member struct {
 	Name string
+	// ID identifies the physical device in the source inventory.
+	ID string
 	// Cluster groups HA members that share configuration; empty means the
 	// member is its own cluster. The roster selects one member for policy.
 	Cluster  string
@@ -78,17 +80,29 @@ type ZoneBinding struct {
 // CoverageGap identifies missing member evidence or interpretation context.
 // A gap with neither Member nor ClusterID applies to the whole inventory.
 type CoverageGap struct {
-	ClusterID string `json:"cluster_id,omitempty"`
-	Member    string `json:"member,omitempty"`
-	Reason    string `json:"reason"`
+	ClusterID     string   `json:"cluster_id,omitempty"`
+	Member        string   `json:"member,omitempty"`
+	Reason        string   `json:"reason"`
+	VirtualSystem string   `json:"virtual_system,omitempty"`
+	Evidence      Evidence `json:"evidence,omitzero"`
+	Detail        string   `json:"detail,omitempty"`
 }
 
 // MissingActiveMember is the coverage gap for a roster without a declared primary.
 const MissingActiveMember = "missing_active_member"
 
+// IncompleteConfiguration identifies an incompletely interpreted configuration view.
+const IncompleteConfiguration = "incomplete_configuration"
+
 // Options configures an Inventory. The zero value evaluates at time.Now
 // and derives every ownership from routing.
 type Options struct {
+	// ExpectedMembers includes members that have no configuration in this read.
+	ExpectedMembers []Membership
+	// Live selects the active member of an HA group from the same read's observations.
+	Live bool
+	// SealedRoles selects the active member from a historical collection's observations.
+	SealedRoles bool
 	// CoverageGaps travel with the inventory so an absent member cannot be
 	// mistaken for a fully assessed firewall fleet.
 	CoverageGaps []CoverageGap
@@ -154,42 +168,57 @@ type member struct {
 // protections must name known members.
 func New(members []Member, opts Options) (*Inventory, error) {
 	opts.CoverageGaps = slices.Clone(opts.CoverageGaps)
+	opts.ExpectedMembers = slices.Clone(opts.ExpectedMembers)
 	now := opts.Now
 	if now == nil {
 		now = time.Now
 	}
-	declarations := make([]Membership, len(members))
-	for i, m := range members {
-		declarations[i] = Membership{Name: m.Name, Cluster: m.Cluster, DeclaredRole: m.DeclaredRole}
+	declarations := slices.Clone(opts.ExpectedMembers)
+	positions := make(map[string]int, len(declarations))
+	for i, d := range declarations {
+		if _, ok := positions[d.Name]; ok {
+			return nil, fmt.Errorf("%w: %q", ErrDuplicate, d.Name)
+		}
+		positions[d.Name] = i
+	}
+	loaded := make(map[string]bool, len(members))
+	for _, m := range members {
+		if loaded[m.Name] {
+			return nil, fmt.Errorf("%w: %q", ErrDuplicate, m.Name)
+		}
+		loaded[m.Name] = true
+		entry := Membership{Name: m.Name, Cluster: m.Cluster, DeclaredRole: m.DeclaredRole, DeviceID: m.ID, Host: m.Host}
+		if i, ok := positions[m.Name]; ok {
+			previous := declarations[i]
+			if previous.Cluster != entry.Cluster || previous.DeclaredRole != entry.DeclaredRole ||
+				(previous.DeviceID != "" && entry.DeviceID != "" && previous.DeviceID != entry.DeviceID) {
+				return nil, fmt.Errorf("inventory: observation and roster differ for member %q", m.Name)
+			}
+			declarations[i].DeviceID = cmp.Or(previous.DeviceID, m.ID)
+			declarations[i].Host = cmp.Or(previous.Host, m.Host)
+		} else {
+			declarations = append(declarations, entry)
+		}
 	}
 	roster, err := NewRoster(declarations)
 	if err != nil {
 		return nil, err
 	}
 	inv := &Inventory{roster: roster, byName: make(map[string]*member, len(members)), now: now, byAddress: map[netip.Addr][]gateway{}, opts: opts, given: slices.Clone(members)}
-	for i, m := range members {
+	for _, m := range members {
 		ev, err := m.evidence()
 		if err != nil {
 			return nil, err
 		}
 		inv.byName[m.Name] = &member{
-			name: m.Name, cluster: declarations[i].ClusterName(), clusterID: m.Cluster, fw: m.Firewall, host: m.Host, caps: m.Capabilities,
+			name: m.Name, cluster: cmp.Or(m.Cluster, m.Name), clusterID: m.Cluster, fw: m.Firewall, host: m.Host, caps: m.Capabilities,
 			evidence: ev, ha: m.DeclaredRole != RoleUnspecified || m.HA || m.Cluster != "" || m.Firewall.HAEnabled(), declaredOwnershipOnly: m.DeclaredOwnershipOnly,
 			engine:  query.New(m.Firewall, query.Options{Now: now}),
 			planner: design.New(m.Firewall, design.Options{Now: now, Naming: m.Naming, Capabilities: m.Capabilities}),
 			naming:  m.Naming,
 		}
 	}
-	for _, name := range roster.clusters {
-		if m := inv.primary(name); m != nil {
-			inv.policyMembers = append(inv.policyMembers, m)
-			continue
-		}
-		gap := CoverageGap{ClusterID: name, Reason: MissingActiveMember}
-		if !slices.Contains(inv.opts.CoverageGaps, gap) {
-			inv.opts.CoverageGaps = append(inv.opts.CoverageGaps, gap)
-		}
-	}
+	inv.selectPolicyMembers()
 	inv.indexGateways()
 	if err := inv.indexOwnership(); err != nil {
 		return nil, err
@@ -246,7 +275,7 @@ func (inv *Inventory) indexOwnership() error {
 	// analysis. Its declarations cannot establish a policy path on their own.
 	unavailable := func(name string) bool {
 		g := inv.roster.byName[name]
-		return g != nil && g.primary == ""
+		return g != nil && (inv.byName[g.primary] == nil || inv.byName[name] == nil)
 	}
 	protections := slices.Clone(inv.opts.Protections)
 	for _, z := range inv.opts.Zones {

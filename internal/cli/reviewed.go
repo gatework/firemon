@@ -145,6 +145,10 @@ func reviewTarget(inv *inventory.Inventory, platforms map[string]bootstrap.Platf
 
 // readReview binds the CLI to the envelope before opening a transport.
 func (o *options) readReview(cmd *cobra.Command, path string) (*planfile.Document, error) {
+	return o.readReviewFile(cmd, path, false)
+}
+
+func (o *options) readReviewFile(cmd *cobra.Command, path string, inspect bool) (*planfile.Document, error) {
 	for flag := range strings.FieldsSeq(intentOptions) {
 		if cmd.Flags().Changed(flag) {
 			return nil, &usageError{fmt.Errorf("--plan-file 已固定变更范围，不能同时指定 --%s", flag)}
@@ -154,7 +158,10 @@ func (o *options) readReview(cmd *cobra.Command, path string) (*planfile.Documen
 	if err != nil {
 		return nil, &usageError{err}
 	}
-	doc, err := planfile.Decode(b)
+	doc, err := planfile.Inspect(b)
+	if err == nil && !inspect {
+		err = doc.CheckModel()
+	}
 	if errors.Is(err, planfile.ErrModelVersion) {
 		return nil, &usageError{fmt.Errorf("方案文件 %s 使用了不同版本的策略模型。请用当前版本从配置重新生成并复核方案：%w", path, err)}
 	}
@@ -187,14 +194,24 @@ func previewReview(cmd *cobra.Command, asJSON bool, verbosity int, d *planfile.D
 	if asJSON {
 		result := map[string]any{
 			"target": d.Target(), "vendor": d.Vendor(), "baseline": d.Baseline(), "digest": d.Digest(), "require_active": d.RequireActive(), "expected": d.Expected(), "script": script,
+			"model_version": d.ModelVersion(), "requires_new_approval": d.CheckModel() != nil,
 		}
 		if src := d.ObservationSource(); src != (planfile.Source{}) {
 			result["source"] = src
+		}
+		if ids := d.BypassedDenies(); len(ids) > 0 {
+			result["bypassed_denies"] = ids
 		}
 		return writeJSON(cmd, result)
 	}
 	p := &printer{w: cmd.OutOrStdout()}
 	p.f("离线预览：目标设备 %s（%s），下发 %d 条，回退 %d 条。\n", d.Target().Label(), d.Vendor(), len(script.Commands), len(script.Rollback))
+	if d.CheckModel() != nil {
+		p.f("历史策略模型 %d。执行前需要重新生成并审批方案。\n", d.ModelVersion())
+	}
+	if ids := d.BypassedDenies(); len(ids) > 0 {
+		p.f("涉及拒绝规则 %s\n", strings.Join(ids, "、"))
+	}
 	if d.RequireActive() {
 		p.f("下发前须确认目标为 HA 活动成员。\n")
 	}
