@@ -44,7 +44,7 @@ func (tr *translator) checkZoneMapping() error {
 			add(name)
 		}
 	}
-	if len(tr.zoneAliases) > 0 && tr.src.Semantics.IntrazoneAction != tr.src.Semantics.InterzoneAction {
+	if len(tr.zoneAliases) > 0 && defaultAction(tr.src.Semantics.IntrazoneAction) != defaultAction(tr.src.Semantics.InterzoneAction) {
 		pair := tr.zoneAliases[0]
 		return fmt.Errorf("%w: source zones %q and %q both map to %q; their intrazone and interzone default actions differ", ErrZoneMapping, pair[0], pair[1], tr.zone(pair[0]))
 	}
@@ -144,6 +144,9 @@ func (tr *translator) networkInterface(i firemon.Interface) {
 	f, reason := FidelityExact, ""
 	if _, ok := tr.m.Interfaces[i.Name]; !ok {
 		f, reason = FidelityApproximate, "name kept: map it to the target port"
+		if len(i.Addresses) > 0 || i.Zone != "" || i.VirtualRouter != "" {
+			tr.requireReview(ReviewForwarding, ItemKindInterface, i.Name, reason)
+		}
 	}
 	if len(i.AddressObjects) > 0 {
 		f, reason = FidelityApproximate, "addresses taken from objects are written as addresses"

@@ -40,6 +40,9 @@ func (p *Planner) PlanBlockContext(ctx context.Context, intent Intent) (*BlockPl
 		return nil, err
 	}
 	intent = cloneIntent(intent)
+	if gaps := p.fw.EvaluationGaps(); len(gaps) > 0 {
+		return &BlockPlan{Plan: p.unsettled(intent, gaps[0].Reason)}, nil
+	}
 	if why := p.selectorLimit(intent); why != "" {
 		return &BlockPlan{Plan: p.unsettled(intent, why)}, nil
 	}
@@ -205,7 +208,7 @@ func blockedAt(ctx context.Context, e *query.Engine, zones []string, s traffic.S
 			if err := ctx.Err(); err != nil {
 				return true, nil, err
 			}
-			path := e.EvaluateApplication(from, to, s, app, at)
+			path := e.EvaluateApplicationContext(ctx, from, to, s, app, at)
 			if path.Incomplete {
 				return true, nil, nil
 			}

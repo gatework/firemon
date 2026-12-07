@@ -52,3 +52,24 @@ func TestReferencesUseCompiledGeneration(t *testing.T) {
 	}
 	group.Wait()
 }
+
+func TestReferencesProtectNATInterfaceAddressObjects(t *testing.T) {
+	t.Parallel()
+	cfg := &firemon.Config{
+		Vendor:    firemon.VendorPaloAlto,
+		Addresses: []firemon.Address{{Name: "source-host"}, {Name: "destination-host"}},
+		NATRules: []firemon.NATRuleSpec{{
+			ID:                    "translate",
+			TranslatedSource:      firemon.Translation{InterfaceAddressObject: "source-host"},
+			TranslatedDestination: firemon.Translation{InterfaceAddressObject: "destination-host"},
+		}},
+	}
+	refs := firemon.ReferencesOf(cfg)
+	for _, name := range []string{"source-host", "destination-host"} {
+		o := firemon.ObjectRef{Kind: firemon.ObjectKindAddress, Name: name}
+		users := refs.Users(o)
+		if !refs.Live(o) || len(users) != 1 || users[0].Site != firemon.UseSiteDynamicNAT || users[0].ID != "translate" {
+			t.Errorf("%s should be protected by the NAT reference: %+v", name, users)
+		}
+	}
+}

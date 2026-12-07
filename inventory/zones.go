@@ -2,6 +2,7 @@ package inventory
 
 import (
 	"cmp"
+	"context"
 	"fmt"
 	"net/netip"
 	"slices"
@@ -142,7 +143,7 @@ func (inv *Inventory) zonesOf(ctx routingContext, s traffic.AddressSet) []zonePa
 // path. The path engine uses the device's routing context, NAT and policy
 // routing. An explicit zone-pair query or a transparent zone has no such
 // independent routing evidence.
-func (inv *Inventory) boundParts(m *member, p Part, req query.Request, ownership Ownership) ([]Part, []ZoneConflict, error) {
+func (inv *Inventory) boundParts(call context.Context, m *member, p Part, req query.Request, ownership Ownership) ([]Part, []ZoneConflict, error) {
 	layer3 := func(name string) bool {
 		z, ok := m.fw.Zone(name)
 		return ok && (z.Mode == firemon.ZoneModeLayer3 || z.Mode == firemon.ZoneModeUnset)
@@ -164,7 +165,7 @@ func (inv *Inventory) boundParts(m *member, p Part, req query.Request, ownership
 		if dst {
 			req.ToZone = ""
 		}
-		natural, err := m.engine.Query(req)
+		natural, err := m.engine.QueryContext(call, req)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -306,6 +307,11 @@ func routeConflicts(fw *firemon.Firewall, result *query.Result, bound string, so
 // BridgePolicyChecks evaluates declared layer-2 exits for a named destination
 // whose actual zone is unknown. These alternatives never enter the traced path.
 func (inv *Inventory) BridgePolicyChecks(g ZoneGap, req query.Request) ([]Crossing, error) {
+	return inv.BridgePolicyChecksContext(context.Background(), g, req)
+}
+
+// BridgePolicyChecksContext evaluates alternatives with cancellation.
+func (inv *Inventory) BridgePolicyChecksContext(call context.Context, g ZoneGap, req query.Request) ([]Crossing, error) {
 	m := inv.primary(g.Cluster)
 	if m == nil || g.Domain == "" || g.FromZone == "" || g.ToZone != "" || !halfBridged(m.fw, g.FromZone, g.ToZone) {
 		return nil, nil
@@ -325,7 +331,7 @@ func (inv *Inventory) BridgePolicyChecks(g ZoneGap, req query.Request) ([]Crossi
 		}
 		part := Part{Src: g.Traffic.Src, DstDomains: []string{g.Domain}, Service: g.Traffic.Service, Applications: g.Applications, VirtualRouter: ctx.vr, IngressInterface: g.IngressInterface, FromZone: g.FromZone, ToZone: exit.zone}
 		c := Crossing{Cluster: g.Cluster, ClusterID: m.clusterID, Firewall: m.name, Devices: inv.Devices(g.Cluster), Members: inv.clusterMembers(g.Cluster), Parts: []Part{part}}
-		if err := c.evaluatePart(m, part, req); err != nil {
+		if err := c.evaluatePart(call, m, part, req); err != nil {
 			return nil, err
 		}
 		checks = append(checks, c)

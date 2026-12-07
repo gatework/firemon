@@ -25,6 +25,7 @@ type fleetCluster struct {
 	Firewall *firemon.Firewall
 	Platform bootstrap.Platform
 	Devices  []inventory.Device // the evaluated member first
+	expected []inventory.Device // physical roster before a device selector
 	members  map[string]*firemon.Firewall
 	// hitMembers includes the whole inventory, even for a filtered review.
 	// A shared label maps to an empty name.
@@ -77,31 +78,71 @@ func (o *options) fleetClusters(cmd *cobra.Command, only []string) ([]fleetClust
 	}
 	var out []fleetCluster
 	hitMembers := make(map[string]string)
+	filtered := !o.read.Live && (len(o.read.Select) > 0 || len(o.read.Exclude) > 0)
+	standbyReviews := make(map[string]bool)
 	for _, name := range names {
 		devices := inv.Devices(name)
-		_, physical := physicalMembers(devices, nil)
-		for _, d := range devices {
-			for _, key := range [...]string{d.Name, d.Evidence.Snapshot} {
-				if key == "" {
-					continue
-				}
-				if owner, exists := hitMembers[key]; exists && owner != physical[d.Name] {
-					hitMembers[key] = ""
-				} else {
-					hitMembers[key] = physical[d.Name]
-				}
-			}
-		}
-		if len(devices) == 0 || (len(selected) > 0 && !selected[name]) {
+		indexCounterAliases(hitMembers, devices)
+		if len(selected) > 0 && !selected[name] {
 			continue
 		}
-		members := make(map[string]*firemon.Firewall, len(devices))
-		for _, d := range devices {
-			members[d.Name] = inv.MemberFirewall(d.Name)
+		target := o.reviewCluster(inv, name, devices, filtered)
+		if target.Firewall != nil {
+			target.Platform, target.hitMembers = platforms[target.Devices[0].Name], hitMembers
+			out = append(out, target)
+			standbyReviews[name] = !target.Devices[0].Evaluated
 		}
-		out = append(out, fleetCluster{Name: name, Firewall: inv.MemberFirewall(devices[0].Name), Platform: platforms[devices[0].Name], Devices: devices, members: members, hitMembers: hitMembers})
+	}
+	for _, gap := range inv.CoverageGaps() {
+		if standbyReviews[gap.ClusterID] && gap.Reason == inventory.MissingActiveMember {
+			continue // This explicit offline inspection has an observed member to show.
+		}
+		if gap.ClusterID == "" || len(selected) == 0 || selected[gap.ClusterID] {
+			o.fleetReviewGaps = append(o.fleetReviewGaps, gap)
+		}
 	}
 	return out, nil
+}
+
+func (o *options) reviewCluster(inv *inventory.Inventory, name string, roster []inventory.Device, filtered bool) fleetCluster {
+	target := fleetCluster{Name: name, Firewall: inv.Firewall(name), members: make(map[string]*firemon.Firewall, len(roster))}
+	for _, d := range roster {
+		m := inv.MemberFirewall(d.Name)
+		if m == nil {
+			id := cmp.Or(d.ID, d.Name)
+			if !filtered || slices.Contains(o.missingConfigs, id) {
+				o.fleetReviewGaps = append(o.fleetReviewGaps, inventory.CoverageGap{ClusterID: name, Member: id, Reason: "missing_configuration"})
+			}
+			if filtered {
+				continue
+			}
+		}
+		target.Devices = append(target.Devices, d)
+		target.members[d.Name] = m
+	}
+	if filtered && len(target.Devices) < len(roster) {
+		target.expected = roster
+	}
+	if filtered && target.Firewall == nil && len(target.Devices) > 0 {
+		target.Firewall = target.members[target.Devices[0].Name]
+	}
+	return target
+}
+
+func indexCounterAliases(hitMembers map[string]string, devices []inventory.Device) {
+	_, physical := physicalMembers(devices, nil)
+	for _, d := range devices {
+		for _, key := range [...]string{d.Name, d.Evidence.Snapshot} {
+			if key == "" {
+				continue
+			}
+			if owner, exists := hitMembers[key]; exists && owner != physical[d.Name] {
+				hitMembers[key] = ""
+			} else {
+				hitMembers[key] = physical[d.Name]
+			}
+		}
+	}
 }
 
 // Physical aliases share an observation. Without a recorded management

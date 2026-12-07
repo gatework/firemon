@@ -28,7 +28,7 @@ func (p *Planner) open(ctx context.Context, n accessGap, intent Intent, cat *cat
 	mark := cat.mark()
 	rule := p.newRule(n, target, intent, cat)
 	changes := []Change{rule}
-	if p.verify(append(slices.Clone(cat.created), changes...), intent, []accessGap{n}, at) == nil {
+	if p.verify(ctx, append(slices.Clone(cat.created), changes...), intent, []accessGap{n}, at) == nil {
 		return changes, nil
 	}
 	cat.rollback(mark)
@@ -40,7 +40,7 @@ func (p *Planner) open(ctx context.Context, n accessGap, intent Intent, cat *cat
 		}
 		changes = append(changes, p.newRule(n, s, intent, cat))
 	}
-	if err := p.verify(append(slices.Clone(cat.created), changes...), intent, []accessGap{n}, at); err != nil {
+	if err := p.verify(ctx, append(slices.Clone(cat.created), changes...), intent, []accessGap{n}, at); err != nil {
 		cat.rollback(mark)
 		return nil, fmt.Errorf("%w for %s -> %s: %w", ErrUnverifiable, n.from, n.to, err)
 	}
@@ -68,7 +68,7 @@ func (p *Planner) tryExtensions(ctx context.Context, n accessGap, intent Intent,
 		}
 		mark := cat.mark()
 		change := c.change(cat)
-		err := p.verify(append(slices.Clone(cat.created), change), intent, []accessGap{n}, at)
+		err := p.verify(ctx, append(slices.Clone(cat.created), change), intent, []accessGap{n}, at)
 		if err == nil {
 			search.Candidates[i].Selected = true
 			plan.Searches = append(plan.Searches, search)

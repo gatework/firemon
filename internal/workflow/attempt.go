@@ -81,7 +81,7 @@ func ShowAttempt(ctx context.Context, root, id string) (r AttemptResult, err err
 			return r, errors.New("change: multiple devices in one attempt")
 		}
 		if len(records) == 1 {
-			p, err := LoadPlan(ctx, root, r.Plan)
+			p, err := InspectPlan(ctx, root, r.Plan)
 			if err != nil {
 				return r, err
 			}
@@ -103,6 +103,9 @@ type Connection func(bootstrap.Platform) (deploy.Opener, deploy.Guard, *deploy.P
 
 // RunChange allocates an attempt for each apply and verification, including a failed connection.
 func RunChange(ctx context.Context, root string, p *StoredPlan, source string, confirm evidence.Digest, connect Connection, now func() time.Time) (r AttemptResult, resultErr error) {
+	if err := p.Document.CheckModel(); err != nil {
+		return r, err
+	}
 	r.Plan, r.Operation, r.Source = string(p.Document.Digest()), "apply", source
 	if source != "" {
 		original, err := ShowAttempt(ctx, root, source)

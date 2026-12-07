@@ -53,11 +53,12 @@ func (b *builder) build() error {
 				o.svc = o.svc.Union(e.Set())
 			}
 			b.add(o)
-			b.members(id, s.Members)
+			b.objectOperands(id, s.ObjectOperands())
 		}
 	}
 	b.objects()
 	b.network()
+	b.forwarding()
 	if err := b.policies(); err != nil {
 		return err
 	}
@@ -154,7 +155,7 @@ func (b *builder) objects() {
 		}
 		o := b.named(firemon.ObjectKindAddressGroup, g.Name, g.Description, g.Predefined, values)
 		b.add(o)
-		b.members(o.ID, g.Members)
+		b.objectOperands(o.ID, g.ObjectOperands())
 	}
 	for _, s := range c.Services {
 		values := make([]string, 0, len(s.Entries)+len(s.Invalid))
@@ -166,7 +167,7 @@ func (b *builder) objects() {
 	for _, g := range c.ServiceGroups {
 		o := b.named(firemon.ObjectKindServiceGroup, g.Name, g.Description, g.Predefined, g.Members)
 		b.add(o)
-		b.members(o.ID, g.Members)
+		b.objectOperands(o.ID, g.ObjectOperands())
 	}
 	for _, s := range c.Schedules {
 		o := b.named(firemon.ObjectKindSchedule, s.Name, s.Description, false, nil)
@@ -187,12 +188,6 @@ func addressValues(entries []firemon.AddressEntry, invalid []string) []string {
 	return append(out, invalid...)
 }
 
-func (b *builder) members(from ID, names []string) {
-	if from.Kind == KindAddressGroup || from.Kind == KindServiceGroup {
-		b.use(from, namespace(from.Kind), "member", names...)
-	}
-}
-
 func (b *builder) use(from ID, kind Kind, role string, names ...string) {
 	for _, name := range names {
 		if name != "" {
@@ -201,11 +196,9 @@ func (b *builder) use(from ID, kind Kind, role string, names ...string) {
 	}
 }
 
-func (b *builder) addresses(from ID, role string, refs []firemon.AddressRef) {
-	for _, a := range refs {
-		if !a.IsInline() {
-			b.use(from, KindAddress, role, a.Name)
-		}
+func (b *builder) objectOperands(from ID, operands []firemon.ObjectOperand) {
+	for _, op := range operands {
+		b.use(from, Kind(op.Kind.String()), op.Role, op.Name)
 	}
 }
 
@@ -229,7 +222,7 @@ func (b *builder) network() {
 		}
 		b.add(Object{ID: id, Source: src, Values: values, Description: i.Description, addr: traffic.NewAddressSet(i.Addresses...)})
 		b.use(id, KindZone, "zone", i.Zone)
-		b.use(id, KindAddress, "interface-address", i.AddressObjects...)
+		b.objectOperands(id, i.ObjectOperands())
 	}
 	// StoneOS routes usually have no native name. Their path key distinguishes
 	// same-prefix routes through different interfaces, next hops or metrics.
@@ -247,7 +240,7 @@ func (b *builder) network() {
 			} // duplicate identical native statements
 		}
 		b.add(Object{ID: id, Description: r.Description, Values: []string{r.Destination.String()}, addr: traffic.NewAddressSet(r.Destination), Source: evidence(c.Source[firemon.SourceKey(firemon.SourceRoute, key)], false)})
-		b.use(id, KindAddress, "route-address", r.Objects...)
+		b.objectOperands(id, r.ObjectOperands())
 		b.use(id, KindInterface, "egress-interface", r.Interface)
 	}
 }

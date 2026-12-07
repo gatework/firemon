@@ -91,6 +91,7 @@ func isDir(path string) bool {
 type backupMember struct {
 	views             []*firemon.Config
 	view, observation string
+	id                string
 	name, host        string
 	loaded            workflow.Loaded
 	platform          bootstrap.Platform
@@ -133,7 +134,7 @@ func (o *options) inventory(cmd *cobra.Command) (*inventory.Inventory, map[strin
 		}
 		platforms[m.name] = m.platform
 		invMembers = append(invMembers, inventory.Member{
-			Name: m.name, Cluster: clusters[m.name], Host: m.host, DeclaredRole: fw.Membership().DeclaredRole,
+			Name: m.name, ID: m.id, Cluster: clusters[m.name], Host: m.host, DeclaredRole: fw.Membership().DeclaredRole,
 			Firewall: m.loaded.Firewall, Evidence: m.loaded.Evidence, DeclaredOwnershipOnly: fw.DeclaredOwnershipOnly,
 			Naming: m.platform.Naming, Capabilities: m.platform.Capabilities,
 		})
@@ -147,11 +148,16 @@ func (o *options) inventory(cmd *cobra.Command) (*inventory.Inventory, map[strin
 		}
 	}
 	warnInventory(cmd.ErrOrStderr(), invMembers, zones)
-	opts := inventory.Options{Now: o.deps.Now, Zones: zones, CoverageGaps: slices.Clone(o.policyGaps)}
+	opts := inventory.Options{Now: o.deps.Now, Zones: zones, CoverageGaps: slices.Clone(o.policyGaps),
+		ExpectedMembers: o.expectedMembers, Live: o.read.Live}
 	if o.pinned != nil {
+		opts.SealedRoles = o.pinned.UsesObservedRoles()
 		for _, gap := range o.pinned.Inventory.CoverageGaps() {
-			if gap.ClusterID != "" && isFleetLookup(cmd) {
+			if gap.ClusterID != "" && isFleetLookup(cmd) && !opts.SealedRoles {
 				continue // policyMembers already scoped cluster gaps to this selection.
+			}
+			if gap.ClusterID != "" && !slices.ContainsFunc(o.expectedMembers, func(m inventory.Membership) bool { return m.ClusterName() == gap.ClusterID }) {
+				continue
 			}
 			if gap.Member == "" || slices.Contains(o.missingConfigs, gap.Member) {
 				opts.CoverageGaps = append(opts.CoverageGaps, gap)
@@ -189,31 +195,41 @@ func (o *options) firewallMembers(cmd *cobra.Command) ([]backupMember, error) {
 		return nil, err
 	}
 	out := make([]backupMember, 0, len(targets))
-	allowPartial := o.read.Offline && isFleetLookup(cmd) && !o.cloudInput()
+	allowPartial := !o.cloudInput() && (o.read.Offline || o.read.Live)
 	var firstMissing *evidenceReadError
 	for _, target := range targets {
 		reader := *o
 		reader.profile = o.fleetProfile()
 		loaded, p, err := reader.loadDevice(cmd.Context(), configs, target.device)
 		if err != nil {
-			if missing, ok := errors.AsType[*evidenceReadError](err); allowPartial && ok && errors.Is(err, config.ErrNotArchived) {
+			if missing, ok := errors.AsType[*evidenceReadError](err); allowPartial && ok && (o.read.Live && cmd.Context().Err() == nil || errors.Is(err, config.ErrNotArchived)) {
 				if firstMissing == nil {
 					firstMissing = missing
 				}
-				o.missingConfigs = append(o.missingConfigs, missing.freshness.Device)
-				o.fleetEvidence = append(o.fleetEvidence, *missing.freshness)
+				o.recordMissingFirewall(target, *missing.freshness)
 				continue
 			}
 			return nil, err
 		}
 		o.fleetEvidence = append(o.fleetEvidence, *reader.evidence)
 		o.readErr = errors.Join(o.readErr, reader.readErr)
-		out = append(out, backupMember{name: target.name, host: target.device.Mgmt.String(), loaded: loaded, platform: p, ha: loaded.Config.HAEnabled})
+		out = append(out, backupMember{name: target.name, id: target.device.ID, host: target.device.Mgmt.String(), loaded: loaded, platform: p, ha: loaded.Config.HAEnabled})
 	}
-	if len(out) == 0 && firstMissing != nil {
+	if len(out) == 0 && firstMissing != nil && isFleetLookup(cmd) {
 		return nil, firstMissing
 	}
 	return out, nil
+}
+
+func (o *options) recordMissingFirewall(target firewallTarget, read readEvidence) {
+	o.missingConfigs = append(o.missingConfigs, read.Device)
+	o.fleetEvidence = append(o.fleetEvidence, read)
+	if !slices.ContainsFunc(o.expectedMembers, func(m inventory.Membership) bool { return m.Name == target.name }) {
+		// Without topology, a failed read still belongs to the selected roster.
+		o.expectedMembers = append(o.expectedMembers, inventory.Membership{
+			Name: target.name, DeviceID: target.device.ID, Host: target.device.Mgmt.String(),
+		})
+	}
 }
 
 func (o *options) fixedFirewallMembers(cmd *cobra.Command) ([]backupMember, error) {
@@ -221,7 +237,7 @@ func (o *options) fixedFirewallMembers(cmd *cobra.Command) ([]backupMember, erro
 	if err != nil {
 		return nil, err
 	}
-	fleetLookup := isFleetLookup(cmd)
+	fleetLookup := isFleetLookup(cmd) && !o.pinned.UsesObservedRoles()
 	policy := make(map[string]bool)
 	if fleetLookup {
 		devices := make([]device.Device, len(o.pinned.Members))
@@ -237,8 +253,10 @@ func (o *options) fixedFirewallMembers(cmd *cobra.Command) ([]backupMember, erro
 		}
 	}
 	out := make([]backupMember, 0, len(rows))
+	targets := make([]firewallTarget, 0, len(rows))
 	for _, m := range rows {
 		pinned, _ := o.pinned.MemberByHost(m.Device.Mgmt)
+		targets = append(targets, firewallTarget{device: m.Device, name: pinned.Topology.Name})
 		if fleetLookup && !policy[pinned.Topology.Name] {
 			continue
 		}
@@ -252,7 +270,22 @@ func (o *options) fixedFirewallMembers(cmd *cobra.Command) ([]backupMember, erro
 			return nil, err
 		}
 		o.fleetEvidence = append(o.fleetEvidence, fixedEvidence(o.fixedSet, m, loaded))
-		out = append(out, backupMember{name: pinned.Topology.Name, host: m.Device.Mgmt.String(), loaded: loaded, platform: p, ha: loaded.Config.HAEnabled})
+		out = append(out, backupMember{name: pinned.Topology.Name, id: m.Device.ID, host: m.Device.Mgmt.String(), loaded: loaded, platform: p, ha: loaded.Config.HAEnabled})
+	}
+	all := make([]device.Device, 0, len(o.pinned.Members))
+	for _, m := range o.pinned.Members {
+		all = append(all, m.Device)
+	}
+	if err := o.rememberRoster(targets, all); err != nil {
+		return nil, err
+	}
+	if o.pinned.UsesObservedRoles() {
+		for i, entry := range o.expectedMembers {
+			host, _ := netip.ParseAddr(entry.Host)
+			if member, ok := o.pinned.MemberByHost(host); ok {
+				o.expectedMembers[i].ObservedHA = member.Evidence.HA
+			}
+		}
 	}
 	if len(out) == 0 && len(o.missingConfigs) == 0 && len(o.policyGaps) == 0 {
 		return nil, &usageError{errors.New("快照中没有符合条件的主防火墙")}

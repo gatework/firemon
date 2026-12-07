@@ -32,6 +32,31 @@ func analyzerIntent(t *testing.T) design.Intent {
 	return design.Intent{Src: src, Dst: dst, Service: svc, Name: "REQ", Override: true}
 }
 
+func TestAnalyzerSharesBudgetBetweenPlacementAndProof(t *testing.T) {
+	t.Parallel()
+	fw := site(rule("deny", firemon.ActionDeny, "lan", "wan", "", "", "https"))
+	inv, err := inventory.New([]inventory.Member{{Name: "edge", Firewall: fw}}, inventory.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := access.NewAnalyzer(inv)
+	intent := analyzerIntent(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := a.Plan(ctx, intent); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled plan: %v", err)
+	}
+	ctx = query.WithWorkBudget(t.Context(), 1)
+	proposal, err := a.Plan(ctx, intent)
+	if err != nil || !proposal.NeedsReview || proposal.ReviewReason.Code != access.ScopeLimit || len(proposal.Plans) != 0 || len(proposal.Resolutions) != 1 {
+		t.Fatalf("budget did not hold the request: %+v, %v", proposal, err)
+	}
+	scope := proposal.Resolutions[0]
+	if scope.Strategy != access.ReviewNeeded || scope.Src != intent.Src.String() || scope.Dst != intent.Dst.String() || scope.Service != intent.Service.String() {
+		t.Errorf("unresolved request was not preserved: %+v", scope)
+	}
+}
+
 func TestAnalyzerKeepsMemberAndTicketProofsSeparate(t *testing.T) {
 	t.Parallel()
 	allow := site(rule("existing", firemon.ActionPermit, "lan", "wan", "", "", "https"))

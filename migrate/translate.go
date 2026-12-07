@@ -26,6 +26,7 @@ type translator struct {
 	names   *namer
 	out     *firemon.Config
 	items   []Item
+	review  []ReviewIssue
 	changes changeSet
 	// zoneNames and zoneAliases track source zones merged by the mapping.
 	zoneNames   []string
@@ -122,6 +123,7 @@ func translate(ctx context.Context, src *firemon.Config, fw *firemon.Firewall, m
 	if err := tr.readback(ctx, &res, expected); err != nil {
 		return Result{}, err
 	}
+	tr.reviewTranslation(&res)
 	if err := ctx.Err(); err != nil {
 		return Result{}, err
 	}
@@ -132,12 +134,16 @@ func translate(ctx context.Context, src *firemon.Config, fw *firemon.Firewall, m
 func (tr *translator) omissions() {
 	seen := make(map[string]bool)
 	if tr.src.HAEnabled {
-		tr.item(ItemKindExternal, "HA", FidelityUntranslatable, "configure high availability for the destination device and peer")
+		const reason = "configure high availability for the destination device and peer"
+		tr.item(ItemKindExternal, "HA", FidelityUntranslatable, reason)
+		tr.requireReview(ReviewHA, ItemKindExternal, "HA", reason)
 	}
 	add := func(site firemon.UseSite, id string) {
 		if (site == firemon.UseSiteQoS || site == firemon.UseSiteOther) && !seen[id] {
 			seen[id] = true
-			tr.item(ItemKindExternal, id, FidelityUntranslatable, "the source construct is not translated")
+			const reason = "the source construct is not translated"
+			tr.item(ItemKindExternal, id, FidelityUntranslatable, reason)
+			tr.requireReview(ReviewExternalPolicy, ItemKindExternal, id, reason)
 		}
 	}
 	for _, construct := range tr.src.ExternalConstructs {
@@ -152,6 +158,9 @@ func (tr *translator) omissions() {
 			source = fmt.Sprintf("line %d", d.Line)
 		}
 		tr.item(ItemKindExternal, source, FidelityUntranslatable, d.Reason)
+		if d.Impact != firemon.DiagnosticInformational {
+			tr.requireReview(ReviewSourceEvidence, ItemKindExternal, source, d.Reason)
+		}
 	}
 }
 

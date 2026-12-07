@@ -35,7 +35,7 @@ func TestMixedPhysicalScopes(t *testing.T) {
 	cmd := &cobra.Command{}
 	cmd.SetContext(t.Context())
 	o := &options{}
-	a, err := o.answer(cmd, checkFlags{src: "10.1.0.10,10.1.0.20,198.51.100.1", dst: "10.1.0.20,198.51.100.1,203.0.113.1", service: "tcp/8080", plan: true}, inv, map[string]bootstrap.Platform{"edge": p}, map[string]*firemon.Firewall{"edge": fw}, intake.Options{})
+	a, err := o.answer(cmd, checkFlags{src: "10.1.0.10,10.1.0.20,198.51.100.1", dst: "10.1.0.20,198.51.100.1,203.0.113.1", service: "tcp/8080", plan: true, overrideDeny: true}, inv, map[string]bootstrap.Platform{"edge": p}, map[string]*firemon.Firewall{"edge": fw}, intake.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,7 +89,7 @@ func TestMixedPhysicalScopes(t *testing.T) {
 	}
 	// The only uncovered item here is the non-flow X→X; both real flows
 	// have fully verified changes and no outstanding placement question.
-	b, err := o.answer(cmd, checkFlags{src: "10.1.0.20,198.51.100.1", dst: "10.1.0.20,198.51.100.1", service: "tcp/8080", plan: true}, inv, map[string]bootstrap.Platform{"edge": p}, map[string]*firemon.Firewall{"edge": fw}, intake.Options{})
+	b, err := o.answer(cmd, checkFlags{src: "10.1.0.20,198.51.100.1", dst: "10.1.0.20,198.51.100.1", service: "tcp/8080", plan: true, overrideDeny: true}, inv, map[string]bootstrap.Platform{"edge": p}, map[string]*firemon.Firewall{"edge": fw}, intake.Options{})
 	if err != nil || b.rep.NeedsReview || len(b.rep.PendingScopes) > 0 || len(b.rep.Flows) != 2 {
 		t.Fatalf("identical endpoint introduced a coverage gap: %+v %v", b.rep.ReviewReason, err)
 	}
@@ -135,7 +135,7 @@ func TestSharedProtectionPlansOnlyDeniedCrossings(t *testing.T) {
 	}
 	cmd := &cobra.Command{}
 	cmd.SetContext(t.Context())
-	flags := checkFlags{src: "10.1.0.20", dst: "203.0.113.1", service: "22,112", plan: true}
+	flags := checkFlags{src: "10.1.0.20", dst: "203.0.113.1", service: "22,112", plan: true, overrideDeny: true}
 	a, err := (&options{}).answer(cmd, flags, inv, platforms, fws, intake.Options{})
 	if err != nil {
 		t.Fatal(err)

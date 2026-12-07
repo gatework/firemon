@@ -55,8 +55,14 @@ func (tr *translator) verifyCommands(ctx context.Context, res *Result, expected 
 		return
 	}
 	res.ReadbackFingerprint = out.Fingerprint()
-	if len(back.Diagnostics) > 0 {
-		unverified(res, fmt.Sprintf("target parser could not account for %d command diagnostics", len(back.Diagnostics)))
+	diagnostics := 0
+	for _, d := range back.Diagnostics {
+		if d.Impact != firemon.DiagnosticInformational {
+			diagnostics++
+		}
+	}
+	if diagnostics > 0 {
+		unverified(res, fmt.Sprintf("target parser could not account for %d command diagnostics", diagnostics))
 	}
 	tr.checkItems(ctx, res, expected, out, back)
 	tr.verifyPolicyRoutes(res.Items, out)
@@ -67,7 +73,8 @@ func (tr *translator) checkItems(ctx context.Context, res *Result, expected, out
 	got := targetRecords(back, out)
 	src := tr.fw.Rules()
 	rule := 0
-	sameDefaults := tr.out.Semantics.IntrazoneAction == back.Semantics.IntrazoneAction && tr.out.Semantics.InterzoneAction == back.Semantics.InterzoneAction
+	sameDefaults := defaultAction(tr.out.Semantics.IntrazoneAction) == defaultAction(back.Semantics.IntrazoneAction) &&
+		defaultAction(tr.out.Semantics.InterzoneAction) == defaultAction(back.Semantics.InterzoneAction)
 	ordered := slices.EqualFunc(expected.Rules(), out.Rules(), func(a, b *firemon.SecurityRule) bool { return a.ID() == b.ID() })
 	natOrder := slices.EqualFunc(expected.NATRules(), out.NATRules(), func(a, b *firemon.NATRule) bool {
 		return a.Spec().ID == b.Spec().ID && a.Translates(firemon.NATKindDestination) == b.Translates(firemon.NATKindDestination)
@@ -97,7 +104,7 @@ func (tr *translator) checkItems(ctx context.Context, res *Result, expected, out
 			different = true
 		case (it.Kind == ItemKindRule || it.Kind == ItemKindDefault) && !ordered:
 			it.review("target rule order differs after command readback")
-		case it.Kind == ItemKindDefault && (len(it.Target) == 0 || !sameDefaults):
+		case it.Kind == ItemKindDefault && !sameDefaults:
 			it.review("the source default action could not be established on the target")
 		case it.Kind == ItemKindNAT && !natOrder:
 			it.review("target NAT order differs after command readback")
@@ -247,7 +254,10 @@ func (it *Item) review(reason string) {
 }
 
 func (tr *translator) compare(src *firemon.SecurityRule, out *firemon.Firewall, ids []string) string {
-	var union traffic.Region
+	if !src.Decidable() {
+		return "the source rule cannot be evaluated exactly, so the translation cannot be verified"
+	}
+	rules := make([]*firemon.SecurityRule, 0, len(ids))
 	for _, id := range ids {
 		r, ok := out.Rule(id)
 		if !ok {
@@ -259,25 +269,80 @@ func (tr *translator) compare(src *firemon.SecurityRule, out *firemon.Firewall, 
 		if r.Spec().Disabled != src.Spec().Disabled {
 			return "enabled state differs"
 		}
-		if !r.Decidable() && src.Decidable() {
+		if r.Spec().Log != src.Spec().Log {
+			return "logging differs"
+		}
+		if !r.Decidable() {
 			return "the translated rule cannot be evaluated exactly"
+		}
+		rules = append(rules, r)
+	}
+	if src.Scope() != firemon.ZoneScopeAny && !tr.caps.RuleTypes {
+		if !tr.sameScopedMatch(src, rules) {
+			return "match differs on a translated zone pair"
+		}
+		return ""
+	}
+	from, to := src.Zones()
+	from, to = tr.zones(from), tr.zones(to)
+	var union traffic.Region
+	for _, r := range rules {
+		rf, rt := r.Zones()
+		if r.Scope() != src.Scope() || !slices.Equal(from, rf) || !slices.Equal(to, rt) {
+			return "zones differ"
 		}
 		union = union.Add(r.Match())
 	}
-	if len(ids) == 1 && src.Spec().Scope == firemon.ZoneScopeAny {
-		r, _ := out.Rule(ids[0])
-		sf, st := src.Zones()
-		rf, rt := r.Zones()
-		if !slices.Equal(tr.zones(sf), rf) || !slices.Equal(tr.zones(st), rt) {
-			return "zones differ"
-		}
-	}
-	if !src.Decidable() {
-		return "the source rule cannot be evaluated exactly, so the translation cannot be verified"
-	}
-	want := traffic.NewRegion(src.Match())
-	if !want.SubtractRegion(union).IsEmpty() || !union.SubtractRegion(want).IsEmpty() {
+	if !sameMatch(src.Match(), union) {
 		return "match differs after translation"
 	}
 	return ""
+}
+
+// Every expanded zone pair must contain the full source match. Comparing
+// the union across pairs would hide a missing match on one of them.
+func (tr *translator) sameScopedMatch(src *firemon.SecurityRule, rules []*firemon.SecurityRule) bool {
+	type pair struct{ from, to string }
+	zones := make([]string, 0, len(tr.src.Zones))
+	for _, z := range tr.src.Zones {
+		zones = append(zones, z.Name)
+	}
+	from, to := src.Zones()
+	if len(from) == 0 {
+		from = zones
+	}
+	if len(to) == 0 {
+		to = zones
+	}
+	pairs := make(map[pair]traffic.Region)
+	for _, f := range from {
+		for _, t := range to {
+			if src.Applies(f, t) {
+				pairs[pair{tr.zone(f), tr.zone(t)}] = traffic.Region{}
+			}
+		}
+	}
+	for _, r := range rules {
+		rf, rt := r.Zones()
+		if r.Scope() != firemon.ZoneScopeAny || len(rf) != 1 || len(rt) != 1 {
+			return false
+		}
+		key := pair{rf[0], rt[0]}
+		prior, ok := pairs[key]
+		if !ok {
+			return false
+		}
+		pairs[key] = prior.Add(r.Match())
+	}
+	for _, actual := range pairs {
+		if !sameMatch(src.Match(), actual) {
+			return false
+		}
+	}
+	return true
+}
+
+func sameMatch(space traffic.Space, region traffic.Region) bool {
+	want := traffic.NewRegion(space)
+	return want.SubtractRegion(region).IsEmpty() && region.SubtractRegion(want).IsEmpty()
 }

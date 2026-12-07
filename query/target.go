@@ -1,6 +1,7 @@
 package query
 
 import (
+	"context"
 	"slices"
 
 	"github.com/gatework/firemon"
@@ -10,18 +11,24 @@ import (
 // discoverTargets expands a request into its targets, the plain
 // destination addresses and each destination domain, times each
 // application, and discovers the paths of every target.
-func (e *search) discoverTargets(req Request, table *firemon.RoutingTable) (paths []Path, unrouted traffic.AddressSet, incomplete bool) {
+func (e *search) discoverTargets(ctx context.Context, req Request, table *firemon.RoutingTable) (paths []Path, unrouted traffic.AddressSet, incomplete bool) {
 	for _, t := range e.appTargets(req) {
+		if incomplete || ctx.Err() != nil {
+			return paths, unrouted, true
+		}
 		base := req
 		base.Service = t.service
 		if !base.Dst.IsEmpty() {
 			e.domain, e.resolved = "", false
-			ps, lost, inc := e.discover(base, table)
+			ps, lost, inc := e.discover(ctx, base, table)
 			paths, unrouted, incomplete = append(paths, t.tag(ps, "", false)...), unrouted.Union(lost), incomplete || inc
 		}
 		for _, d := range req.DstDomains {
+			if incomplete || ctx.Err() != nil {
+				return paths, unrouted, true
+			}
 			e.domain, e.resolved = d, len(req.Resolved[d]) > 0
-			ps, lost, inc := e.discoverDomain(base, table, d)
+			ps, lost, inc := e.discoverDomain(ctx, base, table, d)
 			paths, unrouted, incomplete = append(paths, t.tag(ps, d, len(req.Resolved[d]) > 0)...), unrouted.Union(lost), incomplete || inc
 		}
 	}
@@ -117,7 +124,7 @@ func (e *Engine) applicationService(s traffic.ServiceSet, app string) traffic.Se
 
 // discoverDomain routes a domain target by its resolved addresses, or
 // through the default route when they are unknown.
-func (e *search) discoverDomain(req Request, table *firemon.RoutingTable, domain string) ([]Path, traffic.AddressSet, bool) {
+func (e *search) discoverDomain(ctx context.Context, req Request, table *firemon.RoutingTable, domain string) ([]Path, traffic.AddressSet, bool) {
 	dst := req.domainRoute
 	if dst.IsEmpty() {
 		dst = req.DomainAddresses(domain)
@@ -128,7 +135,7 @@ func (e *search) discoverDomain(req Request, table *firemon.RoutingTable, domain
 		dst = traffic.AnyAddress()
 	}
 	req.Dst = dst
-	return e.discover(req, table)
+	return e.discover(ctx, req, table)
 }
 
 // defaultDestinations excludes addresses covered by more specific routes.

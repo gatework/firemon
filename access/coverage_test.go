@@ -68,3 +68,27 @@ func TestPlanCoverageRejectsSharedNATArrival(t *testing.T) {
 		t.Fatal("withheld change hid a current denial")
 	}
 }
+
+func TestResolutionsKeepIndependentTrafficWithIncompleteMember(t *testing.T) {
+	t.Parallel()
+	src, _ := traffic.ParseAddressSet("192.0.2.1")
+	known, _ := traffic.ParseAddressSet("198.51.100.2")
+	unknown, _ := traffic.ParseAddressSet("198.51.100.3")
+	service := traffic.PortService(traffic.ProtocolTCP, traffic.Port(443))
+	req := query.Request{Src: src, Dst: known.Union(unknown), Service: service}
+	settled, pending := req.Space(), req.Space()
+	settled.Dst, pending.Dst = known, unknown
+	gap := inventory.CoverageGap{ClusterID: "partial", Reason: inventory.IncompleteConfiguration}
+	wait := requestPart{request: req, space: pending, issue: ReviewIssue{Code: IncompleteEvidence}}
+	report := Assessment{NeedsReview: true, CoverageGaps: []inventory.CoverageGap{gap}, PendingScopes: []Scope{wait.display()},
+		Trace: inventory.Trace{Crossings: []inventory.Crossing{
+			{Cluster: "known", Paths: []query.Path{{Original: settled, Policy: settled,
+				Decisions: []query.Decision{{Outcome: query.OutcomePermit, Space: traffic.NewRegion(settled)}}}}},
+			{Cluster: "partial", CoverageGap: &gap},
+		}}}
+	res, err := resolutions(t.Context(), report, req, planCoverage{pendingParts: []requestPart{wait}}, false)
+	if err != nil || len(res) != 2 || res[0].Strategy != ReviewNeeded || res[0].Dst != unknown.String() ||
+		res[1].Strategy != AlreadySatisfied || res[1].Dst != known.String() {
+		t.Fatalf("scoped resolutions %+v, %v", res, err)
+	}
+}

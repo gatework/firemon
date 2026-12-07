@@ -185,9 +185,9 @@ func TestRun(t *testing.T) {
 		{"query allowed", []string{"search", "--vendor", "hillstone", fixtureDeviceConfig, hillstoneConf, "--timezone", "UTC",
 			"--src", "198.51.100.9", "--dst", "172.16.0.10", "--service", "tcp/443"}, cli.ExitOK, "结论：无需变更。当前配置已放通申请流量"},
 		{"query denied", []string{"search", "--vendor", "paloalto", fixtureDeviceConfig, paloaltoConf,
-			"--src", "192.0.2.7", "--dst", "10.0.0.9", "--service", "tcp/443"}, cli.ExitNotAllowed, "置于策略 block-bad 之前"},
+			"--src", "192.0.2.7", "--dst", "10.0.0.9", "--service", "tcp/443", "--override-deny"}, cli.ExitNotAllowed, "置于策略 block-bad 之前"},
 		{"vendor from the configuration", []string{"search", fixtureDeviceConfig, paloaltoConf,
-			"--src", "192.0.2.7", "--dst", "10.0.0.9", "--service", "tcp/443"}, cli.ExitNotAllowed, "置于策略 block-bad 之前"},
+			"--src", "192.0.2.7", "--dst", "10.0.0.9", "--service", "tcp/443", "--override-deny"}, cli.ExitNotAllowed, "置于策略 block-bad 之前"},
 		{"inconsistent return translation needs review", []string{"search", fixtureDeviceConfig, paloaltoConf,
 			"--src", "203.0.113.9", "--dst", "172.16.0.11", "--service", "tcp/443", "--nat", "static", "--nat-ip", "198.51.100.11"}, cli.ExitUndecided, "静态 NAT 映射的回程源地址转换与请求不符"},
 		{"same interface without zone evidence needs review", []string{"search", fixtureDeviceConfig, paloaltoConf,
@@ -563,7 +563,7 @@ func TestRun_UsageErrors(t *testing.T) {
 // before the deny and asks to confirm bypassing it.
 func TestRun_CheckBlockedDesignsBeforeTheDeny(t *testing.T) {
 	t.Parallel()
-	args := []string{"search", "-v", "--vendor", "paloalto", fixtureDeviceConfig, paloaltoConf, "--src", "192.0.2.7", "--dst", "10.0.0.9", "--service", "tcp/443", "--name", "REQ-9"}
+	args := []string{"search", "-v", "--vendor", "paloalto", fixtureDeviceConfig, paloaltoConf, "--src", "192.0.2.7", "--dst", "10.0.0.9", "--service", "tcp/443", "--name", "REQ-9", "--override-deny"}
 	code, out, errOut := run(t, "", args...)
 	for _, want := range []string{"结论：需要变更", "被策略 block-bad 拒绝", "拒绝策略：策略 block-bad（第 1 条）", "新策略排在拒绝策略 block-bad 之前"} {
 		if !strings.Contains(out, want) {

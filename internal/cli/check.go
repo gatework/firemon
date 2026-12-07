@@ -36,6 +36,7 @@ type checkFlags struct {
 	evaluatedAt           time.Time
 	noLog                 bool
 	strict                bool
+	overrideDeny          bool
 	users, urlCategories  []string
 	until                 string
 	file, format, planOut string
@@ -89,6 +90,7 @@ func newCheckCmd(o *options) *cobra.Command {
 	fl.BoolVar(&f.noDesign, "no-design", false, "业务查询，逐项显示源、目的、服务和当前策略的通断结论")
 	fl.BoolVar(&f.resolve, "resolve", false, "在线查询时解析域名，与采用 IP 的策略比对；仅支持在线设备或环境查询")
 	fl.BoolVar(&f.strict, "strict", false, "按严格模式核查；对无法判定的匹配条件保留可能命中，不采用默认推断")
+	fl.BoolVar(&f.overrideDeny, "override-deny", false, "为单条工单设计显式拒绝的例外，需核实审批范围与冲突规则")
 	fl.StringSliceVar(&f.users, "user", nil, "源用户、所属组或角色，多个值用逗号分隔；PAN-OS 可用 known-user、unknown 或 pre-logon 表明身份状态（设备登录用 --ssh-user）")
 	fl.StringSliceVar(&f.urlCategories, "url-category", nil, "请求的 URL 分类，用于判定按 URL 分类匹配的策略")
 	fl.CountVarP(&f.verbosity, "verbose", "v", "-v 展开引用对象、组成员和解析后的策略字段，补充配置来源、HA 成员及判定依据。-vv 再显示逐跳路径、NAT 和候选策略")
@@ -133,6 +135,9 @@ func (f *checkFlags) validateSearch(cmd *cobra.Command) error {
 		}
 	}
 	if f.file != "" {
+		if f.overrideDeny {
+			return &usageError{errors.New("--override-deny 仅用于单条工单")}
+		}
 		for _, flag := range []string{"src", "dst", "service", "name"} {
 			if cmd.Flags().Changed(flag) {
 				return &usageError{fmt.Errorf("--file 从 CSV 读取每单请求，请在工单行中填写 --%s 对应的值", flag)}
@@ -148,7 +153,7 @@ func (f *checkFlags) validateSearch(cmd *cobra.Command) error {
 	}
 	f.plan = !f.noDesign
 	if !f.plan {
-		for _, flag := range []string{"plan-out", "name", "description", "no-log", "schedule", "until", "nat", "nat-ip", "nat-port", "egress"} {
+		for _, flag := range []string{"plan-out", "name", "description", "no-log", "schedule", "until", "override-deny", "nat", "nat-ip", "nat-port", "egress"} {
 			if cmd.Flags().Changed(flag) {
 				return &usageError{fmt.Errorf("--%s 用于设计变更，%s 仅核查现有配置，请选择一种操作", flag, f.queryOnlyFlag())}
 			}
@@ -250,7 +255,7 @@ func (o *options) answer(cmd *cobra.Command, f checkFlags, inv *inventory.Invent
 		// A local deadline follows the clocks of the devices the request crosses.
 		var crossings []inventory.Crossing
 		if f.until != "" && nat == nil {
-			trace, err := inv.Locate(req)
+			trace, err := inv.LocateContext(cmd.Context(), req)
 			if err != nil {
 				return answer{}, err
 			}
@@ -264,7 +269,7 @@ func (o *options) answer(cmd *cobra.Command, f checkFlags, inv *inventory.Invent
 		intent.Schedule, intent.Until, intent.Strict = f.schedule, until, f.strict
 		intent.Name, intent.Description, intent.NAT = f.name, f.description, nat
 		intent.NoLog, intent.LogSetting = f.noLog, o.logSetting
-		intent.Override = true // Record the deciding deny that the proposed rule precedes.
+		intent.Override = f.overrideDeny
 		proposal, err = analyzer.Plan(cmd.Context(), intent)
 	} else {
 		proposal.Assessment, err = analyzer.Evaluate(cmd.Context(), req)
@@ -359,7 +364,7 @@ func (o *options) canLookupArchive(cmd *cobra.Command) bool {
 func (o *options) checkFleet(cmd *cobra.Command) (*inventory.Inventory, map[string]bootstrap.Platform, map[string]*firemon.Firewall, error) {
 	fws := map[string]*firemon.Firewall{}
 	if o.single() {
-		if o.device.host != "" {
+		if o.device.host != "" && !o.read.Live {
 			if err := o.checkPolicyTarget(memberIdentity{name: o.device.host, host: o.device.host}); err != nil {
 				return nil, nil, nil, err
 			}
@@ -377,7 +382,7 @@ func (o *options) checkFleet(cmd *cobra.Command) (*inventory.Inventory, map[stri
 		if err != nil {
 			return nil, nil, nil, err
 		}
-		opts := inventory.Options{Now: o.deps.Now, Zones: zones}
+		opts := inventory.Options{Now: o.deps.Now, Zones: zones, Live: o.read.Live}
 		// A single-device access check evaluates every address. NAT already
 		// searches its native tables in each VR without a synthetic owner.
 		if cmd.Name() != "nat" {

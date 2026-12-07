@@ -246,7 +246,7 @@ func (p *Plan) VerifyResultContext(ctx context.Context, after *firemon.Firewall,
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := planner.verifyAccess(after, claim, at); err != nil {
+		if err := planner.verifyAccess(ctx, after, claim, at); err != nil {
 			return err
 		}
 	}
@@ -275,22 +275,22 @@ func (part planPart) verifyResult(ctx context.Context, p *Planner, at time.Time)
 		}
 	}
 	if part.nat != nil {
-		return part.verifyNAT(p, at)
+		return part.verifyNAT(ctx, p, at)
 	}
 	return nil
 }
 
-func (part planPart) verifyNAT(p *Planner, at time.Time) error {
+func (part planPart) verifyNAT(ctx context.Context, p *Planner, at time.Time) error {
 	in := part.intent
 	in.NAT = part.nat
-	n, _, out := p.observeNAT(in, at)
+	n, _, out := p.observeNAT(ctx, in, at)
 	if out.Status != NATStatusSatisfied {
 		return fmt.Errorf("%w: NAT %s", ErrPlanChanged, out.Status)
 	}
 	if part.addedNAT == "" {
 		return nil
 	}
-	return n.verifyMappingScope(part.staticBefore, p.fw, part.addedNAT, at)
+	return n.verifyMappingScope(ctx, part.staticBefore, p.fw, part.addedNAT, at)
 }
 
 type cleanupProof struct {
@@ -326,6 +326,10 @@ func NewCleanupPlanContext(ctx context.Context, fw *firemon.Firewall, changes []
 		return nil, err
 	}
 	p := &Plan{Kind: PlanKindCleanup, Baseline: fw.Fingerprint(), VirtualSystem: fw.VirtualSystem(), Status: StatusChange, Changes: changes}
+	if gaps := fw.EvaluationGaps(); len(gaps) > 0 {
+		p.Status, p.Changes, p.VerifyError = StatusIndeterminate, nil, gaps[0].Reason
+		return p, nil
+	}
 	if verify == nil {
 		return nil, fmt.Errorf("%w: missing cleanup verification", ErrPlanChanged)
 	}

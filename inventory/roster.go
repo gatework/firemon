@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+
+	"github.com/gatework/firemon"
 )
 
 // MemberRole is the HA role declared in the management inventory.
@@ -29,6 +31,11 @@ type Membership struct {
 	Name         string
 	Cluster      string
 	DeclaredRole MemberRole
+	DeviceID     string
+	Host         string
+	// ObservedHA keeps role evidence for a member in a sealed collection,
+	// even if that member's policy configuration was not selected for analysis.
+	ObservedHA HAObservation
 }
 
 // ClusterName returns the key used for policy evaluation, including standalones.
@@ -115,4 +122,66 @@ func (r *Roster) Members(cluster string) []Membership {
 		return slices.Clone(g.members)
 	}
 	return nil
+}
+
+// UnconfirmedHARole identifies a live group without a unique observed active member.
+const UnconfirmedHARole = "unconfirmed_ha_role"
+
+func (inv *Inventory) selectPolicyMembers() {
+	for _, name := range inv.roster.clusters {
+		group := inv.roster.groups[name]
+		reason := MissingActiveMember
+		if (inv.opts.Live || inv.opts.SealedRoles) && inv.requiresHA(group) {
+			group.primary = inv.observedActive(group)
+			reason = UnconfirmedHARole
+		} else if !group.hasDeclaredRole {
+			// Role-free historical inventories can display the observed
+			// configuration of their first available member.
+			group.primary = ""
+			for _, entry := range group.members {
+				if inv.byName[entry.Name] != nil {
+					group.primary = entry.Name
+					break
+				}
+			}
+		}
+		if m := inv.primary(name); m != nil {
+			inv.policyMembers = append(inv.policyMembers, m)
+			continue
+		}
+		gap := CoverageGap{ClusterID: name, Reason: reason}
+		if !slices.ContainsFunc(inv.opts.CoverageGaps, func(existing CoverageGap) bool {
+			return existing == gap || reason == MissingActiveMember && existing.ClusterID == name && existing.Member != ""
+		}) {
+			inv.opts.CoverageGaps = append(inv.opts.CoverageGaps, gap)
+		}
+	}
+}
+
+func (inv *Inventory) requiresHA(g *memberGroup) bool {
+	return g.members[0].Cluster != "" || g.hasDeclaredRole || slices.ContainsFunc(g.members, func(entry Membership) bool {
+		m := inv.byName[entry.Name]
+		return entry.ObservedHA.Valid() || m != nil && (m.ha || m.evidence.HA.Valid())
+	})
+}
+
+// A partially observed group or a mixed HA mode cannot establish one primary.
+func (inv *Inventory) observedActive(g *memberGroup) string {
+	var active string
+	for _, entry := range g.members {
+		role := entry.ObservedHA
+		if m := inv.byName[entry.Name]; m != nil {
+			role = m.evidence.HA
+		}
+		if !role.Valid() {
+			return ""
+		}
+		if role.Role == firemon.HARoleActive {
+			if active != "" {
+				return ""
+			}
+			active = entry.Name
+		}
+	}
+	return active
 }

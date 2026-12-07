@@ -29,17 +29,12 @@ func (b *builder) policies() error {
 		b.add(Object{ID: id, DisplayName: n.Name, Description: n.Description, Disabled: n.Disabled, RuleNumber: r.RuleNumber(), NAT: &detail,
 			Source: evidence(b.cfg.NATSource(n.VirtualRouter, n.TableSide(), n.ID), false), Values: slices.Concat(refValues(n.Source), refValues(n.Destination),
 				refValues(n.TranslatedSource.Addresses), refValues(n.TranslatedDestination.Addresses), n.Services)})
-		b.addresses(id, "source", n.Source)
-		b.addresses(id, "destination", n.Destination)
-		b.addresses(id, "translated-source", n.TranslatedSource.Addresses)
-		b.addresses(id, "translated-destination", n.TranslatedDestination.Addresses)
-		b.use(id, KindAddress, "interface-address", n.TranslatedSource.InterfaceAddressObject, n.TranslatedDestination.InterfaceAddressObject)
+		b.objectOperands(id, n.ObjectOperands())
 		b.use(id, KindInterface, "translated-source-interface", n.TranslatedSource.Interface)
 		b.use(id, KindInterface, "translated-destination-interface", n.TranslatedDestination.Interface)
 		b.use(id, KindInterface, "egress-interface", n.Egress)
 		b.use(id, KindZone, "from-zone", n.From...)
 		b.use(id, KindZone, "to-zone", n.To...)
-		b.use(id, KindService, "service", n.Services...)
 	}
 	for _, m := range fw.StaticMappings() {
 		spec := m.Spec()
@@ -58,8 +53,7 @@ func (b *builder) policies() error {
 				Source: evidence(b.cfg.NATSource(spec.VirtualRouter, firemon.NATKindUnset, spec.ID), false),
 				Values: refValues([]firemon.AddressRef{spec.Real, spec.Mapped})})
 		}
-		b.addresses(id, "real", []firemon.AddressRef{spec.Real})
-		b.addresses(id, "mapped", []firemon.AddressRef{spec.Mapped})
+		b.objectOperands(id, spec.ObjectOperands())
 		b.use(id, KindZone, "from-zone", spec.From...)
 		b.use(id, KindZone, "to-zone", spec.Zones...)
 	}
@@ -74,10 +68,7 @@ func (b *builder) securityRules() {
 		values = append(values, r.Action.String())
 		b.add(Object{ID: id, DisplayName: r.Name, Description: r.Description, Disabled: r.Disabled, RuleNumber: i + 1, Values: values,
 			Source: evidence(b.cfg.Source[firemon.SourceKey(firemon.SourceRule, r.ID)], false)})
-		b.addresses(id, "source", r.Source)
-		b.addresses(id, "destination", r.Destination)
-		b.use(id, KindService, "service", r.Services...)
-		b.use(id, KindSchedule, "schedule", r.Schedule)
+		b.objectOperands(id, r.ObjectOperands())
 		b.use(id, KindZone, "from-zone", r.From...)
 		b.use(id, KindZone, "to-zone", r.To...)
 	}

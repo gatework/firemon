@@ -655,6 +655,9 @@ type changedCandidate struct {
 
 func (s *changedCandidate) Read(ctx context.Context) (*firemon.Firewall, error) {
 	s.reads++
+	if s.reads == 2 && (!s.locked || !s.checked) {
+		return nil, errors.New("candidate recheck did not hold isolation")
+	}
 	fw, err := s.candidateBatch.Read(ctx)
 	if err == nil && s.drift && s.reads == 2 {
 		cfg := fw.Config()
@@ -682,7 +685,7 @@ func TestDeployer_RechecksBeforeCandidateSubmission(t *testing.T) {
 			}, guard, nil, nil
 		}
 		r, err := workflow.RunChange(t.Context(), root, p, "", p.Document.Digest(), connect, func() time.Time { return now })
-		if !r.CandidateBatch || err == nil || errors.Is(err, deploy.ErrDrift) != drift || s.reads != 2 || s.calls != 0 || r.MayHaveWritten() || r.Record.Acked != 0 {
+		if !r.CandidateBatch || err == nil || errors.Is(err, deploy.ErrDrift) != drift || s.reads != 2 || s.calls != 0 || s.closed != 1 || r.MayHaveWritten() || r.Record.Acked != 0 {
 			t.Fatalf("drift %t, reads %d, commits %d, receipt %+v, error %v", drift, s.reads, s.calls, r, err)
 		}
 		history, err := filestore.OpenExecutions(root)

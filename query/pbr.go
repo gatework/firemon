@@ -1,6 +1,7 @@
 package query
 
 import (
+	"context"
 	"slices"
 
 	"github.com/gatework/firemon"
@@ -23,7 +24,7 @@ type routed struct {
 // cannot be decided offline (user groups, unresolved domains) splits the
 // traffic into a branch that takes it, conditioned on the entry matching,
 // and a branch that does not.
-func (e *search) policyRoute(pc natPiece, in hop) []routed {
+func (e *search) policyRoute(ctx context.Context, pc natPiece, in hop) []routed {
 	rules := in.policyRoutes
 	if rules == nil {
 		rules = e.fw.PolicyRoutesFor(in.zone, in.iface)
@@ -34,8 +35,8 @@ func (e *search) policyRoute(pc natPiece, in hop) []routed {
 	}
 	var done []routed
 	for _, r := range rules {
-		if e.tooMany(len(work)) {
-			break
+		if ctx.Err() != nil || e.tooMany(len(work)+len(done)) || !TakeWork(ctx, len(work)) {
+			return nil
 		}
 		if vr := r.Spec().VirtualRouter; vr != "" && in.vr != "" && vr != in.vr {
 			continue
@@ -45,6 +46,9 @@ func (e *search) policyRoute(pc natPiece, in hop) []routed {
 			taken, rest := e.applyPolicyRoute(r, w, e.domain, e.resolved)
 			done = append(done, taken...)
 			next = append(next, rest...)
+			if e.tooMany(len(next) + len(done)) {
+				return nil
+			}
 		}
 		work = next
 	}

@@ -336,19 +336,40 @@ func (s *state) dispatch(st statement) {
 	case "rulebase":
 		s.rulebase(p, st)
 	case "deviceconfig":
-		section, key := p.next(), p.next()
-		switch {
-		case section == "system" && key == "hostname":
-			s.cfg.Hostname = p.scalar()
-		case section == "high-availability" && key == "enabled":
-			s.cfg.HAEnabled = p.scalar() == "yes"
-		}
+		s.deviceConfig(p, st)
 	case "external-list", "region":
 		// Contents the device fetches or knows by country: named here so
 		// that rules using them say what they match.
 		s.external[p.next()] = head
-	case "device-group", "template":
-		s.diagnose(st, "Panorama scope is not supported")
+	case "pre-rulebase", "post-rulebase":
+		s.diagnoseImpact(st, "Panorama policy scope is not supported", firemon.DiagnosticPolicy)
+	case "device-group":
+		p.next() // group name
+		switch p.next() {
+		case "pre-rulebase", "post-rulebase", "devices", "parent-dg", "":
+			s.diagnoseImpact(st, "Panorama policy scope is not supported", firemon.DiagnosticPolicy)
+		default:
+			s.diagnose(st, "Panorama scope is not supported")
+		}
+	case "template", "template-stack":
+		s.diagnoseImpact(st, "Panorama forwarding scope is not supported", firemon.DiagnosticForwarding)
+	}
+}
+
+func (s *state) deviceConfig(p *path, st statement) {
+	section, key := p.next(), p.next()
+	switch {
+	case section == "system" && key == "hostname":
+		s.cfg.Hostname = p.scalar()
+	case section == "high-availability" && key == "enabled":
+		s.cfg.HAEnabled = p.scalar() == "yes"
+	case section == "system":
+		if key == "panorama" && p.next() == "local-panorama" {
+			key = p.next()
+		}
+		if (key == "panorama-server" || key == "panorama-server-2") && p.scalar() != "" {
+			s.diagnoseImpact(st, "effective policy on a Panorama-managed firewall is unconfirmed", firemon.DiagnosticPolicy)
+		}
 	}
 }
 
@@ -381,6 +402,10 @@ func (s *state) finish() *firemon.Config {
 }
 
 func (s *state) diagnose(st statement, reason string) {
+	s.diagnoseImpact(st, reason, firemon.DiagnosticObject)
+}
+
+func (s *state) diagnoseImpact(st statement, reason string, impact firemon.DiagnosticImpact) {
 	parts := make([]string, 0, len(st.words))
 	for _, w := range st.words {
 		if w.isSet {
@@ -393,7 +418,7 @@ func (s *state) diagnose(st statement, reason string) {
 	if len(text) > 160 {
 		text = text[:160]
 	}
-	s.cfg.Diagnostics = append(s.cfg.Diagnostics, firemon.Diagnostic{Line: st.first, Text: "set " + text, Reason: reason})
+	s.cfg.Diagnostics = append(s.cfg.Diagnostics, firemon.Diagnostic{Line: st.first, Text: "set " + text, Reason: reason, Impact: impact})
 }
 
 // rulebook keeps rule drafts in first-appearance order.

@@ -3,7 +3,9 @@ package inventory
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
+	"net/netip"
 	"slices"
 	"time"
 
@@ -90,6 +92,7 @@ type Crossing struct {
 	Dropped []Part
 	// ForwardingIssue describes an unresolved gateway, route loop or traversal limit.
 	ForwardingIssue string
+	CoverageGap     *CoverageGap
 	// Incomplete reports that the evaluation stopped before completion: the
 	// verdict covers only part of the traffic and is indeterminate.
 	Incomplete bool
@@ -188,6 +191,14 @@ type Trace struct {
 	Verdict query.Verdict
 }
 
+// EvaluationLimit identifies a request whose placement or forwarding work hit the limit.
+const EvaluationLimit = "evaluation_limit"
+
+var errEvaluationLimit = errors.New("inventory: evaluation limit reached")
+
+// Limit placement work before building the source/destination cross product.
+const maxPlacementParts = query.DefaultMaxPaths
+
 // Locate finds the clusters req crosses and evaluates each on its part:
 // each physical egress hands its traffic to the next managed gateway.
 //
@@ -196,6 +207,18 @@ type Trace struct {
 //   - transit clusters reached by route next hops from the source owners;
 //   - traffic with neither end owned is excluded and reported.
 func (inv *Inventory) Locate(req query.Request) (Trace, error) {
+	return inv.LocateContext(context.Background(), req)
+}
+
+// LocateContext evaluates ownership and each forwarding hop with cancellation.
+func (inv *Inventory) LocateContext(ctx context.Context, req query.Request) (Trace, error) {
+	if err := ctx.Err(); err != nil {
+		return Trace{}, err
+	}
+	ctx = query.WithWorkBudget(ctx, 0)
+	if req.At.IsZero() {
+		req.At = inv.now()
+	}
 	t := Trace{CoverageGaps: inv.CoverageGaps()}
 	if req.VirtualRouter != "" && !slices.ContainsFunc(inv.policyMembers, func(m *member) bool {
 		_, ok := m.fw.RoutingTable(req.VirtualRouter)
@@ -206,36 +229,47 @@ func (inv *Inventory) Locate(req query.Request) (Trace, error) {
 	for _, name := range req.DstDomains {
 		t.Domains = append(t.Domains, DomainTarget{Name: name, Addresses: req.DomainAddresses(name)})
 	}
-	work, err := inv.assign(req, &t)
+	work, err := inv.assign(ctx, req, &t)
+	if errors.Is(err, errEvaluationLimit) {
+		t.Verdict = query.VerdictIndeterminate
+		t.CoverageGaps = append(t.CoverageGaps, CoverageGap{Reason: EvaluationLimit, Detail: err.Error()})
+		return t, nil
+	}
 	if err != nil {
 		return Trace{}, err
 	}
 	for _, cluster := range sortedKeys(work) {
-		c, err := inv.evaluate(cluster, work[cluster], req)
+		c, err := inv.evaluate(ctx, cluster, work[cluster], req)
 		if err != nil {
 			return Trace{}, err
 		}
 		t.Inside = append(t.Inside, c.Inside...)
-		if len(c.Paths) == 0 && !c.Incomplete && len(c.ZoneConflicts) == 0 && c.Unrouted.IsEmpty() {
+		if len(c.Paths) == 0 && !c.Incomplete && c.CoverageGap == nil && len(c.ZoneConflicts) == 0 && c.Unrouted.IsEmpty() {
 			t.recordZones(c, req.Strict)
 			continue
 		}
 		t.Crossings = append(t.Crossings, c)
 	}
-	if err := inv.followPaths(&t, work, req); err != nil {
+	if err := inv.followPaths(ctx, &t, work, req); err != nil {
 		return Trace{}, err
+	}
+	if query.WorkExhausted(ctx) {
+		t.CoverageGaps = append(t.CoverageGaps, CoverageGap{Reason: EvaluationLimit, Detail: errEvaluationLimit.Error()})
 	}
 	t.UnlocatedDomains = unlocatedDomains(req, t)
 	outcomes := map[query.Verdict]bool{}
 	for _, c := range t.Crossings {
 		t.recordZones(c, req.Strict)
+		if c.CoverageGap != nil {
+			t.CoverageGaps = append(t.CoverageGaps, *c.CoverageGap)
+		}
 		outcomes[c.Verdict] = true
 	}
 	if len(t.ZonesNeeded) > 0 || len(t.UnlocatedDomains) > 0 || len(t.CoverageGaps) > 0 {
 		outcomes[query.VerdictIndeterminate] = true
 	}
 	t.Verdict = overall(outcomes)
-	return t, nil
+	return t, ctx.Err()
 }
 
 func (t *Trace) recordZones(c Crossing, strict bool) {
@@ -376,16 +410,34 @@ func (w clusterAssignments) addUnselected(candidates []owned, p Part, source boo
 }
 
 // assign splits req into parts per cluster.
-func (inv *Inventory) assign(req query.Request, t *Trace) (map[string]*assignment, error) {
+func (inv *Inventory) assign(ctx context.Context, req query.Request, t *Trace) (map[string]*assignment, error) {
 	work := clusterAssignments{}
+	sources, err := inv.peerParts(ctx, req.Src)
+	if err != nil {
+		return nil, err
+	}
 	targets := slices.Clone(t.Domains)
 	if !req.Dst.IsEmpty() {
 		targets = append([]DomainTarget{{Addresses: req.Dst}}, targets...)
 	}
-	for _, src := range inv.peerParts(req.Src) {
-		for _, target := range targets {
-			for _, dst := range inv.peerParts(target.Addresses) {
-				inv.assignEndpoints(req, t, work, src, dst, target.Name)
+	left := maxPlacementParts
+	for _, target := range targets {
+		destinations, err := inv.peerParts(ctx, target.Addresses)
+		if err != nil {
+			return nil, err
+		}
+		if len(destinations) > left/len(sources) || !query.TakeWork(ctx, len(destinations)*len(sources)) {
+			return nil, errEvaluationLimit
+		}
+		left -= len(destinations) * len(sources)
+		for _, src := range sources {
+			for _, dst := range destinations {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				if err := inv.assignEndpoints(ctx, req, t, work, src, dst, target.Name); err != nil {
+					return nil, err
+				}
 			}
 		}
 	}
@@ -394,20 +446,26 @@ func (inv *Inventory) assign(req query.Request, t *Trace) (map[string]*assignmen
 
 // Split mixed selectors at peer boundaries before comparing ownership on either end.
 // An unresolved name keeps its empty address set and cannot establish an IP exclusion.
-func (inv *Inventory) peerParts(addresses traffic.AddressSet) []traffic.AddressSet {
+func (inv *Inventory) peerParts(ctx context.Context, addresses traffic.AddressSet) ([]traffic.AddressSet, error) {
 	parts := []traffic.AddressSet{addresses}
 	for _, peers := range inv.peerSets {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		for i, part := range parts {
 			if peers.Overlaps(part) && !peers.ContainsSet(part) {
+				if len(parts) == maxPlacementParts || !query.TakeWork(ctx, 1) {
+					return nil, errEvaluationLimit
+				}
 				parts[i] = part.Intersect(peers)
 				parts = append(parts, part.Subtract(peers))
 			}
 		}
 	}
-	return parts
+	return parts, nil
 }
 
-func (inv *Inventory) assignEndpoints(req query.Request, t *Trace, work clusterAssignments, src, dst traffic.AddressSet, domain string) {
+func (inv *Inventory) assignEndpoints(ctx context.Context, req query.Request, t *Trace, work clusterAssignments, src, dst traffic.AddressSet, domain string) error {
 	srcParts, srcRest := inv.owners(src, dst, req.VirtualRouter, t)
 	if !srcRest.IsEmpty() {
 		srcParts = append(srcParts, inv.unclaimed(srcRest, dst, req.VirtualRouter))
@@ -416,6 +474,14 @@ func (inv *Inventory) assignEndpoints(req query.Request, t *Trace, work clusterA
 	if !dstRest.IsEmpty() || dst.IsEmpty() && domain != "" {
 		dstParts = append(dstParts, inv.unclaimed(dstRest, src, req.VirtualRouter))
 	}
+	if len(srcParts) > 0 && (len(dstParts) > maxPlacementParts/len(srcParts) || !query.TakeWork(ctx, len(srcParts)*len(dstParts))) {
+		return errEvaluationLimit
+	}
+	inv.assignOwnedEndpoints(req, t, work, srcParts, dstParts, domain)
+	return nil
+}
+
+func (inv *Inventory) assignOwnedEndpoints(req query.Request, t *Trace, work clusterAssignments, srcParts, dstParts []owned, domain string) {
 	add := work.add
 	for _, sp := range srcParts {
 		for _, dp := range dstParts {
@@ -490,29 +556,32 @@ func (inv *Inventory) assignPair(sp, dp owned, p Part, add func(string, Ownershi
 
 // evaluate queries every part of one cluster on its primary member and
 // keeps the paths that cross the firewall.
-func (inv *Inventory) evaluate(cluster string, a *assignment, req query.Request) (Crossing, error) {
+func (inv *Inventory) evaluate(ctx context.Context, cluster string, a *assignment, req query.Request) (Crossing, error) {
 	m := inv.primary(cluster)
 	c := Crossing{Cluster: cluster, ClusterID: m.clusterID, Firewall: m.name, Members: inv.clusterMembers(cluster), Devices: inv.Devices(cluster), Ownership: a.ownership, Parts: a.parts, Basis: a.basis}
 	for _, p := range a.parts {
+		if err := ctx.Err(); err != nil {
+			return Crossing{}, err
+		}
 		if b := p.unselectedOwner; b != nil {
 			c.ZoneConflicts = append(c.ZoneConflicts, ZoneConflict{Domain: p.domain(), Source: b.Source, Space: p.zoneGap(cluster, req.Service).Traffic,
 				VirtualRouter: b.VirtualRouter, RouteZone: b.Zone, UnselectedVR: true})
 			continue
 		}
-		clean, conflicts, err := inv.boundParts(m, p, req, a.ownership)
+		clean, conflicts, err := inv.boundParts(ctx, m, p, req, a.ownership)
 		if err != nil {
 			return Crossing{}, fmt.Errorf("inventory: %s: %w", m.name, err)
 		}
 		c.ZoneConflicts = append(c.ZoneConflicts, conflicts...)
 		for _, part := range clean {
-			if err := c.evaluatePart(m, part, req); err != nil {
+			if err := c.evaluatePart(ctx, m, part, req); err != nil {
 				return Crossing{}, fmt.Errorf("inventory: %s: %w", m.name, err)
 			}
 		}
 	}
 	c.Verdict = combine(c.Paths)
 	switch {
-	case c.Incomplete || len(c.ZoneConflicts) > 0 || c.ZonesNeeded && (c.Unplaced || req.Strict):
+	case c.Incomplete || c.CoverageGap != nil || len(c.ZoneConflicts) > 0 || c.ZonesNeeded && (c.Unplaced || req.Strict):
 		c.Verdict = query.VerdictIndeterminate
 	case !c.Unrouted.IsEmpty() && c.Verdict == query.VerdictAllowed:
 		c.Verdict = query.VerdictPartial // the unrouted part is dropped
@@ -538,18 +607,26 @@ func (p Part) zoneGap(cluster string, service traffic.ServiceSet) ZoneGap {
 	return ZoneGap{Domain: domain, Cluster: cluster, Traffic: space, FromZone: p.FromZone, ToZone: p.ToZone, VirtualRouter: p.VirtualRouter, IngressInterface: p.IngressInterface, Applications: p.Applications}
 }
 
-func (c *Crossing) evaluatePart(m *member, p Part, req query.Request) error {
-	if p.IngressInterface == "" && p.FromZone != "" && p.FromZone == p.ToZone && m.fw.ZoneInterfaceCount(p.FromZone) == 1 {
-		c.Inside = append(c.Inside, Inside{Cluster: c.Cluster, Zone: p.FromZone, Domain: p.domain(), Src: p.Src, Dst: p.Dst})
+func (c *Crossing) evaluatePart(ctx context.Context, m *member, p Part, req query.Request) error {
+	if gaps := m.fw.EvaluationGaps(); len(gaps) > 0 {
+		c.CoverageGap = &CoverageGap{ClusterID: c.ClusterID, Member: c.Firewall, VirtualSystem: m.fw.VirtualSystem(),
+			Reason: IncompleteConfiguration, Detail: gaps[0].Reason, Evidence: m.evidence}
 		return nil
 	}
 	r := p.request(req)
+	zone, _ := m.fw.Zone(p.FromZone)
+	if p.FromZone != "" && p.FromZone == p.ToZone && r.IngressInterface == "" &&
+		req.FromZone == "" && req.ToZone == "" && zone.Mode == firemon.ZoneModeLayer2 &&
+		m.fw.ZoneInterfaceCount(p.FromZone) == 1 && !p.Dst.IsEmpty() {
+		c.Inside = append(c.Inside, Inside{Cluster: c.Cluster, Zone: p.FromZone, Domain: p.domain(), Src: p.Src, Dst: p.Dst})
+		return nil
+	}
 	if halfBridged(m.fw, r.FromZone, r.ToZone) {
 		c.ZonesNeeded, c.Unplaced = true, true
 		c.ZoneGaps = append(c.ZoneGaps, p.zoneGap(c.Cluster, r.Service))
 		return nil
 	}
-	res, err := m.engine.Query(r)
+	res, err := m.engine.QueryContext(ctx, r)
 	if err != nil {
 		return err
 	}
@@ -569,28 +646,58 @@ func (c *Crossing) evaluatePart(m *member, p Part, req query.Request) error {
 	if needsZone {
 		c.ZoneGaps = append(c.ZoneGaps, p.zoneGap(c.Cluster, r.Service))
 	}
-	before := len(c.Paths)
+	var crossed []traffic.Space
 	for _, path := range res.Paths {
-		if crossesFirewall(path, Part{FromZone: r.FromZone, ToZone: r.ToZone}) {
+		if crossesFirewall(path, req, r) {
 			c.Paths = append(c.Paths, path)
+			crossed = append(crossed, path.Original)
 			c.Src, c.Dst = c.Src.Union(path.Original.Src), c.Dst.Union(path.Original.Dst)
+		} else if onLink(m, p, path) {
+			c.Inside = append(c.Inside, Inside{Cluster: c.Cluster, Zone: path.From, Domain: p.domain(),
+				Src: path.Original.Src, Dst: path.Original.Dst, Service: path.Original.Service})
 		}
 	}
-	if len(c.Paths) > before && !needsZone && !res.Incomplete {
-		c.Crossed = append(c.Crossed, p)
+	if len(crossed) > 0 && !needsZone && !res.Incomplete {
+		if p.domain() != "" || traffic.NewRegion(crossed...).ContainsSpace(r.Space()) {
+			c.Crossed = append(c.Crossed, p)
+		} else {
+			for _, s := range traffic.NewRegion(crossed...).Spaces() {
+				c.Crossed = append(c.Crossed, p.withSpace(s))
+			}
+		}
 		c.Unrouted = c.Unrouted.Union(res.Unrouted)
 	}
 	return nil
 }
 
-// crossesFirewall reports whether a path goes through the firewall: it
-// enters and leaves through different interfaces, or its zones were
-// declared.
-func crossesFirewall(p query.Path, part Part) bool {
-	if part.FromZone != "" || part.ToZone != "" {
+func onLink(m *member, p Part, path query.Path) bool {
+	if p.domain() != "" || p.FromZone == "" || p.FromZone != p.ToZone ||
+		path.Ingress == "" || path.Ingress != path.Egress || path.RoutedEgress ||
+		path.Incomplete || len(path.NATUncertain) > 0 || path.NATChanges() {
+		return false
+	}
+	port, ok := m.fw.Interface(path.Ingress)
+	return ok && slices.ContainsFunc(port.Addresses, func(prefix netip.Prefix) bool {
+		connected := traffic.NewAddressSet(prefix)
+		return connected.ContainsSet(path.Original.Src) && connected.ContainsSet(path.Original.Dst)
+	})
+}
+
+// crossesFirewall reports forwarding evidence or an explicitly requested zone
+// pair. An inventory binding alone can place two endpoints on the same side.
+func crossesFirewall(p query.Path, req, placed query.Request) bool {
+	if req.FromZone != "" && req.ToZone != "" || placed.IngressInterface != "" {
 		return true
 	}
-	return p.Ingress != "" && p.Egress != "" && p.Ingress != p.Egress
+	if (placed.FromZone != "" || placed.ToZone != "") && p.From != p.To && p.From != "" && p.To != "" {
+		return true
+	}
+	if p.Ingress == "" || p.Egress == "" {
+		return false
+	}
+	sourcePlaced := p.IngressPrefixLen > 0 || placed.FromZone != ""
+	return p.Ingress != p.Egress || p.VirtualRouter != p.EgressVirtualRouter ||
+		sourcePlaced && (p.PolicyRoute != "" || p.NATChanges() || len(p.NATUncertain) > 0 || p.RoutedEgress)
 }
 
 // Plan designs, per crossed cluster and part, the change that permits the
@@ -604,7 +711,8 @@ func (inv *Inventory) PlanContext(ctx context.Context, intent design.Intent) ([]
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	t, err := inv.Locate(intent.Request(time.Time{}))
+	ctx = query.WithWorkBudget(ctx, 0)
+	t, err := inv.LocateContext(ctx, intent.Request(time.Time{}))
 	if err != nil {
 		return nil, err
 	}
@@ -623,6 +731,7 @@ func (inv *Inventory) PlanTraceContext(ctx context.Context, t Trace, intent desi
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	ctx = query.WithWorkBudget(ctx, 0)
 	var out []ClusterPlan
 	for _, c := range t.Crossings {
 		if len(c.Crossed) == 0 {
@@ -638,6 +747,12 @@ func (inv *Inventory) PlanTraceContext(ctx context.Context, t Trace, intent desi
 		}
 		out = append(out, ClusterPlan{Cluster: c.Cluster, Firewall: m.name, Part: c.Crossed[0], Parts: c.Crossed, Plan: plan})
 	}
+	if query.WorkExhausted(ctx) {
+		for i := range out {
+			out[i].Plan.Verified = false
+			out[i].Plan.VerifyError = errEvaluationLimit.Error()
+		}
+	}
 	return out, nil
 }
 
@@ -650,6 +765,9 @@ func (inv *Inventory) planCluster(ctx context.Context, m *member, parts []Part, 
 	var plans []*design.Plan
 	var intents []design.Intent
 	for i, p := range parts {
+		if !query.TakeWork(ctx, 1) {
+			return &design.Plan{Intent: intent, Status: design.StatusIndeterminate, VerifyError: errEvaluationLimit.Error()}, nil
+		}
 		part := intent
 		if len(p.Applications) > 0 {
 			part.Applications = p.Applications
@@ -757,6 +875,15 @@ type Inside struct {
 	Domain   string
 	Zone     string
 	Src, Dst traffic.AddressSet
+	Service  traffic.ServiceSet
+}
+
+// Traffic returns the part certified to stay on the same side.
+func (i Inside) Traffic(fallback traffic.ServiceSet) traffic.Space {
+	if !i.Service.IsEmpty() {
+		fallback = i.Service
+	}
+	return traffic.Space{Src: i.Src, Dst: i.Dst, Service: fallback}
 }
 
 // declared reports whether a cluster declares protected networks, which

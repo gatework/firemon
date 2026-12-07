@@ -24,8 +24,10 @@ const (
 	KindServiceGroup Kind = "service-group"
 	KindInterface    Kind = "interface"
 	KindRoute        Kind = "route"
+	KindPolicyRoute  Kind = "policy-route"
 	KindZone         Kind = "zone"
 	KindSecurityRule Kind = "security-rule"
+	KindExternal     Kind = "external"
 	KindSchedule     Kind = "schedule"
 	KindStaticNAT    Kind = "static-nat"
 	KindDynamicNAT   Kind = "dynamic-nat"
@@ -36,8 +38,8 @@ const (
 // Valid reports whether k is a supported native object type.
 func (k Kind) Valid() bool {
 	switch k {
-	case KindAddress, KindAddressGroup, KindService, KindServiceGroup, KindInterface, KindRoute, KindZone,
-		KindSecurityRule, KindSchedule, KindStaticNAT, KindDynamicNAT, KindNATExemption, KindUnknownNAT:
+	case KindAddress, KindAddressGroup, KindService, KindServiceGroup, KindInterface, KindRoute, KindPolicyRoute, KindZone,
+		KindSecurityRule, KindExternal, KindSchedule, KindStaticNAT, KindDynamicNAT, KindNATExemption, KindUnknownNAT:
 		return true
 	}
 	return false
@@ -55,7 +57,7 @@ const (
 )
 
 // ID identifies one native object in one device view. Name is the native ID
-// for a rule. Path distinguishes equal-cost routes without device-assigned names.
+// for a rule. Path distinguishes unnamed equal-cost routes and forwarding policies.
 type ID struct {
 	DeviceID      string `json:"device_id"`
 	View          string `json:"view,omitempty"`
@@ -139,6 +141,15 @@ type Configuration struct {
 	Config        *firemon.Config
 }
 
+// CompiledConfiguration binds a compiled configuration to its device and view.
+// The model supplies both the declarations and the exact compiled object sets.
+type CompiledConfiguration struct {
+	DeviceID      string
+	View          string
+	ObservationID string
+	Firewall      *firemon.Firewall
+}
+
 // Reference is one direct named operand. Role identifies the attribute that
 // names the target. An unresolved operand retains its spelling and namespace.
 type Reference struct {
@@ -188,30 +199,50 @@ type Index struct {
 // New indexes the supplied configurations. Duplicate device/view/virtual system
 // inputs and ambiguous native identities fail explicitly.
 func New(configs ...Configuration) (*Index, error) {
+	return NewWithCompiled(configs)
+}
+
+// NewWithCompiled indexes parsed and already compiled configurations together.
+// It reuses compiled object sets and rule positioning without recompiling.
+func NewWithCompiled(configs []Configuration, compiled ...CompiledConfiguration) (*Index, error) {
 	idx := &Index{objects: make(map[ID]Object), out: make(map[ID][]Reference), in: make(map[ID][]Reference)}
 	type member struct{ device, view, vsys string }
-	seen := make(map[member]bool)
-	for _, input := range configs {
-		if strings.TrimSpace(input.DeviceID) == "" || input.Config == nil {
-			return nil, fmt.Errorf("catalog: device identity and configuration required")
+	seen := make(map[member]bool, len(configs)+len(compiled))
+	add := func(deviceID, view, observation string, cfg *firemon.Config, fw *firemon.Firewall) error {
+		if strings.TrimSpace(deviceID) == "" || cfg == nil {
+			return fmt.Errorf("catalog: device identity and configuration required")
 		}
-		vsys := input.Config.VirtualSystem
-		if d := input.Config.Declarations; d != nil {
+		vsys := cfg.VirtualSystem
+		if d := cfg.Declarations; d != nil {
 			vsys = cmp.Or(d.VirtualSystem, vsys)
 		}
-		key := member{input.DeviceID, input.View, vsys}
+		key := member{deviceID, view, vsys}
 		if seen[key] {
-			return nil, fmt.Errorf("catalog: repeated device %q view %q virtual system %q", key.device, key.view, key.vsys)
+			return fmt.Errorf("catalog: repeated device %q view %q virtual system %q", key.device, key.view, key.vsys)
 		}
 		seen[key] = true
-		b := builder{index: idx, cfg: input.Config, base: ID{DeviceID: input.DeviceID, View: input.View, VirtualSystem: vsys, Scope: ScopeLocal},
-			observation: input.ObservationID, shared: map[firemon.ObjectRef]bool{}, names: map[symbol][]ID{}}
-		fw, err := firemon.Compile(input.Config)
-		if err != nil {
+		if fw == nil {
+			var err error
+			fw, err = firemon.Compile(cfg)
+			if err != nil {
+				return fmt.Errorf("catalog: device %q view %q: %w", deviceID, view, err)
+			}
+		}
+		b := builder{index: idx, cfg: cfg, firewall: fw, base: ID{DeviceID: deviceID, View: view, VirtualSystem: vsys, Scope: ScopeLocal},
+			observation: observation, shared: map[firemon.ObjectRef]bool{}, names: map[symbol][]ID{}}
+		return b.build()
+	}
+	for _, input := range configs {
+		if err := add(input.DeviceID, input.View, input.ObservationID, input.Config, nil); err != nil {
 			return nil, err
 		}
-		b.firewall = fw
-		if err := b.build(); err != nil {
+	}
+	for _, input := range compiled {
+		fw := input.Firewall
+		if fw == nil || fw.Fingerprint() == "" {
+			return nil, fmt.Errorf("catalog: device %q requires a compiled configuration", input.DeviceID)
+		}
+		if err := add(input.DeviceID, input.View, input.ObservationID, fw.Config(), fw); err != nil {
 			return nil, err
 		}
 	}

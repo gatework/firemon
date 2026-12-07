@@ -2,6 +2,7 @@ package inventory
 
 import (
 	"cmp"
+	"context"
 	"iter"
 	"maps"
 	"net/netip"
@@ -53,7 +54,7 @@ type pathWalk struct {
 
 // followPaths starts from each owner and continues only with the packets
 // and physical ingress just reached, including an egress selected by PBR.
-func (inv *Inventory) followPaths(t *Trace, work clusterAssignments, req query.Request) error {
+func (inv *Inventory) followPaths(ctx context.Context, t *Trace, work clusterAssignments, req query.Request) error {
 	if len(t.Crossings) == 0 {
 		return nil
 	}
@@ -75,7 +76,7 @@ func (inv *Inventory) followPaths(t *Trace, work clusterAssignments, req query.R
 	}
 	for _, i := range append(sources, destinations...) {
 		c := t.Crossings[i]
-		if err := w.walk(c, gateway{}, "", traffic.Space{}, nil); err != nil {
+		if err := w.walk(ctx, c, gateway{}, "", traffic.Space{}, nil); err != nil {
 			return err
 		}
 		if w.issue != "" {
@@ -89,20 +90,23 @@ func (inv *Inventory) followPaths(t *Trace, work clusterAssignments, req query.R
 		}
 	}
 	t.Crossings = slices.DeleteFunc(t.Crossings, func(c Crossing) bool {
-		return len(c.Paths) == 0 && len(c.Crossed) == 0 && len(c.ZoneConflicts) == 0 && !c.Incomplete && !c.ZonesNeeded && c.Unrouted.IsEmpty()
+		return len(c.Paths) == 0 && len(c.Crossed) == 0 && len(c.ZoneConflicts) == 0 && c.CoverageGap == nil && !c.Incomplete && !c.ZonesNeeded && c.Unrouted.IsEmpty()
 	})
 	sequence(t, w.parents)
 	return nil
 }
 
-func (w *pathWalk) walk(c Crossing, at gateway, domain string, packets traffic.Space, chain []query.Translation) error {
-	if err := w.withdrawEstimates(c, at, domain, packets, chain); err != nil {
+func (w *pathWalk) walk(ctx context.Context, c Crossing, at gateway, domain string, packets traffic.Space, chain []query.Translation) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := w.withdrawEstimates(ctx, c, at, domain, packets, chain); err != nil {
 		return err
 	}
 	for transfer := range w.inv.transfers(c, at, domain, packets) {
 		next, up := transfer.next, transfer.up
 		w.visits++
-		if len(chain) >= maxChainHops || w.visits > maxChainTransfers {
+		if len(chain) >= maxChainHops || w.visits > maxChainTransfers || !query.TakeWork(ctx, 1) {
 			w.issue = "forwarding path budget exhausted"
 			break
 		}
@@ -124,7 +128,7 @@ func (w *pathWalk) walk(c Crossing, at gateway, domain string, packets traffic.S
 		if !slices.Contains(w.parents[next.cluster], c.Cluster) {
 			w.parents[next.cluster] = append(w.parents[next.cluster], c.Cluster)
 		}
-		if err := w.inv.handOff(w.trace, w.work, next, up, w.req, mapped); err != nil {
+		if err := w.inv.handOff(ctx, w.trace, w.work, next, up, w.req, mapped); err != nil {
 			return err
 		}
 		i := slices.IndexFunc(w.trace.Crossings, func(x Crossing) bool { return x.Cluster == next.cluster })
@@ -132,7 +136,7 @@ func (w *pathWalk) walk(c Crossing, at gateway, domain string, packets traffic.S
 			continue
 		}
 		w.active[key] = true
-		if err := w.walk(w.trace.Crossings[i], next, up.Domain, up.Translated, append(chain, up.Translation)); err != nil {
+		if err := w.walk(ctx, w.trace.Crossings[i], next, up.Domain, up.Translated, append(chain, up.Translation)); err != nil {
 			return err
 		}
 		delete(w.active, key)
@@ -146,7 +150,7 @@ func (w *pathWalk) walk(c Crossing, at gateway, domain string, packets traffic.S
 // withdrawEstimates removes an original-tuple destination-owner guess when
 // the source owner's path (or a traced arrival) cannot establish its NAT.
 // Known arrivals on physical interfaces remain independently reviewable.
-func (w *pathWalk) withdrawEstimates(c Crossing, at gateway, domain string, packets traffic.Space, chain []query.Translation) error {
+func (w *pathWalk) withdrawEstimates(ctx context.Context, c Crossing, at gateway, domain string, packets traffic.Space, chain []query.Translation) error {
 	for _, p := range c.Paths {
 		if len(p.NATUncertain) == 0 {
 			continue
@@ -187,7 +191,7 @@ func (w *pathWalk) withdrawEstimates(c Crossing, at gateway, domain string, pack
 				continue
 			}
 			a.parts = parts
-			updated, err := w.inv.evaluate(peer.Cluster, a, w.req)
+			updated, err := w.inv.evaluate(ctx, peer.Cluster, a, w.req)
 			if err != nil {
 				return err
 			}
@@ -326,7 +330,7 @@ func (inv *Inventory) forwardingPeers(m *member, p query.Path, dst traffic.Addre
 
 // handOff re-evaluates cluster with up's original traffic replaced by its
 // translation.
-func (inv *Inventory) handOff(t *Trace, work clusterAssignments, next gateway, up Upstream, req query.Request, mapped bool) error {
+func (inv *Inventory) handOff(ctx context.Context, t *Trace, work clusterAssignments, next gateway, up Upstream, req query.Request, mapped bool) error {
 	cluster := next.cluster
 	old := work[cluster]
 	a := &assignment{ownership: OwnershipTransit}
@@ -344,7 +348,7 @@ func (inv *Inventory) handOff(t *Trace, work clusterAssignments, next gateway, u
 		}
 	}
 	work[cluster] = a
-	c, err := inv.evaluate(cluster, a, req)
+	c, err := inv.evaluate(ctx, cluster, a, req)
 	if err != nil {
 		return err
 	}
@@ -357,7 +361,7 @@ func (inv *Inventory) handOff(t *Trace, work clusterAssignments, next gateway, u
 		t.Crossings[i] = c
 		return nil
 	}
-	if len(c.Paths) > 0 || !c.Unrouted.IsEmpty() || len(c.ZoneConflicts) > 0 || c.Incomplete || c.ZonesNeeded {
+	if len(c.Paths) > 0 || !c.Unrouted.IsEmpty() || len(c.ZoneConflicts) > 0 || c.CoverageGap != nil || c.Incomplete || c.ZonesNeeded {
 		if mapped {
 			c.Upstream = []Upstream{up}
 		}

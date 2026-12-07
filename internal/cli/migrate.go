@@ -32,7 +32,7 @@ func newMigrateCmd(o *options) *cobra.Command {
 		Short: "将源设备配置翻译为目标厂商命令，并标出需要复核的差异",
 		Long: "迁移前先用 --template 生成映射模板，核对两端的安全区域、接口、虚拟路由器、服务和应用。\n" +
 			"用 --mapping 翻译对象、路由、访问控制策略和 NAT。按空目标设备生成迁移草案，在本地重新解析目标厂商命令。\n" +
-			"根据翻译差异复核禁用的拒绝策略和 NAT。退出码 4 表示存在需人工复核的迁移风险。",
+			"复核策略、默认动作、转发、NAT 和主备等运行差异。退出码 4 表示迁移草案仍需人工复核。",
 		Example: "  firemon migrate --device-config edge.conf --to paloalto --template mapping.yaml\n" +
 			"  firemon migrate --environment lab --select id=edge-a --offline --to paloalto --mapping mapping.yaml --output draft",
 		Args: usageArgs(cobra.NoArgs),
@@ -109,17 +109,24 @@ func (o *options) outputMigration(cmd *cobra.Command, f migrateFlags, source inv
 	}
 	if o.json {
 		if err := o.writeReadResult(cmd, struct {
-			SourceDevice   inventory.Device `json:"source_device"`
-			From           firemon.Vendor   `json:"from"`
-			To             firemon.Vendor   `json:"to"`
-			DisabledDenies []string         `json:"disabled_denies,omitempty"`
-			DisabledNATs   []string         `json:"disabled_nats,omitempty"`
-			NeedsReview    bool             `json:"needs_review"`
-			Items          []migrate.Item   `json:"items"`
-			Commands       []string         `json:"commands"`
-			Readback       string           `json:"readback_fingerprint,omitempty"`
-			ReadbackIssue  string           `json:"readback_issue,omitempty"`
-		}{source, from, to, res.DisabledDenies, res.DisabledNATs, res.NeedsReview(), res.Items, res.Script.Commands, res.ReadbackFingerprint, res.ReadbackIssue}); err != nil {
+			SourceDevice   inventory.Device      `json:"source_device"`
+			From           firemon.Vendor        `json:"from"`
+			To             firemon.Vendor        `json:"to"`
+			DisabledDenies []string              `json:"disabled_denies,omitempty"`
+			DisabledNATs   []string              `json:"disabled_nats,omitempty"`
+			NeedsReview    bool                  `json:"needs_review"`
+			ReviewIssues   []migrate.ReviewIssue `json:"review_issues,omitempty"`
+			Items          []migrate.Item        `json:"items"`
+			Commands       []string              `json:"commands"`
+			Readback       string                `json:"readback_fingerprint,omitempty"`
+			ReadbackIssue  string                `json:"readback_issue,omitempty"`
+		}{
+			SourceDevice: source, From: from, To: to,
+			DisabledDenies: res.DisabledDenies, DisabledNATs: res.DisabledNATs,
+			NeedsReview: res.NeedsReview(), ReviewIssues: res.ReviewIssues,
+			Items: res.Items, Commands: res.Script.Commands,
+			Readback: res.ReadbackFingerprint, ReadbackIssue: res.ReadbackIssue,
+		}); err != nil {
 			return err
 		}
 		return migrationStatus(res)
@@ -151,8 +158,7 @@ func writeMigration(ctx context.Context, dir string, commands []string, report s
 		scriptFile{filepath.Join(dir, "report.txt"), report})
 }
 
-// migrationStatus requests operator review for lost denies, disabled NATs
-// or target commands that did not read back as planned.
+// migrationStatus preserves the generated draft when cutover needs review.
 func migrationStatus(res migrate.Result) error {
 	if res.NeedsReview() {
 		return errUndecided
@@ -213,17 +219,11 @@ func printMigration(p *printer, source inventory.Device, from, to firemon.Vendor
 	}
 
 	if !detail {
-		var affected []string
-		for _, it := range res.Items {
-			if it.Kind == migrate.ItemKindRule && it.Fidelity != migrate.FidelityExact {
-				affected = append(affected, it.Source+" → "+orDash(strings.Join(it.Target, "、")))
-			}
-		}
-		if len(affected) > 0 {
-			printMigrationRules(p, "翻译有差异的安全策略（源 → 目标）", affected, false)
-		}
-		p.f("用 -v 查看每项差异及原因，-vv 查看完整命令，或用 --output 保存报告和命令。\n")
+		printMigrationSummary(p, res)
 		return
+	}
+	for _, issue := range res.ReviewIssues {
+		p.f("需复核 %s %s：%s\n", text(itemKindText, issue.Kind, issue.Kind.String()), orDash(issue.Source), zhReason(issue.Reason))
 	}
 
 	if len(res.DisabledDenies) > 0 {
@@ -242,6 +242,28 @@ func printMigration(p *printer, source inventory.Device, from, to firemon.Vendor
 			p.f("  %s %s → %s：%s\n", text(itemKindText, it.Kind, it.Kind.String()), it.Source, orDash(strings.Join(it.Target, ",")), orDash(zhReason(it.Reason)))
 		}
 	}
+}
+
+func printMigrationSummary(p *printer, res migrate.Result) {
+	var review []string
+	for _, issue := range res.ReviewIssues {
+		if issue.Source != "" {
+			review = append(review, text(itemKindText, issue.Kind, issue.Kind.String())+" "+issue.Source)
+		}
+	}
+	if len(review) > 0 {
+		printMigrationRules(p, "需复核的配置项", review, false)
+	}
+	var affected []string
+	for _, it := range res.Items {
+		if it.Kind == migrate.ItemKindRule && it.Fidelity != migrate.FidelityExact {
+			affected = append(affected, it.Source+" → "+orDash(strings.Join(it.Target, "、")))
+		}
+	}
+	if len(affected) > 0 {
+		printMigrationRules(p, "翻译有差异的安全策略（源 → 目标）", affected, false)
+	}
+	p.f("用 -v 查看每项差异及原因，-vv 查看完整命令，或用 --output 保存报告和命令。\n")
 }
 
 func printMigrationRules(p *printer, label string, rules []string, detail bool) {

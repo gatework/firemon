@@ -96,14 +96,16 @@ func newConvergeCmd(o *options) *cobra.Command {
 // review is one firewall reviewed, with its cleanup when planned.
 type review struct {
 	converge.Report
-	HitMembers   []string           `json:"expected_hit_members,omitempty"`
-	HitsSince    time.Time          `json:"hits_since,omitzero"`
-	Cluster      string             `json:"cluster"`
-	NextCommand  string             `json:"next_command,omitempty"`
-	ReviewReason string             `json:"review_reason,omitempty"`
-	Devices      []inventory.Device `json:"devices"`
-	Plan         *design.Plan       `json:"plan,omitempty"`
-	Script       *design.Script     `json:"script,omitempty"`
+	HitMembers   []string               `json:"expected_hit_members,omitempty"`
+	HitsSince    time.Time              `json:"hits_since,omitzero"`
+	Cluster      string                 `json:"cluster"`
+	NextCommand  string                 `json:"next_command,omitempty"`
+	ReviewReason string                 `json:"review_reason,omitempty"`
+	CoverageGap  *inventory.CoverageGap `json:"coverage_gap,omitempty"`
+	Devices      []inventory.Device     `json:"devices"`
+	Expected     []inventory.Device     `json:"expected_members,omitempty"`
+	Plan         *design.Plan           `json:"plan,omitempty"`
+	Script       *design.Script         `json:"script,omitempty"`
 	// Files are where the script and rollback were written.
 	Files []string `json:"files,omitempty"`
 	// PreviousExport retains scripts withdrawn while reviewing this member.
@@ -146,6 +148,9 @@ func (o *options) converge(cmd *cobra.Command, f convergeFlags) error {
 		if err := writeCleanups(cmd.Context(), f.out, reviews); err != nil {
 			return err
 		}
+	}
+	for _, gap := range o.fleetReviewGaps {
+		reviews = append(reviews, review{Cluster: gap.ClusterID, ReviewReason: cmp.Or(gap.Detail, gap.Reason), CoverageGap: &gap})
 	}
 	if err := o.writeReviews(cmd, reviews, f); err != nil {
 		return err
@@ -303,7 +308,7 @@ func clusterCounters(t fleetCluster, at time.Time, snaps ...hits.Snapshot) *hits
 		snaps[i].Firewall = aliases[s.Firewall]
 	}
 	merged := hits.MergeAt(at, t.Name, members, snaps...)
-	if len(members) == 1 && (len(t.Devices) > 1 || t.Devices[0].HA) {
+	if len(t.expected) > 0 || len(members) == 1 && (len(t.Devices) > 1 || t.Devices[0].HA) {
 		merged.RosterIncomplete = true
 	}
 	return &merged
@@ -347,7 +352,11 @@ func reviewOne(ctx context.Context, t fleetCluster, counters *hits.Snapshot, f c
 	if err != nil {
 		return review{}, err
 	}
-	r := review{Cluster: t.Name, Devices: t.Devices, Report: rep}
+	r := review{Cluster: t.Name, Devices: t.Devices, Expected: t.expected, Report: rep}
+	if gaps := t.Firewall.EvaluationGaps(); len(gaps) > 0 {
+		r.ReviewReason = gaps[0].Reason
+		return r, nil
+	}
 	if counters != nil {
 		r.HitMembers = counters.ExpectedMembers
 		r.HitsSince = counters.Since

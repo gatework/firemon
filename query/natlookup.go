@@ -2,6 +2,7 @@ package query
 
 import (
 	"cmp"
+	"context"
 	"slices"
 	"strings"
 
@@ -217,12 +218,21 @@ func (e *Engine) NATLookup(addr traffic.AddressSet, svc traffic.ServiceSet) []NA
 // NATLookupIn searches the chosen routing context, using the device default
 // when the caller leaves VirtualRouter empty.
 func (e *Engine) NATLookupIn(addr traffic.AddressSet, svc traffic.ServiceSet, opts NATLookupOptions) []NATUse {
+	out, _ := e.NATLookupInContext(context.Background(), addr, svc, opts)
+	return out
+}
+
+// NATLookupInContext checks rule uses and their effective paths with cancellation.
+func (e *Engine) NATLookupInContext(ctx context.Context, addr traffic.AddressSet, svc traffic.ServiceSet, opts NATLookupOptions) ([]NATUse, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if svc.IsEmpty() {
 		svc = traffic.AnyService()
 	}
 	vr := cmp.Or(opts.VirtualRouter, e.fw.Semantics().DefaultVirtualRouter)
 	if _, ok := e.fw.RoutingTable(vr); !ok && vr != e.fw.Semantics().DefaultVirtualRouter {
-		return nil
+		return nil, nil
 	}
 	opts.VirtualRouter = vr
 	if opts.AddressZones == nil {
@@ -233,12 +243,15 @@ func (e *Engine) NATLookupIn(addr traffic.AddressSet, svc traffic.ServiceSet, op
 	})
 	var out []NATUse
 	add := func(u NATUse) {
-		if hit, ok := e.lookupUse(u, addr, svc, opts); ok {
+		if hit, ok := e.lookupUse(ctx, u, addr, svc, opts); ok {
 			out = append(out, hit)
 		}
 	}
 	for _, list := range e.natLists() {
 		for i, r := range list {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			if !r.InVirtualRouter(vr) {
 				continue
 			}
@@ -248,6 +261,9 @@ func (e *Engine) NATLookupIn(addr traffic.AddressSet, svc traffic.ServiceSet, op
 		}
 	}
 	for _, m := range e.fw.StaticMappings() {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if !m.InVirtualRouter(vr) {
 			continue
 		}
@@ -258,10 +274,10 @@ func (e *Engine) NATLookupIn(addr traffic.AddressSet, svc traffic.ServiceSet, op
 	if e.fw.Semantics().NATOrder == firemon.NATOrderSingle {
 		slices.SortStableFunc(out, func(a, b NATUse) int { return cmp.Compare(a.RuleNumber, b.RuleNumber) })
 	}
-	return slices.DeleteFunc(out, func(u NATUse) bool { return poolAsSource(u, out) })
+	return slices.DeleteFunc(out, func(u NATUse) bool { return poolAsSource(u, out) }), ctx.Err()
 }
 
-func (e *Engine) lookupUse(u NATUse, addr traffic.AddressSet, svc traffic.ServiceSet, opts NATLookupOptions) (NATUse, bool) {
+func (e *Engine) lookupUse(ctx context.Context, u NATUse, addr traffic.AddressSet, svc traffic.ServiceSet, opts NATLookupOptions) (NATUse, bool) {
 	if !e.inLookupContext(u, opts.VirtualRouter) || !relevant(u, addr, opts.AddressZones) {
 		return NATUse{}, false
 	}
@@ -298,7 +314,7 @@ func (e *Engine) lookupUse(u NATUse, addr traffic.AddressSet, svc traffic.Servic
 		u.SourceLines = e.fw.NATSource(u.Static.Spec().VirtualRouter, firemon.NATKindUnset, u.RuleID)
 	}
 	e.describeTranslation(&u, opts.VirtualRouter)
-	u = e.natEffect(u, requests, opts.Bind)
+	u = e.natEffect(ctx, u, requests, opts.Bind)
 	u.FirstMatches = slices.DeleteFunc(u.FirstMatches, func(m NATMatch) bool {
 		return (u.Role == NATRolePool || u.Role == NATRolePublished) && !m.Address.Overlaps(addr)
 	})
@@ -608,7 +624,7 @@ func lookupSide(side, addr traffic.AddressSet, allowed, zones []string) bool {
 // is the one that translates it: an earlier rule of the list that takes
 // the traffic first makes it shadowed, whatever the static comparison
 // said. Entries the evaluation cannot settle keep their state.
-func (e *Engine) natEffect(u NATUse, arrivals []Request, bind func(Request) ([]Request, bool)) NATUse {
+func (e *Engine) natEffect(ctx context.Context, u NATUse, arrivals []Request, bind func(Request) ([]Request, bool)) NATUse {
 	if u.State == NATStateDisabled {
 		return u
 	}
@@ -624,6 +640,9 @@ func (e *Engine) natEffect(u NATUse, arrivals []Request, bind func(Request) ([]R
 	if bind != nil {
 		requests = nil
 		for _, req := range arrivals {
+			if ctx.Err() != nil {
+				break
+			}
 			parts, conflict := bind(req)
 			requests = append(requests, parts...)
 			if conflict {
@@ -633,7 +652,10 @@ func (e *Engine) natEffect(u NATUse, arrivals []Request, bind func(Request) ([]R
 	}
 	cov := natCoverage{allShadowed: true, review: u.Review}
 	for _, r := range requests {
-		res, err := e.Query(r)
+		if ctx.Err() != nil {
+			break
+		}
+		res, err := e.QueryContext(ctx, r)
 		if err != nil || res.Incomplete {
 			cov.review = append(cov.review, "evaluation incomplete")
 			continue

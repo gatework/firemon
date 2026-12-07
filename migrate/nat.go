@@ -243,6 +243,9 @@ func (tr *translator) globalNATRouter() (string, bool) {
 
 func (tr *translator) natItem(source string, disabled bool, fidelity Fidelity, reason string, targets ...string) {
 	tr.item(ItemKindNAT, source, fidelity, reason, targets...)
+	if !disabled && fidelity != FidelityExact {
+		tr.requireReview(ReviewNAT, ItemKindNAT, source, reason)
+	}
 	if !disabled && fidelity == FidelityUntranslatable && !slices.Contains(tr.disabledNATs, source) {
 		tr.disabledNATs = append(tr.disabledNATs, source)
 	}

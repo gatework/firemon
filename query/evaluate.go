@@ -1,6 +1,7 @@
 package query
 
 import (
+	"context"
 	"slices"
 	"time"
 
@@ -42,10 +43,22 @@ type evaluator struct {
 
 // evaluate runs ordered first-match over p.Policy and fills its decisions
 // and verdict.
-func (e *Engine) evaluate(p *Path, at time.Time) {
+func (e *Engine) evaluate(ctx context.Context, p *Path, at time.Time) {
+	if len(e.gaps) > 0 {
+		p.Incomplete, p.Verdict = true, VerdictIndeterminate
+		p.Decisions = []Decision{{Outcome: OutcomeUnknown, Space: traffic.NewRegion(p.Policy)}}
+		return
+	}
 	ev := &evaluator{path: p, pieces: []piece{{space: p.Policy}}, max: e.max}
 	for _, r := range e.rules {
+		if ctx.Err() != nil {
+			return
+		}
 		if len(ev.pieces) == 0 {
+			break
+		}
+		if !TakeWork(ctx, len(ev.pieces)) {
+			p.Incomplete = true
 			break
 		}
 		e.apply(ev, r, at)

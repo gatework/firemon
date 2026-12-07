@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"cmp"
 	"errors"
 	"strconv"
 	"strings"
@@ -56,11 +57,19 @@ func newUsageCmd(o *options) *cobra.Command {
 				return err
 			}
 			if o.json {
-				return o.writeReadResult(cmd, usageJSON(uses))
+				err = o.writeReadResult(cmd, usageJSON(uses, o.fleetReviewGaps))
+			} else {
+				p := &printer{w: cmd.OutOrStdout()}
+				for _, gap := range o.fleetReviewGaps {
+					p.f("需复核：%s\n", coverageGapText(gap))
+				}
+				printUsage(p, a, uses, verbosity > 0)
+				err = p.err
 			}
-			p := &printer{w: cmd.OutOrStdout()}
-			printUsage(p, a, uses, verbosity > 0)
-			return p.err
+			if err == nil && len(o.fleetReviewGaps) > 0 {
+				return errUndecided
+			}
+			return err
 		},
 	}
 	cmd.Flags().StringVar(&addr, "addr", "", "要查找的地址、网段或范围")
@@ -204,7 +213,7 @@ func actionName(a firemon.Action) string {
 }
 
 // usageJSON retains the assessed member for both single and fleet queries.
-func usageJSON(uses []addressUse) any {
+func usageJSON(uses []addressUse, gaps []inventory.CoverageGap) any {
 	type objectView struct {
 		Name     string `json:"name"`
 		Relation string `json:"relation"`
@@ -221,13 +230,14 @@ func usageJSON(uses []addressUse) any {
 		Definition  *access.RuleDetail `json:"definition,omitempty"`
 	}
 	type deviceView struct {
-		Device    string           `json:"device"`
-		Evaluated inventory.Device `json:"evaluated_member"`
-		Cluster   string           `json:"cluster"`
-		Objects   []objectView     `json:"objects"`
-		Rules     []ruleView       `json:"rules"`
+		Device      string                 `json:"device"`
+		Evaluated   inventory.Device       `json:"evaluated_member,omitzero"`
+		Cluster     string                 `json:"cluster"`
+		Objects     []objectView           `json:"objects"`
+		Rules       []ruleView             `json:"rules"`
+		CoverageGap *inventory.CoverageGap `json:"coverage_gap,omitempty"`
 	}
-	out := make([]deviceView, 0, len(uses))
+	out := make([]deviceView, 0, len(uses)+len(gaps))
 	for _, u := range uses {
 		d := deviceView{Device: u.Device, Cluster: u.Cluster, Evaluated: u.Evaluated, Objects: []objectView{}, Rules: []ruleView{}}
 		for _, ob := range u.Objects {
@@ -245,6 +255,10 @@ func usageJSON(uses []addressUse) any {
 			d.Rules = append(d.Rules, view)
 		}
 		out = append(out, d)
+	}
+	for _, gap := range gaps {
+		out = append(out, deviceView{Device: cmp.Or(gap.Member, gap.ClusterID), Cluster: gap.ClusterID,
+			Objects: []objectView{}, Rules: []ruleView{}, CoverageGap: &gap})
 	}
 	return out
 }

@@ -5,12 +5,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
 
 	"github.com/gatework/firemon/configuration"
+	"github.com/gatework/firemon/inventory"
 
 	"github.com/gatework/netops/batch"
 	"github.com/gatework/netops/cache"
@@ -33,7 +35,13 @@ type collectedMember struct {
 // Each worker owns its CLI options and its diagnostics until batch.Run returns.
 func (o *options) collectBatch(cmd *cobra.Command, configs configurationReader, devices []device.Device) error {
 	ctx := cmd.Context()
-	scope, err := o.acquisitionScope(devices)
+	expected := slices.Clone(devices)
+	for _, d := range o.expectedDevices {
+		if !slices.ContainsFunc(expected, func(member device.Device) bool { return member.Mgmt == d.Mgmt }) {
+			expected = append(expected, d)
+		}
+	}
+	scope, err := o.acquisitionScope(expected)
 	if err != nil {
 		return err
 	}
@@ -73,6 +81,15 @@ func (o *options) collectBatch(cmd *cobra.Command, configs configurationReader, 
 		report.ID, err = environment.PublishBackup(persist, root, layout.EnvironmentName(o.fleetProfile()), "firemon", st.Root(), started, o.deps.Now())
 	}
 	if ctx.Err() == nil {
+		roles := make(map[string]inventory.HAObservation, len(scope.Targets))
+		for _, r := range rep.Results {
+			if r.State == batch.StateSucceeded {
+				roles[r.Device.ID] = r.Value.observation.HA
+			}
+		}
+		for i := range scope.Targets {
+			scope.Targets[i].HA = roles[scope.Targets[i].Device.ID]
+		}
 		profile := o.fleetProfile()
 		fixed, pinErr := (configuration.Archive{CacheDir: profile.CacheDir, Environment: profile.Name, Now: o.deps.Now}).SealCollection(ctx, configuration.ImportRequest{Directory: st.Root(), Scope: scope})
 		if pinErr != nil {
@@ -80,6 +97,11 @@ func (o *options) collectBatch(cmd *cobra.Command, configs configurationReader, 
 		} else {
 			report.Snapshot = fixed.ID
 			report.Gaps = fixed.Gaps
+			for _, gap := range fixed.Inventory.CoverageGaps() {
+				if gap.Reason == inventory.UnconfirmedHARole {
+					report.Gaps = append(report.Gaps, gap)
+				}
+			}
 		}
 	}
 	outputErr := report.print(cmd, o.json)

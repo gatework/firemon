@@ -16,6 +16,7 @@ type intentFlags struct {
 	nat                         natFlags
 	name, description, schedule string
 	noLog                       bool
+	overrideDeny                bool
 	logSetting                  string
 }
 
@@ -26,6 +27,7 @@ func (i *intentFlags) register(cmd *cobra.Command) {
 	f.StringVar(&i.description, "description", "", "新建策略描述（默认 名称-By-Firemon）")
 	f.StringVar(&i.schedule, "schedule", "", "新建策略使用的已有时间计划")
 	f.BoolVar(&i.noLog, "no-log", false, "新建策略不开启日志（默认记录会话开始和结束）")
+	f.BoolVar(&i.overrideDeny, "override-deny", false, "设计显式拒绝的例外，需核实审批范围与冲突规则")
 	i.nat.register(f)
 }
 
@@ -43,7 +45,7 @@ func (i *intentFlags) intent(p *printer, opts intake.Options) (design.Intent, er
 	intent.FromZone, intent.ToZone, intent.VirtualRouter = i.fromZone, i.toZone, i.vr
 	intent.Name, intent.Description, intent.Schedule = i.name, i.description, i.schedule
 	intent.NoLog, intent.LogSetting, intent.NAT = i.noLog, i.logSetting, nat
-	intent.Override = true // As in search, any denial bypass is shown for review.
+	intent.Override = i.overrideDeny
 	return intent, nil
 }
 

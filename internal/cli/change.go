@@ -182,7 +182,7 @@ func changeAction(cmd *cobra.Command) string {
 	return ""
 }
 
-const intentOptions = "src dst service from-zone to-zone virtual-router name description schedule no-log nat nat-ip nat-port egress"
+const intentOptions = "src dst service from-zone to-zone virtual-router name description schedule no-log override-deny nat nat-ip nat-port egress"
 
 func (f *changeFlags) validate(cmd *cobra.Command, args []string) error {
 	if err := usageArgs(cobra.NoArgs)(cmd, args); err != nil {
@@ -278,11 +278,14 @@ func (f *changeFlags) validateOptions(cmd *cobra.Command, action string) error {
 func (o *options) showChange(cmd *cobra.Command, root, ref string, verbosity int) error {
 	switch {
 	case evidence.Digest(ref).Valid():
-		p, err := workflow.LoadPlan(cmd.Context(), root, ref)
+		p, err := workflow.InspectPlan(cmd.Context(), root, ref)
 		if err != nil {
 			return err
 		}
 		if operator.ReviewingChange(cmd.Context()) {
+			if err := p.Document.CheckModel(); err != nil {
+				return err
+			}
 			if p.Environment != o.deps.operatorEnvironment {
 				return errors.New("firemon: managed plan environment mismatch")
 			}
@@ -297,13 +300,13 @@ func (o *options) showChange(cmd *cobra.Command, root, ref string, verbosity int
 		if err != nil {
 			return err
 		}
-		p, err := workflow.LoadPlan(cmd.Context(), root, r.Plan)
+		p, err := workflow.InspectPlan(cmd.Context(), root, r.Plan)
 		if err != nil {
 			return err
 		}
 		return o.printAttempt(cmd, root, r, p.Document)
 	default:
-		doc, err := o.readReview(cmd, ref)
+		doc, err := o.readReviewFile(cmd, ref, true)
 		if err != nil {
 			return err
 		}
@@ -526,7 +529,9 @@ func (o *options) bindSource(cmd *cobra.Command, b *planfile.Binding, fw *firemo
 }
 
 func (o *options) runChange(cmd *cobra.Command, p *workflow.StoredPlan, root, source string, confirm evidence.Digest, authz string, ttl time.Duration) error {
-	if source == "" {
+	if source == "" && !p.Document.RequireActive() {
+		// A sealed HA approval names the physical member. Deploy will check
+		// its observed role on the session before using the approval.
 		if err := o.checkPolicyTarget(memberIdentity{name: p.Target.ID, hostname: p.Target.Name, host: p.Target.Mgmt.String()}); err != nil {
 			return err
 		}
@@ -587,8 +592,10 @@ func (o *options) printPlan(cmd *cobra.Command, d *planfile.Document, b planfile
 			Expected      evidence.Digest `json:"expected"`
 			RequireActive bool            `json:"require_active"`
 			Verified      bool            `json:"verified"`
+			ModelVersion  int             `json:"model_version"`
+			Bypassed      []string        `json:"bypassed_denies,omitempty"`
 			Script        change.Script   `json:"script"`
-		}{b, d.Digest(), d.Vendor(), d.Baseline(), d.Expected(), d.RequireActive(), true, d.Script()})
+		}{b, d.Digest(), d.Vendor(), d.Baseline(), d.Expected(), d.RequireActive(), d.CheckModel() == nil, d.ModelVersion(), d.BypassedDenies(), d.Script()})
 	}
 	return previewReview(cmd, false, verbosity, d)
 }
@@ -626,6 +633,9 @@ func (o *options) printAttempt(cmd *cobra.Command, root string, r workflow.Attem
 	}
 	if r.Environment != "" {
 		out.f("环境 %s  归档 %s\n", term.SingleLine(r.Environment), deploymentPhase(r.Archive))
+	}
+	if r.ObjectIndex != "" {
+		out.f("对象索引 %s\n", deploymentPhase(r.ObjectIndex))
 	}
 	if r.Observation != "" {
 		out.f("核验 %s  配置指纹 %s\n", r.Observation, r.Record.Observed)

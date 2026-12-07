@@ -16,6 +16,7 @@ import (
 	"github.com/gatework/firemon/adapter/filestore"
 	"github.com/gatework/firemon/adapter/netconnector"
 	"github.com/gatework/firemon/adapter/yamlfile"
+	"github.com/gatework/firemon/catalog"
 	"github.com/gatework/firemon/deploy"
 	"github.com/gatework/firemon/internal/bootstrap"
 	"github.com/gatework/firemon/planfile"
@@ -57,7 +58,7 @@ func (o *options) preparePublication(ctx context.Context, storeRoot string, plat
 		store: store, prior: prior, environment: env,
 		member: filestore.Snapshot{Device: name, Vendor: platform.Vendor, Host: target.Mgmt.String(), ServiceBook: platform.Services},
 	}
-	pub := &deploy.Publication{Name: name, Begin: s.begin, Snapshot: s.publish}
+	pub := &deploy.Publication{Name: name, Begin: s.begin, Snapshot: s.publish, Index: s.checkIndex}
 	if env != nil {
 		s.member.Environment, s.member.Member, s.member.View = env.name(), env.member.ID, env.member.Labels["view"]
 		s.member.WriteReview = string(env.review)
@@ -120,6 +121,16 @@ func (s *snapshotPublication) publish(ctx context.Context, fw *firemon.Firewall,
 	current.Persistence = string(persistence)
 	_, err := s.store.Refresh(ctx, current, s.prior)
 	return err
+}
+
+func (s *snapshotPublication) checkIndex(ctx context.Context, fw *firemon.Firewall, raw string, _ time.Time, _ deploy.Phase) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	_, err := catalog.NewWithCompiled(nil, catalog.CompiledConfiguration{
+		DeviceID: cmp.Or(s.member.Member, s.member.Host), View: s.member.View, ObservationID: string(evidence.DigestString(raw)), Firewall: fw,
+	})
+	return errors.Join(err, ctx.Err())
 }
 
 func (s *snapshotPublication) close() error {

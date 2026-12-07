@@ -2,6 +2,7 @@ package query
 
 import (
 	"cmp"
+	"context"
 	"slices"
 
 	"github.com/gatework/firemon"
@@ -77,11 +78,11 @@ func (e *Engine) preEntries() []natEntry {
 
 // translate applies the pre-routing NAT entries to base, first match per
 // packet, and returns the resulting pieces.
-func (e *search) translate(base traffic.Space, in hop, table *firemon.RoutingTable, req Request, unknownDst bool) []natPiece {
+func (e *search) translate(ctx context.Context, base traffic.Space, in hop, table *firemon.RoutingTable, req Request, unknownDst bool) []natPiece {
 	work := []natPiece{{original: base, translated: base}}
 	for _, en := range e.pre {
-		if e.tooMany(len(work)) {
-			break
+		if ctx.Err() != nil || e.tooMany(len(work)) || !TakeWork(ctx, len(work)) {
+			return nil
 		}
 		var next []natPiece
 		for _, pc := range work {
@@ -90,6 +91,9 @@ func (e *search) translate(base traffic.Space, in hop, table *firemon.RoutingTab
 				continue
 			}
 			next = append(next, e.matchEntry(en, pc, in, table, req, unknownDst)...)
+			if e.tooMany(len(next)) {
+				return nil
+			}
 		}
 		work = next
 	}
@@ -377,11 +381,17 @@ func (e *Engine) applyEntry(en natEntry, s traffic.Space, pc natPiece) natPiece 
 
 // sourceNAT applies the post-policy source NAT of separate-order vendors
 // to one path: the first matching rule per packet, after routing.
-func (e *Engine) sourceNAT(p *Path, s traffic.Space, in, out hop) {
+func (e *Engine) sourceNAT(ctx context.Context, p *Path, s traffic.Space, in, out hop) {
 	remaining := traffic.NewRegion(s)
+	more := func() bool {
+		if ctx.Err() != nil || !TakeWork(ctx, remaining.Len()) {
+			p.Incomplete = true
+		}
+		return !p.Incomplete && !remaining.IsEmpty()
+	}
 	statics := func() {
 		for _, m := range e.fw.StaticMappings() {
-			if remaining.IsEmpty() {
+			if !more() {
 				return
 			}
 			remaining = e.sourceStatic(p, m, remaining, s, in, out)
@@ -391,7 +401,7 @@ func (e *Engine) sourceNAT(p *Path, s traffic.Space, in, out hop) {
 		statics()
 	}
 	for _, n := range e.fw.NATRulesFor(firemon.NATKindSource) {
-		if remaining.IsEmpty() {
+		if !more() {
 			return
 		}
 		remaining = e.sourceNATRule(p, n, remaining, in, out)

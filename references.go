@@ -120,6 +120,113 @@ type Use struct {
 	ID   string  `json:"id"`
 }
 
+// ObjectOperand is one named configuration operand before reference resolution.
+// Role identifies the attribute that names it. Address and service operands
+// can resolve to groups in their respective namespaces.
+type ObjectOperand struct {
+	ObjectRef
+	Role string
+}
+
+// ObjectOperands returns the security rule's direct named operands.
+func (r SecurityRuleSpec) ObjectOperands() []ObjectOperand {
+	out := flowOperands(r.Source, r.Destination)
+	out = appendNames(out, ObjectKindService, "service", r.Services...)
+	return appendNames(out, ObjectKindSchedule, "schedule", r.Schedule)
+}
+
+// ObjectOperands returns the translation rule's direct named operands,
+// including the addresses used on its translated sides.
+func (n NATRuleSpec) ObjectOperands() []ObjectOperand {
+	out := flowOperands(n.Source, n.Destination)
+	out = appendAddresses(out, "translated-source", n.TranslatedSource.Addresses...)
+	out = appendAddresses(out, "translated-destination", n.TranslatedDestination.Addresses...)
+	out = appendNames(out, ObjectKindAddress, "interface-address", n.TranslatedSource.InterfaceAddressObject, n.TranslatedDestination.InterfaceAddressObject)
+	return appendNames(out, ObjectKindService, "service", n.Services...)
+}
+
+// ObjectOperands returns the static mapping's real and mapped named operands.
+func (m StaticMappingSpec) ObjectOperands() []ObjectOperand {
+	return appendAddresses(appendAddresses(nil, "real", m.Real), "mapped", m.Mapped)
+}
+
+// ObjectOperands returns the forwarding policy entry's direct named operands.
+func (p PolicyRoute) ObjectOperands() []ObjectOperand {
+	return appendNames(flowOperands(p.Source, p.Destination), ObjectKindService, "service", p.Services...)
+}
+
+// ReferenceUse identifies the forwarding policy entry in the reference graph.
+func (p PolicyRoute) ReferenceUse() Use { return Use{UseSitePolicyRoute, p.Policy + "/" + p.ID} }
+
+// ObjectOperands returns the named addresses defining the interface.
+func (i Interface) ObjectOperands() []ObjectOperand {
+	return appendNames(nil, ObjectKindAddress, "interface-address", i.AddressObjects...)
+}
+
+// ObjectOperands returns the route's named destination and next-hop operands.
+func (r Route) ObjectOperands() []ObjectOperand {
+	return appendNames(nil, ObjectKindAddress, "route-address", r.Objects...)
+}
+
+// ObjectOperands returns the address group's direct named members.
+func (g AddressGroup) ObjectOperands() []ObjectOperand {
+	return appendNames(nil, ObjectKindAddress, "member", g.Members...)
+}
+
+// ObjectOperands returns the service group's direct named members.
+func (g ServiceGroup) ObjectOperands() []ObjectOperand {
+	return appendNames(nil, ObjectKindService, "member", g.Members...)
+}
+
+// ObjectOperands returns retained members of a native shared declaration.
+func (d SharedDeclaration) ObjectOperands() []ObjectOperand {
+	switch d.Kind {
+	case ObjectKindAddressGroup:
+		return appendNames(nil, ObjectKindAddress, "member", d.Members...)
+	case ObjectKindServiceGroup:
+		return appendNames(nil, ObjectKindService, "member", d.Members...)
+	case ObjectKindUnset, ObjectKindAddress, ObjectKindService, ObjectKindSchedule:
+	}
+	return nil
+}
+
+// ObjectOperand returns the reference recorded for an external construct.
+// The zero operand indicates no named object was recorded.
+func (e ExternalUse) ObjectOperand() ObjectOperand {
+	kind := namespace(e.Kind)
+	if kind == ObjectKindUnset || e.Name == "" {
+		return ObjectOperand{}
+	}
+	role := "reference"
+	if kind == ObjectKindSchedule {
+		role = "schedule"
+	}
+	return ObjectOperand{ObjectRef{kind, e.Name}, role}
+}
+
+func flowOperands(src, dst []AddressRef) []ObjectOperand {
+	out := appendAddresses(nil, "source", src...)
+	return appendAddresses(out, "destination", dst...)
+}
+
+func appendAddresses(out []ObjectOperand, role string, refs ...AddressRef) []ObjectOperand {
+	for _, ref := range refs {
+		if !ref.IsInline() && ref.Name != "" {
+			out = append(out, ObjectOperand{ObjectRef{ObjectKindAddress, ref.Name}, role})
+		}
+	}
+	return out
+}
+
+func appendNames(out []ObjectOperand, kind ObjectKind, role string, names ...string) []ObjectOperand {
+	for _, name := range names {
+		if name != "" {
+			out = append(out, ObjectOperand{ObjectRef{kind, name}, role})
+		}
+	}
+	return out
+}
+
 // References is the reference graph of a configuration: who uses each
 // object, and which objects are live, that is reachable from a rule, NAT
 // rule, policy route, interface, route or external construct through
@@ -178,9 +285,22 @@ func (r References) Unused() []ObjectRef {
 // sameNamespace reports whether two kinds share a name space: addresses
 // with address groups, services with service groups.
 func sameNamespace(a, b ObjectKind) bool {
-	isAddr := func(k ObjectKind) bool { return k == ObjectKindAddress || k == ObjectKindAddressGroup }
-	isSvc := func(k ObjectKind) bool { return k == ObjectKindService || k == ObjectKindServiceGroup }
-	return (isAddr(a) && isAddr(b)) || (isSvc(a) && isSvc(b)) || a == b
+	return namespace(a) == namespace(b)
+}
+
+func namespace(kind ObjectKind) ObjectKind {
+	switch kind {
+	case ObjectKindAddress, ObjectKindAddressGroup:
+		return ObjectKindAddress
+	case ObjectKindService, ObjectKindServiceGroup:
+		return ObjectKindService
+	case ObjectKindSchedule:
+		return ObjectKindSchedule
+	case ObjectKindUnset:
+		return ObjectKindUnset
+	default:
+		return ObjectKindUnset
+	}
 }
 
 // ReferencesOf returns the reference graph of a configuration without
@@ -243,85 +363,50 @@ func (b *refBuilder) index() {
 	}
 }
 
-func (b *refBuilder) address(name string) ObjectRef {
-	return ObjectRef{Kind: cmp.Or(b.kind[name], ObjectKindAddress), Name: name}
-}
-
-func (b *refBuilder) service(name string) ObjectRef {
-	return ObjectRef{Kind: cmp.Or(b.svcKind[name], ObjectKindService), Name: name}
+func (b *refBuilder) resolve(o ObjectRef) ObjectRef {
+	switch o.Kind {
+	case ObjectKindAddress, ObjectKindAddressGroup:
+		o.Kind = cmp.Or(b.kind[o.Name], ObjectKindAddress)
+	case ObjectKindService, ObjectKindServiceGroup:
+		o.Kind = cmp.Or(b.svcKind[o.Name], ObjectKindService)
+	case ObjectKindSchedule, ObjectKindUnset:
+	}
+	return o
 }
 
 // use records a root reference.
-func (b *refBuilder) use(o ObjectRef, u Use) {
-	if o.Name == "" {
-		return
-	}
-	b.r.users[o] = append(b.r.users[o], u)
-	b.seeds = append(b.seeds, o)
-}
-
-func (b *refBuilder) addresses(refs []AddressRef, u Use) {
-	for _, a := range refs {
-		if !a.IsInline() {
-			b.use(b.address(a.Name), u)
+func (b *refBuilder) use(u Use, operands ...ObjectOperand) {
+	for _, operand := range operands {
+		if operand.Kind != ObjectKindUnset {
+			o := b.resolve(operand.ObjectRef)
+			b.r.users[o] = append(b.r.users[o], u)
+			b.seeds = append(b.seeds, o)
 		}
-	}
-}
-
-func (b *refBuilder) services(names []string, u Use) {
-	for _, n := range names {
-		b.use(b.service(n), u)
 	}
 }
 
 func (b *refBuilder) roots() {
 	cfg := b.cfg
 	for _, r := range cfg.Rules {
-		u := Use{UseSiteRule, r.ID}
-		b.addresses(r.Source, u)
-		b.addresses(r.Destination, u)
-		b.services(r.Services, u)
-		if r.Schedule != "" {
-			b.use(ObjectRef{ObjectKindSchedule, r.Schedule}, u)
-		}
+		b.use(Use{UseSiteRule, r.ID}, r.ObjectOperands()...)
 	}
 	for _, n := range cfg.NATRules {
-		u := Use{UseSiteDynamicNAT, n.ID}
-		b.addresses(slices.Concat(n.Source, n.Destination, n.TranslatedSource.Addresses, n.TranslatedDestination.Addresses), u)
-		if name := n.TranslatedSource.InterfaceAddressObject; name != "" {
-			b.use(b.address(name), u)
-		}
-		b.services(n.Services, u)
+		b.use(Use{UseSiteDynamicNAT, n.ID}, n.ObjectOperands()...)
 	}
 	for _, m := range cfg.StaticMappings {
-		b.addresses([]AddressRef{m.Real, m.Mapped}, Use{UseSiteStaticNAT, m.ID})
+		b.use(Use{UseSiteStaticNAT, m.ID}, m.ObjectOperands()...)
 	}
 	for _, p := range cfg.PolicyRoutes {
-		u := Use{UseSitePolicyRoute, p.Policy + "/" + p.ID}
-		b.addresses(slices.Concat(p.Source, p.Destination), u)
-		b.services(p.Services, u)
+		b.use(p.ReferenceUse(), p.ObjectOperands()...)
 	}
 	for _, i := range cfg.Interfaces {
-		for _, n := range i.AddressObjects {
-			b.use(b.address(n), Use{UseSiteInterface, i.Name})
-		}
+		b.use(Use{UseSiteInterface, i.Name}, i.ObjectOperands()...)
 	}
 	for _, rt := range cfg.Routes {
-		for _, n := range rt.Objects {
-			b.use(b.address(n), Use{UseSiteRoute, rt.Destination.String()})
-		}
+		b.use(Use{UseSiteRoute, rt.Destination.String()}, rt.ObjectOperands()...)
 	}
 	for _, e := range cfg.ExternalUses {
-		u := Use{e.Site, e.ID}
-		switch e.Kind {
-		case ObjectKindAddress, ObjectKindAddressGroup:
-			b.use(b.address(e.Name), u)
-		case ObjectKindService, ObjectKindServiceGroup:
-			b.use(b.service(e.Name), u)
-		case ObjectKindSchedule:
-			b.use(ObjectRef{ObjectKindSchedule, e.Name}, u)
-		case ObjectKindUnset:
-		}
+		b.use(Use{e.Site, e.ID}, e.ObjectOperand())
 	}
 }
 
@@ -330,20 +415,18 @@ func (b *refBuilder) roots() {
 func (b *refBuilder) groups() {
 	b.members = map[ObjectRef][]ObjectRef{}
 	for _, g := range b.cfg.AddressGroups {
-		self := ObjectRef{ObjectKindAddressGroup, g.Name}
-		for _, m := range g.Members {
-			o := b.address(m)
-			b.members[self] = append(b.members[self], o)
-			b.r.users[o] = append(b.r.users[o], Use{UseSiteGroup, g.Name})
-		}
+		b.group(ObjectRef{ObjectKindAddressGroup, g.Name}, g.ObjectOperands())
 	}
 	for _, g := range b.cfg.ServiceGroups {
-		self := ObjectRef{ObjectKindServiceGroup, g.Name}
-		for _, m := range g.Members {
-			o := b.service(m)
-			b.members[self] = append(b.members[self], o)
-			b.r.users[o] = append(b.r.users[o], Use{UseSiteGroup, g.Name})
-		}
+		b.group(ObjectRef{ObjectKindServiceGroup, g.Name}, g.ObjectOperands())
+	}
+}
+
+func (b *refBuilder) group(group ObjectRef, operands []ObjectOperand) {
+	for _, operand := range operands {
+		o := b.resolve(operand.ObjectRef)
+		b.members[group] = append(b.members[group], o)
+		b.r.users[o] = append(b.r.users[o], Use{UseSiteGroup, group.Name})
 	}
 }
 

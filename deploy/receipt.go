@@ -75,6 +75,7 @@ type Receipt struct {
 	SnapshotName      string          `json:"snapshot_name,omitempty"`
 	Environment       string          `json:"environment,omitempty"`
 	Archive           Phase           `json:"archive,omitempty"`
+	ObjectIndex       Phase           `json:"object_index,omitempty"`
 	ObservedAt        time.Time       `json:"observed_at,omitzero"`
 	ReportUnconfirmed bool            `json:"report_unconfirmed,omitempty"`
 	Interrupted       bool            `json:"interrupted,omitempty"`
@@ -179,6 +180,9 @@ func previous(ctx context.Context, j ReceiptReader, id apply.Identity, review ev
 	if r.Environment != "" && r.Archive != Confirmed {
 		outcome = errors.Join(outcome, ErrArchive)
 	}
+	if r.ObjectIndex != "" && r.ObjectIndex != Skipped && r.ObjectIndex != Confirmed {
+		outcome = errors.Join(outcome, ErrObjectIndex)
+	}
 	return r, true, outcome
 }
 
@@ -191,6 +195,8 @@ type Publication struct {
 	Name, Environment string
 	Begin             func(context.Context, *firemon.Firewall, string, time.Time, time.Time) error
 	Snapshot, Archive func(context.Context, *firemon.Firewall, string, time.Time, Phase) error
+	// Index verifies that the published observation can serve the object catalog.
+	Index func(context.Context, *firemon.Firewall, string, time.Time, Phase) error
 }
 
 // ErrUnconfirmedExecution reports an earlier attempt whose device outcome
@@ -203,9 +209,12 @@ var ErrSnapshot = errors.New("deploy: snapshot refresh failed")
 // ErrArchive reports a failure publishing the observed bytes to an environment.
 var ErrArchive = errors.New("deploy: environment archive refresh failed")
 
+// ErrObjectIndex reports that the published observation could not serve the object catalog.
+var ErrObjectIndex = errors.New("deploy: object index refresh failed")
+
 // progress records device evidence alongside the durable netops command journal.
 type progress struct {
-	read        func(context.Context) (*firemon.Firewall, error)
+	transport   *readSession
 	store       Executions
 	journal     apply.Journal
 	receipt     *Receipt
@@ -255,6 +264,9 @@ func (p *progress) Write(ctx context.Context, record apply.Record) error {
 		if p.publication.Archive != nil {
 			r.Archive = Pending
 		}
+		if p.publication.Index != nil {
+			r.ObjectIndex = Pending
+		}
 		if p.publication.Begin != nil {
 			fw, raw, observed := p.session.Readback()
 			if err := p.publication.Begin(ctx, fw, raw, observed, p.plan.now().UTC()); err != nil {
@@ -270,9 +282,8 @@ func (p *progress) Write(ctx context.Context, record apply.Record) error {
 	return p.journal.Write(ctx, record)
 }
 
-// Before the final write, a candidate exists only in the local buffer.
-// Recheck the running configuration and live HA role before journaling
-// the intent to submit the batch.
+// Before journaling the intent to submit the local batch, recheck the running
+// configuration and live HA role under the candidate lock.
 func (p *progress) candidatePhase(ctx context.Context, record apply.Record, attempted, committed bool) (Phase, error) {
 	switch {
 	case attempted && committed:
@@ -284,7 +295,10 @@ func (p *progress) candidatePhase(ctx context.Context, record apply.Record, atte
 	case record.Status != apply.StatusExecuting:
 		return Pending, nil
 	}
-	cfg, err := p.read(ctx)
+	if err := p.transport.transaction.CheckClean(ctx); err != nil {
+		return Skipped, err
+	}
+	cfg, err := p.transport.Read(ctx)
 	if err != nil {
 		return Skipped, err
 	}
@@ -374,7 +388,15 @@ func (p *progress) publish(ctx context.Context, persistence Phase) error {
 		}
 		return err
 	}
-	return errors.Join(write(&r.Snapshot, ErrSnapshot, p.publication.Snapshot), write(&r.Archive, ErrArchive, p.publication.Archive))
+	err := errors.Join(write(&r.Snapshot, ErrSnapshot, p.publication.Snapshot), write(&r.Archive, ErrArchive, p.publication.Archive))
+	if p.publication.Index == nil {
+		return err
+	}
+	if p.publication.Snapshot != nil && r.Snapshot != Confirmed || p.publication.Archive != nil && r.Archive != Confirmed {
+		r.ObjectIndex = Unconfirmed
+		return errors.Join(err, ErrObjectIndex)
+	}
+	return errors.Join(err, write(&r.ObjectIndex, ErrObjectIndex, p.publication.Index))
 }
 
 // MatchesRecord checks the physical command journal against the portable approval.

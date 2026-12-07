@@ -10,7 +10,7 @@ import (
 )
 
 // Fingerprint returns a digest of the policy-relevant configuration: every
-// field of Config except diagnostics, with declaration order ignored where
+// field of Config, including diagnostic gaps that prevent evaluation, with declaration order ignored where
 // it carries no meaning (objects, zones, interfaces, routes) and kept where
 // it does (rules, NAT). Two configurations with the same
 // fingerprint compile to the same firewall. Design plans record it as their
@@ -22,6 +22,15 @@ func fingerprint(cfg *Config) string {
 	// nested values read-only and copy only the slices we rearrange.
 	c := *cfg
 	c.Diagnostics = nil
+	for _, d := range cfg.Diagnostics {
+		if d.BlocksEvaluation() {
+			c.Diagnostics = append(c.Diagnostics, Diagnostic{Reason: d.Reason, Impact: d.Impact})
+		}
+	}
+	slices.SortFunc(c.Diagnostics, func(a, b Diagnostic) int {
+		return cmp.Or(cmp.Compare(a.Impact, b.Impact), cmp.Compare(a.Reason, b.Reason))
+	})
+	c.Diagnostics = slices.Compact(c.Diagnostics)
 	c.Source = nil       // how the text is written does not change the firewall
 	c.Declarations = nil // native scope evidence and shadowed text are for inspection
 	byName := func(a, b string) int { return strings.Compare(a, b) }

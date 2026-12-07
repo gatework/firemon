@@ -198,47 +198,29 @@ func TestClient_PANOSFingerprintAcrossSessions(t *testing.T) {
 	}
 }
 
-func TestClient_PANOSCommitEvidence(t *testing.T) {
+func TestClient_PANOSRejectsCandidateWithoutIsolation(t *testing.T) {
 	t.Parallel()
-	for _, tc := range []struct {
-		name, result string
-		want         failure.Code
-	}{
-		{"confirmed", "Configuration committed successfully", failure.CodeUnset},
-		{"validation rejected", "Validation Error: Invalid object", failure.CodeRejected},
-		{"failed", "Commit failed", failure.CodeRejected},
-		{"job accepted", "Commit job enqueued with jobid 7", failure.CodeUnconfirmed},
-		{"unconfirmed", "", failure.CodeUnconfirmed},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			const op = "\r\nadmin@fw(active)> "
-			const config = "\r\n[edit]\r\nadmin@fw(active)# "
-			const line = "set deviceconfig system hostname fw"
-			steps := []connectortest.Step{
-				connectortest.Send(op), connectortest.Reply("set cli pager off\n", op),
-				connectortest.Reply("configure\n", "Entering configuration mode"+config),
-				connectortest.Reply(line+"\n", config), connectortest.Reply("commit\n", tc.result+config),
-				connectortest.Reply("exit\n", op), connectortest.Hangup("exit\n"),
-			}
-			c, err := netconnector.New(firemon.VendorPaloAlto, "192.0.2.1", connectortest.NewDialer(t, steps),
-				credential.Static{Username: "operator", Password: secret.New("fixture")}, 0, 0, paloalto.New(paloalto.Options{}).Parse)
-			if err != nil {
-				t.Fatal(err)
-			}
-			opErr, closeErr := c.Open(t.Context(), func(ctx context.Context, s deploy.Session) error {
-				if err := s.Write(ctx, change.Command{Text: line}); err == nil {
-					t.Fatal("candidate line acknowledged without a device commit")
-				}
-				err := s.(deploy.CandidateSession).Commit(ctx, []string{line})
-				if candidate, attempted, confirmed := s.CommitState(); !candidate || !attempted || confirmed != (err == nil) {
-					t.Fatal("commit evidence disagrees with driver")
-				}
-				return err
-			})
-			if closeErr != nil || failure.Primary(opErr) != tc.want {
-				t.Fatalf("driver result %v, close %v", opErr, closeErr)
-			}
-		})
+	const op = "\r\nadmin@fw(active)> "
+	const line = "set deviceconfig system hostname fw"
+	steps := []connectortest.Step{
+		connectortest.Send(op), connectortest.Reply("set cli pager off\n", op), connectortest.Hangup("exit\n"),
+	}
+	c, err := netconnector.New(firemon.VendorPaloAlto, "192.0.2.1", connectortest.NewDialer(t, steps),
+		credential.Static{Username: "operator", Password: secret.New("fixture")}, 0, 0, paloalto.New(paloalto.Options{}).Parse)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opErr, closeErr := c.Open(t.Context(), func(ctx context.Context, s deploy.Session) error {
+		if err := s.Write(ctx, change.Command{Text: line}); err == nil {
+			t.Fatal("candidate line acknowledged without a device commit")
+		}
+		err := s.(deploy.CandidateSession).Commit(ctx, []string{line})
+		if candidate, attempted, confirmed := s.CommitState(); !candidate || attempted || confirmed {
+			t.Fatalf("rejected commit reached the device: %t %t %t", candidate, attempted, confirmed)
+		}
+		return err
+	})
+	if closeErr != nil || !errors.Is(opErr, deploy.ErrCandidateIsolation) || failure.Primary(opErr) != failure.CodeUnsupported {
+		t.Fatalf("commit result %v, close %v", opErr, closeErr)
 	}
 }

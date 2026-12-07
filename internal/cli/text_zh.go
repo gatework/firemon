@@ -74,7 +74,7 @@ var noteText = map[intake.Code]string{
 	intake.CodeDuplicate:          "重复或已被覆盖，已忽略",
 	intake.CodeInvalid:            "无法识别",
 	intake.CodeUnknownApplication: "未知应用：配置和预定义应用表中都没有",
-	intake.CodeUnsupported:        "此处不支持，已忽略",
+	intake.CodeUnsupported:        "此字段不支持该输入",
 	intake.CodeFullWidth:          "全角字符已按半角读取",
 	intake.CodeNetworkHost:        "按单个主机处理；它是网络或广播地址，若指网段请写掩码（如 /24）",
 }

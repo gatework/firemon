@@ -1,8 +1,10 @@
 package cli
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -62,9 +64,10 @@ type healthSummary struct {
 }
 
 type healthReport struct {
-	Summary    healthSummary    `json:"summary"`
-	Devices    []healthResult   `json:"devices"`
-	Priorities []healthPriority `json:"priorities"`
+	Summary      healthSummary           `json:"summary"`
+	Devices      []healthResult          `json:"devices"`
+	Priorities   []healthPriority        `json:"priorities"`
+	CoverageGaps []inventory.CoverageGap `json:"coverage_gaps,omitempty"`
 }
 
 func (o *options) health(cmd *cobra.Command, f healthFlags) error {
@@ -72,7 +75,7 @@ func (o *options) health(cmd *cobra.Command, f healthFlags) error {
 	if err != nil {
 		return err
 	}
-	report := healthReport{Devices: make([]healthResult, len(targets))}
+	report := healthReport{Devices: make([]healthResult, len(targets)), CoverageGaps: slices.Clone(o.fleetReviewGaps)}
 	if err := eachParallel(cmd.Context(), len(targets), func(i int) error {
 		t := targets[i]
 		review, err := converge.AnalyzeContext(cmd.Context(), t.Firewall, converge.Options{Now: o.deps.Now})
@@ -92,6 +95,11 @@ func (o *options) health(cmd *cobra.Command, f healthFlags) error {
 	var roster []inventory.Device
 	devices := make([]health.Device, len(targets))
 	for i, r := range report.Devices {
+		for _, gap := range targets[i].Firewall.EvaluationGaps() {
+			report.CoverageGaps = append(report.CoverageGaps, inventory.CoverageGap{ClusterID: r.Cluster,
+				Member: r.EvaluatedMember.Name, Reason: inventory.IncompleteConfiguration, Detail: gap.Reason,
+				VirtualSystem: targets[i].Firewall.VirtualSystem(), Evidence: r.EvaluatedMember.Evidence})
+		}
 		roster = append(roster, targets[i].Devices...)
 		devices[i] = r.Device
 		report.Summary.Rules += r.Counts.Rules
@@ -106,11 +114,19 @@ func (o *options) health(cmd *cobra.Command, f healthFlags) error {
 		report.Priorities = append(report.Priorities, healthPriority{Priority: pr, NextCommand: o.healthCommand(pr, evaluated)})
 	}
 	if o.format == formatJSON {
-		return o.writeReadResult(cmd, report)
+		err = o.writeReadResult(cmd, report)
+	} else {
+		p := &printer{w: cmd.OutOrStdout()}
+		printHealth(p, report, o.format == formatMarkdown, f.verbosity > 0)
+		for _, gap := range report.CoverageGaps {
+			p.f("待复核 %s %s  %s\n", gap.ClusterID, gap.Member, cmp.Or(gap.Detail, gap.Reason))
+		}
+		err = p.err
 	}
-	p := &printer{w: cmd.OutOrStdout()}
-	printHealth(p, report, o.format == formatMarkdown, f.verbosity > 0)
-	return p.err
+	if err == nil && len(report.CoverageGaps) > 0 {
+		return errUndecided
+	}
+	return err
 }
 
 func healthRow(r healthResult, verbose bool) []string {

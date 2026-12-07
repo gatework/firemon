@@ -73,6 +73,13 @@ func (i Intent) Request(at time.Time) query.Request {
 	return r
 }
 
+// proofRequest keeps unknown rule conditions in play when certifying a change.
+func (i Intent) proofRequest(at time.Time) query.Request {
+	r := i.Request(at)
+	r.Strict = true
+	return r
+}
+
 // Options configures a Planner. The zero value uses DefaultNaming,
 // time.Now and groups of DefaultGroupThreshold objects.
 type Options struct {

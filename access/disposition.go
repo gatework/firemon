@@ -1,10 +1,12 @@
 package access
 
 import (
+	"cmp"
 	"slices"
 	"strings"
 
 	"github.com/gatework/firemon/design"
+	"github.com/gatework/firemon/inventory"
 	"github.com/gatework/firemon/query"
 )
 
@@ -78,6 +80,12 @@ func setDisposition(a *Assessment, designed bool) {
 
 func (r Assessment) ticketIssue(designed bool) ReviewIssue {
 	switch {
+	case len(r.CoverageGaps) > 0:
+		gap := r.CoverageGaps[0]
+		if gap.Reason == inventory.EvaluationLimit {
+			return ReviewIssue{Code: ScopeLimit, Detail: gap.Detail}
+		}
+		return ReviewIssue{Code: IncompleteEvidence, Member: gap.Member, ClusterID: gap.ClusterID, Detail: cmp.Or(gap.Detail, gap.Reason)}
 	case len(r.UnlocatedDomains) > 0:
 		return ReviewIssue{Code: UnlocatedDomain}
 	case len(r.ZonesNeeded) > 0:

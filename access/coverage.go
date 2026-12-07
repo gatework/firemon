@@ -153,6 +153,12 @@ func VerifiedMemberPlan(p *design.Plan) bool {
 // downstream arrival of translated packets. Permitting one hop is insufficient.
 func scopeIssue(t inventory.Trace, plans []inventory.ClusterPlan, designed bool) ReviewIssue {
 	switch {
+	case len(t.CoverageGaps) > 0:
+		gap := t.CoverageGaps[0]
+		if gap.Reason == inventory.EvaluationLimit {
+			return ReviewIssue{Code: ScopeLimit, Detail: gap.Detail}
+		}
+		return ReviewIssue{Code: IncompleteEvidence, Member: gap.Member, ClusterID: gap.ClusterID, Detail: cmp.Or(gap.Detail, gap.Reason)}
 	case len(t.UnlocatedDomains) > 0:
 		return ReviewIssue{Code: UnlocatedDomain}
 	case len(t.Ambiguous) > 0 && (t.Verdict == query.VerdictPartial || designed && slices.ContainsFunc(plans, func(cp inventory.ClusterPlan) bool { return cp.Plan.Ready() })):
@@ -211,7 +217,7 @@ func verifySlices(ctx context.Context, inv *inventory.Inventory, req query.Reque
 		}
 		part := &parts[i]
 		switch {
-		case part.issue.Code != "" || i >= maxScopeProofs:
+		case part.issue.Code != "" || i >= maxScopeProofs || query.WorkExhausted(ctx):
 			part.issue = ReviewIssue{Code: ScopeLimit}
 			part.currentUnknown = true
 			part.trace = tr
@@ -223,7 +229,7 @@ func verifySlices(ctx context.Context, inv *inventory.Inventory, req query.Reque
 		case part.request.Src.Equal(req.Src) && part.request.Dst.Equal(req.Dst) && part.request.Service.Equal(req.Service) && slices.Equal(part.request.DstDomains, req.DstDomains) && slices.Equal(part.request.Applications, req.Applications):
 			part.trace, part.plans = tr, plans
 		default:
-			loc, err := inv.Locate(part.request)
+			loc, err := inv.LocateContext(ctx, part.request)
 			if err != nil {
 				return nil, err
 			}
@@ -256,9 +262,10 @@ func verifySlices(ctx context.Context, inv *inventory.Inventory, req query.Reque
 
 type planCoverage struct {
 	plans        []inventory.ClusterPlan
-	changed      map[string][]Scope
+	changed      map[string][]requestPart
 	pending      []Scope
 	pendingParts []requestPart
+	publication  *verifiedPublication
 }
 
 // Collect exactly the locally observed inputs for independently settled
@@ -268,6 +275,9 @@ func scopePlans(ctx context.Context, inv *inventory.Inventory, parts []requestPa
 	for {
 		if err := ctx.Err(); err != nil {
 			return planCoverage{}, err
+		}
+		if query.WorkExhausted(ctx) {
+			return planCoverage{}, nil
 		}
 		if designed {
 			excludeSharedArrivals(inv, parts)
@@ -288,7 +298,7 @@ func scopePlans(ctx context.Context, inv *inventory.Inventory, parts []requestPa
 }
 
 func collectScopes(parts []requestPart) (planCoverage, inventory.Trace) {
-	d := planCoverage{changed: map[string][]Scope{}}
+	d := planCoverage{changed: map[string][]requestPart{}}
 	var selected inventory.Trace
 	for _, part := range parts {
 		if part.issue.Code != "" {
@@ -298,7 +308,7 @@ func collectScopes(parts []requestPart) (planCoverage, inventory.Trace) {
 		}
 		for _, cp := range part.plans {
 			if cp.Plan.Ready() {
-				d.changed[cp.Cluster] = append(d.changed[cp.Cluster], part.display())
+				d.changed[cp.Cluster] = append(d.changed[cp.Cluster], part)
 			}
 		}
 		// Preserve no-change proofs for the effective batch baseline as well.
@@ -447,7 +457,9 @@ func (coverage *planCoverage) apply(assessment *Assessment) {
 	for i := range assessment.Firewalls {
 		member := &assessment.Firewalls[i]
 		if member.Plan.Ready() {
-			member.ChangeScopes = coverage.changed[member.Cluster]
+			for _, part := range coverage.changed[member.Cluster] {
+				member.ChangeScopes = append(member.ChangeScopes, part.display())
+			}
 		}
 	}
 	if len(coverage.pending) != 0 {
@@ -462,7 +474,7 @@ func (coverage *planCoverage) apply(assessment *Assessment) {
 // A complete existing proof can describe even a very wide request directly.
 // Partial tickets alone need independent proofs for the remaining slices.
 func completeCoverage(inv *inventory.Inventory, req query.Request, tr inventory.Trace, plans []inventory.ClusterPlan, designed bool) (planCoverage, bool) {
-	d := planCoverage{plans: plans, changed: map[string][]Scope{}}
+	d := planCoverage{plans: plans, changed: map[string][]requestPart{}}
 	if req.Src.Overlaps(req.Dst) || scopeIssue(tr, plans, designed).Code != "" || !allUsable(plans) {
 		return d, false
 	}
@@ -516,15 +528,18 @@ func (coverage *planCoverage) recordCoverage(req query.Request, tr inventory.Tra
 	for cluster, region := range changed {
 		for _, s := range region.Spaces() {
 			part.space = s
-			coverage.changed[cluster] = append(coverage.changed[cluster], part.display())
+			coverage.changed[cluster] = append(coverage.changed[cluster], part)
 		}
 	}
 	return missing.IsEmpty()
 }
 
 func assessCoverage(ctx context.Context, inv *inventory.Inventory, req query.Request, tr inventory.Trace, in intake.Request, intent design.Intent, plans []inventory.ClusterPlan, designed bool) (planCoverage, error) {
+	if query.WorkExhausted(ctx) || slices.ContainsFunc(tr.CoverageGaps, func(g inventory.CoverageGap) bool { return g.Reason == inventory.EvaluationLimit }) {
+		return limitedCoverage(req, tr), nil
+	}
 	if intent.NAT != nil {
-		return publicationCoverage(inv, tr, req, intent, plans)
+		return publicationCoverage(ctx, inv, tr, req, intent, plans)
 	}
 	if complete, ok := completeCoverage(inv, req, tr, plans, designed); ok {
 		return complete, nil
@@ -534,6 +549,17 @@ func assessCoverage(ctx context.Context, inv *inventory.Inventory, req query.Req
 		return planCoverage{}, err
 	}
 	return scopePlans(ctx, inv, parts, intent, designed)
+}
+
+func limitedCoverage(req query.Request, tr inventory.Trace) planCoverage {
+	var d planCoverage
+	for _, target := range scopeTargets(req, tr) {
+		part := resolutionTarget(req, target)
+		part.issue, part.currentUnknown = ReviewIssue{Code: ScopeLimit}, true
+		d.pendingParts = append(d.pendingParts, part)
+		d.pending = append(d.pending, part.display())
+	}
+	return d
 }
 
 func applicationRequests(req query.Request) []query.Request {

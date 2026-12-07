@@ -97,7 +97,7 @@ func TestAccept_Matrix(t *testing.T) {
 	}{
 		// Verdicts and the exit code contract.
 		{"full match", []string{"search", "--src", "203.0.113.9", "--dst", "172.16.0.10", "--service", "tcp/80"}, cli.ExitOK, "结论：无需变更。当前配置已放通申请流量", ""},
-		{"deny needs a rule before it", []string{"search", "-v", "--src", "203.0.113.9", "--dst", "10.0.0.5", "--service", "tcp/80"}, cli.ExitNotAllowed, "新策略排在拒绝策略 3 之前", ""},
+		{"deny needs a rule before it", []string{"search", "-v", "--src", "203.0.113.9", "--dst", "10.0.0.5", "--service", "tcp/80", "--override-deny"}, cli.ExitNotAllowed, "新策略排在拒绝策略 3 之前", ""},
 		{"range source, default deny", []string{"search", "--no-design", "--src", "10.0.0.5-10.0.0.9", "--dst", "203.0.113.208", "--service", "tcp/80"}, cli.ExitNotAllowed, "默认拒绝", ""},
 		{"undecided without design", []string{"search", "--src", "10.0.0.5", "--dst", "203.0.113.208", "--service", "tcp/443", "--no-design"}, cli.ExitUndecided, "需确认", ""},
 		{"undecided settled by a plan", []string{"search", "-v", "--src", "10.0.0.5", "--dst", "203.0.113.208", "--service", "tcp/443"}, cli.ExitNotAllowed, "由已验证的方案确保放通", "结论：需确认"},
@@ -106,7 +106,7 @@ func TestAccept_Matrix(t *testing.T) {
 		{"protocol number reads as ip/N", []string{"search", "--src", "10.0.0.5", "--dst", "172.16.0.10", "--service", "proto/47", "--no-design"}, cli.ExitNotAllowed, "172.16.0.10 ip/47", ""},
 		// ADR 0017: flows, full planned rules, premises and input hints.
 		{"each source is a flow", []string{"search", "--no-design", "--src", "10.0.0.5,10.0.0.6", "--dst", "203.0.113.208", "--service", "tcp/80"}, cli.ExitNotAllowed, "10.0.0.6 → 203.0.113.208 tcp/80", ""},
-		{"a new rule is written in full", []string{"search", "-v", "--src", "203.0.113.9", "--dst", "10.0.0.5", "--service", "tcp/80"}, cli.ExitNotAllowed, "区域：untrust → trust", ""},
+		{"a new rule is written in full", []string{"search", "-v", "--src", "203.0.113.9", "--dst", "10.0.0.5", "--service", "tcp/80", "--override-deny"}, cli.ExitNotAllowed, "区域：untrust → trust", ""},
 		{"an unknown criterion stays undecided in strict and default readings", []string{"search", "--strict", "--src", "10.0.0.5", "--dst", "203.0.113.208", "--service", "tcp/443", "--no-design"}, cli.ExitUndecided, "需确认", ""},
 		{"a network address as host is flagged", []string{"search", "--src", "10.0.0.0", "--dst", "203.0.113.208", "--service", "tcp/80", "--no-design"}, cli.ExitNotAllowed, "若指网段请写掩码", ""},
 		{"full-width input", []string{"search", "--src", "１０．０．０．５", "--dst", "203.0.113.208", "--service", "tcp/80", "--no-design"}, cli.ExitNotAllowed, "默认拒绝", "无法识别"},
@@ -535,15 +535,16 @@ func TestAccept_EqualNetworksKeepFlow(t *testing.T) {
 	if err := json.Unmarshal(resultJSON(t, "search", out), &r); err != nil || code != cli.ExitUndecided || len(r.Flows) != 1 || len(r.Flows[0].Hops) != 1 {
 		t.Fatalf("wanted one flow through one member, exit %d, %v, %s", code, err, diag)
 	}
-	// Cross-zone packets have policy evidence. A raw firewall file alone does
-	// not prove how the two same-side network pairs are forwarded.
-	pending := map[string]bool{}
+	// The route toward the rest of 10/8 forwards out of the trust interface.
+	// The connected destination and the WAN-to-WAN pair lack path evidence.
+	pending := map[[2]string]bool{}
 	for _, scope := range r.Pending {
-		if scope.Src == scope.Dst && scope.Service == "tcp/80" && scope.Reason != "" {
-			pending[scope.Src] = true
+		if scope.Service == "tcp/80" && scope.Reason == "unlocated_path" {
+			pending[[2]string{scope.Src, scope.Dst}] = true
 		}
 	}
-	if len(r.Pending) != 2 || !pending["10.0.0.0/8"] || !pending["11.0.0.0/8"] {
+	if len(r.Pending) != 3 || !pending[[2]string{"10.0.0.0/24", "10.0.0.0/24"}] ||
+		!pending[[2]string{"10.0.1.0-10.255.255.255", "10.0.0.0/24"}] || !pending[[2]string{"11.0.0.0/8", "11.0.0.0/8"}] {
 		t.Fatalf("missing same-side coverage gaps: %+v", r.Pending)
 	}
 	h := r.Flows[0].Hops[0]
@@ -619,7 +620,7 @@ func TestSearchFlowMatrixRetainsWholeTicket(t *testing.T) {
 	}
 	args := []string{"search", "--device-config", hillstoneConf, "--src", strings.Join(srcs, ","), "--dst", strings.Join(dsts, ","), "--service", "tcp/80", "--no-design"}
 	type flow struct{ Src, Dst, Status string }
-	var whole, matches json.RawMessage
+	var whole, matches, resolutions json.RawMessage
 	for page := range 4 {
 		extra := []string{"--json"}
 		if page > 0 {
@@ -630,6 +631,7 @@ func TestSearchFlowMatrixRetainsWholeTicket(t *testing.T) {
 			Disposition string
 			Flows       json.RawMessage
 			Firewalls   json.RawMessage
+			Resolutions json.RawMessage
 			Matrix      struct {
 				Pairs       int `json:"combinations"`
 				Summary     int `json:"summary_items"`
@@ -647,9 +649,10 @@ func TestSearchFlowMatrixRetainsWholeTicket(t *testing.T) {
 			t.Fatalf("page %d: exit %d, disposition %s, matrix %+v, stderr %s", page, code, result.Disposition, m, diag)
 		}
 		if page == 0 {
-			whole, matches = result.Flows, result.Firewalls
+			whole, matches, resolutions = result.Flows, result.Firewalls, result.Resolutions
 		}
-		if string(result.Flows) != string(whole) || string(result.Firewalls) != string(matches) || len(m.Items) != []int{0, 64, 8, 0}[page] {
+		if string(result.Flows) != string(whole) || string(result.Firewalls) != string(matches) || len(result.Resolutions) == 0 ||
+			string(result.Resolutions) != string(resolutions) || len(m.Items) != []int{0, 64, 8, 0}[page] {
 			t.Fatalf("page %d: changed whole-ticket summary or unexpected length %d", page, len(m.Items))
 		}
 		for i, f := range m.Items {

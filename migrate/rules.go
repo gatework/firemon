@@ -1,6 +1,7 @@
 package migrate
 
 import (
+	"cmp"
 	"context"
 	"slices"
 	"strconv"
@@ -450,6 +451,10 @@ func (tr *translator) defaults() {
 		res := ruleResult{fidelity: FidelityExact}
 		base := firemon.SecurityRuleSpec{Name: "migrated " + what + " default", Action: action, Description: "the source device's " + what + " default action"}
 		rules := tr.scoped(&res, base, scope)
+		if len(rules) == 0 {
+			tr.item(ItemKindDefault, what, FidelityApproximate, "the zone pairs needed to express the source default action are missing")
+			return
+		}
 		var ids []string
 		for _, r := range rules {
 			r.ID = tr.ruleID(firemon.SecurityRuleSpec{ID: what + "-default", Name: "migrated-" + what + "-default"}, len(ids))
@@ -462,10 +467,12 @@ func (tr *translator) defaults() {
 		}
 		tr.item(ItemKindDefault, what, FidelityExact, "the target's default differs: "+action.String()+" made explicit", ids...)
 	}
-	if src.IntrazoneAction != dst.IntrazoneAction && src.IntrazoneAction != firemon.ActionUnset {
-		add(firemon.ZoneScopeIntra, src.IntrazoneAction, "intrazone")
+	if defaultAction(src.IntrazoneAction) != defaultAction(dst.IntrazoneAction) {
+		add(firemon.ZoneScopeIntra, defaultAction(src.IntrazoneAction), "intrazone")
 	}
-	if src.InterzoneAction != dst.InterzoneAction && src.InterzoneAction != firemon.ActionUnset {
-		add(firemon.ZoneScopeInter, src.InterzoneAction, "interzone")
+	if defaultAction(src.InterzoneAction) != defaultAction(dst.InterzoneAction) {
+		add(firemon.ZoneScopeInter, defaultAction(src.InterzoneAction), "interzone")
 	}
 }
+
+func defaultAction(action firemon.Action) firemon.Action { return cmp.Or(action, firemon.ActionDeny) }

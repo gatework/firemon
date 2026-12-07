@@ -30,7 +30,7 @@ type hybridAccess struct {
 // protected public endpoint. It prints a scoped review when the handoff is ambiguous.
 func (o *options) hybridSearch(cmd *cobra.Command, f checkFlags) error {
 	if err := cloudFlags(cmd, "device-config", "vendor", "timezone", "predefined-service", "from-zone", "to-zone", "virtual-router",
-		"src", "dst", "service", "at", "no-design", "require-explicit", "verbose", "strict", "description", "name", "flow-page"); err != nil {
+		"src", "dst", "service", "at", "no-design", "require-explicit", "verbose", "strict", "override-deny", "description", "name", "flow-page"); err != nil {
 		return err
 	}
 	physical, platforms, fws, err := o.checkFleet(cmd)
