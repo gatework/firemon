@@ -6,9 +6,9 @@ require (
 	github.com/alibabacloud-go/cloudfw-20171207/v12 v12.0.0
 	github.com/alibabacloud-go/darabonba-openapi/v2 v2.2.4
 	github.com/alibabacloud-go/sts-20150401/v2 v2.1.0
-	github.com/alibabacloud-go/tea v1.5.2
+	github.com/alibabacloud-go/tea v1.5.3
 	github.com/alibabacloud-go/vpc-20160428/v7 v7.4.0
-	github.com/aliyun/credentials-go v1.4.5
+	github.com/aliyun/credentials-go v1.4.14
 	github.com/gatework/expect v0.7.0
 	github.com/gatework/net-connector v0.21.0
 	github.com/gatework/netops v0.23.0
