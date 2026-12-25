@@ -4,16 +4,15 @@ import (
 	"strconv"
 	"strings"
 
-	"go4.org/netipx"
-
 	"github.com/gatework/firemon/traffic"
+	"github.com/gatework/netops/set/ipset"
 )
 
 // Naming names the objects and rules a plan creates. Nil functions fall
 // back to DefaultNaming.
 type Naming struct {
 	// Address names an object holding one address range.
-	Address func(r netipx.IPRange) string
+	Address func(r ipset.Range) string
 	// Service names an object holding one service rectangle.
 	Service func(r traffic.ServiceRange) string
 	// Rule names a new rule; index counts the rules created for one intent.
@@ -53,7 +52,7 @@ func (n Naming) withDefaults() Naming {
 	return n
 }
 
-func addressName(r netipx.IPRange) string {
+func addressName(r ipset.Range) string {
 	if r.From() == r.To() {
 		return "Host_" + r.From().String()
 	}
