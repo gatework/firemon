@@ -1,6 +1,6 @@
 # 0002 — netipx for addresses, gatework/netops/set for ports
 
-Status: accepted (2026-11-17)
+Status: accepted (2026-11-17). [ADR 0021](0021-immutable-sets.md) proposes a migration trial.
 
 ## Context
 

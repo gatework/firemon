@@ -4,6 +4,11 @@ All notable changes are documented here, following [Keep a Changelog](https://ke
 
 ## [Unreleased]
 
+## v0.25.0（2026-12-25）
+
+- 使用 `github.com/gatework/netops/set` 处理端口和网络地址。`AddressSet.Ranges`、`traffic.FormatRange` 与 `design.Naming.Address` 改用 `ipset.Range`。端口集合请用 `Equal` 比较。
+- 申请和地址集合解析拒绝带接口作用域的地址（如 `fe80::1%en0`），避免丢失作用域后误匹配。保留输入的 IPv4 映射规则与既有对象命名。若计算产生的 IPv6 范围重新读取后会变为 IPv4 或无法还原，保存时返回错误。
+
 ## v0.24.0（2026-12-07）
 
 - `search` 和 JSON v2 按原始流量列出已满足、可扩展现有规则、需新增规则或待复核，并给出相关设备、规则和 NAT 依据。混合输入包含无法解析的值时，整条申请报错，CSV 中的其他有效行仍可处理。

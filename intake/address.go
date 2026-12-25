@@ -150,8 +150,9 @@ func (s *addressSide) wildcard(tok string) {
 }
 
 func isAddr(s string) bool {
-	_, err := netip.ParseAddr(s)
-	return err == nil
+	a, err := netip.ParseAddr(s)
+	// Validate before Unmap or PrefixFrom can discard the zone.
+	return err == nil && a.Zone() == ""
 }
 
 func isIPv4(s string) bool {

@@ -3,7 +3,6 @@ package traffic
 import (
 	"math"
 	"strconv"
-	"strings"
 
 	"github.com/gatework/netops/set"
 )
@@ -38,70 +37,46 @@ func (r PortRange) String() string {
 
 // PortSet is an immutable set of 16-bit numbers. The zero value is empty.
 type PortSet struct {
-	s *set.Set[uint16] // nil means empty; never mutated after construction
+	s set.Set[uint16]
 }
 
 // NewPortSet returns the union of ranges. Reversed endpoints are swapped.
 func NewPortSet(ranges ...PortRange) PortSet {
-	if len(ranges) == 0 {
-		return PortSet{}
+	var b set.Builder[uint16]
+	for _, r := range ranges {
+		b.Add(r.Low, r.High)
 	}
-	rs := make([]set.Range[uint16], len(ranges))
-	for i, r := range ranges {
-		rs[i] = set.Range[uint16]{Min: r.Low, Max: r.High}
-	}
-	return PortSet{s: set.New(rs...)}
+	return PortSet{s: b.Build()}
 }
 
 // AllPorts returns the set of every port number.
 func AllPorts() PortSet { return NewPortSet(AnyPort) }
 
 // Union returns the ports in p or o.
-func (p PortSet) Union(o PortSet) PortSet {
-	switch {
-	case p.IsEmpty():
-		return o
-	case o.IsEmpty():
-		return p
-	}
-	return PortSet{s: p.s.Union(o.s)}
-}
+func (p PortSet) Union(o PortSet) PortSet { return PortSet{s: p.s.Union(o.s)} }
 
 // Intersect returns the ports in both p and o.
-func (p PortSet) Intersect(o PortSet) PortSet {
-	if p.IsEmpty() || o.IsEmpty() {
-		return PortSet{}
-	}
-	return normalized(p.s.Intersection(o.s))
-}
+func (p PortSet) Intersect(o PortSet) PortSet { return PortSet{s: p.s.Intersection(o.s)} }
 
 // Subtract returns the ports in p that are not in o.
-func (p PortSet) Subtract(o PortSet) PortSet {
-	if p.IsEmpty() || o.IsEmpty() {
-		return p
-	}
-	return normalized(p.s.Difference(o.s))
-}
+func (p PortSet) Subtract(o PortSet) PortSet { return PortSet{s: p.s.Difference(o.s)} }
 
 // IsEmpty reports whether p holds no port.
-func (p PortSet) IsEmpty() bool { return p.s == nil || p.s.IsEmpty() }
+func (p PortSet) IsEmpty() bool { return p.s.IsEmpty() }
 
 // IsAll reports whether p holds every port.
-func (p PortSet) IsAll() bool { return !p.IsEmpty() && p.s.Equal(AllPorts().s) }
-
-// Equal reports whether p and o hold the same ports.
-func (p PortSet) Equal(o PortSet) bool {
-	if p.IsEmpty() || o.IsEmpty() {
-		return p.IsEmpty() == o.IsEmpty()
-	}
-	return p.s.Equal(o.s)
+func (p PortSet) IsAll() bool {
+	return p.s.Len() == 1 && p.s.Contains(0) && p.s.Contains(math.MaxUint16)
 }
 
+// Equal reports whether p and o hold the same ports.
+func (p PortSet) Equal(o PortSet) bool { return p.s.Equal(o.s) }
+
 // Contains reports whether port is in p.
-func (p PortSet) Contains(port uint16) bool { return p.s != nil && p.s.Contains(port) }
+func (p PortSet) Contains(port uint16) bool { return p.s.Contains(port) }
 
 // ContainsSet reports whether every port of o is in p.
-func (p PortSet) ContainsSet(o PortSet) bool { return o.Subtract(p).IsEmpty() }
+func (p PortSet) ContainsSet(o PortSet) bool { return p.s.IsSuperset(o.s) }
 
 // Ranges returns the disjoint ranges of p in ascending order.
 func (p PortSet) Ranges() []PortRange {
@@ -122,17 +97,7 @@ func (p PortSet) String() string {
 		return "none"
 	case p.IsAll():
 		return "any"
+	default:
+		return p.s.Compact()
 	}
-	parts := make([]string, 0, p.s.Len())
-	for _, r := range p.Ranges() {
-		parts = append(parts, r.String())
-	}
-	return strings.Join(parts, ",")
-}
-
-func normalized(s *set.Set[uint16]) PortSet {
-	if s.IsEmpty() {
-		return PortSet{}
-	}
-	return PortSet{s: s}
 }

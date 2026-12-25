@@ -165,6 +165,19 @@ func TestParse_SkipsInvalidAndFailsOnEmpty(t *testing.T) {
 	}
 }
 
+func TestParse_ScopedAddressFailsTheRequest(t *testing.T) {
+	t.Parallel()
+	for _, input := range []string{"fe80::1%en0", "::ffff:192.0.2.1%en0", "fe80::1-fe80::2%en0"} {
+		req, err := intake.Parse("any", "192.0.2.2, "+input, "tcp/443", intake.Options{})
+		if !errors.Is(err, intake.ErrInvalidItem) || !slices.Contains(codes(req.Notes), intake.CodeInvalid) {
+			t.Fatalf("destination %q: %v, notes %v", input, err, req.Notes)
+		}
+		if req.Dst.String() != "192.0.2.2" || len(req.DstDomains) != 0 {
+			t.Fatalf("accepted %q as %s or %v", input, req.Dst, req.DstDomains)
+		}
+	}
+}
+
 func FuzzParse(f *testing.F) {
 	f.Add("10.0.0.1-9，10.1.*.*", "a.example.com 10.2.0.0 255.255.0.0", "tcp 80, 443/udp, https")
 	f.Fuzz(func(t *testing.T, src, dst, svc string) {

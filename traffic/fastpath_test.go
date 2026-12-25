@@ -3,33 +3,57 @@ package traffic
 import (
 	"math/rand/v2"
 	"net/netip"
+	"slices"
 	"testing"
 
 	"go4.org/netipx"
+
+	"github.com/gatework/netops/set/ipset"
 )
 
-// ipSet is s as a netipx set, the reference implementation.
-func ipSet(s AddressSet) *netipx.IPSet {
+// netipx stays in tests as an independent oracle for both families.
+func ipSet(t *testing.T, s AddressSet) *netipx.IPSet {
+	t.Helper()
 	var b netipx.IPSetBuilder
-	s.addTo(&b)
-	set, _ := b.IPSet()
-	return set
+	for _, r := range s.Ranges() {
+		b.AddRange(netipx.IPRangeFrom(r.From(), r.To()))
+	}
+	return referenceSet(t, &b)
 }
 
-// reference computes a set operation with the set builder only.
-func reference(a, b AddressSet, op func(*netipx.IPSetBuilder, *netipx.IPSet)) AddressSet {
+func referenceSet(t *testing.T, b *netipx.IPSetBuilder) *netipx.IPSet {
+	t.Helper()
+	s, err := b.IPSet()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func reference(t *testing.T, a, b *netipx.IPSet, op func(*netipx.IPSetBuilder, *netipx.IPSet)) *netipx.IPSet {
+	t.Helper()
 	var bld netipx.IPSetBuilder
-	a.addTo(&bld)
-	op(&bld, ipSet(b))
-	return build(&bld)
+	bld.AddSet(a)
+	op(&bld, b)
+	return referenceSet(t, &bld)
 }
 
-// TestSetOps_FastPathsAgree compares Intersect, Subtract and ContainsSet,
-// which settle common cases on the ranges, with the set builder.
+// Compare the ranges themselves, without re-normalizing the expected set
+// through the implementation under test.
+func requireAddressSet(t *testing.T, name string, got AddressSet, want *netipx.IPSet) {
+	t.Helper()
+	if !slices.EqualFunc(got.Ranges(), want.Ranges(), func(a ipset.Range, b netipx.IPRange) bool {
+		return a.From() == b.From() && a.To() == b.To()
+	}) {
+		t.Fatalf("%s = %s, want %v", name, got, want.Ranges())
+	}
+}
+
 func TestSetOps_FastPathsAgree(t *testing.T) {
 	t.Parallel()
 	rng := rand.New(rand.NewPCG(1, 2))
-	random := func() AddressSet {
+	random := func() (AddressSet, *netipx.IPSet) {
+		var actual ipset.Builder
 		var b netipx.IPSetBuilder
 		for range rng.IntN(4) {
 			// Mostly a dense IPv4 neighbourhood; sometimes the ends of the
@@ -52,28 +76,30 @@ func TestSetOps_FastPathsAgree(t *testing.T) {
 				}
 			}
 			b.AddRange(netipx.IPRangeFrom(from, to))
+			actual.AddRange(from, to)
 		}
-		return build(&b)
+		return buildValid(&actual), referenceSet(t, &b)
 	}
 	for range 20000 {
-		a, b := random(), random()
-		if got, want := a.Union(b), reference(a, b, (*netipx.IPSetBuilder).AddSet); !got.Equal(want) {
-			t.Fatalf("%s ∪ %s = %s, want %s", a, b, got, want)
+		a, left := random()
+		b, right := random()
+		requireAddressSet(t, "build", a, left)
+		requireAddressSet(t, "union", a.Union(b), reference(t, left, right, (*netipx.IPSetBuilder).AddSet))
+		requireAddressSet(t, "union all", UnionAll(a, b, a), reference(t, left, right, (*netipx.IPSetBuilder).AddSet))
+		requireAddressSet(t, "intersection", a.Intersect(b), reference(t, left, right, (*netipx.IPSetBuilder).Intersect))
+		requireAddressSet(t, "difference", a.Subtract(b), reference(t, left, right, (*netipx.IPSetBuilder).RemoveSet))
+		if !slices.Equal(a.Prefixes(), left.Prefixes()) {
+			t.Fatalf("prefixes of %s = %v, want %v", a, a.Prefixes(), left.Prefixes())
 		}
-		if a.Overlaps(b) != ipSet(a).Overlaps(ipSet(b)) {
+		if a.Overlaps(b) != left.Overlaps(right) {
 			t.Fatalf("%s overlaps %s", a, b)
 		}
 		probe := netip.AddrFrom4([4]byte{10, 0, byte(rng.IntN(4)), byte(rng.IntN(256))})
-		if a.Contains(probe) != ipSet(a).Contains(probe) {
+		if a.Contains(probe) != left.Contains(probe) {
 			t.Fatalf("%s contains %s", a, probe)
 		}
-		if got, want := a.Intersect(b), reference(a, b, (*netipx.IPSetBuilder).Intersect); !got.Equal(want) {
-			t.Fatalf("%s ∩ %s = %s, want %s", a, b, got, want)
-		}
-		if got, want := a.Subtract(b), reference(a, b, (*netipx.IPSetBuilder).RemoveSet); !got.Equal(want) {
-			t.Fatalf("%s - %s = %s, want %s", a, b, got, want)
-		}
-		if got, want := a.ContainsSet(b), reference(b, a, (*netipx.IPSetBuilder).RemoveSet).IsEmpty(); got != want {
+		uncovered := reference(t, right, left, (*netipx.IPSetBuilder).RemoveSet)
+		if got, want := a.ContainsSet(b), len(uncovered.Ranges()) == 0; got != want {
 			t.Fatalf("%s ⊇ %s = %v, want %v", a, b, got, want)
 		}
 	}

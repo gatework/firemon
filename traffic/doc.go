@@ -4,7 +4,7 @@
 // addresses and a service (protocol, source port, destination port, or ICMP
 // type and code). The package models those dimensions as immutable sets:
 //
-//   - [AddressSet] holds IPv4 and IPv6 addresses (backed by netipx).
+//   - [AddressSet] holds IPv4 and IPv6 addresses (backed by github.com/gatework/netops/set/ipset).
 //   - [PortSet] holds 16-bit port numbers (backed by github.com/gatework/netops/set).
 //   - [ServiceSet] holds protocol, source-port and destination-port tuples.
 //   - [Space] is the product of the three, the shape of one rule.
