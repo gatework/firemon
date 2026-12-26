@@ -4,6 +4,10 @@ All notable changes are documented here, following [Keep a Changelog](https://ke
 
 ## [Unreleased]
 
+## v0.28.1（2026-12-26）
+
+- 更新 netops、net-connector 和 expect。发行包提供 macOS arm64、Linux amd64 和 Linux arm64 版本。
+
 ## v0.28.0（2026-12-26）
 
 - 升至策略模型 19。查询、变更和整单复核使用 v4 契约。旧审批只供查看。切换写入端前请按[迁移指南](docs/cli-json-v2.md)核对原执行和日志路径。
