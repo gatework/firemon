@@ -14,6 +14,11 @@ import (
 
 // verifyMappingScope checks where a new NAT rule actually takes effect.
 func (n natPlan) verifyMappingScope(ctx context.Context, before, after *firemon.Firewall, id string, at time.Time) error {
+	if n.postRouting && n.intent.NAT.Mode == NATModeSource {
+		if err := n.checkSourceAliases(ctx, after, id, at); err != nil {
+			return err
+		}
+	}
 	static := n.intent.NAT.Mode == NATModeStatic
 	if !static && n.intent.IngressInterface == "" && n.intent.FromZone == "" && n.intent.ToZone == "" && (n.postRouting || len(after.VirtualRouters()) <= 1) {
 		return nil
@@ -37,6 +42,30 @@ func (n natPlan) verifyMappingScope(ctx context.Context, before, after *firemon.
 			if !n.onRequestedPath(p) && n.mayTranslate(p, id) {
 				return fmt.Errorf("%w: new mapping could translate traffic outside the requested zones or virtual router", errNATUnplanned)
 			}
+		}
+	}
+	return nil
+}
+
+// On separate NAT lists a source rule sees the server and translated
+// service, including connections that arrived through a different VIP.
+func (n natPlan) checkSourceAliases(ctx context.Context, fw *firemon.Firewall, id string, at time.Time) error {
+	ctx = query.WithWorkBudget(ctx, 0)
+	s := n.req.Space()
+	aliases, err := originalCandidates(ctx, fw, s, traffic.NewRegion(s))
+	if err != nil || aliases.IsEmpty() {
+		return err
+	}
+	engine := query.New(fw, query.Options{})
+	for _, a := range aliases.Spaces() {
+		req := query.Request{Src: a.Src, Dst: a.Dst, Service: a.Service, Strict: true, At: at}
+		if err := visitClientPaths(ctx, engine, req, "", func(path *query.Path) error {
+			if n.mayTranslate(*path, id) {
+				return fmt.Errorf("%w: source translation would also match %s", errNATUnplanned, path.Original)
+			}
+			return nil
+		}); err != nil {
+			return err
 		}
 	}
 	return nil

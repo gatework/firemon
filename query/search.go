@@ -10,8 +10,13 @@ type search struct {
 	incomplete bool
 	// domain is the destination domain of the target being discovered,
 	// resolved when its addresses are known; policy routes match it.
-	domain   string
-	resolved bool
+	application string
+	member      string // supplied application, expanded for group targets
+	users       []string
+	discarded   []Discard
+	lost        []Discard
+	domain      string
+	resolved    bool
 }
 
 // admit counts one more path, or reports that the budget is spent.

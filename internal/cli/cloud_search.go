@@ -51,7 +51,7 @@ func (o *options) cloudSearch(cmd *cobra.Command, f checkFlags) error {
 func (o *options) runCloudAccess(cmd *cobra.Command, search *checkFlags) error {
 	flags := []string{"src", "dst", "service", "name", "description", "plan-out", "no-design", "verbose", "require-explicit", "strict", "journal"}
 	if search != nil {
-		flags = append(flags, "at", "flow-page")
+		flags = append(flags, "at", "flow-page", "override-deny")
 	}
 	if err := cloudFlags(cmd, flags...); err != nil {
 		return err
@@ -71,7 +71,7 @@ func (o *options) runCloudAccess(cmd *cobra.Command, search *checkFlags) error {
 	}
 	v, _ := cmd.Flags().GetCount("verbose")
 	evaluate := o.cloudEvaluator(cmd.Context(), s)
-	r, err := assessCloud(s, intent, v, o.json || !noDesign, evaluate)
+	r, err := assessCloud(s, intent, v, true, evaluate)
 	if err != nil {
 		return err
 	}
@@ -132,8 +132,9 @@ func cloudAccessInput(cmd *cobra.Command) (intake.Request, cloud.Intent, error) 
 		return in, cloud.Intent{}, &usageError{errors.New("此云策略表查询需要可核对的源、目的 IP 和协议端口")}
 	}
 	explicit, _ := cmd.Flags().GetBool("require-explicit")
+	override, _ := cmd.Flags().GetBool("override-deny")
 	intent := cloud.Intent{Source: in.Src.String(), Destination: in.Dst.String(), Service: in.Service.String(), Action: action,
-		Description: cmp.Or(stringFlag(cmd, "description"), stringFlag(cmd, "name")), RequireExplicit: explicit || action == "drop"}
+		Description: cmp.Or(stringFlag(cmd, "description"), stringFlag(cmd, "name")), OverrideDeny: override, RequireExplicit: explicit || action == "drop"}
 	return in, intent, nil
 }
 
@@ -176,12 +177,12 @@ func assessCloud(s cloud.Snapshot, i cloud.Intent, verbosity int, rawRules bool,
 		r.Evidence = &s
 	}
 	if verbosity > 0 || rawRules {
-		r.addRules(s, matched, verbosity > 0)
+		r.addRules(s, matched)
 	}
 	return r, nil
 }
 
-func (r *cloudAccessReport) addRules(s cloud.Snapshot, matched map[string]traffic.Region, books bool) {
+func (r *cloudAccessReport) addRules(s cloud.Snapshot, matched map[string]traffic.Region) {
 	rules := make(map[string]*cloud.Rule, len(s.Rules))
 	for i := range s.Rules {
 		rules[s.Rules[i].UUID] = &s.Rules[i]
@@ -211,11 +212,9 @@ func (r *cloudAccessReport) addRules(s cloud.Snapshot, matched map[string]traffi
 		return blocks
 	}
 	r.Rules, r.Possible = render(r.Decision.Matches, true), render(r.Decision.Possible, false)
-	if books {
-		for _, b := range s.Books {
-			if referenced[b.Name] {
-				r.Books = append(r.Books, cloud.RenderBook(b))
-			}
+	for _, b := range s.Books {
+		if referenced[b.Name] {
+			r.Books = append(r.Books, cloud.RenderBook(b))
 		}
 	}
 }
@@ -281,9 +280,7 @@ func (o *options) printCloudSearchAccess(cmd *cobra.Command, r cloudAccessReport
 	o.printCloudConclusion(p, r, view)
 	o.printCloudTime(p, r.EvaluatedAt)
 	r.Flows.print(p, view)
-	if !view.access || view.detail {
-		o.printCloudTable(p, r, &view)
-	}
+	o.printCloudTable(p, r, &view)
 	return p.err
 }
 
@@ -329,7 +326,7 @@ func (r *cloudAccessReport) exit() error {
 	case r.Review != "" || r.Decision.Verdict == "indeterminate":
 		return errUndecided
 	case r.changeRequired():
-		return errNotAllowed
+		return errFindings
 	default:
 		return nil
 	}
@@ -347,7 +344,9 @@ func (r *cloudAccessReport) disposition() string {
 }
 
 func (o *options) printCloudTable(p *printer, r cloudAccessReport, view *reportView) {
-	p.f("策略表　%s（账号 %s，%s，%s，IPv%s）\n", r.Target.ID, r.Target.AccountID, r.Target.Region, cloudBoundary(r.Target), r.Target.IPVersion)
+	if view == nil || !view.access || view.detail {
+		p.f("策略表　%s（账号 %s，%s，%s，IPv%s）\n", r.Target.ID, r.Target.AccountID, r.Target.Region, cloudBoundary(r.Target), r.Target.IPVersion)
+	}
 	if r.Decision.Default && r.Decision.Reason == "" {
 		p.f("匹配依据　请求含未命中显式策略的流量，按边界默认动作评估\n")
 	}

@@ -172,6 +172,12 @@ func renderExtend(c design.ExtendRule) (do, undo []string, err error) {
 // cleanup can be restored as it was.
 func renderRule(c design.AddRule) ([]string, error) {
 	r := c.Rule
+	if r.HasUnrenderedAttributes() || len(firemon.Criteria(r.Conditions)) != 0 {
+		return nil, fmt.Errorf("hillstone: rule %s has unsupported attributes", r.ID)
+	}
+	if r.DenyResponse != "" && r.DenyResponse != "reject" {
+		return nil, fmt.Errorf("hillstone: rule %s has an unsupported deny response", r.ID)
+	}
 	if r.NegateSource || r.NegateDestination || r.Scope != firemon.ZoneScopeAny || r.DefaultPorts {
 		return nil, fmt.Errorf("hillstone: rule %s: negation, rule-type and application-default have no StoneOS form", r.ID)
 	}
@@ -181,7 +187,7 @@ func renderRule(c design.AddRule) ([]string, error) {
 	}
 	out := []string{head}
 	if action, ok := map[firemon.Action]string{firemon.ActionPermit: "permit", firemon.ActionDeny: "deny"}[r.Action]; ok {
-		out = append(out, "  action "+action)
+		out = append(out, "  action "+cmp.Or(r.DenyResponse, action))
 	}
 	// An incomplete rule is restored as it was: no part it lacks is filled
 	// in with Any, which would make the device enforce it.
@@ -302,6 +308,11 @@ func refLines(side string, refs []firemon.AddressRef, anyWhenEmpty bool) ([]stri
 }
 
 func q(s string) string { return strconv.Quote(s) }
+
+// DeploymentProfile describes StoneOS running configuration writes.
+func DeploymentProfile() firemon.DeploymentProfile {
+	return firemon.DeploymentProfile{Platform: firemon.VendorHillstone.PlatformKey()}
+}
 
 // DeployCommands returns the commands a deployment session sends, one per
 // write: configuration mode, the rendered lines, and leaving configuration

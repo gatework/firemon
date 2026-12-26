@@ -120,9 +120,13 @@ rules:
     packages: [./planfile]
     only_local: [., ./design, ./converge, ./platform]
 
-  - name: device and file adapters implement domain and deployment contracts
-    packages: [./adapter/netconnector, ./adapter/filestore]
-    only_local: [., ./hits, ./deploy]
+  - name: the device adapter consumes the explicit platform capabilities
+    packages: [./adapter/netconnector]
+    only_local: [., ./hits, ./deploy, ./platform]
+
+  - name: the file adapter implements domain and deployment contracts
+    packages: [./adapter/filestore]
+    only_local: [., ./hits, ./deploy, ./planfile]
 
   - name: the resolver stands alone
     packages: [./adapter/dns]

@@ -59,7 +59,7 @@ func assessCloudFlows(req intake.Request, page int, verdict string, evaluate clo
 	}
 	all := traffic.Space{Src: req.Src, Dst: req.Dst, Service: req.Service}
 	if m.Aggregated && page == 0 {
-		m.Items = append(m.Items, cloudRequestScope(req, verdict))
+		m.Items = cloudRequestScope(req, verdict).targets(req)
 		return m, nil
 	}
 	if page > m.Pages {
@@ -74,9 +74,27 @@ func assessCloudFlows(req intake.Request, page int, verdict string, evaluate clo
 		if item.Verdict == "same-endpoint" && !cloudSameEndpoint(req) && page == 0 {
 			continue
 		}
-		m.Items = append(m.Items, item)
+		m.Items = append(m.Items, item.targets(req)...)
 	}
 	return m, nil
+}
+
+// Discovery can leave an application request pending before a policy table
+// is known. Keep independent targets distinct in both the table and summary.
+func (f cloudFlow) targets(req intake.Request) []cloudFlow {
+	if len(req.Targets) < 2 {
+		return []cloudFlow{f}
+	}
+	rows := make([]cloudFlow, 0, len(req.Targets))
+	for _, t := range req.Targets {
+		row := f
+		row.Service, row.Applications = t.Service.String(), nil
+		if t.Application != "" {
+			row.Applications = []string{t.Application}
+		}
+		rows = append(rows, row)
+	}
+	return rows
 }
 
 func cloudFlowAt(req intake.Request, all traffic.Space, n int, m *cloudFlows, verdict string, evaluate cloudFlowEvaluatorFunc) (cloudFlow, error) {
@@ -144,7 +162,8 @@ func (m *cloudFlows) pageNote() string {
 	case m.Page > m.Pages:
 		return fmt.Sprintf("共 %d 个源目组合，所选第 %d 页为空，共 %d 页", m.Pairs, m.Page, m.Pages)
 	case m.Page > 0:
-		return fmt.Sprintf("共 %d 个源目组合，显示第 %d/%d 页，本页 %d 对", m.Pairs, m.Page, m.Pages, len(m.Items))
+		pairs := min(m.PageSize, m.Pairs-(m.Page-1)*m.PageSize)
+		return fmt.Sprintf("共 %d 个源目组合，显示第 %d/%d 页，本页 %d 对", m.Pairs, m.Page, m.Pages, pairs)
 	case m.Aggregated:
 		return fmt.Sprintf("%d 个源 × %d 个目的，共 %d 个组合，按范围汇总；--flow-page 1 查看逐对判定，共 %d 页", m.Sources, m.Destinations, m.Pairs, m.Pages)
 	default:
@@ -153,7 +172,7 @@ func (m *cloudFlows) pageNote() string {
 }
 
 func (m *cloudFlows) print(p *printer, view reportView) {
-	if m == nil || (!view.access && !view.detail && m.Page == 0) {
+	if m == nil {
 		return
 	}
 	p.f("\n")

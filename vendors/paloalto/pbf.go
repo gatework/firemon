@@ -24,14 +24,20 @@ const pbfPolicyID = "pbf"
 func (s *state) buildPBF() {
 	for _, d := range s.pbf.drafts {
 		r := firemon.PolicyRoute{Policy: d.name, ID: pbfPolicyID}
+		before := len(s.cfg.PolicyBindings)
+		action := ""
+		malformed := false
 		for _, attr := range d.attrs {
-			if len(attr) == 0 {
+			if malformedSecurityAttribute(attr) {
+				malformed = true
 				continue
 			}
 			key, values := attr[0], attr[1:]
 			switch key {
 			case "from":
-				s.pbfFrom(d.name, values)
+				if !s.pbfFrom(d.name, values) {
+					malformed = true
+				}
 			case "source":
 				r.Source = append(r.Source, s.operands(values)...)
 			case "destination":
@@ -47,20 +53,36 @@ func (s *state) buildPBF() {
 			case "negate-destination":
 				r.NegateDestination = yes(values)
 			case "action":
+				if action != "" && action != values[0] || !validPBFAction(values) {
+					malformed = true
+					continue
+				}
+				action = values[0]
 				s.pbfAction(&r, values)
 			case "disabled":
 				r.Disabled = yes(values)
 			case "enforce-symmetric-return":
 				s.pbfReturn(&r, values, d.line)
 			case "schedule":
-				for _, v := range anyless(values) {
-					r.Conditions = append(r.Conditions, firemon.Criterion(firemon.ConditionOther, "schedule "+v))
-					s.cfg.ExternalUses = append(s.cfg.ExternalUses, firemon.ExternalUse{Site: firemon.UseSitePolicyRoute, ID: "pbf " + d.name, Kind: firemon.ObjectKindSchedule, Name: v})
-				}
+				s.pbfSchedule(&r, values)
+			case "description", "tag", "group-tag":
+				// Metadata only.
+			default:
+				r.Conditions = append(r.Conditions, firemon.Criterion(firemon.ConditionOther, strings.Join(attr, " ")))
 			}
+		}
+		if !r.Disabled && (malformed || action == "" || len(s.cfg.PolicyBindings) == before) {
+			s.cfg.Diagnostics = append(s.cfg.Diagnostics, firemon.Diagnostic{Line: d.line, Text: d.name, Reason: "invalid policy forwarding rule", Impact: firemon.DiagnosticForwarding})
 		}
 		r.VirtualRouter = s.ifaceVR[r.Interface]
 		s.cfg.PolicyRoutes = append(s.cfg.PolicyRoutes, r)
+	}
+}
+
+func (s *state) pbfSchedule(r *firemon.PolicyRoute, values []string) {
+	for _, v := range anyless(values) {
+		r.Conditions = append(r.Conditions, firemon.Criterion(firemon.ConditionOther, "schedule "+v))
+		s.cfg.ExternalUses = append(s.cfg.ExternalUses, firemon.ExternalUse{Site: firemon.UseSitePolicyRoute, ID: "pbf " + r.Policy, Kind: firemon.ObjectKindSchedule, Name: v})
 	}
 }
 
@@ -83,13 +105,30 @@ func (s *state) pbfReturn(r *firemon.PolicyRoute, values []string, line int) {
 	}
 }
 
-// pbfFrom binds the rule to its source zones or interfaces.
-func (s *state) pbfFrom(policy string, values []string) {
-	if len(values) < 2 {
-		return
+// pbfFrom binds the rule to its source zones or interfaces and reports
+// whether the backup accounts for all those ingress points.
+func (s *state) pbfFrom(policy string, values []string) bool {
+	if len(values) < 2 || (values[0] != "zone" && values[0] != "interface") {
+		return false
 	}
 	kind := values[0]
-	for _, v := range anyless(values[1:]) {
+	entries := anyless(values[1:])
+	if len(entries) == 0 {
+		// A wildcard ingress applies to every data-plane zone.
+		for _, z := range s.cfg.Zones {
+			s.cfg.PolicyBindings = append(s.cfg.PolicyBindings, firemon.PolicyBinding{Policy: policy, Zone: z.Name})
+		}
+		return len(s.cfg.Zones) > 0
+	}
+	known := s.ifaces
+	if kind == "zone" {
+		known = s.zones
+	}
+	valid := true
+	for _, v := range entries {
+		if _, ok := known[v]; !ok {
+			valid = false
+		}
 		b := firemon.PolicyBinding{Policy: policy}
 		if kind == "zone" {
 			b.Zone = v
@@ -98,17 +137,45 @@ func (s *state) pbfFrom(policy string, values []string) {
 		}
 		s.cfg.PolicyBindings = append(s.cfg.PolicyBindings, b)
 	}
+	return valid
+}
+
+func validPBFAction(v []string) bool {
+	switch v[0] {
+	case "discard", "no-pbf":
+		return len(v) == 1
+	case "forward":
+		if len(v) < 3 {
+			return false
+		}
+		switch v[1] {
+		case "egress-interface", "monitor":
+			return true
+		case "nexthop":
+			if v[2] == "none" {
+				return true
+			}
+			if len(v) == 4 && v[2] == "ip-address" {
+				ip, err := netip.ParseAddr(v[3])
+				return err == nil && ip.Zone() == ""
+			}
+		}
+	}
+	return false
 }
 
 // pbfAction reads "forward egress-interface IF", "forward nexthop
-// ip-address A" and their monitor settings; other actions (discard,
-// no-pbf) cannot be modelled as a forwarding choice.
+// ip-address A", monitor settings and terminal discard or no-pbf actions.
 func (s *state) pbfAction(r *firemon.PolicyRoute, values []string) {
-	if len(values) < 3 || values[0] != "forward" {
-		if len(values) > 0 && values[0] != "forward" {
-			r.Conditions = append(r.Conditions, firemon.Criterion(firemon.ConditionOther, "action "+strings.Join(values, " ")))
+	if len(values) == 1 {
+		switch values[0] {
+		case "discard":
+			r.Action = firemon.PolicyRouteDiscard
+			return
+		case "no-pbf":
+			r.Action = firemon.PolicyRouteBypass
+			return
 		}
-		return
 	}
 	switch values[1] {
 	case "egress-interface":

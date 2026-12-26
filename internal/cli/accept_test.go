@@ -97,26 +97,26 @@ func TestAccept_Matrix(t *testing.T) {
 	}{
 		// Verdicts and the exit code contract.
 		{"full match", []string{"search", "--src", "203.0.113.9", "--dst", "172.16.0.10", "--service", "tcp/80"}, cli.ExitOK, "结论：无需变更。当前配置已放通申请流量", ""},
-		{"deny needs a rule before it", []string{"search", "-v", "--src", "203.0.113.9", "--dst", "10.0.0.5", "--service", "tcp/80", "--override-deny"}, cli.ExitNotAllowed, "新策略排在拒绝策略 3 之前", ""},
-		{"range source, default deny", []string{"search", "--no-design", "--src", "10.0.0.5-10.0.0.9", "--dst", "203.0.113.208", "--service", "tcp/80"}, cli.ExitNotAllowed, "默认拒绝", ""},
+		{"deny needs a rule before it", []string{"search", "-v", "--src", "203.0.113.9", "--dst", "10.0.0.5", "--service", "tcp/80", "--override-deny"}, cli.ExitFindings, "新策略排在拒绝策略 3 之前", ""},
+		{"range source, default deny", []string{"search", "--no-design", "--src", "10.0.0.5-10.0.0.9", "--dst", "203.0.113.208", "--service", "tcp/80"}, cli.ExitFindings, "默认拒绝", ""},
 		{"undecided without design", []string{"search", "--src", "10.0.0.5", "--dst", "203.0.113.208", "--service", "tcp/443", "--no-design"}, cli.ExitUndecided, "需确认", ""},
-		{"undecided settled by a plan", []string{"search", "-v", "--src", "10.0.0.5", "--dst", "203.0.113.208", "--service", "tcp/443"}, cli.ExitNotAllowed, "由已验证的方案确保放通", "结论：需确认"},
+		{"undecided settled by a plan", []string{"search", "-v", "--src", "10.0.0.5", "--dst", "203.0.113.208", "--service", "tcp/443"}, cli.ExitFindings, "由已验证的方案确保放通", "结论：需确认"},
 		{"time-bound hit", []string{"search", "-v", "--src", "10.0.0.5", "--dst", "203.0.113.208", "--service", "tcp/22", "--at", "2026-11-20T10:00:00+08:00", "--timezone", "Asia/Shanghai"}, cli.ExitOK, "expire-time 12/31/2026 23:59:59", "拟议变更"},
-		{"NAT translates to the packet family", []string{"search", "-v", "--src", "10.0.0.5", "--dst", "203.0.113.208", "--service", "tcp/443"}, cli.ExitNotAllowed, "源 NAT 1", "2001:db8:1::2"},
-		{"protocol number reads as ip/N", []string{"search", "--src", "10.0.0.5", "--dst", "172.16.0.10", "--service", "proto/47", "--no-design"}, cli.ExitNotAllowed, "172.16.0.10 ip/47", ""},
+		{"NAT translates to the packet family", []string{"search", "-v", "--src", "10.0.0.5", "--dst", "203.0.113.208", "--service", "tcp/443"}, cli.ExitFindings, "源 NAT 1", "2001:db8:1::2"},
+		{"protocol number reads as ip/N", []string{"search", "--src", "10.0.0.5", "--dst", "172.16.0.10", "--service", "proto/47", "--no-design"}, cli.ExitFindings, "172.16.0.10 ip/47", ""},
 		// ADR 0017: flows, full planned rules, premises and input hints.
-		{"each source is a flow", []string{"search", "--no-design", "--src", "10.0.0.5,10.0.0.6", "--dst", "203.0.113.208", "--service", "tcp/80"}, cli.ExitNotAllowed, "10.0.0.6 → 203.0.113.208 tcp/80", ""},
-		{"a new rule is written in full", []string{"search", "-v", "--src", "203.0.113.9", "--dst", "10.0.0.5", "--service", "tcp/80", "--override-deny"}, cli.ExitNotAllowed, "区域：untrust → trust", ""},
+		{"each source is a flow", []string{"search", "--no-design", "--src", "10.0.0.5,10.0.0.6", "--dst", "203.0.113.208", "--service", "tcp/80"}, cli.ExitFindings, "10.0.0.6 → 203.0.113.208 tcp/80", ""},
+		{"a new rule is written in full", []string{"search", "-v", "--src", "203.0.113.9", "--dst", "10.0.0.5", "--service", "tcp/80", "--override-deny"}, cli.ExitFindings, "区域：untrust → trust", ""},
 		{"an unknown criterion stays undecided in strict and default readings", []string{"search", "--strict", "--src", "10.0.0.5", "--dst", "203.0.113.208", "--service", "tcp/443", "--no-design"}, cli.ExitUndecided, "需确认", ""},
-		{"a network address as host is flagged", []string{"search", "--src", "10.0.0.0", "--dst", "203.0.113.208", "--service", "tcp/80", "--no-design"}, cli.ExitNotAllowed, "若指网段请写掩码", ""},
-		{"full-width input", []string{"search", "--src", "１０．０．０．５", "--dst", "203.0.113.208", "--service", "tcp/80", "--no-design"}, cli.ExitNotAllowed, "默认拒绝", "无法识别"},
+		{"a network address as host is flagged", []string{"search", "--src", "10.0.0.0", "--dst", "203.0.113.208", "--service", "tcp/80", "--no-design"}, cli.ExitFindings, "若指网段请写掩码", ""},
+		{"full-width input", []string{"search", "--src", "１０．０．０．５", "--dst", "203.0.113.208", "--service", "tcp/80", "--no-design"}, cli.ExitFindings, "默认拒绝", "无法识别"},
 		// Input that is not answered rather than answered in part.
 		{"unknown application", []string{"search", "--src", "10.0.0.5", "--dst", "172.16.0.10", "--service", "app:nosuch"}, cli.ExitUsage, "未知应用", ""},
 		{"port zero", []string{"search", "--src", "10.0.0.5", "--dst", "172.16.0.10", "--service", "tcp/0"}, cli.ExitUsage, "无法识别", "已忽略"},
 		{"unreadable source", []string{"search", "--src", "bogus", "--dst", "172.16.0.10", "--service", "tcp/443"}, cli.ExitUsage, "无法识别", "已忽略"},
 		{"IPv4 to IPv6", []string{"search", "--src", "10.0.0.5", "--dst", "2001:db8::1", "--service", "tcp/443"}, cli.ExitUsage, "", ""},
 		// NAT and ACL decisions describe the whole request.
-		{"publication with existing ACL needs only NAT", []string{"search", "--src", "203.0.113.9", "--dst", "172.16.0.10", "--service", "tcp/8080", "--nat", "dnat", "--nat-ip", "198.51.100.82", "--nat-port", "9000"}, cli.ExitNotAllowed, "新增 1 条 NAT", ""},
+		{"publication with existing ACL needs only NAT", []string{"search", "--src", "203.0.113.9", "--dst", "172.16.0.10", "--service", "tcp/8080", "--nat", "dnat", "--nat-ip", "198.51.100.82", "--nat-port", "9000"}, cli.ExitFindings, "新增 1 条 NAT", ""},
 		{"publication needs a public address", []string{"search", "--src", "203.0.113.9", "--dst", "172.16.0.120", "--service", "tcp/8080", "--nat", "dnat"}, cli.ExitUndecided, "172.16.0.120 缺少可用公网地址，请用 --nat-ip 指定", "结论：需要新增策略"},
 		{"occupied publication needs review", []string{"search", "--format", "markdown", "--src", "203.0.113.9", "--dst", "172.16.0.120", "--service", "tcp/8080", "--nat", "dnat", "--nat-ip", "198.51.100.80", "--nat-port", "80"}, cli.ExitUndecided, "198.51.100.80 tcp/80 已发布到 172.16.0.10，请核对 --nat-ip 或 --nat-port", "**结论**：需要新增策略"},
 		// NAT both ways.
@@ -186,8 +186,8 @@ func TestAccept_JSONAgreesWithExit(t *testing.T) {
 	}{
 		{[]string{"--src", "203.0.113.9", "--dst", "172.16.0.10", "--service", "tcp/80"}, cli.ExitOK, "full-match", "no_change"},
 		{[]string{"--src", "10.0.0.5", "--dst", "203.0.113.208", "--service", "tcp/443", "--no-design"}, cli.ExitUndecided, "indeterminate", "review_required"},
-		{[]string{"--src", "10.0.0.5", "--dst", "203.0.113.208", "--service", "tcp/443"}, cli.ExitNotAllowed, "indeterminate", "verified_change"},
-		{[]string{"--src", "203.0.113.9", "--dst", "10.0.0.5", "--service", "tcp/80", "--no-design"}, cli.ExitNotAllowed, "blocked", "change_required"},
+		{[]string{"--src", "10.0.0.5", "--dst", "203.0.113.208", "--service", "tcp/443"}, cli.ExitFindings, "indeterminate", "verified_change"},
+		{[]string{"--src", "203.0.113.9", "--dst", "10.0.0.5", "--service", "tcp/80", "--no-design"}, cli.ExitFindings, "blocked", "change_required"},
 	} {
 		code, out, errOut := run(t, "", append([]string{"search", "--json", fixtureDeviceConfig, hillstoneConf}, c.args...)...)
 		var rep struct {
@@ -244,7 +244,7 @@ func TestAccept_PathEvidence(t *testing.T) {
 			}
 			first, _, _ := strings.Cut(out, "\n")
 			detail := slices.Contains(format, "-v") || slices.Contains(format, "-vv")
-			if !strings.Contains(first, "："+tc.verdict) || (detail && !strings.Contains(out, tc.clue)) || (!detail && strings.Contains(out, "trust")) || (code == cli.ExitUndecided && strings.Contains(out, "无需策略")) {
+			if !strings.Contains(first, "："+tc.verdict) || (detail && !strings.Contains(out, tc.clue)) || (!detail && tc.status == "no-firewall" && strings.Contains(out, "trust")) || (code == cli.ExitUndecided && strings.Contains(out, "无需策略")) {
 				t.Errorf("%v %v: %s", tc.source, format, out)
 			}
 		}
@@ -407,7 +407,7 @@ func TestAccept_NewPublication(t *testing.T) {
 			Artifact string
 		}
 	}
-	if err := json.Unmarshal(resultJSON(t, "search", out), &got); err != nil || code != cli.ExitNotAllowed || got.NeedsReview == nil || *got.NeedsReview || len(got.Flows) != 1 || len(got.Firewalls) != 1 {
+	if err := json.Unmarshal(resultJSON(t, "search", out), &got); err != nil || code != cli.ExitFindings || got.NeedsReview == nil || *got.NeedsReview || len(got.Flows) != 1 || len(got.Firewalls) != 1 {
 		t.Fatalf("publication: exit %d, %v %s", code, err, stderr)
 	}
 	f := got.Flows[0]
@@ -423,7 +423,7 @@ func TestAccept_NewPublication(t *testing.T) {
 	}
 	for _, opts := range [][]string{nil, {"-v"}, {"-vv"}, {"--format", "markdown"}, {"--format", "markdown", "-vv"}} {
 		code, out, stderr := run(t, "", append(args, opts...)...)
-		if code != cli.ExitNotAllowed {
+		if code != cli.ExitFindings {
 			t.Fatalf("%v: exit %d %s", opts, code, stderr)
 		}
 		for _, want := range []string{"198.51.100.82 tcp/9000", "待新增 NAT", "172.16.0.10 tcp/8080"} {
@@ -501,11 +501,11 @@ func TestAccept_FlowAcrossZonePairs(t *testing.T) {
 		args := []string{"search", fixtureDeviceConfig, tc.config, "--src", tc.src, "--dst", tc.dst, "--service", "80", "--no-design"}
 		for _, flags := range [][]string{nil, {"-vv"}, {"--format", "markdown"}, {"--format", "markdown", "-vv"}} {
 			code, out, diag := run(t, "", append(args, flags...)...)
-			if code != cli.ExitNotAllowed || diag != "" {
+			if code != cli.ExitFindings || diag != "" {
 				t.Fatalf("%s %v: exit %d, %s", tc.config, flags, code, diag)
 			}
 			if !slices.Contains(flags, "-vv") {
-				if !strings.Contains(out, "部分放通、部分拒绝") || strings.Contains(out, tc.permit) || strings.Contains(out, tc.denied) {
+				if !strings.Contains(out, "部分放通、部分拒绝") || !strings.Contains(out, tc.permit) || !strings.Contains(out, "放通策略 ·") {
 					t.Errorf("business decision for %s %v: %s", tc.config, flags, out)
 				}
 				continue
@@ -645,7 +645,7 @@ func TestSearchFlowMatrixRetainsWholeTicket(t *testing.T) {
 			t.Fatal(err)
 		}
 		m := result.Matrix
-		if code != cli.ExitNotAllowed || diag != "" || result.Disposition != "change_required" || m.Pairs != 72 || m.Pages != 2 || m.Page != page || !m.Aggregated || m.Summary != 1 {
+		if code != cli.ExitFindings || diag != "" || result.Disposition != "change_required" || m.Pairs != 72 || m.Pages != 2 || m.Page != page || !m.Aggregated || m.Summary != 1 {
 			t.Fatalf("page %d: exit %d, disposition %s, matrix %+v, stderr %s", page, code, result.Disposition, m, diag)
 		}
 		if page == 0 {

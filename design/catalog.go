@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gatework/firemon"
 	"github.com/gatework/firemon/traffic"
@@ -22,6 +23,20 @@ type catalog struct {
 	created   []Change
 	rules     int
 	threshold int
+	maxName   int
+}
+
+func (p *Planner) catalog() *catalog {
+	c := newCatalog(p.fw, p.naming)
+	c.threshold, c.maxName = p.threshold, p.caps.MaxNameLength
+	return c
+}
+
+func (p *Planner) logForwarding(intent Intent) string {
+	if p.caps.LogForwarding {
+		return intent.LogSetting
+	}
+	return ""
 }
 
 func newCatalog(fw *firemon.Firewall, naming Naming) *catalog {
@@ -145,12 +160,24 @@ func (c *catalog) wholeOr(whole, part traffic.AddressSet) []string {
 // numeric suffix.
 func (c *catalog) unique(name string) string {
 	name = c.naming.Sanitize(name)
-	candidate := name
+	candidate := fitName(name, "", c.maxName)
 	for i := 2; c.taken[candidate]; i++ {
-		candidate = name + "_" + strconv.Itoa(i)
+		candidate = fitName(name, "_"+strconv.Itoa(i), c.maxName)
 	}
 	c.taken[candidate] = true
 	return candidate
+}
+
+// fitName reserves room for the collision suffix without splitting a rune.
+func fitName(name, suffix string, limit int) string {
+	if limit > 0 && len(name)+len(suffix) > limit {
+		cut := max(0, limit-len(suffix))
+		for cut > 0 && !utf8.RuneStart(name[cut]) {
+			cut--
+		}
+		name = name[:cut]
+	}
+	return name + suffix
 }
 
 // groupAddresses aggregates names into one group when there are at least
@@ -185,7 +212,6 @@ func (c *catalog) groupServices(names []string, set traffic.ServiceSet, group st
 // mark returns a point rollback can return to.
 func (c *catalog) mark() int { return len(c.created) }
 
-// nextRule returns the index of the next rule created for this plan.
 // dated returns the next free rule name of the day, KIND-YYYYMMDD-NNN
 // (P for permits, B for blocks), numbered after the rules of that day the
 // firewall already has.
@@ -204,6 +230,7 @@ func (c *catalog) dated(kind string, t time.Time) string {
 	return fmt.Sprintf("%s%03d", prefix, last+1)
 }
 
+// nextRule returns the index of the next rule created for this plan.
 func (c *catalog) nextRule() int {
 	c.rules++
 	return c.rules - 1

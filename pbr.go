@@ -8,18 +8,31 @@ import (
 	"github.com/gatework/firemon/traffic"
 )
 
+// PolicyRouteAction describes the first matching policy route's disposition.
+type PolicyRouteAction string
+
+const (
+	// PolicyRouteForward uses the configured egress or next hop.
+	PolicyRouteForward PolicyRouteAction = ""
+	// PolicyRouteDiscard drops the packet before security policy.
+	PolicyRouteDiscard PolicyRouteAction = "discard"
+	// PolicyRouteBypass stops policy routing and uses the routing table.
+	PolicyRouteBypass PolicyRouteAction = "routing-table"
+)
+
 // PolicyRoute is one ordered entry of a policy-based routing policy
 // (Hillstone pbr-policy match, PAN-OS PBF). Traffic entering a zone or
 // interface the policy is bound to is forwarded to NextHop (or out of
 // Interface) by the first entry it matches, before the routing table is
 // consulted. Empty lists mean "any".
 type PolicyRoute struct {
-	Policy        string       `json:"policy"`
-	ID            string       `json:"id"`
-	VirtualRouter string       `json:"virtual_router,omitempty"`
-	Source        []AddressRef `json:"source,omitempty"`
-	Destination   []AddressRef `json:"destination,omitempty"`
-	Services      []string     `json:"services,omitempty"`
+	Action        PolicyRouteAction `json:"action,omitempty"`
+	Policy        string            `json:"policy"`
+	ID            string            `json:"id"`
+	VirtualRouter string            `json:"virtual_router,omitempty"`
+	Source        []AddressRef      `json:"source,omitempty"`
+	Destination   []AddressRef      `json:"destination,omitempty"`
+	Services      []string          `json:"services,omitempty"`
 	// NegateSource and NegateDestination invert the address match (PAN-OS).
 	NegateSource      bool       `json:"negate_source,omitempty"`
 	NegateDestination bool       `json:"negate_destination,omitempty"`
@@ -115,8 +128,10 @@ func (fw *Firewall) compilePolicyRoutes(res *resolver) {
 	for i, spec := range fw.cfg.PolicyRoutes {
 		p := &PBRRule{ruleIndex: i, spec: spec}
 		p.compileMatch(res)
-		p.egresses = fw.policyEgresses(spec)
-		if len(p.egresses) == 0 {
+		if spec.Action == PolicyRouteForward {
+			p.egresses = fw.policyEgresses(spec)
+		}
+		if spec.Action == PolicyRouteForward && len(p.egresses) == 0 {
 			p.issues = append(p.issues, Issue{Kind: IssueKindConfig, Reason: "next hop " + spec.NextHop.String() + " unreachable"})
 		}
 		for _, is := range p.issues {
@@ -150,9 +165,13 @@ func (p *PBRRule) compileMatch(res *resolver) {
 		p.bound.Service = traffic.AnyService()
 	}
 	p.destinationDomains = resolvedDomains(dst, spec.NegateDestination)
+	dstIssue := IssueKindDestinationDomain
+	if dst.needsDNS {
+		dstIssue = IssueKindDomain
+	}
 	p.issues = slices.Concat(
 		issuesOf(IssueKindObject, src.problems), issuesOf(IssueKindDomain, src.domainProblems),
-		issuesOf(IssueKindObject, dst.problems), issuesOf(IssueKindDestinationDomain, dst.domainProblems),
+		issuesOf(IssueKindObject, dst.problems), issuesOf(dstIssue, dst.domainProblems),
 		issuesOf(IssueKindObject, svc.problems), criteriaIssues(spec.Conditions))
 	if (spec.NegateSource && !src.exact()) || (spec.NegateDestination && !dst.exact()) {
 		p.issues = append(p.issues, Issue{Kind: IssueKindObject, Reason: "negated operand is not exact"})

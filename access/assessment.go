@@ -1,10 +1,7 @@
 package access
 
 import (
-	"net/netip"
 	"slices"
-	"strconv"
-	"strings"
 	"time"
 
 	"github.com/gatework/firemon"
@@ -67,11 +64,13 @@ func (r Assessment) NoFirewallTraversal() bool {
 
 // SameEndpoint reports a ticket with one host as both ends and no network flow.
 func (r Assessment) SameEndpoint() bool {
-	return len(r.Flows) == 1 && r.Flows[0].InputIssue == "same_endpoint"
+	return len(r.Flows) > 0 && !slices.ContainsFunc(r.Flows, func(f Flow) bool { return f.InputIssue != "same_endpoint" })
 }
 
 // Assessment is the answer to one request.
 type Assessment struct {
+	// Targets are the independent services of a mixed request. Request holds their shared selectors.
+	Targets      []firemon.ServiceTarget `json:"targets,omitempty"`
 	Request      query.Request           `json:"request"`
 	TargetKind   string                  `json:"target_kind"`
 	CoverageGaps []inventory.CoverageGap `json:"coverage_gaps,omitempty"`
@@ -99,8 +98,8 @@ type Assessment struct {
 	ZoneGaps         []inventory.ZoneGap   `json:"zone_gaps,omitempty"`
 	UnlocatedDomains []inventory.DomainGap `json:"unlocated_domains,omitempty"`
 	// Inside is traffic that stays on one side of a firewall.
-	Inside    []Inside   `json:"inside,omitempty"`
-	Firewalls []Firewall `json:"firewalls"`
+	Inside    []Inside            `json:"inside,omitempty"`
+	Firewalls []ClusterAssessment `json:"firewalls"`
 	// Flows follow each source and destination item of the request through
 	// the firewalls it crosses; filled by the caller with Flows.
 	Flows      []Flow      `json:"flows,omitempty"`
@@ -120,8 +119,8 @@ type Excluded struct {
 	Dst string `json:"dst,omitempty"`
 }
 
-// Firewall is the result on one cluster.
-type Firewall struct {
+// ClusterAssessment is the result on one cluster.
+type ClusterAssessment struct {
 	ChangeScopes []Scope `json:"change_scopes,omitempty"`
 	// Cluster is the inventory lookup key, including the member name for a standalone firewall.
 	Cluster         string           `json:"-"`
@@ -133,9 +132,10 @@ type Firewall struct {
 	Ownership inventory.Ownership `json:"ownership"`
 	// Basis says which ends of the request fall in networks the firewall
 	// owns: why the request reaches it.
-	Basis         []Basis        `json:"basis,omitempty"`
-	ZoneConflicts []ZoneConflict `json:"zone_conflicts,omitempty"`
-	Paths         []Path         `json:"paths"`
+	Basis         []Basis         `json:"basis,omitempty"`
+	ZoneConflicts []ZoneConflict  `json:"zone_conflicts,omitempty"`
+	Discarded     []query.Discard `json:"discarded,omitempty"`
+	Paths         []Path          `json:"paths"`
 	// FlowCounts count the request's flows by what this firewall does to
 	// them; set by AttachFlows.
 	FlowCounts FlowCounts `json:"flow_counts,omitzero"`
@@ -206,77 +206,6 @@ type ZoneConflict struct {
 	UnselectedVR       bool   `json:"unselected_virtual_router,omitempty"`
 }
 
-// Path summarizes one path through a firewall.
-type Path struct {
-	VirtualRouter       string `json:"virtual_router,omitempty"`
-	EgressVirtualRouter string `json:"egress_virtual_router,omitempty"`
-	From                string `json:"from"`
-	To                  string `json:"to"`
-	Ingress             string `json:"ingress,omitempty"`
-	Egress              string `json:"egress,omitempty"`
-	Domain              string `json:"domain,omitempty"`
-	Application         string `json:"application,omitempty"`
-	// Applications are those matched against rules; AppInferred that they
-	// were inferred from the ports, AppUnidentified that the ports belong
-	// to no standard application.
-	Applications    []string          `json:"applications,omitempty"`
-	AppInferred     bool              `json:"app_inferred,omitempty"`
-	AppUnidentified bool              `json:"app_unidentified,omitempty"`
-	PolicyRoute     string            `json:"policy_route,omitempty"`
-	Conditions      []query.Condition `json:"conditions,omitempty"`
-	DomainMatches   []DomainMatch     `json:"domain_matches,omitempty"`
-	// ConditionalHits identify the first matching rules for the portions of
-	// traffic decided on this policy-routing branch.
-	ConditionalHits []PathHit      `json:"conditional_hits,omitempty"`
-	NAT             []NAT          `json:"nat,omitempty"`
-	NATSkipped      []query.NATRef `json:"nat_skipped,omitempty"`
-	// AppPorts explains exclusions proven by an application-default service.
-	AppPorts []AppPorts    `json:"app_ports,omitempty"`
-	Verdict  query.Verdict `json:"verdict"`
-}
-
-// DomainMatch identifies the configured destination pattern on this path.
-type DomainMatch struct {
-	RuleNumber int      `json:"rule_number,omitempty"`
-	RuleID     string   `json:"rule_id"`
-	Patterns   []string `json:"patterns"`
-}
-
-// PathHit gives the deciding rule if earlier unresolved rules do not match.
-type PathHit struct {
-	RuleNumber      int                 `json:"rule_number,omitempty"`
-	RuleID          string              `json:"rule_id"`
-	Traffic         string              `json:"traffic"`
-	Earlier         []string            `json:"earlier_possible_rules,omitempty"`
-	EarlierDenies   []string            `json:"earlier_deny_rules,omitempty"`
-	EarlierCriteria map[string][]string `json:"earlier_configured_criteria,omitempty"`
-}
-
-// AppPorts identifies the application-default rule and its known ports.
-type AppPorts struct {
-	RuleNumber   int      `json:"rule_number,omitempty"`
-	RuleID       string   `json:"rule_id"`
-	Name         string   `json:"name,omitempty"`
-	Applications []string `json:"applications"`
-	Ports        string   `json:"ports"`
-}
-
-// NAT records a translation, exemption or possible match on a path.
-type NAT struct {
-	// VirtualRouter identifies the physical NAT table when IDs are local.
-	VirtualRouter string          `json:"virtual_router,omitempty"`
-	Side          firemon.NATKind `json:"side"`
-	RuleID        string          `json:"rule_id"`
-	Static        bool            `json:"static,omitempty"`
-	Translated    string          `json:"translated,omitempty"`
-	Exempt        bool            `json:"exempt,omitempty"`
-	// RuleNumber is the one-based position in the physical NAT table, or zero
-	// for an uncertain entry.
-	RuleNumber int    `json:"rule_number,omitempty"`
-	Traffic    string `json:"traffic,omitempty"`
-	Uncertain  bool   `json:"uncertain,omitempty"`
-}
-
 // Hit is a rule and the part of the request it decides.
 type Hit struct {
 	RuleNumber int      `json:"rule_number,omitempty"`
@@ -294,7 +223,7 @@ type Hit struct {
 // Build assembles the report. fws maps clusters to the evaluated firewall,
 // for candidate analysis; plans are optional.
 func Build(notes []intake.Note, t inventory.Trace, fws map[string]*firemon.Firewall, plans []inventory.ClusterPlan) Assessment {
-	r := Assessment{TargetKind: "device", Verdict: t.Verdict, Trace: t, CoverageGaps: slices.Clone(t.CoverageGaps), Notes: notes, Ambiguous: t.Ambiguous, SharedProtection: t.SharedProtection, ZonesNeeded: t.ZonesNeeded, ZoneGaps: t.ZoneGaps, UnlocatedDomains: t.UnlocatedDomains, Firewalls: []Firewall{}}
+	r := Assessment{TargetKind: "device", Verdict: t.Verdict, Trace: t, CoverageGaps: slices.Clone(t.CoverageGaps), Notes: slices.Clone(notes), Ambiguous: t.Ambiguous, SharedProtection: t.SharedProtection, ZonesNeeded: t.ZonesNeeded, ZoneGaps: t.ZoneGaps, UnlocatedDomains: t.UnlocatedDomains, Firewalls: []ClusterAssessment{}}
 	for _, in := range t.Inside {
 		dst := in.Domain
 		if dst == "" {
@@ -339,23 +268,6 @@ func Build(notes []intake.Note, t inventory.Trace, fws map[string]*firemon.Firew
 	return r
 }
 
-// decidedSpaces bounds, per rule, the traffic it decides on the crossing.
-func decidedSpaces(c inventory.Crossing) map[string]traffic.Space {
-	spaces := map[string][]traffic.Space{} // bounded only: overlaps do not matter
-	for _, p := range c.Paths {
-		for _, d := range p.Decisions {
-			if d.Rule != nil {
-				spaces[d.Rule.ID()] = append(spaces[d.Rule.ID()], d.Space.Spaces()...)
-			}
-		}
-	}
-	out := make(map[string]traffic.Space, len(spaces))
-	for id, ss := range spaces {
-		out[id] = bounds(ss)
-	}
-	return out
-}
-
 // bounds is the smallest space holding every space, which may overlap.
 func bounds(spaces []traffic.Space) traffic.Space {
 	srcs, dsts := make([]traffic.AddressSet, len(spaces)), make([]traffic.AddressSet, len(spaces))
@@ -370,7 +282,7 @@ func bounds(spaces []traffic.Space) traffic.Space {
 
 // decidingRules are the rules that decide part of the request: they
 // permit or block it, or decide it when undecidable rules do not match.
-func decidingRules(f Firewall) []string {
+func decidingRules(f ClusterAssessment) []string {
 	var out []string
 	for _, hs := range [][]Hit{f.Permitted, f.Blocked, f.Undecided, f.Otherwise} {
 		for _, h := range hs {
@@ -392,10 +304,10 @@ func planFor(plans []inventory.ClusterPlan, cluster string) *design.Plan {
 }
 
 // firewallReport classifies one crossing.
-func firewallReport(c inventory.Crossing) Firewall {
-	f := Firewall{
+func firewallReport(c inventory.Crossing) ClusterAssessment {
+	f := ClusterAssessment{
 		Cluster: c.Cluster, ClusterID: c.ClusterID, EvaluatedMember: c.EvaluatedMember(), Members: c.Members, Devices: c.Devices, Ownership: c.Ownership,
-		ForwardingIssue: c.ForwardingIssue, Incomplete: c.Incomplete, ZonesNeeded: len(c.ZoneGaps) > 0,
+		Discarded: c.Discarded, ForwardingIssue: c.ForwardingIssue, Incomplete: c.Incomplete, ZonesNeeded: len(c.ZoneGaps) > 0,
 	}
 	for _, b := range c.Basis {
 		f.Basis = append(f.Basis, Basis{Source: b.Source, Addresses: b.Addresses.String(), Zone: b.Zone, Networks: b.Networks, Ownership: b.Ownership, VirtualRouter: b.VirtualRouter})
@@ -462,136 +374,6 @@ func firewallReport(c inventory.Crossing) Firewall {
 	return f
 }
 
-// describeAll merges the regions of each path and writes them, using the
-// domain name on unresolved domain paths.
-func describeAll(partsByPath []pathTraffic) string {
-	var parts []string
-	var plain []traffic.Space // the regions of several paths overlap
-	for _, x := range partsByPath {
-		if x.unresolvedDomain != "" {
-			parts = append(parts, x.String())
-			continue
-		}
-		plain = append(plain, x.region.Spaces()...)
-	}
-	if len(plain) > 0 {
-		parts = append([]string{compactSpaces(plain)}, parts...)
-	}
-	return strings.Join(slices.Compact(parts), "; ")
-}
-
-// maxListedSpaces bounds the pieces a traffic description merges and lists.
-const maxListedSpaces = 32
-
-// compactSpaces writes the union of spaces that may overlap: one box when
-// the box is exactly their union, which is the common case, without
-// merging them first; the merged region otherwise.
-func compactSpaces(spaces []traffic.Space) string {
-	// Paths of several zone pairs often decide the very same space.
-	seen := map[string]bool{}
-	spaces = slices.DeleteFunc(slices.Clone(spaces), func(s traffic.Space) bool {
-		key := s.String()
-		if seen[key] {
-			return true
-		}
-		seen[key] = true
-		return false
-	})
-	box := bounds(spaces)
-	if slices.ContainsFunc(spaces, func(s traffic.Space) bool { return s.ContainsSpace(box) }) {
-		return box.String()
-	}
-	if len(spaces) > maxListedSpaces {
-		// Thousands of pieces read as noise and cost quadratic time to
-		// merge: say they lie within the box, which is exact, and how many.
-		return "part of " + box.String() + " (" + strconv.Itoa(len(spaces)) + " pieces)"
-	}
-	rest := traffic.NewRegion(box)
-	for _, s := range spaces {
-		if rest = rest.Subtract(s); rest.IsEmpty() {
-			return box.String()
-		}
-	}
-	return traffic.NewRegion(spaces...).String()
-}
-
-// maxTrafficText bounds a traffic description: longer ones are written as
-// the box holding them and how many pieces it has, as compactSpaces does
-// for many pieces.
-const maxTrafficText = 240
-
-// boundedText writes spaces within maxTrafficText: longer descriptions
-// are written as the hull of their addresses and ports with the number of
-// pieces, which the CLI reads as "中的部分流量（共 N 段）".
-func boundedText(spaces []traffic.Space) string {
-	if len(spaces) > 4*maxListedSpaces {
-		// Too many to list: their hull and count, without merging them.
-		return hullOf(spaces)
-	}
-	text := compactSpaces(spaces)
-	if len(text) <= maxTrafficText {
-		return text
-	}
-	box := bounds(spaces)
-	return "part of " + hullText(box.Src) + " -> " + hullText(box.Dst) + " " + serviceHull(box.Service) +
-		" (" + strconv.Itoa(len(spaces)) + " pieces)"
-}
-
-// hullText writes the smallest address range holding s, per family.
-func hullText(s traffic.AddressSet) string {
-	if text := s.String(); len(text) <= maxTrafficText/4 {
-		return text
-	}
-	var parts []string
-	for _, fam := range []traffic.AddressSet{traffic.AnyIPv4(), traffic.AnyIPv6()} {
-		rs := s.Intersect(fam).Ranges()
-		if len(rs) == 0 {
-			continue
-		}
-		parts = append(parts, rs[0].From().String()+"-"+rs[len(rs)-1].To().String())
-	}
-	return strings.Join(parts, ",")
-}
-
-// serviceHull writes, per protocol, the destination port range holding s.
-func serviceHull(s traffic.ServiceSet) string {
-	if text := s.String(); len(text) <= maxTrafficText/4 {
-		return text
-	}
-	type span struct{ lo, hi uint16 }
-	spans := map[traffic.Protocol]*span{}
-	var order []traffic.Protocol
-	for r := range s.All() {
-		for p := int(r.ProtocolLow); p <= int(r.ProtocolHigh); p++ {
-			proto := traffic.Protocol(p)
-			sp, ok := spans[proto]
-			if !ok {
-				sp = &span{lo: r.Dst.Low, hi: r.Dst.High}
-				spans[proto], order = sp, append(order, proto)
-			}
-			sp.lo, sp.hi = min(sp.lo, r.Dst.Low), max(sp.hi, r.Dst.High)
-		}
-	}
-	if len(order) > 4 {
-		return "any"
-	}
-	var parts []string
-	for _, p := range order {
-		parts = append(parts, traffic.PortService(p, traffic.PortRange{Low: spans[p].lo, High: spans[p].hi}).String())
-	}
-	return strings.Join(parts, ",")
-}
-
-// compact writes a region as one box when that box holds exactly the
-// region, which is the common case after merging pieces.
-func compact(r traffic.Region) string {
-	b := r.Bounds()
-	if traffic.NewRegion(b).SubtractRegion(r).IsEmpty() {
-		return b.String()
-	}
-	return r.String()
-}
-
 // summarize shortens a rule's issues into its kinds.
 func summarize(issues []firemon.Issue) []string {
 	var out []string
@@ -645,110 +427,6 @@ func classify(permitted, blocked, deflt, unknown bool) Status {
 	}
 }
 
-func pathSummary(p query.Path) Path {
-	out := Path{
-		From: p.From, To: p.To, Ingress: p.Ingress, Egress: p.Egress, Domain: p.Domain, Application: p.Application,
-		Applications: p.AppFamily, AppInferred: p.AppInferred, AppUnidentified: p.AppUnidentified,
-		VirtualRouter: p.VirtualRouter, EgressVirtualRouter: p.EgressVirtualRouter,
-		PolicyRoute: p.PolicyRoute, Conditions: p.Conditions, NATSkipped: p.NATSkipped, Verdict: p.Verdict,
-	}
-	for _, d := range p.Decisions {
-		if p.Domain != "" && d.Rule != nil {
-			patterns := d.Rule.MatchingDomainPatterns(p.Domain, p.Policy.Dst)
-			if len(patterns) > 0 && !slices.ContainsFunc(out.DomainMatches, func(m DomainMatch) bool {
-				return m.RuleID == d.Rule.ID() && slices.Equal(m.Patterns, patterns)
-			}) {
-				out.DomainMatches = append(out.DomainMatches, DomainMatch{RuleID: d.Rule.ID(), RuleNumber: d.Rule.RuleNumber(), Patterns: patterns})
-			}
-		}
-		if d.Rule == nil || (d.Outcome != query.OutcomePermit && d.Outcome != query.OutcomeDeny) ||
-			len(p.Conditions)+len(d.Possible)+len(d.Assumed) == 0 {
-			continue
-		}
-		h := PathHit{RuleID: d.Rule.ID(), RuleNumber: d.Rule.RuleNumber(), Traffic: describe(d.Space, p)}
-		addEarlierRules(&h, d)
-		out.ConditionalHits = append(out.ConditionalHits, h)
-	}
-	for _, a := range p.AppPorts {
-		spec := a.Rule.Spec()
-		out.AppPorts = append(out.AppPorts, AppPorts{RuleID: spec.ID, RuleNumber: a.Rule.RuleNumber(), Name: spec.Name, Applications: spec.Applications(), Ports: a.Ports.String()})
-	}
-	if h := p.DestinationNAT; h != nil {
-		out.NAT = append(out.NAT, natLine(*h))
-	}
-	for _, h := range p.SourceNAT {
-		out.NAT = append(out.NAT, natLine(h))
-	}
-	for _, h := range p.Exemptions {
-		out.NAT = append(out.NAT, natLine(h))
-	}
-	for _, ref := range p.NATUncertain {
-		n := NAT{RuleID: ref.ID(), Static: ref.Static != nil, Uncertain: true, Traffic: describe(traffic.NewRegion(p.Original), p)}
-		if ref.Rule != nil {
-			n.VirtualRouter = ref.Rule.Spec().VirtualRouter
-		} else if ref.Static != nil {
-			n.VirtualRouter = ref.Static.Spec().VirtualRouter
-		}
-		out.NAT = append(out.NAT, n)
-	}
-	return out
-}
-
-func addEarlierRules(h *PathHit, d query.Decision) {
-	earlier := slices.Concat(d.Possible, d.Assumed)
-	slices.SortFunc(earlier, func(a, b *firemon.SecurityRule) int { return a.RuleNumber() - b.RuleNumber() })
-	for _, rule := range earlier {
-		h.Earlier = append(h.Earlier, rule.ID())
-		if rule.Action() == firemon.ActionDeny {
-			h.EarlierDenies = append(h.EarlierDenies, rule.ID())
-		}
-		for _, criterion := range rule.Spec().Conditions {
-			if criterion.Raw != "" {
-				if h.EarlierCriteria == nil {
-					h.EarlierCriteria = make(map[string][]string)
-				}
-				h.EarlierCriteria[rule.ID()] = append(h.EarlierCriteria[rule.ID()], criterion.Raw)
-			}
-		}
-	}
-}
-
-func natLine(h query.NATHit) NAT {
-	n := NAT{Side: h.Side, Translated: h.Translated.String()}
-	if !h.Space.IsEmpty() {
-		n.Traffic = compact(h.Space)
-	}
-	switch {
-	case h.Rule != nil:
-		spec := h.Rule.Spec()
-		if h.Rule.Exempts() {
-			n.Exempt, n.Translated = true, ""
-		}
-		n.RuleID, n.VirtualRouter, n.RuleNumber = spec.ID, spec.VirtualRouter, h.RuleNumber
-	case h.Static != nil:
-		spec := h.Static.Spec()
-		n.RuleID, n.VirtualRouter, n.Static, n.RuleNumber = spec.ID, spec.VirtualRouter, true, h.RuleNumber
-	}
-	return n
-}
-
-// describe writes a decided region; on an unresolved domain path the
-// destination is the domain name rather than the address share it stands for.
-func describe(r traffic.Region, p query.Path) string {
-	return trafficOnPath(r, p).String()
-}
-
-func (part pathTraffic) String() string {
-	if part.unresolvedDomain == "" {
-		return part.region.String()
-	}
-	parts := make([]string, 0, part.region.Len())
-	for _, s := range part.region.Spaces() {
-		parts = append(parts, s.Src.String()+" -> "+part.unresolvedDomain+" "+s.Service.String())
-	}
-	return strings.Join(parts, "; ")
-}
-
 // natStatus is the status the NAT part of a plan imposes: a translation
 // still to add needs new configuration like an access rule does.
 func natStatus(p *design.Plan) Status {
@@ -773,43 +451,4 @@ type Inside struct {
 	Cluster string `json:"cluster"`
 	Zone    string `json:"zone"`
 	Traffic string `json:"traffic"`
-}
-
-// hullOf writes the smallest ranges holding spaces: per family the lowest
-// and highest source and destination, per protocol the destination ports,
-// and how many pieces they are.
-func hullOf(spaces []traffic.Space) string {
-	type span struct{ lo, hi netip.Addr }
-	grow := func(m map[bool]*span, a traffic.AddressSet) {
-		for _, r := range a.Ranges() {
-			v4 := r.From().Is4()
-			if sp, ok := m[v4]; !ok {
-				m[v4] = &span{r.From(), r.To()}
-			} else {
-				if r.From().Less(sp.lo) {
-					sp.lo = r.From()
-				}
-				if sp.hi.Less(r.To()) {
-					sp.hi = r.To()
-				}
-			}
-		}
-	}
-	src, dst := map[bool]*span{}, map[bool]*span{}
-	var svc traffic.ServiceSet
-	for _, s := range spaces {
-		grow(src, s.Src)
-		grow(dst, s.Dst)
-		svc = svc.Union(s.Service)
-	}
-	text := func(m map[bool]*span) string {
-		var parts []string
-		for _, v4 := range []bool{true, false} {
-			if sp, ok := m[v4]; ok {
-				parts = append(parts, sp.lo.String()+"-"+sp.hi.String())
-			}
-		}
-		return strings.Join(parts, ",")
-	}
-	return "part of " + text(src) + " -> " + text(dst) + " " + serviceHull(svc) + " (" + strconv.Itoa(len(spaces)) + " pieces)"
 }

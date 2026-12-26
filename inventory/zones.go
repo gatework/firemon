@@ -312,6 +312,9 @@ func (inv *Inventory) BridgePolicyChecks(g ZoneGap, req query.Request) ([]Crossi
 
 // BridgePolicyChecksContext evaluates alternatives with cancellation.
 func (inv *Inventory) BridgePolicyChecksContext(call context.Context, g ZoneGap, req query.Request) ([]Crossing, error) {
+	if req.At.IsZero() {
+		req.At = inv.now()
+	}
 	m := inv.primary(g.Cluster)
 	if m == nil || g.Domain == "" || g.FromZone == "" || g.ToZone != "" || !halfBridged(m.fw, g.FromZone, g.ToZone) {
 		return nil, nil

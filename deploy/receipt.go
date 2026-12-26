@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/netip"
 	"slices"
 	"time"
 
@@ -19,6 +20,11 @@ import (
 // Review is an immutable, digest-checked artifact, such as a planfile.Document.
 // Script includes device transaction boundaries for deployment and rollback.
 type Review interface {
+	CheckModel() error
+	CheckTarget(target device.Device) error
+	RequiredPublication() (snapshot, environment string)
+	ReviewedAt() time.Time
+	DeploymentProfile() firemon.DeploymentProfile
 	Target() device.Device
 	Baseline() evidence.Digest
 	Expected() evidence.Digest
@@ -63,6 +69,7 @@ type Receipt struct {
 	// CandidateBatch means the executor buffers logical commands before one
 	// device submission. Acked alone cannot establish their device outcome.
 	CandidateBatch    bool            `json:"candidate_batch,omitempty"`
+	CandidateIssue    string          `json:"candidate_issue,omitempty"`
 	Record            apply.Record    `json:"execution"`
 	Settled           bool            `json:"settled"`
 	Previous          bool            `json:"previous,omitempty"`
@@ -108,10 +115,13 @@ func (r Receipt) MayHaveWritten() bool {
 
 // persisted checks each journaled line against the redacted script and
 // requires its acknowledgements, verified readback and persistence evidence.
-func (r Receipt) persisted(commands []change.Command, expected evidence.Digest) bool {
+func (r Receipt) persisted(commands []change.Command, expected evidence.Digest, profile firemon.DeploymentProfile) bool {
 	rec := r.Record
+	if r.NativeCommit != (profile.CandidateBoundary != "") || profile.Platform != rec.Identity.Device.Platform {
+		return false
+	}
 	if r.NativeCommit {
-		if len(commands) < 2 || commands[len(commands)-1].Text != "commit" {
+		if len(commands) < 2 || commands[len(commands)-1].Text != profile.CandidateBoundary {
 			return false
 		}
 		commands = commands[len(commands)-1:]
@@ -126,6 +136,9 @@ func (r Receipt) persisted(commands []change.Command, expected evidence.Digest) 
 // attempts on a device. Receipt returns found=false for an unknown execution.
 type Executions interface {
 	ReceiptReader
+	Begin(ctx context.Context, initial Attempt, host netip.Addr) (AttemptLog, error)
+	Attempt(ctx context.Context, id string) (Attempt, error)
+	Reconcile(ctx context.Context, original Receipt, verification Reconciliation) error
 	Execution(planID, deviceID string) apply.Journal
 	SaveReceipt(ctx context.Context, r Receipt) error
 }
@@ -140,7 +153,7 @@ type ReceiptReader interface {
 // This read-only lookup can precede a live baseline read. Deploy repeats the
 // check while holding the device lease before writing.
 func PreviousReview(ctx context.Context, journal ReceiptReader, review Review) (Receipt, bool, error) {
-	if review == nil || journal == nil {
+	if review == nil || journal == nil || !review.Digest().Valid() {
 		return Receipt{}, false, errors.New("deploy: journal and review required")
 	}
 	target, baseline, reviewed, wire := normalizeTarget(review.Target()), review.Baseline(), review.Digest(), review.Script().Commands
@@ -150,10 +163,10 @@ func PreviousReview(ctx context.Context, journal ReceiptReader, review Review) (
 	}
 	cmds := digest(wire)
 	id := apply.Identity{Device: target, PlanID: executionID(baseline, cmds), Baseline: baseline, PlanDigest: cmds}
-	return previous(ctx, journal, id, reviewed, wire, expected)
+	return previous(ctx, journal, id, reviewed, wire, expected, review.DeploymentProfile())
 }
 
-func previous(ctx context.Context, j ReceiptReader, id apply.Identity, review evidence.Digest, commands []change.Command, expected evidence.Digest) (Receipt, bool, error) {
+func previous(ctx context.Context, j ReceiptReader, id apply.Identity, review evidence.Digest, commands []change.Command, expected evidence.Digest, profile firemon.DeploymentProfile) (Receipt, bool, error) {
 	r, found, err := j.Receipt(ctx, id)
 	if err != nil || !found {
 		return r, found, err
@@ -176,7 +189,7 @@ func previous(ctx context.Context, j ReceiptReader, id apply.Identity, review ev
 	var outcome error
 	if rec := r.Reconciliation; rec != nil && rec.Attempt != "" && rec.Observed == expected && r.Persistence == Confirmed {
 		r.Readback, r.ReportUnconfirmed = Confirmed, false
-	} else if !r.persisted(commands, expected) {
+	} else if !r.persisted(commands, expected, profile) {
 		outcome = ErrUnconfirmedExecution
 	}
 	if r.Snapshot != Confirmed && (r.Snapshot != Skipped || r.SnapshotName != "") {
@@ -204,6 +217,22 @@ type Publication struct {
 	Index func(context.Context, *firemon.Firewall, string, time.Time, Phase) error
 }
 
+// A reviewed source must participate in the pending-write protocol. A
+// standalone review has no source and may opt in to publication.
+func (p *Publication) check(review Review) error {
+	snapshot, environment := review.RequiredPublication()
+	if snapshot == "" && environment == "" {
+		return nil
+	}
+	if p == nil || p.Begin == nil || p.Snapshot == nil || p.Name == "" {
+		return fmt.Errorf("%w: missing publication for the reviewed source", ErrReviewMismatch)
+	}
+	if snapshot != "" && p.Name != snapshot || environment != "" && (p.Environment != environment || p.Archive == nil) {
+		return fmt.Errorf("%w: publication differs from the reviewed source", ErrReviewMismatch)
+	}
+	return nil
+}
+
 // ErrUnconfirmedExecution reports an earlier attempt whose device outcome
 // needs reconciliation before another execution can be considered.
 var ErrUnconfirmedExecution = errors.New("deploy: previous execution needs reconciliation")
@@ -227,6 +256,9 @@ type progress struct {
 	plan        *checkedPlan
 	publication *Publication
 	begun       bool
+	// Local destination failures must not change the physical write outcome.
+	publicationErr error
+	checkpointErr  error
 }
 
 func (p *progress) Write(ctx context.Context, record apply.Record) error {
@@ -314,6 +346,7 @@ func (p *progress) candidatePhase(ctx context.Context, record apply.Record, atte
 		return Pending, nil
 	}
 	if err := p.transport.transaction.CheckClean(ctx); err != nil {
+		p.transport.candidateIssue = failure.Reason(err)
 		return Skipped, err
 	}
 	cfg, err := p.transport.Read(ctx)
@@ -400,7 +433,9 @@ func (p *progress) publish(ctx context.Context, persistence Phase) error {
 		// One destination can succeed before the other fails or the process
 		// stops. Checkpoint each outcome. Settlement retries this checkpoint.
 		if p.store != nil {
-			err = errors.Join(err, p.store.SaveReceipt(pctx, *r))
+			if saveErr := p.store.SaveReceipt(pctx, *r); saveErr != nil {
+				p.checkpointErr = errors.Join(p.checkpointErr, failure.Wrap(failure.CodeStorage, "deploy: publication checkpoint", saveErr))
+			}
 		}
 		return err
 	}
@@ -417,6 +452,9 @@ func (p *progress) publish(ctx context.Context, persistence Phase) error {
 
 // MatchesRecord checks the physical command journal against the portable approval.
 func MatchesRecord(review Review, rec apply.Record) bool {
+	if review == nil || !review.Digest().Valid() {
+		return false
+	}
 	id := rec.Identity
 	cmds := digest(review.Script().Commands)
 	to := review.Target()

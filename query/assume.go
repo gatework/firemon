@@ -15,19 +15,54 @@ var webPorts = traffic.PortService(traffic.ProtocolTCP, traffic.Port(80)).
 	Union(traffic.PortService(traffic.ProtocolTCP, traffic.Port(8080))).
 	Union(traffic.PortService(traffic.ProtocolTCP, traffic.Port(8443)))
 
-// conditionView settles a rule's user and URL-category criteria (ADR 0017).
-// They are matched against the request's users and categories when given.
-// A URL category never matches an identified application that is not web
-// traffic. Otherwise the rule is taken not to match and the path records
-// the premise. A rule with any other unresolved part is left as it is: a
-// possible match.
+// AssumedSelectors returns the rule's users and URL categories left
+// unspecified on this path. Call it for a rule from Decision.Conditional
+// to distinguish these premises from selectors the request settled.
+func (p *Path) AssumedSelectors(r *firemon.SecurityRule) (users, categories []string) {
+	if p.strict {
+		return nil, nil
+	}
+	conds := r.Spec().Conditions
+	if len(p.users) == 0 {
+		users = firemon.ConditionValues(conds, firemon.ConditionUser)
+	}
+	if len(p.urlCategories) == 0 {
+		categories = firemon.ConditionValues(conds, firemon.ConditionURLCategory)
+	}
+	return users, categories
+}
+
+// conditionView checks supplied users and URL categories in both modes.
+// Only an absent criterion can become a premise. An explicit category
+// takes precedence over an application inferred from ports (ADR 0017).
 func (e *Engine) conditionView(r *firemon.SecurityRule, p *Path, v view, named bool) view {
 	conds := r.Spec().Conditions
+	for _, c := range conds {
+		if len(c.Values) == 0 && (c.Kind == firemon.ConditionUser || c.Kind == firemon.ConditionURLCategory) {
+			// Raw text alone cannot establish whether a selector matches.
+			v.conditionUncertain = true
+			return v
+		}
+	}
 	users := firemon.ConditionValues(conds, firemon.ConditionUser)
 	cats := firemon.ConditionValues(conds, firemon.ConditionURLCategory)
-	if p.strict || (len(users) == 0 && len(cats) == 0) {
+	if len(users) == 0 && len(cats) == 0 {
 		return v
 	}
+	userMatch := e.userMatch(users, p.users)
+	if len(p.users) > 0 && userMatch == appliesNo {
+		return view{skip: true}
+	}
+	if len(cats) > 0 {
+		if len(p.urlCategories) > 0 && !anyFold(cats, p.urlCategories) {
+			return view{skip: true}
+		}
+		if named && (!p.AppInferred || len(p.urlCategories) == 0) && !e.webTraffic(p) {
+			return view{skip: true, appExcluded: true, bound: v.bound}
+		}
+	}
+	v.conditionUncertain = userMatch == appliesMaybe ||
+		len(users) > 0 && len(p.users) == 0 || len(cats) > 0 && len(p.urlCategories) == 0
 	settled := []firemon.IssueKind{firemon.IssueKindUser, firemon.IssueKindURLCategory}
 	if named {
 		settled = append(settled, firemon.IssueKindApplication)
@@ -35,44 +70,21 @@ func (e *Engine) conditionView(r *firemon.SecurityRule, p *Path, v view, named b
 	if p.Domain != "" {
 		settled = append(settled, firemon.IssueKindDestinationDomain)
 	}
-	userMatch := e.userMatch(users, p.users)
-	v.userUncertain = userMatch == appliesMaybe
-	if !r.DecidableWithout(settled...) {
+	if !v.conditionUncertain {
+		v.decidable = r.DecidableWithout(settled...)
 		return v
 	}
-	assumed := false
-	if len(cats) > 0 {
-		switch {
-		case named && !e.webTraffic(p):
-			return view{skip: true}
-		case len(p.urlCategories) == 0:
-			assumed = true
-		case !anyFold(cats, p.urlCategories):
-			return view{skip: true}
-		}
+	// Neither an ambiguous identity nor a missing selector on an earlier
+	// deny for a named destination can be dismissed under a premise.
+	if p.strict || userMatch == appliesMaybe || p.Domain != "" && r.Action() == firemon.ActionDeny {
+		return v
 	}
-	if len(users) > 0 {
-		switch {
-		case v.userUncertain:
-			return v
-		case len(p.users) == 0:
-			assumed = true
-		case userMatch == appliesNo:
-			return view{skip: true}
-		}
+	if p.Domain == "" {
+		settled = append(settled, firemon.IssueKindDomain, firemon.IssueKindDestinationDomain)
 	}
-	if assumed {
-		if p.Domain != "" && r.Action() == firemon.ActionDeny {
-			// An absent identity or category cannot clear an earlier deny
-			// when checking access to a named destination.
-			v.decidable, v.certain = false, traffic.Space{}
-			return v
-		}
+	if r.DecidableWithout(settled...) {
 		return view{skip: true, assumed: true, bound: v.bound}
 	}
-	// Every criterion holds: the rule is exact on this target, unless the
-	// application or domain view left it undecidable for other reasons.
-	v.decidable = v.decidable || r.DecidableWithout(settled...)
 	return v
 }
 
@@ -137,20 +149,24 @@ func anyFold(values, wanted []string) bool {
 	})
 }
 
-// settledKinds are the issue kinds a premise settles on an address target:
-// domain names a rule may resolve to, users and URL categories, and
-// applications when the target is identified.
-func (e *Engine) settledKinds(named bool) []firemon.IssueKind {
-	out := []firemon.IssueKind{firemon.IssueKindDomain, firemon.IssueKindDestinationDomain, firemon.IssueKindUser, firemon.IssueKindURLCategory}
-	if named {
-		out = append(out, firemon.IssueKindApplication)
+// addressView restores definite address membership after all narrowing
+// criteria have matched this target. A positive name can add addresses,
+// but a negated name or a separate domain criterion can remove them.
+func addressView(v view, r *firemon.SecurityRule, named, assume bool) view {
+	if v.decidable || v.conditionUncertain {
+		return v
 	}
-	return out
-}
-
-// byDomain reports a rule with domain names among its operands.
-func byDomain(r *firemon.SecurityRule) bool {
-	return slices.ContainsFunc(r.Issues(), func(is firemon.Issue) bool {
-		return is.Kind == firemon.IssueKindDomain || is.Kind == firemon.IssueKindDestinationDomain
-	})
+	settled := []firemon.IssueKind{firemon.IssueKindUser, firemon.IssueKindURLCategory, firemon.IssueKindDomain, firemon.IssueKindDestinationDomain}
+	if named {
+		settled = append(settled, firemon.IssueKindApplication)
+	}
+	spec := r.Spec()
+	if spec.NegateSource || spec.NegateDestination || !r.DecidableWithout(settled...) {
+		return v
+	}
+	if !slices.ContainsFunc(spec.Conditions, func(c firemon.Condition) bool { return c.Kind == firemon.ConditionDomain }) {
+		v.certain = v.match
+	}
+	v.domainPremise = assume
+	return v
 }

@@ -118,29 +118,52 @@ func (c *Client) Collect(ctx context.Context, t vendor.Target) (vendor.Snapshot,
 	if err := c.verify(ctx, t); err != nil {
 		return vendor.Snapshot{}, err
 	}
+	return c.collectVerified(ctx, t, false)
+}
+
+// The account has already been checked. During preflight read the table
+// about to change last, so no second, unchecked lookup can pick the target.
+func (c *Client) collectVerified(ctx context.Context, t vendor.Target, bookLast bool) (vendor.Snapshot, error) {
 	snap := vendor.Snapshot{Target: t}
+	if err := c.protection(ctx, &snap); err != nil {
+		return vendor.Snapshot{}, err
+	}
 	var err error
-	snap.Rules, err = c.rules(ctx, t)
-	if err != nil {
-		return vendor.Snapshot{}, err
-	}
-	rows, err := (pageList{"DescribeAddressBook", "Acls", "GroupUuid", false}).all(ctx, c.read, fields{})
-	if err != nil {
-		return vendor.Snapshot{}, err
-	}
-	for _, row := range rows {
-		b, err := book(row)
+	if bookLast {
+		snap.Rules, err = c.rules(ctx, t)
 		if err != nil {
 			return vendor.Snapshot{}, err
 		}
-		snap.Books = append(snap.Books, b)
 	}
-	if err := c.protection(ctx, &snap); err != nil {
+	snap.Books, err = c.books(ctx)
+	if err != nil {
 		return vendor.Snapshot{}, err
+	}
+	if !bookLast {
+		snap.Rules, err = c.rules(ctx, t)
+		if err != nil {
+			return vendor.Snapshot{}, err
+		}
 	}
 	snap.Complete = true
 	snap.ObservedAt = time.Now().UTC()
 	return snap, nil
+}
+
+func (c *Client) books(ctx context.Context) ([]vendor.Book, error) {
+	rows, err := (pageList{"DescribeAddressBook", "Acls", "GroupUuid", false}).all(ctx, c.read, fields{})
+	if err != nil {
+		return nil, err
+	}
+	var books []vendor.Book
+	for _, row := range rows {
+		b, err := book(row)
+		if err != nil {
+			return nil, err
+		}
+		books = append(books, b)
+	}
+	return books, nil
 }
 
 func ruleScope(t vendor.Target) (string, fields) {

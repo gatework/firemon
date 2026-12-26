@@ -44,6 +44,7 @@ type evaluator struct {
 // evaluate runs ordered first-match over p.Policy and fills its decisions
 // and verdict.
 func (e *Engine) evaluate(ctx context.Context, p *Path, at time.Time) {
+	e.recordDNS(p)
 	if len(e.gaps) > 0 {
 		p.Incomplete, p.Verdict = true, VerdictIndeterminate
 		p.Decisions = []Decision{{Outcome: OutcomeUnknown, Space: traffic.NewRegion(p.Policy)}}
@@ -97,9 +98,6 @@ func (ev *evaluator) reaches(s traffic.Space) bool {
 func (e *Engine) apply(ev *evaluator, r *firemon.SecurityRule, at time.Time) {
 	p := ev.path
 	applies := zoneApplicability(r, p.From, p.To)
-	if p.AppInferred && !p.AppDecisive && applies != appliesNo && len(r.Applications()) > 0 && ev.reaches(r.Bound()) {
-		p.AppDecisive = true
-	}
 	if e.inactive(r, at) {
 		if applies != appliesNo && e.offSchedule(r, at) {
 			// Inactive now, active at other times: the result holds at the
@@ -114,6 +112,9 @@ func (e *Engine) apply(ev *evaluator, r *firemon.SecurityRule, at time.Time) {
 		return
 	}
 	v := e.ruleView(r, p)
+	if p.AppInferred && !p.AppDecisive && (v.appExcluded || !v.skip && (len(r.Applications()) > 0 || r.DefaultPorts())) && ev.reaches(v.bound) {
+		p.AppDecisive = true
+	}
 	switch {
 	case v.skip:
 		if v.assumed {

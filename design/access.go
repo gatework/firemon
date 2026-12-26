@@ -26,12 +26,9 @@ func (p *Planner) ObserveAccess(ctx context.Context, intent Intent) (policy *que
 	if why := p.normalizeExpiry(&intent, at); why != "" {
 		return nil, "", errors.New(why)
 	}
-	if intent.Schedule != "" && !hasSchedule(p.fw, intent.Schedule) {
-		return nil, "", fmt.Errorf("unknown schedule %q", intent.Schedule)
-	}
-	window, _, why := p.temporary(intent, at)
-	if why != "" {
-		return nil, "", errors.New(why)
+	window, _, err := p.temporary(intent, at)
+	if err != nil {
+		return nil, "", err
 	}
 	if intent.NAT == nil || intent.NAT.Mode == NATModeUnset {
 		policy, err = p.engine(p.fw, window).QueryContext(ctx, window.proofRequest(at))
@@ -58,7 +55,7 @@ func (p *Planner) ObserveAccess(ctx context.Context, intent Intent) (policy *que
 // holds: each zone pair the plan opened permits what it opened and keeps
 // its conflicts closed, and a full proof needs the whole request allowed.
 // The planner must be built on after; at is the instant of the proof.
-func (p *Planner) verifyAccess(ctx context.Context, after *firemon.Firewall, claim accessProof, at time.Time) error {
+func (p *Planner) verifyAccess(ctx context.Context, after *firemon.Firewall, claim accessProof, at time.Time, parts []planPart) error {
 	res, err := p.engine(after, claim.intent).QueryContext(ctx, claim.intent.proofRequest(at))
 	if err != nil {
 		return err
@@ -69,5 +66,8 @@ func (p *Planner) verifyAccess(ctx context.Context, after *firemon.Firewall, cla
 	if claim.full && res.Verdict != query.VerdictAllowed {
 		return fmt.Errorf("%w: request is no longer fully permitted", ErrPlanChanged)
 	}
-	return checkAccessGaps(res, claim.opened)
+	if err := checkAccessGaps(res, claim.opened); err != nil {
+		return err
+	}
+	return checkClientScope(ctx, after, claim.opened, at, parts)
 }

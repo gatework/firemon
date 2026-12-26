@@ -7,6 +7,7 @@ import (
 	"net/netip"
 
 	"github.com/gatework/firemon/adapter/netconnector"
+	"github.com/gatework/firemon/configuration"
 	"github.com/gatework/firemon/internal/bootstrap"
 	"github.com/gatework/firemon/internal/workflow"
 	"github.com/gatework/netops/cache"
@@ -36,12 +37,11 @@ func (o *options) fixedMembers() ([]snapshot.Member, error) {
 	return rows, nil
 }
 
-func (o *options) readMember(ctx context.Context, host netip.Addr) (workflow.Loaded, bootstrap.Platform, error) {
+func readFixedMember(ctx context.Context, host netip.Addr, m *configuration.Member) (workflow.Loaded, bootstrap.Platform, error) {
 	if err := ctx.Err(); err != nil {
 		return workflow.Loaded{}, bootstrap.Platform{}, err
 	}
-	m, ok := o.pinned.MemberByHost(host)
-	if !ok || m.Config == nil {
+	if m.Config == nil {
 		return workflow.Loaded{}, bootstrap.Platform{}, fmt.Errorf("快照缺少 %s 可解析的配置", host)
 	}
 	return workflow.Loaded{Raw: m.Raw, Host: m.Device.Mgmt.String(), Config: m.Config, Firewall: m.Firewall, Evidence: m.Evidence}, m.Platform, nil
@@ -59,7 +59,8 @@ func (o *options) loadFixed(ctx context.Context) (workflow.Loaded, bootstrap.Pla
 		return loaded, p, d, &usageError{errors.New("匹配多台防火墙，请用 --select 或 --host 选择一台")}
 	}
 	m := rows[0]
-	loaded, p, err = o.readMember(ctx, m.Device.Mgmt)
+	pinned, _ := o.pinned.MemberByHost(m.Device.Mgmt)
+	loaded, p, err = readFixedMember(ctx, m.Device.Mgmt, &pinned)
 	if err == nil {
 		d = m.Device
 		row := fixedEvidence(o.fixedSet, m, loaded)

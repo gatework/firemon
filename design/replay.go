@@ -2,9 +2,12 @@ package design
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/netip"
+	"reflect"
 	"slices"
 	"time"
 
@@ -16,6 +19,26 @@ import (
 // configuration differs from what the planner verified.
 var ErrPlanChanged = errors.New("design: plan differs from its verified scope")
 
+// A temporary add and delete can leave the same final fingerprint. Retain
+// each operation independently of the exported changes, including its type
+// because inverse changes can have identical JSON representations.
+type changeSnapshot struct {
+	kind reflect.Type
+	data [sha256.Size]byte
+}
+
+func snapshotChanges(changes []Change) ([]changeSnapshot, error) {
+	out := make([]changeSnapshot, len(changes))
+	for i, ch := range changes {
+		data, err := json.Marshal(ch)
+		if err != nil {
+			return nil, fmt.Errorf("design: record change %d: %w", i+1, err)
+		}
+		out[i] = changeSnapshot{kind: reflect.TypeOf(ch), data: sha256.Sum256(data)}
+	}
+	return out, nil
+}
+
 // planPart binds the result of one planning operation to its baseline and
 // request. A later part may rely on objects or rules created by an earlier one.
 type planPart struct {
@@ -24,6 +47,8 @@ type planPart struct {
 	intent         Intent
 	before, after  string
 	verified       bool
+	status         Status
+	bypassed       []string
 	nat            *NATIntent
 	addedNAT       string
 	staticBefore   *firemon.Firewall
@@ -34,11 +59,13 @@ type accessProof struct {
 	intent Intent
 	opened []accessGap
 	full   bool
+	after  string
 }
 
 func (p *Plan) recordPart(planner *Planner, in Intent, at time.Time) error {
 	fw := planner.fw
 	claim := planPart{at: at, groupThreshold: planner.threshold, intent: cloneIntent(in), before: fw.Fingerprint(), after: fw.Fingerprint(), verified: p.Verified}
+	claim.status, claim.bypassed = p.Status, slices.Clone(p.Bypassed)
 	if p.Verified && p.NAT != nil && (p.NAT.Status == NATStatusAdded || p.NAT.Status == NATStatusSatisfied) {
 		nat := *in.NAT
 		// Keep the address chosen during planning, including an automatically
@@ -61,13 +88,24 @@ func (p *Plan) recordPart(planner *Planner, in Intent, at time.Time) error {
 	}
 	if len(p.Changes) > 0 {
 		claim.after = ""
-		if p.Verified {
+		// The final access proof already compiled these exact changes.
+		// NAT can prepend changes after that proof, so replay it in full.
+		if p.Verified && p.NAT == nil && len(p.access) == 1 && p.access[0].after != "" {
+			claim.after = p.access[0].after
+		} else if p.Verified {
 			after, err := p.ApplyTo(fw)
 			if err != nil {
 				return err
 			}
 			claim.after = after.Fingerprint()
 		}
+	}
+	if p.Verified {
+		approved, err := snapshotChanges(p.Changes)
+		if err != nil {
+			return err
+		}
+		p.approved = approved
 	}
 	p.parts = []planPart{claim}
 	return nil
@@ -192,34 +230,66 @@ func (p *Plan) VerifyBefore(fw *firemon.Firewall, at time.Time) error {
 
 // VerifyBeforeContext checks the plan against fw and supports cancellation of cleanup proofs.
 func (p *Plan) VerifyBeforeContext(ctx context.Context, fw *firemon.Firewall, at time.Time) error {
+	_, err := p.ApplyVerifiedContext(ctx, fw, at)
+	return err
+}
+
+// ApplyVerifiedContext replays the recorded proof against fw and returns the
+// verified result. Call Ready separately to require a complete deployable plan.
+func (p *Plan) ApplyVerifiedContext(ctx context.Context, fw *firemon.Firewall, at time.Time) (*firemon.Firewall, error) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return nil, err
 	}
-	if p.Kind == PlanKindCleanup && p.cleanup != nil && fw.Fingerprint() == p.Baseline {
-		after, err := p.ApplyTo(fw)
-		if err != nil {
-			return err
-		}
-		if err := p.VerifyResultContext(ctx, after, at); err != nil {
-			return err
-		}
-		return p.cleanup.verify(ctx, fw, after, at)
+	if p == nil || fw == nil || p.Baseline != fw.Fingerprint() || p.VirtualSystem != fw.VirtualSystem() {
+		return nil, ErrPlanChanged
 	}
-	if p.Kind != PlanKindAccess || len(p.parts) == 0 || p.Baseline != fw.Fingerprint() || !sameIntent(p.Intent, p.parts[0].intent) {
+	if err := p.validateScope(); err != nil {
+		return nil, err
+	}
+	after, err := p.ApplyTo(fw)
+	if err != nil {
+		return nil, err
+	}
+	if err := p.verifyResult(ctx, after, at); err != nil {
+		return nil, err
+	}
+	if p.cleanup != nil {
+		if err := p.cleanup.verify(ctx, fw, after, at); err != nil {
+			return nil, err
+		}
+	}
+	return after, nil
+}
+
+func (p *Plan) validateScope() error {
+	current, err := snapshotChanges(p.Changes)
+	if err != nil || !slices.Equal(current, p.approved) {
+		return fmt.Errorf("%w: change sequence", ErrPlanChanged)
+	}
+	if p.cleanup != nil {
+		if p.Kind != PlanKindCleanup || p.Status != StatusChange || p.Baseline != p.cleanup.baseline || len(p.parts) != 0 {
+			return ErrPlanChanged
+		}
+		return nil
+	}
+	if p.Kind != PlanKindAccess || len(p.parts) == 0 || !sameIntent(p.Intent, p.parts[0].intent) {
 		return ErrPlanChanged
 	}
+	var status Status
+	var bypassed []string
 	next := p.Baseline
 	for _, part := range p.parts {
 		if !part.verified || part.before != next || part.after == "" {
 			return fmt.Errorf("%w: request parts have different baselines", ErrPlanChanged)
 		}
+		status = max(status, part.status)
+		bypassed = appendBypassed(bypassed, part.bypassed)
 		next = part.after
 	}
-	after, err := p.ApplyTo(fw)
-	if err != nil {
-		return err
+	if status != p.Status || !slices.Equal(bypassed, p.Bypassed) {
+		return fmt.Errorf("%w: changed status or bypassed deny rules", ErrPlanChanged)
 	}
-	return p.VerifyResultContext(ctx, after, at)
+	return nil
 }
 
 // VerifyResult checks the observed final configuration and each proved scope.
@@ -229,6 +299,20 @@ func (p *Plan) VerifyResult(after *firemon.Firewall, at time.Time) error {
 
 // VerifyResultContext checks the observed configuration, stopping between policy proofs on cancellation.
 func (p *Plan) VerifyResultContext(ctx context.Context, after *firemon.Firewall, at time.Time) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if p == nil || after == nil || p.VirtualSystem != after.VirtualSystem() {
+		return ErrPlanChanged
+	}
+	if err := p.validateScope(); err != nil {
+		return err
+	}
+	return p.verifyResult(ctx, after, at)
+}
+
+// Both callers have validated the approved operations and the baseline chain.
+func (p *Plan) verifyResult(ctx context.Context, after *firemon.Firewall, at time.Time) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -246,7 +330,7 @@ func (p *Plan) VerifyResultContext(ctx context.Context, after *firemon.Firewall,
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := planner.verifyAccess(ctx, after, claim, at); err != nil {
+		if err := planner.verifyAccess(ctx, after, claim, at, p.parts); err != nil {
 			return err
 		}
 	}
@@ -262,6 +346,9 @@ func (p *Plan) VerifyResultContext(ctx context.Context, after *firemon.Firewall,
 }
 
 func (part planPart) verifyResult(ctx context.Context, p *Planner, at time.Time) error {
+	if err := validateSchedule(p.fw, part.intent.Schedule, at); err != nil {
+		return fmt.Errorf("%w: %w", ErrPlanChanged, err)
+	}
 	if !part.intent.Until.IsZero() && !at.Before(part.intent.Until) {
 		return fmt.Errorf("%w: access expired", ErrPlanChanged)
 	}
@@ -291,66 +378,6 @@ func (part planPart) verifyNAT(ctx context.Context, p *Planner, at time.Time) er
 		return nil
 	}
 	return n.verifyMappingScope(ctx, part.staticBefore, p.fw, part.addedNAT, at)
-}
-
-type cleanupProof struct {
-	findings []string
-	at       time.Time
-	expected string
-	verify   func(context.Context, *firemon.Firewall, *firemon.Firewall, time.Time) error
-}
-
-// CleanupSelection returns the finding IDs and observation time used to reproduce a cleanup.
-func (p *Plan) CleanupSelection() ([]string, time.Time) {
-	if p.cleanup == nil {
-		return nil, time.Time{}
-	}
-	return slices.Clone(p.cleanup.findings), p.cleanup.at
-}
-
-// NewCleanupPlan verifies cleanup changes and binds the result to both the
-// expected configuration and the policy comparison used by convergence.
-func NewCleanupPlan(fw *firemon.Firewall, changes []Change, at time.Time, verify func(before, after *firemon.Firewall, at time.Time) error, findings ...string) (*Plan, error) {
-	if verify == nil {
-		return nil, fmt.Errorf("%w: missing cleanup verification", ErrPlanChanged)
-	}
-	return NewCleanupPlanContext(context.Background(), fw, changes, at, func(_ context.Context, before, after *firemon.Firewall, at time.Time) error {
-		return verify(before, after, at)
-	}, findings...)
-}
-
-// NewCleanupPlanContext checks the initial cleanup with ctx. Subsequent baseline
-// checks pass the context of the new operation to the retained comparison.
-func NewCleanupPlanContext(ctx context.Context, fw *firemon.Firewall, changes []Change, at time.Time, verify func(context.Context, *firemon.Firewall, *firemon.Firewall, time.Time) error, findings ...string) (*Plan, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	p := &Plan{Kind: PlanKindCleanup, Baseline: fw.Fingerprint(), VirtualSystem: fw.VirtualSystem(), Status: StatusChange, Changes: changes}
-	if gaps := fw.EvaluationGaps(); len(gaps) > 0 {
-		p.Status, p.Changes, p.VerifyError = StatusIndeterminate, nil, gaps[0].Reason
-		return p, nil
-	}
-	if verify == nil {
-		return nil, fmt.Errorf("%w: missing cleanup verification", ErrPlanChanged)
-	}
-	if len(changes) == 0 {
-		p.Status, p.Verified = StatusNoChange, true
-		return p, nil
-	}
-	// A failed proof is part of the plan, not an error: the plan is
-	// returned unverified with the reason.
-	after, err := p.ApplyTo(fw)
-	if err == nil {
-		err = verify(ctx, fw, after, at)
-	}
-	if cancelErr := ctx.Err(); cancelErr != nil {
-		return nil, cancelErr
-	}
-	if err == nil {
-		p.cleanup = &cleanupProof{findings: slices.Clone(findings), at: at, expected: after.Fingerprint(), verify: verify}
-	}
-	p.Verified, p.VerifyError = err == nil, errorText(err)
-	return p, nil
 }
 
 func errorText(err error) string {

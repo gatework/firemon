@@ -13,7 +13,7 @@ func TestCloudDiscoveryUnknownTargetsKeepOriginalMatrix(t *testing.T) {
 	args := []string{"search", "--topology", "../../testdata/cloudfw/topology.yaml", "--offline",
 		"--src", "192.0.2.44,192.0.2.45", "--dst", "203.0.113.80,a.example.org,b.example.org", "--service", "app:ssh"}
 	code, out, diag := runEnv(t, env, "", args...)
-	if code != 4 || !strings.Contains(out, "待确认范围") || !strings.Contains(out, "a.example.org") || strings.Contains(out, "访问判定") {
+	if code != 4 || !strings.Contains(out, "待确认范围") || !strings.Contains(out, "a.example.org") || !strings.Contains(out, "访问判定") {
 		t.Fatalf("exit %d\n%s\n%s", code, out, diag)
 	}
 	check := func(page string, want int) {
@@ -97,4 +97,13 @@ func TestSearchDiscoversCloudFromProtectedAssets(t *testing.T) {
 	}
 	run(0, "云观测", "cache", "import", second, "--cloud-target", "second")
 	run(4, "多张策略表", query...)
+}
+
+func TestCloudDiscoveryPreservesIndependentTargets(t *testing.T) {
+	t.Parallel()
+	env := map[string]string{"GATEWORK_DATA_HOME": t.TempDir(), "HOME": t.TempDir()}
+	code, out, diag := runEnv(t, env, "", "search", "--topology", "../../testdata/cloudfw/topology.yaml", "--offline", "--src", "192.0.2.44", "--dst", "203.0.113.80", "--service", "443,app:ssh", "--flow-page", "1")
+	if code != 4 || !strings.Contains(out, "本页 1 对") || !strings.Contains(out, "tcp/443  需确认") || !strings.Contains(out, "应用 ssh  需确认") || strings.Contains(out, "tcp/443（应用 ssh）") {
+		t.Fatalf("mixed discovery: exit %d, %s%s", code, out, diag)
+	}
 }

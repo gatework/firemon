@@ -7,14 +7,15 @@ import (
 
 // trafficFlags describe the traffic in a direct deployment request.
 type trafficFlags struct {
-	src, dst, service string
-	fromZone, toZone  string
-	vr                string
+	src, dst, service, application string
+	fromZone, toZone               string
+	vr                             string
 }
 
 func (t *trafficFlags) register(cmd *cobra.Command) {
 	f := cmd.Flags()
 	bindFlowFlags(cmd, &t.src, &t.dst, &t.service)
+	f.StringVar(&t.application, "application", "", "限制端口上的具体应用")
 	f.StringVar(&t.fromZone, "from-zone", "", "入站安全区域，透明转发或路由无法定位时指定")
 	f.StringVar(&t.toZone, "to-zone", "", "出站安全区域，透明转发或路由无法定位时指定")
 	f.StringVar(&t.vr, "virtual-router", "", "虚拟路由器（默认使用厂商默认值）")

@@ -64,7 +64,7 @@ type recipe struct {
 func (*recipe) Kind() change.Kind { return kind }
 
 func (r *recipe) Validate() error {
-	if r == nil || !r.Vendor.Valid() || !r.Expected.Valid() {
+	if r == nil || platform.DeploymentFor(r.Vendor).Platform == "" || !r.Expected.Valid() {
 		return fmt.Errorf("%w: invalid vendor or expected fingerprint", ErrReview)
 	}
 	if r.Model <= 0 || r.Model > firemon.ModelVersion {
@@ -159,7 +159,8 @@ func sameScript(a, b change.Script) bool {
 // Firemon addresses and leases a member by its management address.
 func physicalTarget(target device.Device, vendor firemon.Vendor) bool {
 	target = target.Normalize()
-	return target.Mgmt.IsValid() && target.ID == firemon.ManagementID(target.Mgmt) && target.Platform == vendor.PlatformKey()
+	key := platform.DeploymentFor(vendor).Platform
+	return key != "" && target.Mgmt.IsValid() && target.ID == firemon.ManagementID(target.Mgmt) && target.Platform == key
 }
 
 func (r *recipe) prove(ctx context.Context, m model, at time.Time) (*design.Plan, design.Script, error) {
@@ -330,16 +331,38 @@ func (d *Document) ObservationSource() Source {
 }
 
 // Digest identifies the exact approved envelope.
-func (d *Document) Digest() evidence.Digest { return d.digest }
+func (d *Document) Digest() evidence.Digest {
+	if d == nil {
+		return ""
+	}
+	return d.digest
+}
 
 // Vendor identifies the parser required by the reviewed plan.
 func (d *Document) Vendor() firemon.Vendor { return d.recipe.Vendor }
 
+// DeploymentProfile derives device behavior from the reviewed vendor. No
+// transport capability or transaction boundary is trusted from the wire.
+func (d *Document) DeploymentProfile() firemon.DeploymentProfile {
+	if d == nil || d.recipe == nil {
+		return firemon.DeploymentProfile{}
+	}
+	return platform.DeploymentFor(d.recipe.Vendor)
+}
+
 // ModelVersion reports the interpretation used when the plan was reviewed.
-func (d *Document) ModelVersion() int { return d.recipe.Model }
+func (d *Document) ModelVersion() int {
+	if d == nil || d.recipe == nil {
+		return 0
+	}
+	return d.recipe.Model
+}
 
 // CheckModel requires a review under the current policy interpretation.
 func (d *Document) CheckModel() error {
+	if d == nil || d.plan == nil || d.recipe == nil || !d.digest.Valid() {
+		return ErrReview
+	}
 	if model := d.ModelVersion(); model != firemon.ModelVersion {
 		return fmt.Errorf("%w: reviewed with %d, current %d", ErrModelVersion, model, firemon.ModelVersion)
 	}

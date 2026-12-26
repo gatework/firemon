@@ -2,8 +2,10 @@ package firemon_test
 
 import (
 	"encoding/json"
+	"errors"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
@@ -64,6 +66,29 @@ func TestConfig_RejectsUnknownEnum(t *testing.T) {
 	}
 }
 
+func TestCompile_InvalidConfigReturnsError(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		change func(*firemon.Config)
+	}{
+		{"address stage", func(c *firemon.Config) { c.Semantics.PolicyDestination = 255 }},
+		{"NAT order", func(c *firemon.Config) { c.Semantics.NATOrder = 255 }},
+		{"rule action", func(c *firemon.Config) { c.Rules[0].Action = 255 }},
+		{"zone scope", func(c *firemon.Config) { c.Rules[0].Scope = 255 }},
+		{"invalid time", func(c *firemon.Config) { c.Rules[0].Window.End = time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := sampleConfig()
+			tc.change(cfg)
+			if fw, err := firemon.Compile(cfg); fw != nil || !errors.Is(err, firemon.ErrInvalidConfig) {
+				t.Fatalf("invalid SDK config returned a firewall or unclassified error: %v", err)
+			}
+		})
+	}
+}
+
 func TestCompiledConfigOwnsApplicationGroupsAndSource(t *testing.T) {
 	t.Parallel()
 	cfg := sampleConfig()
@@ -90,5 +115,20 @@ func TestCompiledConfigOwnsApplicationGroupsAndSource(t *testing.T) {
 	rebuilt, err := firemon.Compile(snapshot)
 	if err != nil || rebuilt.Fingerprint() != fw.Fingerprint() {
 		t.Fatal("reading configuration changed the baseline")
+	}
+}
+
+func TestConfig_HandlingIsSnapshotOwned(t *testing.T) {
+	t.Parallel()
+	cfg := sampleConfig()
+	cfg.Rules[0].Handling = []string{"original"}
+	fw, err := firemon.Compile(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Rules[0].Handling[0] = "caller"
+	fw.Config().Rules[0].Handling[0] = "copy"
+	if got := fw.Rules()[0].Spec().Handling[0]; got != "original" {
+		t.Errorf("compiled handling changed to %q", got)
 	}
 }

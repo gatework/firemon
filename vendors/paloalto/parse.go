@@ -16,6 +16,20 @@ import (
 // DefaultVirtualRouter is the PAN-OS virtual router present on every device.
 const DefaultVirtualRouter = "default"
 
+// VersionCommand reads the software version omitted by set-format output.
+const VersionCommand = "show system info"
+
+// WithVersion prepends only the first non-empty software version reported
+// by VersionCommand. An unavailable version leaves the configuration intact.
+func WithVersion(text, info string) string {
+	for line := range strings.SplitSeq(info, "\n") {
+		if v, ok := strings.CutPrefix(strings.TrimSpace(line), "sw-version:"); ok && strings.TrimSpace(v) != "" {
+			return "sw-version: " + strings.TrimSpace(v) + "\n" + text
+		}
+	}
+	return text
+}
+
 // ErrMultipleVirtualSystems reports a backup that needs a separate policy export per virtual system.
 var ErrMultipleVirtualSystems = errors.New("paloalto: multiple virtual systems require separate configuration exports")
 
@@ -50,7 +64,8 @@ func IsConfigLine(line string) bool {
 	root, _, _ := strings.Cut(strings.TrimSpace(path), " ")
 	switch root {
 	case "deviceconfig", "rulebase", "shared", "vsys", "network", "zone", "address", "address-group",
-		"service", "service-group", "schedule", "mgt-config", "device-group", "template", "external-list", "region":
+		"service", "service-group", "schedule", "mgt-config", "device-group", "template", "external-list", "region",
+		"application-group", "application-filter":
 		return true
 	}
 	return false
@@ -162,6 +177,7 @@ func (p *Parser) parseViews(ctx context.Context, text string, single bool) ([]*f
 
 func (s *state) parseView(ctx context.Context, vsys string, local map[firemon.ObjectRef]bool, stmts []statement, strays []parse.Line) (*firemon.Config, error) {
 	s.cfg.Declarations = &firemon.Declarations{VirtualSystem: cmp.Or(vsys, "vsys1")}
+	var groups applicationGroups
 	shared := make(map[firemon.ObjectRef]int)
 	ports := make(map[string]servicePorts)
 	badService := make(map[string]bool)
@@ -170,6 +186,9 @@ func (s *state) parseView(ctx context.Context, vsys string, local map[firemon.Ob
 			return nil, err
 		}
 		if name := st.virtualSystem(); name != "" && name != vsys {
+			continue
+		}
+		if groups.read(st) {
 			continue
 		}
 		ref, attrs, inherited := st.object()
@@ -203,6 +222,7 @@ func (s *state) parseView(ctx context.Context, vsys string, local map[firemon.Ob
 		}
 		s.cfg.Diagnostics = append(s.cfg.Diagnostics, firemon.Diagnostic{Line: l.Number, Text: strings.TrimSpace(l.Text), Reason: "not a set statement"})
 	}
+	s.cfg.ApplicationGroups = groups.effective(s)
 	cfg := s.finish()
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -272,6 +292,7 @@ func newState(loc *time.Location) *state {
 				NATOrder:             firemon.NATOrderSingle,
 				PortServicesOnly:     true,
 				IPv4InIPv6Selectors:  true,
+				DeviceResolvedFQDN:   true,
 				KnownUser:            "known-user",
 				UnknownUser:          "unknown",
 			},
@@ -451,8 +472,9 @@ func (p *Parser) applications() firemon.ServiceBook {
 // Capabilities describes what PAN-OS configurations express.
 func Capabilities() firemon.Capabilities {
 	return firemon.Capabilities{
+		LogForwarding:   true,
 		NegateAddresses: true, NATZones: true, RuleTypes: true, ApplicationDefault: true, DynamicAddressGroups: true,
-		DiscardRoutes: true, MinuteSchedules: true, PerRulePolicyRouteID: pbfPolicyID, SymmetricReturn: true,
+		DiscardRoutes: true, MinuteSchedules: true, PerRulePolicyRouteID: pbfPolicyID, PolicyRouteActions: true, SymmetricReturn: true,
 		ApplicationAlias: applicationAlias, ServiceApplication: serviceApplication, MaxNameLength: maxNameLength,
 	}
 }

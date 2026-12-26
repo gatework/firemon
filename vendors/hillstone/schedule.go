@@ -43,7 +43,11 @@ func (s *state) schedule(b block, head *words) {
 			sch.Recurrences = append(sch.Recurrences, rs...)
 		case "description":
 			sch.Description = w.next()
+		case "":
+			continue
 		default:
+			s.diagnose(l, "unsupported schedule attribute")
+			sch.Unsupported = strings.TrimSpace(l.Text)
 			continue
 		}
 		s.mark(l)
@@ -68,7 +72,7 @@ func (s *state) absolute(w *words) (firemon.TimeWindow, bool) {
 		}
 		*target = t
 	}
-	return win, !win.End.IsZero()
+	return win, !win.End.IsZero() && win.Start.Before(win.End)
 }
 
 // dateTime parses "M/D/YYYY [HH:MM[:SS]]" in the device time zone.

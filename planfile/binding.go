@@ -34,6 +34,35 @@ func (b Binding) Equal(other Binding) bool {
 	return e1 == nil && e2 == nil && bytes.Equal(left, right)
 }
 
+// CheckTarget preserves the inventory identity used for authorization.
+// Portable reviews without a source allow a local inventory alias.
+func (d *Document) CheckTarget(target device.Device) error {
+	if err := d.CheckModel(); err != nil {
+		return err
+	}
+	target = target.Normalize()
+	if target.Mgmt != d.Target().Mgmt.Unmap() || target.Platform != d.Target().Platform {
+		return ErrReview
+	}
+	if b := d.recipe.Binding; b != nil {
+		want := Binding{Target: b.Target.Normalize()}
+		if !want.Equal(Binding{Target: target}) {
+			return ErrReview
+		}
+	}
+	if s := d.recipe.Source; s.Environment != "" && (s.Member != target.ID || s.View != target.Labels["view"]) {
+		return ErrReview
+	}
+	return nil
+}
+
+// RequiredPublication names the query sources that an execution must
+// invalidate and refresh. A bound environment manages its own snapshots.
+func (d *Document) RequiredPublication() (snapshot, environment string) {
+	s := d.ObservationSource()
+	return s.Snapshot, s.Environment
+}
+
 // Source returns the authenticated inventory binding of an environment-issued plan.
 // Earlier portable approvals contain only the physical target.
 func (d *Document) Source() (Binding, bool) {

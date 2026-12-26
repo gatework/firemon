@@ -17,7 +17,7 @@ import (
 // baseline so deployment can detect configuration drift.
 func (fw *Firewall) Fingerprint() string { return fw.fingerprint }
 
-func fingerprint(cfg *Config) string {
+func fingerprint(cfg *Config) (string, error) {
 	// Sorting changes only the order of top-level entries. Keep rules and
 	// nested values read-only and copy only the slices we rearrange.
 	c := *cfg
@@ -67,11 +67,10 @@ func fingerprint(cfg *Config) string {
 	})
 	raw, err := json.Marshal(&c)
 	if err != nil {
-		// Config holds only marshalable values; failure is a programming defect.
-		panic("firemon: fingerprint: " + err.Error())
+		return "", err
 	}
 	sum := sha256.Sum256(raw)
-	return hex.EncodeToString(sum[:])
+	return hex.EncodeToString(sum[:]), nil
 }
 
 func sortedForFingerprint[T any](values []T, compare func(T, T) int) []T {

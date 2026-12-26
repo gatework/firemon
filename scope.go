@@ -16,3 +16,19 @@ type Scope struct {
 	Users            []string
 	URLCategories    []string
 }
+
+// ServiceTarget is one service optionally constrained by an application.
+// Targets form a union. An application with AnyService uses its default ports.
+type ServiceTarget struct {
+	Service     traffic.ServiceSet `json:"service"`
+	Application string             `json:"application,omitempty"`
+}
+
+// WithTarget replaces both selectors, so a port-only target never inherits an application.
+func (s Scope) WithTarget(t ServiceTarget) Scope {
+	s.Service, s.Applications = t.Service, nil
+	if t.Application != "" {
+		s.Applications = []string{t.Application}
+	}
+	return s
+}

@@ -34,7 +34,7 @@ func TestSearchLocalArchiveIsScopedAndOffline(t *testing.T) {
 	body := publishedSearchBackup(t, filepath.Join(bootstrap.VersionedDir(filepath.Join(home, ".local", "share", "gatework")), "environments", "default", "tools", "netops", "runs"))
 	for _, flags := range [][]string{nil, {"--offline", "--select", "id=lab-pa1"}, {"--exclude", "id=other"}} {
 		code, out, diag := runSearch(append(flags, "-v")...)
-		if code != cli.ExitNotAllowed || !strings.Contains(out, "lab-pa1") {
+		if code != cli.ExitFindings || !strings.Contains(out, "lab-pa1") {
 			t.Fatalf("%v: %d %s%s", flags, code, out, diag)
 		}
 	}

@@ -11,6 +11,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 
 	"github.com/gatework/firemon"
+	"github.com/gatework/firemon/converge"
 	"github.com/gatework/firemon/design"
 	"github.com/gatework/firemon/query"
 	"github.com/gatework/firemon/traffic"
@@ -95,5 +96,72 @@ func TestRenderer_IPv6Range(t *testing.T) {
 	s, err := hillstone.Renderer{}.Render(p)
 	if err != nil || s.Commands[0] != `address "v6r" ipv6` {
 		t.Fatalf("got %v %v", s.Commands, err)
+	}
+}
+
+func TestRenderer_DenyResponse(t *testing.T) {
+	t.Parallel()
+	const rule = "rule id 1\n  src-addr Any\n  dst-addr Any\n  service Any\n  action "
+	deny := compileText(t, rule+"deny\nexit\n")
+	reject := compileText(t, rule+"reject\nexit\n")
+	r, ok := reject.Rule("1")
+	if !ok || !r.Decidable() || r.Action() != firemon.ActionDeny {
+		t.Fatal("reject must still deny")
+	}
+	if deny.Fingerprint() == reject.Fingerprint() {
+		t.Error("reject and deny share a fingerprint")
+	}
+	p := &design.Plan{Changes: []design.Change{design.DeleteRule{Rule: r.Spec()}}}
+	s, err := hillstone.Renderer{}.Render(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := strings.Join(s.Rollback, "\n") + "\n"
+	if !strings.Contains(text, "  action reject\n") || compileText(t, text).Fingerprint() != reject.Fingerprint() {
+		t.Errorf("rollback lost reject: %v", s.Rollback)
+	}
+	updated := compileText(t, text+"rule id 1\n  action deny\nexit\n")
+	if updated.Fingerprint() != deny.Fingerprint() {
+		t.Error("action replacement retained the prior response")
+	}
+}
+
+func TestRenderer_UnsupportedHandling(t *testing.T) {
+	t.Parallel()
+	const rule = "rule id 1\n  src-addr Any\n  dst-addr Any\n  service Any\n  action "
+	seen := map[string]bool{}
+	for _, line := range []string{"permit\n  session-limit 1", "permit\n  session-limit 2", "permit\n  assistant ftp", "permit\n  qos-tag voice", "unknown", "another"} {
+		fw := compileText(t, rule+line+"\nexit\n")
+		r, ok := fw.Rule("1")
+		if !ok || r.Ignored() || r.Decidable() != strings.HasPrefix(line, "permit") {
+			t.Errorf("unexpected match for %q", line)
+		}
+		if seen[fw.Fingerprint()] {
+			t.Errorf("lost handling in fingerprint for %q", line)
+		}
+		seen[fw.Fingerprint()] = true
+		p := &design.Plan{Changes: []design.Change{design.DeleteRule{Rule: r.Spec()}}}
+		if s, err := (hillstone.Renderer{}).Render(p); err == nil || len(s.Commands) != 0 {
+			t.Errorf("unrestorable rule %q was deleted", line)
+		}
+	}
+}
+
+func TestRenderer_CleanupHandling(t *testing.T) {
+	t.Parallel()
+	const body = "  action permit\n  dst-addr Any\n  service Any\n  session-limit 1\n"
+	fw := compileText(t, "rule id 1\n  src-ip 192.0.2.1/32\n"+body+"exit\n"+
+		"rule id 2\n  src-ip 192.0.2.2/32\n"+body+"exit\n"+
+		"rule id 3\n  src-addr Any\n  disable\n"+body+"exit\n")
+	rep := converge.Analyze(fw, converge.Options{})
+	if f, ok := rep.Find("disabled:3"); !ok || f.Tier != converge.TierReview {
+		t.Errorf("unrestorable rule proposed for deletion: %+v", f)
+	}
+	if rep.Count(converge.CategoryMergeable) != 0 {
+		t.Error("merging identical per-rule limits can change the total limit")
+	}
+	rep.Findings = []converge.Finding{{Category: converge.CategoryDisabled, Tier: converge.TierSafe, Rules: []string{"3"}}}
+	if plan, err := converge.Plan(fw, rep, converge.Selection{}, converge.PlanOptions{}); err == nil && plan.Verified {
+		t.Error("caller-supplied deletion of unrestorable rule was verified")
 	}
 }

@@ -253,8 +253,12 @@ func (s *state) mark(l parse.Line) { _ = s.cursor.Mark(l.Number, l.Number) }
 func (s *state) markRange(first, last int) { _ = s.cursor.Mark(first, last) }
 
 func (s *state) diagnose(l parse.Line, reason string) {
+	s.diagnoseImpact(l, reason, "")
+}
+
+func (s *state) diagnoseImpact(l parse.Line, reason string, impact firemon.DiagnosticImpact) {
 	s.mark(l)
-	s.cfg.Diagnostics = append(s.cfg.Diagnostics, firemon.Diagnostic{Line: l.Number, Text: strings.TrimSpace(l.Text), Reason: reason})
+	s.cfg.Diagnostics = append(s.cfg.Diagnostics, firemon.Diagnostic{Line: l.Number, Text: strings.TrimSpace(l.Text), Reason: reason, Impact: impact})
 }
 
 // catalog keeps named items in first-declaration order and merges repeated
@@ -324,7 +328,7 @@ func (p *Parser) applications() firemon.ServiceBook {
 	if p == nil || p.opts.Applications == nil {
 		return DefaultApplications()
 	}
-	return p.opts.Applications
+	return p.opts.Applications.With(nil)
 }
 
 // undo applies a top-level "no" command that removes a rule or an object.

@@ -18,13 +18,14 @@ const cloudFileLimit = 256 << 20
 // CloudOrder is a portable approval. The digest covers the scope, original
 // intent, baseline and both scripts, including the source receipt for rollback.
 type CloudOrder struct {
-	Version  int        `json:"version"`
-	Digest   string     `json:"digest"`
-	Original string     `json:"rollback_of,omitempty"`
-	Baseline v.Snapshot `json:"baseline"`
-	Intent   v.Intent   `json:"intent"`
-	Forward  string     `json:"forward"`
-	Rollback string     `json:"rollback"`
+	Version          int        `json:"version"`
+	Digest           string     `json:"digest"`
+	Original         string     `json:"rollback_of,omitempty"`
+	PreviousRollback string     `json:"previous_rollback,omitempty"`
+	Baseline         v.Snapshot `json:"baseline"`
+	Intent           v.Intent   `json:"intent"`
+	Forward          string     `json:"forward"`
+	Rollback         string     `json:"rollback"`
 }
 
 func cloudOrderDigest(p CloudOrder) (string, error) {
@@ -149,7 +150,7 @@ func VerifyCloudOrder(ctx context.Context, root string, p CloudOrder) (CloudOrde
 		return CloudOrder{}, err
 	}
 	if p.Original != "" {
-		rollback, err := buildCloudRollback(ctx, root, p.Original)
+		rollback, err := buildCloudRollback(ctx, root, p.Original, &p)
 		if err == nil && rollback.Digest != p.Digest {
 			err = errors.New("cloud order: rollback no longer matches the recorded execution")
 		}

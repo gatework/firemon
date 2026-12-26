@@ -70,7 +70,11 @@ func (s *state) iface(b block, head *words) {
 			w.next()
 			p, ok := interfacePrefix(w.next(), w.peek())
 			if !ok || p.Addr().Is6() != (kw == "ipv6") {
-				s.diagnose(l, "invalid interface address")
+				if i.Management {
+					s.diagnose(l, "invalid interface address")
+				} else {
+					s.diagnoseImpact(l, "invalid interface address", firemon.DiagnosticForwarding)
+				}
 				continue
 			}
 			i.Addresses = append(i.Addresses, p)
@@ -86,7 +90,8 @@ func (s *state) vrouter(b block, head *words) {
 	for _, l := range b.body {
 		w := newWords(l.Text)
 		var ok bool
-		switch kw := w.next(); kw {
+		kw := w.next()
+		switch kw {
 		case "ip", "ipv6":
 			if w.next() != "route" {
 				continue
@@ -104,7 +109,7 @@ func (s *state) vrouter(b block, head *words) {
 			continue
 		}
 		if !ok {
-			s.diagnose(l, "unsupported "+strings.Fields(l.Text)[0]+" syntax")
+			s.diagnoseImpact(l, "unsupported "+kw+" syntax", firemon.DiagnosticForwarding)
 			continue
 		}
 		s.mark(l)
@@ -132,6 +137,9 @@ func (s *state) route(vr string, ipv6 bool, w *words) bool {
 		}
 	}
 	if r.NextHop.IsValid() && r.NextHop.Is6() != ipv6 {
+		return false
+	}
+	if !r.NextHop.IsValid() && r.Interface == "" && r.NextVirtualRouter == "" {
 		return false
 	}
 	s.cfg.Routes = append(s.cfg.Routes, r)

@@ -40,12 +40,7 @@ func printBrief(w io.Writer, result searchReport, v reportView) error {
 			}
 		}
 	})
-	if v.access || rep.SameEndpoint() || rep.FlowMatrix != nil && rep.FlowMatrix.Page > 0 {
-		printAccessRows(p, rep, v.markdown)
-	}
-	if v.access {
-		return p.err
-	}
+	printAccessRows(p, rep, v.markdown)
 	v.partial = result.NeedsReview
 	for _, f := range rep.Firewalls {
 		verdict := firewallVerdict(f)
@@ -164,7 +159,7 @@ func hopZoneRows(h access.Hop) []access.Hop {
 	return rows
 }
 
-func briefChange(p *printer, f access.Firewall, v reportView) {
+func briefChange(p *printer, f access.ClusterAssessment, v reportView) {
 	if f.Plan != nil && f.Plan.NAT != nil {
 		p.f("  NAT 设计：%s\n", natOutcomeText(f.Plan.NAT))
 	}
@@ -217,6 +212,9 @@ func flowServiceText(f access.Flow) string {
 	if f.ExplicitApplications {
 		apps := "应用 " + strings.Join(f.Applications, "、")
 		if f.Service == "any" {
+			if f.EffectiveService != "" {
+				return apps + "（" + f.EffectiveService + "）"
+			}
 			return apps
 		}
 		return service + "（" + apps + "）"
@@ -280,7 +278,7 @@ func currentFlow(f access.Flow) string {
 	}
 	switch {
 	case permit && (deny || fallback):
-		if len(hops) == 1 || f.PartiallyAllowed() {
+		if f.PartiallyAllowed() {
 			return "部分放通、部分拒绝"
 		}
 		if deny {

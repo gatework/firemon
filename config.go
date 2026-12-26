@@ -36,7 +36,7 @@ func (d Diagnostic) BlocksEvaluation() bool {
 // ModelVersion numbers the shape of Config and what its fingerprint
 // covers. It changes whenever either does: a configuration stored by an
 // older version is parsed again from its text rather than trusted.
-const ModelVersion = 16
+const ModelVersion = 18
 
 // Config is the declarative configuration of one firewall as produced by a
 // vendor parser. Order is significant for Rules, NATRules and
@@ -177,8 +177,10 @@ func cloneRule(r SecurityRuleSpec) SecurityRuleSpec {
 	r.Source, r.Destination = slices.Clone(r.Source), slices.Clone(r.Destination)
 	r.Services = slices.Clone(r.Services)
 	r.ServiceEntries = slices.Clone(r.ServiceEntries)
+	r.InvalidServices = slices.Clone(r.InvalidServices)
 	r.Conditions = cloneConditions(r.Conditions)
 	r.Inspection = slices.Clone(r.Inspection)
+	r.Handling = slices.Clone(r.Handling)
 	return r
 }
 

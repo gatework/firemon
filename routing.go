@@ -73,16 +73,24 @@ func (t *RoutingTable) Lookup(dst traffic.AddressSet) (egress []Egress, unrouted
 	hit, ok := t.cache[key]
 	t.mu.Unlock()
 	if ok {
-		return slices.Clone(hit.egress), hit.unrouted
+		return cloneEgress(hit.egress), hit.unrouted
 	}
 	egress, unrouted = t.lookup(dst)
 	t.mu.Lock()
 	if t.cache == nil || len(t.cache) >= maxLookups {
 		t.cache = map[string]lookup{}
 	}
-	t.cache[key] = lookup{egress: slices.Clone(egress), unrouted: unrouted}
+	t.cache[key] = lookup{egress: egress, unrouted: unrouted}
 	t.mu.Unlock()
-	return egress, unrouted
+	return cloneEgress(egress), unrouted
+}
+
+func cloneEgress(exits []Egress) []Egress {
+	out := slices.Clone(exits)
+	for i := range out {
+		out[i].Route.Objects = slices.Clone(out[i].Route.Objects)
+	}
+	return out
 }
 
 func (t *RoutingTable) lookup(dst traffic.AddressSet) (egress []Egress, unrouted traffic.AddressSet) {

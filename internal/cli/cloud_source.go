@@ -36,7 +36,8 @@ func cloudArtifactCommand(cmd *cobra.Command) bool {
 }
 
 func (o *options) changeJournal(cmd *cobra.Command) string {
-	// Indexed paths and the default tool directory are already versioned.
+	// Only the explicit flag is an unversioned user root. Both the
+	// environment tool directory and indexed absolute paths are resolved.
 	return cmp.Or(nboot.VersionedDir(stringFlag(cmd, "journal")), o.indexedJournal, filepath.Join(o.toolDir, "deploy"))
 }
 
@@ -174,15 +175,7 @@ func (o *options) cloudRead(cmd *cobra.Command) (cloud.Snapshot, error) {
 	if err != nil {
 		return s, err
 	}
-	s, err = api.Collect(ctx, t)
-	if err != nil {
-		return s, err
-	}
-	if s.Target != t {
-		return s, errors.New("云端回执与请求的策略表身份不一致")
-	}
-	_, err = workflow.StoreCloudSnapshot(ctx, o.changeJournal(cmd), s)
-	return s, err
+	return workflow.CollectCloudSnapshot(ctx, o.changeJournal(cmd), t, api.Collect)
 }
 
 func writeCloudJSON(ctx context.Context, path string, value any) error {

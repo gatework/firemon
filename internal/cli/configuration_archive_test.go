@@ -153,7 +153,7 @@ func TestHistoricalSearchUsesSealedHAAndBookWithoutSourceInventory(t *testing.T)
 	var result struct {
 		Firewalls []struct{ Devices []inventory.Device }
 	}
-	if code != cli.ExitNotAllowed || !strings.Contains(out, `"tcp/8443"`) ||
+	if code != cli.ExitFindings || !strings.Contains(out, `"tcp/8443"`) ||
 		json.Unmarshal(resultJSON(t, "search", out), &result) != nil || len(result.Firewalls) != 1 {
 		t.Fatalf("historical search %d %s %s", code, diag, out)
 	}

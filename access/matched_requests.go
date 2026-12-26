@@ -20,7 +20,7 @@ type matchTarget struct {
 	resolved    bool
 }
 
-func attachMatchedRequests(firewalls []Firewall, t inventory.Trace, flows []Flow) {
+func attachMatchedRequests(firewalls []ClusterAssessment, t inventory.Trace, flows []Flow) {
 	index := make(map[string]map[string]*matchedRule, len(firewalls))
 	for i := range firewalls {
 		fw := &firewalls[i]
@@ -39,7 +39,7 @@ func attachMatchedRequests(firewalls []Firewall, t inventory.Trace, flows []Flow
 		if f.InputIssue != "" || len(f.Hops) == 0 {
 			continue
 		}
-		arrivals := arrivalsFor(t, f.space, f.Domain)
+		arrivals := t.ArrivalsFor(f.space, f.Domain)
 		for _, c := range t.Crossings {
 			if !c.Incomplete && len(index[c.Cluster]) > 0 {
 				recordRequestMatches(index[c.Cluster], c, arrivals[c.Cluster], f)
@@ -48,17 +48,31 @@ func attachMatchedRequests(firewalls []Firewall, t inventory.Trace, flows []Flow
 	}
 }
 
-func recordRequestMatches(rules map[string]*matchedRule, c inventory.Crossing, arrivals []arrival, f Flow) {
+// Match evidence requires an established path and first match. A port-based
+// application assumption can settle a verdict without proving the rule hit.
+func establishedPath(p *query.Path) bool {
+	return !p.Incomplete && len(p.NATUncertain)+len(p.Conditions) == 0 && !(p.AppInferred && p.AppDecisive)
+}
+
+func establishedDecision(d query.Decision) bool {
+	return d.Rule != nil && !d.PathConflict && len(d.Possible)+len(d.Assumed) == 0 && (d.Outcome == query.OutcomePermit || d.Outcome == query.OutcomeDeny)
+}
+
+func recordRequestMatches(rules map[string]*matchedRule, c inventory.Crossing, arrivals []inventory.Arrival, f Flow) {
 	for _, p := range c.Paths {
-		if p.Domain != f.Domain || p.Incomplete || len(p.NATUncertain)+len(p.Conditions) > 0 {
+		if p.Domain != f.Domain || !establishedPath(&p) {
 			continue
 		}
 		target := matchTarget{domain: f.Domain, resolved: p.DomainResolved}
 		if !p.AppInferred {
 			target.app = p.Application
+			if len(p.AppFamily) == 1 {
+				// An explicit group can reach different rules for each member.
+				target.app = p.AppFamily[0]
+			}
 		}
 		for _, d := range p.Decisions {
-			if d.Rule == nil || len(d.Possible)+len(d.Assumed) > 0 || d.Outcome != query.OutcomePermit && d.Outcome != query.OutcomeDeny {
+			if !establishedDecision(d) {
 				continue
 			}
 			if r := rules[d.Rule.ID()]; r != nil {
@@ -68,12 +82,12 @@ func recordRequestMatches(rules map[string]*matchedRule, c inventory.Crossing, a
 	}
 }
 
-func (r *matchedRule) record(target matchTarget, path *query.Path, decided traffic.Region, arrivals []arrival, request traffic.Space) {
+func (r *matchedRule) record(target matchTarget, path *query.Path, decided traffic.Region, arrivals []inventory.Arrival, request traffic.Space) {
 	for _, policy := range decided.Spaces() {
 		local := path.OriginalPart(policy)
 		for _, a := range arrivals {
-			s := a.client(local).Intersect(request)
-			if s.IsEmpty() || !a.proves(s, path, decided) {
+			s := a.Client(local).Intersect(request)
+			if s.IsEmpty() || !a.Proves(s, path, decided) {
 				continue
 			}
 			for _, family := range []traffic.AddressSet{traffic.AnyIPv4(), traffic.AnyIPv6()} {
@@ -82,17 +96,6 @@ func (r *matchedRule) record(target matchTarget, path *query.Path, decided traff
 			}
 		}
 	}
-}
-
-// A pool's preimage can include clients whose other possible translation hits
-// a different rule. Only attribute a client if all its possible translations
-// on this arrival are covered by the observed decision.
-func (a arrival) proves(client traffic.Space, path *query.Path, decided traffic.Region) bool {
-	forwarded := client
-	for _, step := range a.chain {
-		forwarded = step.Forward(forwarded)
-	}
-	return !forwarded.IsEmpty() && a.space.ContainsSpace(forwarded) && path.Original.ContainsSpace(forwarded) && decided.ContainsSpace(path.PolicyPart(forwarded))
 }
 
 func (r *matchedRule) add(target matchTarget, space traffic.Space) {

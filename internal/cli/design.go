@@ -32,6 +32,7 @@ func (i *intentFlags) register(cmd *cobra.Command) {
 }
 
 func (i *intentFlags) intent(p *printer, opts intake.Options) (design.Intent, error) {
+	opts.Application = i.application
 	request, err := intake.Parse(i.src, i.dst, i.service, opts)
 	if err != nil {
 		printNotes(p, request.Notes)
@@ -41,7 +42,11 @@ func (i *intentFlags) intent(p *printer, opts intake.Options) (design.Intent, er
 	if err != nil {
 		return design.Intent{}, &usageError{err}
 	}
-	intent := design.ForScope(request.Scope())
+	scope, err := request.SingleScope()
+	if err != nil {
+		return design.Intent{}, &usageError{err}
+	}
+	intent := design.ForScope(scope)
 	intent.FromZone, intent.ToZone, intent.VirtualRouter = i.fromZone, i.toZone, i.vr
 	intent.Name, intent.Description, intent.Schedule = i.name, i.description, i.schedule
 	intent.NoLog, intent.LogSetting, intent.NAT = i.noLog, i.logSetting, nat

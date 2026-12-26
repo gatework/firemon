@@ -223,3 +223,41 @@ func TestOrderRechecksPublishedPortOnBothVendors(t *testing.T) {
 		})
 	}
 }
+
+func TestOrderRecognizesExactPublishedSessionReadback(t *testing.T) {
+	t.Parallel()
+	at := time.Date(2026, 11, 17, 10, 0, 0, 0, time.UTC)
+	review, expected := evidence.DigestString("review"), evidence.DigestString("running")
+	base := filestore.Snapshot{Device: "edge", Host: "192.0.2.1", Vendor: firemon.VendorHillstone, CollectedAt: at, Fingerprint: string(expected), WriteReview: string(review), Persistence: string(deploy.Confirmed)}
+	receipt := deploy.Receipt{Settled: true, SnapshotName: base.Device, Snapshot: deploy.Confirmed, ObservedAt: at, ReviewDigest: review, Writes: deploy.Confirmed, Readback: deploy.Confirmed, Persistence: deploy.Confirmed,
+		Record: apply.Record{Started: at.Add(-time.Second), Finished: at.Add(time.Second), Observed: expected, Status: apply.StatusVerified}}
+	for _, tc := range []struct {
+		name   string
+		change func(*filestore.Snapshot, *deploy.Receipt)
+		want   bool
+	}{
+		{"published snapshot", func(*filestore.Snapshot, *deploy.Receipt) {}, true},
+		{"published environment", func(s *filestore.Snapshot, r *deploy.Receipt) {
+			s.Environment, s.Member, s.Device = "lab", "fw", "lab/fw"
+			r.Environment, r.Archive = "lab", deploy.Confirmed
+		}, true},
+		{"different destination", func(s *filestore.Snapshot, _ *deploy.Receipt) { s.Device = "other" }, false},
+		{"unrelated observation during save", func(s *filestore.Snapshot, _ *deploy.Receipt) { s.CollectedAt = at.Add(time.Millisecond) }, false},
+		{"no write binding", func(s *filestore.Snapshot, _ *deploy.Receipt) { s.WriteReview = "" }, false},
+		{"wrong write", func(s *filestore.Snapshot, _ *deploy.Receipt) { s.WriteReview = string(evidence.DigestString("other")) }, false},
+		{"pending publication", func(_ *filestore.Snapshot, r *deploy.Receipt) { r.Snapshot = deploy.Pending }, false},
+		{"pending save", func(_ *filestore.Snapshot, r *deploy.Receipt) { r.Persistence = deploy.Unconfirmed }, false},
+		{"unconfirmed close", func(_ *filestore.Snapshot, r *deploy.Receipt) { r.ReportUnconfirmed = true }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			s, r := base, receipt
+			tc.change(&s, &r)
+			m := memberCheck{orderMember: orderMember{Vendor: s.Vendor, Device: inventory.Device{Host: s.Host}, Digest: review, Expected: expected, Source: planfile.Source{Environment: s.Environment, Member: s.Member}}, Receipt: &r}
+			m.checkObservation(s, nil, at.Add(-time.Minute), at.Add(time.Minute))
+			if (len(m.Issues) == 0) != tc.want {
+				t.Fatalf("issues %v, want accepted %t", m.Issues, tc.want)
+			}
+		})
+	}
+}

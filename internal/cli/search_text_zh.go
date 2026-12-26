@@ -148,6 +148,8 @@ func issueText(issue access.ReviewIssue) string {
 		message = "转发路径待核实：" + issue.Detail
 	case access.UnselectedRouter:
 		message = "非默认虚拟路由 " + issue.Detail + " 有网段归属依据，请补充清单绑定或用 --virtual-router 指定已确认的虚拟路由"
+	case access.PolicyDiscard:
+		message = "请核对策略路由 " + issue.Detail + " 的丢弃动作和命中条件，单独修改安全策略无法恢复转发"
 	case access.Unrouted:
 		message = fmt.Sprintf(reviewNoRoute, cut(issue.Detail, false))
 	case access.DenyConflict:

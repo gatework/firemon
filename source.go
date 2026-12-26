@@ -1,6 +1,12 @@
 package firemon
 
-import "slices"
+import (
+	"slices"
+	"strings"
+)
+
+// SourceApplicationGroup identifies a recorded application group or filter.
+const SourceApplicationGroup = "application-group"
 
 // RuleSource returns the configuration text of a rule as the device wrote
 // it, preceded by the objects it names: addresses, services and schedules,
@@ -22,10 +28,26 @@ func (c *Config) RuleSource(id string) ([]string, bool) {
 // RuleObjectSource returns the recorded definitions referenced by a rule,
 // with group members before groups. Built-in objects have no definition.
 func (c *Config) RuleObjectSource(r SecurityRuleSpec) []string {
+	return sourceLines(c.RuleObjectDefinitions(r))
+}
+
+// ObjectSource is one complete recorded object definition. Key identifies the
+// object within its device, including the namespace (address, service, etc.).
+type ObjectSource struct {
+	Key   string
+	Lines []string
+}
+
+// RuleObjectDefinitions groups the native statements by object. This lets a
+// report emit each object once without dropping shared syntax such as "exit".
+func (c *Config) RuleObjectDefinitions(r SecurityRuleSpec) []ObjectSource {
 	w := sourceWriter{c: c, seen: map[string]bool{}}
 	w.operands(r.Source, r.Destination)
 	for _, s := range r.Services {
 		w.service(s)
+	}
+	for _, app := range r.Applications() {
+		w.applicationGroup(app)
 	}
 	if r.Schedule != "" {
 		w.emit(SourceSchedule, r.Schedule)
@@ -50,14 +72,22 @@ func (fw *Firewall) NATObjectSource(rule *NATRule, mapping *StaticMapping) []str
 		s := mapping.Spec()
 		w.operands([]AddressRef{s.Real, s.Mapped})
 	}
-	return w.out
+	return sourceLines(w.out)
+}
+
+func sourceLines(defs []ObjectSource) []string {
+	var lines []string
+	for _, d := range defs {
+		lines = append(lines, d.Lines...)
+	}
+	return lines
 }
 
 // sourceWriter collects object text in definition order.
 type sourceWriter struct {
 	c    *Config
 	seen map[string]bool
-	out  []string
+	out  []ObjectSource
 }
 
 func (w *sourceWriter) operands(lists ...[]AddressRef) {
@@ -109,11 +139,25 @@ func (w *sourceWriter) service(name string) {
 	w.emit(SourceService, name)
 }
 
+func (w *sourceWriter) applicationGroup(name string) {
+	name = strings.ToLower(name)
+	key := SourceKey(SourceApplicationGroup, name)
+	members, ok := w.c.ApplicationGroups[name]
+	if !ok || w.seen[key] {
+		return
+	}
+	w.seen[key] = true
+	for _, member := range members {
+		w.applicationGroup(member)
+	}
+	w.emit(SourceApplicationGroup, name)
+}
+
 // emit appends an object's text; false when none is recorded.
 func (w *sourceWriter) emit(kind, name string) bool {
 	lines, ok := w.c.Source[SourceKey(kind, name)]
 	if ok {
-		w.out = append(w.out, lines...)
+		w.out = append(w.out, ObjectSource{Key: SourceKey(kind, name), Lines: slices.Clone(lines)})
 	}
 	return ok
 }

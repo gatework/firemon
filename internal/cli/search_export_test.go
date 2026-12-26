@@ -9,6 +9,23 @@ import (
 	"github.com/gatework/firemon/internal/cli"
 )
 
+func TestSearchMalformedServiceCannotIssuePlan(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	code, out, diag := run(t, "", "search", fixtureDeviceConfig, hillstoneConf, "--host", "192.0.2.8",
+		"--src", "10.0.5.1", "--dst", "203.0.113.208", "--service", "tcp/ 443", "--plan-out", dir, "--json")
+	var result struct {
+		Notes []struct{ Field, Code string }
+	}
+	if code != cli.ExitUsage || json.Unmarshal(resultJSON(t, "search", out), &result) != nil ||
+		len(result.Notes) != 1 || result.Notes[0].Field != "service" || result.Notes[0].Code != "invalid" {
+		t.Fatalf("malformed port: %d %s%s", code, out, diag)
+	}
+	if files, err := os.ReadDir(dir); err != nil || len(files) != 0 {
+		t.Fatalf("unexpected plan: %v, %v", files, err)
+	}
+}
+
 func TestPartialSearchExportsOnlyTheReviewedMember(t *testing.T) {
 	t.Parallel()
 	env, id, topology := fleet(t)

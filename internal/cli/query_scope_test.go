@@ -295,7 +295,7 @@ func TestNATPositionAgreesWithSearch(t *testing.T) {
 			t.Errorf("NAT lookup %s: %d %s%s", tc.addr, code, out, diag)
 		}
 		code, out, diag = run(t, "", "search", "--device-config", tc.config, "--src", "203.0.113.1", "--dst", tc.addr, "--service", "80", "--no-design", "-vv")
-		if (code != cli.ExitOK && code != cli.ExitNotAllowed) || !strings.Contains(out, tc.path) {
+		if (code != cli.ExitOK && code != cli.ExitFindings) || !strings.Contains(out, tc.path) {
 			t.Errorf("search %s: %d %s%s", tc.addr, code, out, diag)
 		}
 	}
@@ -460,7 +460,7 @@ func TestPublicationStillSubjectToAccessPolicy(t *testing.T) {
 			t.Fatalf("mapping %s: %d %s%s", tc.config, code, out, diag)
 		}
 		code, out, diag = run(t, "", "search", "--device-config", path, "--src", "203.0.113.9", "--dst", "198.51.100.80", "--service", "tcp/80", "--no-design", "-vv")
-		if code != cli.ExitNotAllowed || !strings.Contains(out, "目的 NAT "+tc.id+"（第 1 条") || !strings.Contains(out, "命中拒绝策略") || !strings.Contains(out, "web-in") {
+		if code != cli.ExitFindings || !strings.Contains(out, "目的 NAT "+tc.id+"（第 1 条") || !strings.Contains(out, "命中拒绝策略") || !strings.Contains(out, "web-in") {
 			t.Errorf("denied published connection %s: %d %s%s", tc.config, code, out, diag)
 		}
 	}
@@ -535,11 +535,11 @@ exit
 		}
 		args := followupArgs(t, strings.TrimSpace(next))
 		code, body, msg := runEnv(t, env, "", args...)
-		if code != cli.ExitNotAllowed || !strings.Contains(body, "拒绝") || strings.Contains(body, "deny-client") {
+		if code != cli.ExitFindings || !strings.Contains(body, "拒绝") || !strings.Contains(body, "deny-client") || !strings.Contains(body, "web-in") {
 			t.Fatalf("wrong business verdict for %s: exit %d\n%s%s", next, code, body, msg)
 		}
 		code, body, msg = runEnv(t, env, "", append(args, "-vv")...)
-		if code != cli.ExitNotAllowed || !strings.Contains(body, "deny-client") || !strings.Contains(body, "web-in") {
+		if code != cli.ExitFindings || !strings.Contains(body, "deny-client") || !strings.Contains(body, "web-in") {
 			t.Fatalf("wrong path for %s: exit %d\n%s%s", next, code, body, msg)
 		}
 		return

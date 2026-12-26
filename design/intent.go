@@ -43,8 +43,8 @@ type Intent struct {
 	// instant, through the rule's validity window where the vendor has one
 	// (Capabilities.RuleWindows), else through a schedule the plan creates.
 	Until time.Time `json:"until,omitzero"`
-	// Strict, Users and URLCategories are evaluated as in query.Request:
-	// the plan is verified under the same premises as the query.
+	// Strict selects query behaviour for Request. A plan always requires
+	// strict proof independently of the settings for an exploratory query.
 	Strict        bool     `json:"strict,omitempty"`
 	Users         []string `json:"users,omitempty"`
 	URLCategories []string `json:"url_categories,omitempty"`
@@ -71,6 +71,13 @@ func (i Intent) Request(at time.Time) query.Request {
 	r := query.ForScope(i.Scope())
 	r.At, r.Strict = at, i.Strict
 	return r
+}
+
+// WithTarget selects one arm of a service union without changing approval settings.
+func (i Intent) WithTarget(t firemon.ServiceTarget) Intent {
+	s := i.Scope().WithTarget(t)
+	i.Service, i.Applications = s.Service, s.Applications
+	return i
 }
 
 // proofRequest keeps unknown rule conditions in play when certifying a change.

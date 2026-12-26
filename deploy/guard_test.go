@@ -29,7 +29,7 @@ func TestDeployer_Guard(t *testing.T) {
 
 	req := approved(t, p, fw, fixed(commands))
 	dev := &device{text: text, identity: fw}
-	d := deploy.New(dev.open, deploy.Options{Writer: fixed(commands), Journal: &journal{}, Now: func() time.Time { return now },
+	d := deploy.New(dev.open, deploy.Options{Writer: fixed(commands), Journal: newJournal(t), Now: func() time.Time { return now },
 		Guard: deploy.Guard{Authorize: func(d ndevice.Device) error { return policy.Authorize("alice", authz.PermDeploy, d) }}})
 	if _, err := d.Deploy(t.Context(), req); !errors.Is(err, deploy.ErrUnauthorized) || len(dev.writes) != 0 {
 		t.Fatalf("unauthorized deploy: %v, %d writes", err, len(dev.writes))
@@ -40,7 +40,7 @@ func TestDeployer_Guard(t *testing.T) {
 		t.Fatal(err)
 	}
 	guard := deploy.Guard{Leases: leases, Holder: lease.Holder{Actor: "alice"}}
-	d = deploy.New(dev.open, deploy.Options{Writer: fixed(commands), Journal: &journal{}, Now: func() time.Time { return now }, Guard: guard})
+	d = deploy.New(dev.open, deploy.Options{Writer: fixed(commands), Journal: newJournal(t), Now: func() time.Time { return now }, Guard: guard})
 	receipt, err := d.Deploy(t.Context(), req)
 	if !errors.Is(err, lease.ErrHeld) || receipt.Record.Failure != failure.CodeBusy || len(dev.writes) != 0 {
 		t.Fatalf("leased device: %v %+v", err, receipt.Record)

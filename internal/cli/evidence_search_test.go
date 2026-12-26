@@ -84,9 +84,9 @@ set rulebase security rules deny-ssh action deny
 		override          bool
 	}{
 		{"10.0.0.3", "192.0.2.7", "tcp/443", access.AlreadySatisfied, cli.ExitOK, false},
-		{"10.0.0.4", "192.0.2.7", "tcp/443", access.ExtendRule, cli.ExitNotAllowed, false},
+		{"10.0.0.4", "192.0.2.7", "tcp/443", access.ExtendRule, cli.ExitFindings, false},
 		{"10.0.0.4", "192.0.2.8", "tcp/22", access.ReviewNeeded, cli.ExitUndecided, false},
-		{"10.0.0.4", "192.0.2.8", "tcp/22", access.NewRule, cli.ExitNotAllowed, true},
+		{"10.0.0.4", "192.0.2.8", "tcp/22", access.NewRule, cli.ExitFindings, true},
 	} {
 		args := []string{"search", "--device-config", cfg, "--vendor", "paloalto", "--src", tc.src, "--dst", tc.dst, "--service", tc.service, "--json"}
 		if tc.override {
@@ -168,7 +168,7 @@ set rulebase default-security-rules rules intrazone-default action deny
 				Verdict string
 				Inside  []json.RawMessage
 			}
-			if err := json.Unmarshal(resultJSON(t, "search", out), &r); err != nil || code != cli.ExitNotAllowed ||
+			if err := json.Unmarshal(resultJSON(t, "search", out), &r); err != nil || code != cli.ExitFindings ||
 				r.Verdict != query.VerdictDenied.String() || len(r.Inside) != 0 {
 				t.Fatalf("routed flow lacked its policy verdict: %d %+v %v %s", code, r, err, diag)
 			}

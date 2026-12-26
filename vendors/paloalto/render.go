@@ -138,6 +138,12 @@ func renderExtend(c design.ExtendRule) (do, undo []string, err error) {
 // cleanup can be restored as it was.
 func renderRule(c design.AddRule) ([]string, error) {
 	r := c.Rule
+	if r.HasUnrenderedAttributes() {
+		return nil, fmt.Errorf("paloalto: rule %s has unsupported attributes", r.ID)
+	}
+	if _, response := securityAction(r.DenyResponse); response != r.DenyResponse {
+		return nil, fmt.Errorf("paloalto: rule %s has an unsupported deny response", r.ID)
+	}
 	if len(r.ServiceEntries) > 0 || r.Window != (firemon.TimeWindow{}) {
 		return nil, fmt.Errorf("paloalto: rule %s: inline services and validity windows need objects (service, schedule)", r.ID)
 	}
@@ -161,13 +167,41 @@ func renderRule(c design.AddRule) ([]string, error) {
 		p + "service " + list(orAny(services)),
 	}
 	if action != "" {
-		out = append(out, p+"action "+action)
+		out = append(out, p+"action "+cmp.Or(r.DenyResponse, action))
+	}
+	for _, c := range r.Conditions {
+		if c.Kind == firemon.ConditionApplication {
+			continue
+		}
+		criterion, ok := renderCriterion(c)
+		if !ok {
+			return nil, fmt.Errorf("paloalto: rule %s has an unsupported criterion", r.ID)
+		}
+		out = append(out, p+criterion)
 	}
 	out = append(out, ruleOptions(p, r)...)
 	if c.Before != "" {
 		out = append(out, "move rulebase security rules "+name(r.ID)+" before "+name(c.Before))
 	}
 	return out, nil
+}
+
+// renderCriterion writes typed values only if reading them back preserves
+// each restriction. A reserved value or lost quoting can widen a rule.
+func renderCriterion(c firemon.Condition) (string, bool) {
+	key, _, _ := strings.Cut(c.Raw, " ")
+	if key != "source-user" && key != "category" {
+		return "", false
+	}
+	if criterionKind(key) != c.Kind || len(c.Values) == 0 || c.Raw != key+" "+strings.Join(c.Values, ",") {
+		return "", false
+	}
+	value := list(c.Values)
+	p := path{words: splitWords(value)}
+	if strings.ContainsAny(value, "\r\n\x00") || !slices.Equal(anyless(p.value()), c.Values) {
+		return "", false
+	}
+	return key + " " + value, true
 }
 
 // profileTypes are the security profile types of a rule's profile setting.
@@ -275,6 +309,14 @@ func portListText(ports traffic.PortSet) string {
 		return "0-65535"
 	}
 	return ports.String()
+}
+
+// DeploymentProfile binds the isolated candidate batch to the renderer's
+// transaction boundary. Set-format backups can lack the software version.
+func DeploymentProfile() firemon.DeploymentProfile {
+	return firemon.DeploymentProfile{
+		Platform: firemon.VendorPaloAlto.PlatformKey(), CandidateBoundary: CommitCommand, OptionalVersion: true,
+	}
 }
 
 // DeployCommands returns the rendered set commands followed by

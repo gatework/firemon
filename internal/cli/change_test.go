@@ -12,15 +12,16 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/firemon/deploy"
-	"github.com/gatework/firemon/internal/workflow"
-	"github.com/gatework/firemon/planfile"
 	"github.com/gatework/netops/apply"
 	"github.com/gatework/netops/bootstrap"
 	"github.com/gatework/netops/change"
 	"github.com/gatework/netops/evidence"
 	"github.com/gatework/netops/store"
 	"github.com/gatework/netops/store/journal"
+
+	"github.com/gatework/firemon/adapter/filestore"
+	"github.com/gatework/firemon/deploy"
+	"github.com/gatework/firemon/planfile"
 )
 
 func TestChangeCLIRequiresReviewedPlanAndOriginalAttempt(t *testing.T) {
@@ -64,10 +65,10 @@ func TestChangeCLIRequiresReviewedPlanAndOriginalAttempt(t *testing.T) {
 	}
 	// A portable copy of a bound approval must not enter another environment's
 	// journal, even when the selection came from the process rather than a flag.
-	if _, err := workflow.LoadPlan(t.Context(), root, ref); err == nil {
+	if _, err := filestore.LoadPlan(t.Context(), root, ref); err == nil {
 		t.Fatal("explicit journal wrote a plan into the legacy root")
 	}
-	stored, err := workflow.LoadPlan(t.Context(), bootstrap.VersionedDir(root), ref)
+	stored, err := filestore.LoadPlan(t.Context(), bootstrap.VersionedDir(root), ref)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -93,7 +94,7 @@ func TestChangeCLIRequiresReviewedPlanAndOriginalAttempt(t *testing.T) {
 		t.Fatal("invalid credential file allowed", out, diag)
 	}
 	resultJSON(t, "change.apply", out)
-	var applied struct{ Result workflow.AttemptResult }
+	var applied struct{ Result deploy.Attempt }
 	if err := json.Unmarshal([]byte(out), &applied); err != nil || applied.Result.ID == "" || applied.Result.Status != "incomplete" {
 		t.Fatal(out, diag, err)
 	}
@@ -104,7 +105,7 @@ func TestChangeCLIRequiresReviewedPlanAndOriginalAttempt(t *testing.T) {
 		t.Fatal("unexpected device access", out, diag)
 	}
 	resultJSON(t, "change.verify", out)
-	var verified struct{ Result workflow.AttemptResult }
+	var verified struct{ Result deploy.Attempt }
 	if err := json.Unmarshal([]byte(out), &verified); err != nil || verified.Result.Source != applied.Result.ID || verified.Result.ID == applied.Result.ID {
 		t.Fatal(out, diag, err)
 	}
@@ -218,6 +219,10 @@ func TestChangeShowPhysicalRecovery(t *testing.T) {
 	if code != 0 || json.Unmarshal(resultJSON(t, "change.plan", out), &plan) != nil || plan.Digest == "" {
 		t.Fatal(code, diag)
 	}
+	st, err := store.Open(bootstrap.VersionedDir(root))
+	if err != nil {
+		t.Fatal(err)
+	}
 	at := time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC)
 	persisted := apply.Record{Observed: evidence.Digest(strings.Repeat("d", 64)), Status: apply.StatusVerified}
 	pending := 1
@@ -236,16 +241,12 @@ func TestChangeShowPhysicalRecovery(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			st, err := store.Open(bootstrap.VersionedDir(root))
-			if err != nil {
-				t.Fatal(err)
-			}
 			at, err := journal.StartAttempt(t.Context(), st.Root(), plan.Digest)
 			if err != nil {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = at.Close() })
-			r := workflow.AttemptResult{Receipt: tc.receipt, ID: at.ID, Plan: plan.Digest, Operation: "apply", Status: "incomplete"}
+			r := deploy.Attempt{Receipt: tc.receipt, ID: at.ID, Plan: plan.Digest, Operation: "apply", Status: "incomplete"}
 			if _, err := st.WriteJSON(t.Context(), filepath.Join("attempts", at.ID, "result.json"), r); err != nil {
 				t.Fatal(err)
 			}

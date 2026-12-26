@@ -56,9 +56,8 @@ func (p *Planner) PlanBlockContext(ctx context.Context, intent Intent) (*BlockPl
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if proofErr != nil && intent.Schedule != "" {
-		plan.Status, plan.VerifyError = StatusIndeterminate, proofErr.Error()
-		return &BlockPlan{Plan: plan}, nil
+	if proofErr != nil {
+		return &BlockPlan{Plan: p.unsettled(intent, proofErr.Error())}, ctx.Err()
 	}
 	if !open {
 		plan.Status, plan.Verified = StatusNoChange, true
@@ -84,7 +83,7 @@ func (p *Planner) PlanBlockContext(ctx context.Context, intent Intent) (*BlockPl
 	}
 	plan.Verified = verr == nil
 	if verr != nil {
-		plan.VerifyError = verr.Error()
+		return &BlockPlan{Plan: p.unsettled(intent, verr.Error())}, nil
 	}
 	if err := plan.recordPart(p, intent, at); err != nil {
 		return nil, err
@@ -97,8 +96,7 @@ func (p *Planner) PlanBlockContext(ctx context.Context, intent Intent) (*BlockPl
 }
 
 func (p *Planner) blockChanges(intent Intent, space traffic.Space, at time.Time) (traffic.Space, []Change) {
-	cat := newCatalog(p.fw, p.naming)
-	cat.threshold = p.threshold
+	cat := p.catalog()
 	space.Src, space.Dst = cat.anyFor(space.Src, space.Dst), cat.anyFor(space.Dst, space.Src)
 	index := cat.nextRule()
 	name := p.naming.Rule(intent, index)
@@ -111,7 +109,7 @@ func (p *Planner) blockChanges(intent Intent, space traffic.Space, at time.Time)
 		r.Description = r.Name + "-By-Firemon"
 	}
 	if !intent.NoLog {
-		r.Log = firemon.Logging{End: true, Deny: p.caps.LogDeny, Forward: intent.LogSetting}
+		r.Log = firemon.Logging{End: true, Deny: p.caps.LogDeny, Forward: p.logForwarding(intent)}
 	}
 	p.setRuleOperands(&r, space, intent, cat)
 	r.ID = p.ruleID(r.Name, index)
@@ -159,9 +157,11 @@ func firstOverlapping(fw *firemon.Firewall, s traffic.Space) *firemon.SecurityRu
 // requested schedule. A permanent rule covering the whole space ends the
 // search for relevant schedules, since later rules cannot decide a packet.
 func blocked(ctx context.Context, fw *firemon.Firewall, s traffic.Space, at time.Time, intent Intent) (bool, []string, error) {
+	ctx = query.WithWorkBudget(ctx, 0)
+	translated := mayTranslateDestination(fw, s)
 	var timed []*firemon.SecurityRule
 	for _, r := range fw.Rules() {
-		if r.Ignored() || !r.Bound().Overlaps(s) {
+		if r.Ignored() || !translated && !r.Bound().Overlaps(s) {
 			continue
 		}
 		if r.Scheduled() {
@@ -169,7 +169,7 @@ func blocked(ctx context.Context, fw *firemon.Firewall, s traffic.Space, at time
 			continue
 		}
 		from, to := r.Zones()
-		if len(from) == 0 && len(to) == 0 && r.Scope() == firemon.ZoneScopeAny && r.Decidable() && r.Match().ContainsSpace(s) {
+		if !translated && len(from) == 0 && len(to) == 0 && r.Scope() == firemon.ZoneScopeAny && r.Decidable() && r.Match().ContainsSpace(s) {
 			break
 		}
 	}
@@ -185,12 +185,15 @@ func blocked(ctx context.Context, fw *firemon.Firewall, s traffic.Space, at time
 		if len(intent.Applications) > 0 {
 			app = intent.Applications[0]
 		}
-		open, by, err := blockedAt(ctx, e, zones, s, app, instant)
-		if err != nil {
-			return true, nil, err
+		var by []string
+		var open bool
+		if translated {
+			open, by, err = translatedBlocks(ctx, e, s, intent, instant)
+		} else {
+			open, by, err = blockedAt(ctx, e, zones, s, app, instant)
 		}
-		if open {
-			return true, nil, nil
+		if err != nil || open {
+			return true, nil, err
 		}
 		for _, id := range by {
 			if !slices.Contains(rules, id) {
@@ -247,7 +250,7 @@ func (p *Planner) verifyBlock(ctx context.Context, changes []Change, s traffic.S
 	if open {
 		return ErrNotBlocked
 	}
-	return nil
+	return checkBlockAliases(ctx, p.fw, s, intent, at)
 }
 
 // zoneNames are the firewall's zones; a firewall without zones is

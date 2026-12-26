@@ -178,6 +178,9 @@ func TestReviewedChanges(t *testing.T) {
 					if doc.Digest() != e.Digest || doc.Target().Mgmt != d.Mgmt || !doc.RequireActive() || doc.ObservationSource() != source {
 						t.Fatal("review identity changed")
 					}
+					if profile := doc.DeploymentProfile(); profile != platform.DeploymentFor(v) || profile.Platform != d.Platform {
+						t.Fatalf("reviewed deployment profile for %s: %+v", v, profile)
+					}
 					if _, err := planfile.Decode(bytes.ReplaceAll(wire, []byte(`"edge-12"`), []byte(`"edge-99"`))); err == nil {
 						t.Fatal("accepted modified environment member")
 					}

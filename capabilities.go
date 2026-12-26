@@ -31,6 +31,8 @@ type Capabilities struct {
 	// LogDeny: rules log the packets they deny on their own (StoneOS
 	// policy-deny); elsewhere a deny rule logs at session end.
 	LogDeny bool
+	// LogForwarding allows a native log forwarding profile on a rule.
+	LogForwarding bool
 	// InlineServices: rules carry inline service entries.
 	InlineServices bool
 	// InlineFQDN: rules carry inline domain names.
@@ -47,6 +49,8 @@ type Capabilities struct {
 	// rule owns its bindings. An empty ID denotes ordered, numeric entries
 	// in one routing policy per ingress zone or interface.
 	PerRulePolicyRouteID string
+	// PolicyRouteActions supports explicit discard and routing-table actions.
+	PolicyRouteActions bool
 	// SymmetricReturn supports enforcing an established session's return path.
 	SymmetricReturn bool
 	// ApplicationAlias maps a source application to a target signature.

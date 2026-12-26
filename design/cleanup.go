@@ -3,6 +3,7 @@ package design
 import (
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 
@@ -140,27 +141,35 @@ func applyCleanup(cfg *firemon.Config, ch Change) (ok bool, err error) {
 		if i < 0 {
 			return true, fmt.Errorf("%w %q", ErrUnknownRule, c.Rule.ID)
 		}
+		original := cfg.Rules[i]
+		next := ""
+		if i+1 < len(cfg.Rules) {
+			next = cfg.Rules[i+1].ID
+		}
+		if original.HasUnrenderedAttributes() || c.Next != next || !reflect.DeepEqual(original, c.Rule) {
+			return true, fmt.Errorf("%w: cannot restore rule %q in its original position", ErrPlanChanged, c.Rule.ID)
+		}
 		cfg.Rules = slices.Delete(cfg.Rules, i, i+1)
 		delete(cfg.Source, firemon.SourceKey(firemon.SourceRule, c.Rule.ID))
 	case DeleteAddress:
 		return true, removeUnused(cfg, firemon.ObjectRef{Kind: firemon.ObjectKindAddress, Name: c.Address.Name}, func() error {
-			return remove(&cfg.Addresses, c.Address.Name, func(a firemon.Address) string { return a.Name })
+			return remove(&cfg.Addresses, c.Address, func(a firemon.Address) string { return a.Name })
 		})
 	case DeleteAddressGroup:
 		return true, removeUnused(cfg, firemon.ObjectRef{Kind: firemon.ObjectKindAddressGroup, Name: c.Group.Name}, func() error {
-			return remove(&cfg.AddressGroups, c.Group.Name, func(g firemon.AddressGroup) string { return g.Name })
+			return remove(&cfg.AddressGroups, c.Group, func(g firemon.AddressGroup) string { return g.Name })
 		})
 	case DeleteService:
 		return true, removeUnused(cfg, firemon.ObjectRef{Kind: firemon.ObjectKindService, Name: c.Service.Name}, func() error {
-			return remove(&cfg.Services, c.Service.Name, func(s firemon.Service) string { return s.Name })
+			return remove(&cfg.Services, c.Service, func(s firemon.Service) string { return s.Name })
 		})
 	case DeleteServiceGroup:
 		return true, removeUnused(cfg, firemon.ObjectRef{Kind: firemon.ObjectKindServiceGroup, Name: c.Group.Name}, func() error {
-			return remove(&cfg.ServiceGroups, c.Group.Name, func(g firemon.ServiceGroup) string { return g.Name })
+			return remove(&cfg.ServiceGroups, c.Group, func(g firemon.ServiceGroup) string { return g.Name })
 		})
 	case DeleteSchedule:
 		return true, removeUnused(cfg, firemon.ObjectRef{Kind: firemon.ObjectKindSchedule, Name: c.Schedule.Name}, func() error {
-			return remove(&cfg.Schedules, c.Schedule.Name, func(s firemon.Schedule) string { return s.Name })
+			return remove(&cfg.Schedules, c.Schedule, func(s firemon.Schedule) string { return s.Name })
 		})
 	case ReduceRule:
 		return true, reduce(cfg, c)
@@ -172,12 +181,51 @@ func applyCleanup(cfg *firemon.Config, ch Change) (ok bool, err error) {
 	return true, nil
 }
 
-func remove[T any](list *[]T, name string, key func(T) string) error {
+func remove[T any](list *[]T, expected T, key func(T) string) error {
+	name := key(expected)
 	i := slices.IndexFunc(*list, func(v T) bool { return key(v) == name })
 	if i < 0 {
 		return fmt.Errorf("%w %q", ErrUnknownObject, name)
 	}
+	if !reflect.DeepEqual((*list)[i], expected) {
+		return fmt.Errorf("%w: cannot restore object %q", ErrPlanChanged, name)
+	}
 	*list = slices.Delete(*list, i, i+1)
+	return nil
+}
+
+// The renderer undoes a rule edit using the same names. Each must occur
+// exactly once before removal and be absent before addition.
+func validateRuleEdit(r *firemon.SecurityRuleSpec, field Field, names []string, removing bool) error {
+	counts := make(map[string]int)
+	switch field {
+	case FieldSource, FieldDestination:
+		refs := r.Source
+		if field == FieldDestination {
+			refs = r.Destination
+		}
+		for _, ref := range refs {
+			if !ref.IsInline() {
+				counts[ref.Name]++
+			}
+		}
+	case FieldService:
+		for _, name := range r.Services {
+			counts[name]++
+		}
+	case FieldUnset:
+		return fmt.Errorf("%w: missing rule field", ErrPlanChanged)
+	}
+	want := 0
+	if removing {
+		want = 1
+	}
+	for _, name := range names {
+		if name == "" || counts[name] != want {
+			return fmt.Errorf("%w: cannot restore rule %q %s member %q", ErrPlanChanged, r.ID, field, name)
+		}
+		counts[name] = -1 // Reject a second edit of the same member.
+	}
 	return nil
 }
 
@@ -187,6 +235,9 @@ func reduce(cfg *firemon.Config, c ReduceRule) error {
 		return fmt.Errorf("%w %q", ErrUnknownRule, c.RuleID)
 	}
 	r := &cfg.Rules[i]
+	if err := validateRuleEdit(r, c.Field, c.Names, true); err != nil {
+		return err
+	}
 	drop := func(ref firemon.AddressRef) bool { return !ref.IsInline() && slices.Contains(c.Names, ref.Name) }
 	switch c.Field {
 	case FieldSource:

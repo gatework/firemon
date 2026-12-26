@@ -96,7 +96,7 @@ func (o *options) assessHybrid(cmd *cobra.Command, f checkFlags, s cloud.Snapsho
 	wire := h.translation.Translated
 	r.Handoff = fmt.Sprintf("%s → %s %s", wire.Src.String(), wire.Dst.String(), wire.Service.String())
 	explicit, _ := cmd.Flags().GetBool("require-explicit")
-	intent := cloudPart(cloud.Intent{Action: "accept", RequireExplicit: explicit, Description: f.description}, wire)
+	intent := cloudPart(cloud.Intent{Action: "accept", RequireExplicit: explicit, OverrideDeny: f.overrideDeny, Description: f.description}, wire)
 	evaluate := o.cloudEvaluator(cmd.Context(), s)
 	cr, err := assessCloud(s, intent, f.verbosity, o.json || !f.noDesign, evaluate)
 	if err != nil {
@@ -135,7 +135,7 @@ func (r *hybridAccess) exit() error {
 	case r.needsReview():
 		return errUndecided
 	case r.cloudChange():
-		return errNotAllowed
+		return errFindings
 	default:
 		return r.Physical.exit()
 	}

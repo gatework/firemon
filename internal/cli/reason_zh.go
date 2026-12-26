@@ -21,6 +21,17 @@ type reasonRule struct {
 // converge and migrate give; a reason of another form is printed as it is.
 // The first rule that matches a part wins.
 var reasonRules = []reasonRule{
+	{re: regexp.MustCompile(`^unresolved inline service$`), repl: "无法解析策略内联服务"},
+	{re: regexp.MustCompile(`^the rule has unresolved inline services$`), repl: "策略含无法解析的内联服务"},
+	{re: regexp.MustCompile(`^unsupported rule condition$`), repl: "存在未支持的策略条件"},
+	{re: regexp.MustCompile(`^unknown security rule attribute$`), repl: "未知的安全策略属性"},
+	{re: regexp.MustCompile(`^malformed security rule attribute$`), repl: "安全策略属性缺失或格式无效"},
+	{re: regexp.MustCompile(`^invalid NAT attribute$`), repl: "NAT 规则属性缺失或格式无效"},
+	{re: regexp.MustCompile(`^incomplete NAT translation$`), repl: "NAT 转换信息不完整"},
+	{re: regexp.MustCompile(`^invalid rule header$`), repl: "策略头部格式无效"},
+	{re: regexp.MustCompile(`^unsupported (ip|ipv6|dnatrule|snatrule|bnatrule) syntax$`), repl: "无法解析 $1 转发配置"},
+	{re: regexp.MustCompile(`^no path for destination domain: (.+)$`), repl: "无法确定目的域名 $1 的路径"},
+	{re: regexp.MustCompile(`^unknown rule type$`), repl: "未知的策略类型"},
 	{re: regexp.MustCompile(`^no path through the firewall$`), repl: "未找到经过该成员的路径"},
 	{re: regexp.MustCompile(`^NAT paths do not cover the whole request$`), repl: "当前路径或区域证据仅覆盖部分 NAT 请求"},
 	{re: regexp.MustCompile(`^NAT rules or paths cannot be evaluated completely$`), repl: "NAT 规则或路径存在无法求值的条件"},

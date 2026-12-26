@@ -3,15 +3,15 @@ package cli
 import (
 	"testing"
 
+	"github.com/gatework/firemon/adapter/filestore"
 	"github.com/gatework/firemon/adapter/yamlfile"
-	"github.com/gatework/firemon/internal/workflow"
 )
 
 func TestOperatorReadbackScope(t *testing.T) {
 	t.Parallel()
 	o := &options{deps: &Deps{operatorEnvironment: "lab"}, inventoryFile: "../../testdata/cloudfw/topology.yaml"}
 	for _, s := range []string{"", "another"} {
-		var plan workflow.StoredPlan
+		var plan filestore.StoredPlan
 		plan.Environment = s
 		if err := o.changeCredentials(nil, &plan); err == nil {
 			t.Fatalf("accepted physical deployment from %q", s)

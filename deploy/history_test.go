@@ -26,7 +26,6 @@ import (
 	"github.com/gatework/firemon/deploy"
 	"github.com/gatework/firemon/design"
 	"github.com/gatework/firemon/internal/cli"
-	"github.com/gatework/firemon/internal/workflow"
 	"github.com/gatework/firemon/planfile"
 	"github.com/gatework/firemon/platform"
 )
@@ -93,7 +92,7 @@ func assertOfflineReceipt(t *testing.T, reviewPath, dir string, success bool, pe
 	})
 	var result struct {
 		Result struct {
-			workflow.AttemptResult
+			deploy.Attempt
 			Script change.Script `json:"script"`
 		}
 	}
@@ -129,22 +128,18 @@ func TestLegacyBatchPreventsRepeatWrite(t *testing.T) {
 	if err := old.Execution(id, labDevice.ID).Write(t.Context(), rec); err != nil {
 		t.Fatal(err)
 	}
-	history, err := filestore.OpenExecutions(bootstrap.VersionedDir(dir))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = history.Close() })
+	history := historyFor(t, bootstrap.VersionedDir(dir))
 	// An unsuccessful invocation under another inventory ID left a newer
 	// receipt without physical writes. It cannot clear the older batch.
 	unsent := &device{text: text, role: firemon.HARoleStandby}
-	memory := &journal{}
+	memory := newJournal(t)
 	dry := deploy.New(unsent.open, deploy.Options{Guard: testGuard(t), Writer: fixed(commands), Journal: memory})
 	r, err := dry.Deploy(t.Context(), deploy.Request{Plan: plan, Device: labDevice, Review: review, Confirm: review.Digest()})
 	if err == nil || r.MayHaveWritten() {
 		t.Fatal("unwritten receipt fixture changed the device")
 	}
 	r.Record.Identity.Device.ID = "different-inventory-alias"
-	if err := history.SaveReceipt(t.Context(), r); err != nil {
+	if err := history.SaveReceipt(t.Context(), r.Receipt); err != nil {
 		t.Fatal(err)
 	}
 	assertOfflineReceipt(t, path, dir, false, deploy.Unconfirmed, deploy.Skipped)
@@ -156,6 +151,66 @@ func TestLegacyBatchPreventsRepeatWrite(t *testing.T) {
 	r, err = d.Deploy(t.Context(), deploy.Request{Plan: plan, Device: labDevice, Review: review, Confirm: review.Digest()})
 	if !errors.Is(err, deploy.ErrUnconfirmedExecution) || !r.Previous || r.Record.Identity.PlanID != id || r.Record.Acked != 1 {
 		t.Fatalf("lost command history: %+v, %v", r, err)
+	}
+}
+
+func TestLegacyWriteBlocksDifferentApproval(t *testing.T) {
+	t.Parallel()
+	text := fixture(t)
+	plan, commands := planFor(t, text)
+	_, review := sealedAccess(t, text, plan, labDevice, false)
+	for _, tc := range []struct {
+		name                        string
+		batch, receipt, otherDevice bool
+	}{
+		{name: "receipt from an older SDK", receipt: true},
+		{name: "orphaned command journal"},
+		{name: "timestamped batch", batch: true},
+		{name: "another physical device", receipt: true, otherDevice: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			j := historyFor(t, dir)
+			legacy := labDevice
+			legacy.ID = "previous-alias"
+			if tc.otherDevice {
+				legacy.Mgmt = netip.MustParseAddr("192.0.2.17")
+			}
+			sum := evidence.DigestString("different wire")
+			id := "firemon-" + string(sum)[:16]
+			pending := 1
+			rec := apply.Record{Identity: apply.Identity{PlanID: id, Device: legacy, PlanDigest: sum, Baseline: evidence.DigestString("previous baseline")},
+				Status: apply.StatusUncertain, Commands: []string{"first", "second"}, Pending: &pending, Acked: 1}
+			switch {
+			case tc.receipt:
+				if err := j.SaveReceipt(t.Context(), deploy.Receipt{Record: rec, Writes: deploy.Partial}); err != nil {
+					t.Fatal(err)
+				}
+			case tc.batch:
+				b, err := store.NewBatch(dir, now)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := historyFor(t, b.Root()).Execution(id, legacy.ID).Write(t.Context(), rec); err != nil {
+					t.Fatal(err)
+				}
+			default:
+				if err := j.Execution(id, legacy.ID).Write(t.Context(), rec); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var opened bool
+			open := func(context.Context, func(context.Context, deploy.Session) error) (error, error) {
+				opened = true
+				return errors.New("end of preflight"), nil
+			}
+			d := deploy.New(open, deploy.Options{Guard: testGuard(t), Writer: fixed(commands), Journal: j})
+			_, err := d.Deploy(t.Context(), deploy.Request{Plan: plan, Device: labDevice, Review: review, Confirm: review.Digest()})
+			if opened != tc.otherDevice || errors.Is(err, deploy.ErrUnconfirmedExecution) == tc.otherDevice {
+				t.Fatalf("opened %t, err %v", opened, err)
+			}
+		})
 	}
 }
 
@@ -207,11 +262,7 @@ func TestReviewedIPv6Deployment(t *testing.T) {
 			target := ndevice.Device{ID: host, Mgmt: netip.MustParseAddr(host), Platform: labDevice.Platform}
 			path, review := sealedAccess(t, text, plan, target, false)
 			dir := t.TempDir()
-			journal, err := filestore.OpenExecutions(bootstrap.VersionedDir(dir))
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = journal.Close() })
+			journal := historyFor(t, bootstrap.VersionedDir(dir))
 			dev := &device{text: text, identity: target}
 			d := deploy.New(dev.open, deploy.Options{Guard: testGuard(t), Writer: fixed(cmds), Journal: journal})
 			r, err := d.Deploy(t.Context(), deploy.Request{Plan: plan, Device: target, Review: review, Confirm: review.Digest()})
@@ -230,19 +281,15 @@ func TestReviewedHistoryWithOlderInventoryID(t *testing.T) {
 	plan, commands := planFor(t, text)
 	path, review := sealedAccess(t, text, plan, labDevice, false)
 	dev := &device{text: text}
-	d := deploy.New(dev.open, deploy.Options{Guard: testGuard(t), Writer: fixed(commands), Journal: &journal{}})
+	d := deploy.New(dev.open, deploy.Options{Guard: testGuard(t), Writer: fixed(commands), Journal: newJournal(t)})
 	r, err := d.Deploy(t.Context(), deploy.Request{Device: labDevice, Plan: plan, Review: review, Confirm: review.Digest()})
 	if err != nil {
 		t.Fatal(err)
 	}
 	dir := t.TempDir()
-	history, err := filestore.OpenExecutions(bootstrap.VersionedDir(dir))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = history.Close() })
+	history := historyFor(t, bootstrap.VersionedDir(dir))
 	r.Record.Identity.Device.ID = "earlier-inventory-id"
-	if err := history.SaveReceipt(t.Context(), r); err != nil {
+	if err := history.SaveReceipt(t.Context(), r.Receipt); err != nil {
 		t.Fatal(err)
 	}
 	assertOfflineReceipt(t, path, dir, true, deploy.Confirmed, deploy.Skipped)
@@ -260,7 +307,7 @@ func TestReviewedHistoryWithOlderInventoryID(t *testing.T) {
 		cli.Deps{Environ: historyEnvironment(t), Stdout: &out, Stderr: &stderr, Getenv: func(string) string { return "" }})
 	var result struct {
 		Result struct {
-			workflow.AttemptResult
+			deploy.Attempt
 			Script change.Script `json:"script"`
 		}
 	}
@@ -276,7 +323,7 @@ func TestPreviousReviewNeedsCompleteEvidence(t *testing.T) {
 	plan, cmds := planFor(t, text)
 	reviewPath, review := sealedAccess(t, text, plan, labDevice, false)
 	dev := &device{text: text}
-	d := deploy.New(dev.open, deploy.Options{Guard: testGuard(t), Writer: fixed(cmds), Journal: &journal{}})
+	d := deploy.New(dev.open, deploy.Options{Guard: testGuard(t), Writer: fixed(cmds), Journal: newJournal(t)})
 	r, err := d.Deploy(t.Context(), deploy.Request{Device: labDevice, Plan: plan, Review: review, Confirm: review.Digest()})
 	if err != nil {
 		t.Fatal(err)
@@ -284,12 +331,8 @@ func TestPreviousReviewNeedsCompleteEvidence(t *testing.T) {
 	// A durable CLI receipt with a valid but different digest must report
 	// its previous physical write even when no SSH credentials are available.
 	dir := t.TempDir()
-	diskHistory, err := filestore.OpenExecutions(bootstrap.VersionedDir(dir))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = diskHistory.Close() })
-	different := r
+	diskHistory := historyFor(t, bootstrap.VersionedDir(dir))
+	different := r.Receipt
 	different.Record.Observed = review.Baseline()
 	if err := diskHistory.SaveReceipt(t.Context(), different); err != nil {
 		t.Fatal(err)
@@ -318,10 +361,10 @@ func TestPreviousReviewNeedsCompleteEvidence(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			prior := r
+			prior := r.Receipt
 			prior.Record.Commands = slices.Clone(r.Record.Commands)
 			tt.omit(&prior)
-			history := &journal{receipt: prior, hasReceipt: true}
+			history := &journal{Executions: historyFor(t, t.TempDir()), receipt: prior, hasReceipt: true}
 			got, found, err := deploy.PreviousReview(t.Context(), history, review)
 			if !errors.Is(err, tt.want) || !found || !got.Previous {
 				t.Errorf("unsubstantiated receipt: found %t, error %v", found, err)
@@ -331,9 +374,9 @@ func TestPreviousReviewNeedsCompleteEvidence(t *testing.T) {
 				return nil, nil
 			}
 			live := deploy.New(open, deploy.Options{Guard: testGuard(t), Writer: fixed(cmds), Journal: history})
-			got, err = live.Deploy(t.Context(), deploy.Request{Device: labDevice, Plan: plan, Review: review, Confirm: review.Digest()})
-			if !errors.Is(err, tt.want) || !got.Previous {
-				t.Errorf("live check: previous %t, error %v", got.Previous, err)
+			attempt, err := live.Deploy(t.Context(), deploy.Request{Device: labDevice, Plan: plan, Review: review, Confirm: review.Digest()})
+			if !errors.Is(err, tt.want) || !attempt.Previous {
+				t.Errorf("live check: previous %t, error %v", attempt.Previous, err)
 			}
 		})
 	}
@@ -346,6 +389,18 @@ type scriptApproval struct {
 	Wire          change.Script
 }
 
+func (s scriptApproval) CheckModel() error                                   { return nil }
+func (s scriptApproval) CheckTarget(ndevice.Device) error                    { return nil }
+func (s scriptApproval) ReviewedAt() time.Time                               { return now }
+func (s scriptApproval) RequiredPublication() (snapshot, environment string) { return "", "" }
+func (s scriptApproval) DeploymentProfile() firemon.DeploymentProfile {
+	for _, v := range platform.Vendors() {
+		if v.PlatformKey() == s.Physical.Platform {
+			return platform.DeploymentFor(v)
+		}
+	}
+	return firemon.DeploymentProfile{}
+}
 func (s scriptApproval) Target() ndevice.Device    { return s.Physical }
 func (s scriptApproval) Baseline() evidence.Digest { return s.Before }
 func (s scriptApproval) Expected() evidence.Digest { return s.After }
@@ -376,7 +431,7 @@ func TestExecutionRequiresConfirmedReview(t *testing.T) {
 	d := deploy.New(func(context.Context, func(context.Context, deploy.Session) error) (error, error) {
 		t.Fatal("opened without confirmed approval")
 		return nil, nil
-	}, deploy.Options{Writer: fixed(commands), Guard: testGuard(t), Journal: &journal{}})
+	}, deploy.Options{Writer: fixed(commands), Guard: testGuard(t), Journal: newJournal(t)})
 	for _, req := range []deploy.Request{
 		{Plan: p, Device: labDevice, Confirm: doc.Digest()},
 		{Plan: p, Device: labDevice, Review: doc},

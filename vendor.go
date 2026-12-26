@@ -91,13 +91,11 @@ const (
 	AddressStageTranslated
 )
 
+// Valid reports whether s is a declared AddressStage value.
+func (s AddressStage) Valid() bool { return s <= AddressStageTranslated }
+
 // MarshalText implements encoding.TextMarshaler.
-func (s AddressStage) MarshalText() ([]byte, error) {
-	if s > AddressStageTranslated {
-		return nil, fmt.Errorf("firemon: invalid address stage %d", uint8(s))
-	}
-	return []byte(s.String()), nil
-}
+func (s AddressStage) MarshalText() ([]byte, error) { return marshalEnum(s) }
 
 // NATOrder tells how NAT rules are ordered and applied.
 type NATOrder uint8
@@ -128,8 +126,11 @@ func (o NATOrder) String() string {
 	}
 }
 
+// Valid reports whether o is a declared NATOrder value.
+func (o NATOrder) Valid() bool { return o <= NATOrderSingle }
+
 // MarshalText implements encoding.TextMarshaler.
-func (o NATOrder) MarshalText() ([]byte, error) { return []byte(o.String()), nil }
+func (o NATOrder) MarshalText() ([]byte, error) { return marshalEnum(o) }
 
 // UnmarshalText implements encoding.TextUnmarshaler.
 func (o *NATOrder) UnmarshalText(text []byte) error {
@@ -149,6 +150,10 @@ type Semantics struct {
 	// InterzoneAction applies to traffic between different zones that
 	// matches no rule.
 	InterzoneAction Action `json:"interzone_action"`
+	// IntrazoneDenyResponse and InterzoneDenyResponse retain the native
+	// refusal behaviour of the default rules, as in SecurityRuleSpec.
+	IntrazoneDenyResponse string `json:"intrazone_deny_response,omitempty"`
+	InterzoneDenyResponse string `json:"interzone_deny_response,omitempty"`
 	// DefaultVirtualRouter is the routing context used when a request does
 	// not name one.
 	DefaultVirtualRouter string `json:"default_virtual_router,omitempty"`
@@ -157,8 +162,8 @@ type Semantics struct {
 	StaticRouteDistance uint32 `json:"static_route_distance,omitempty"`
 	// NATOrder selects how NAT rules apply; unset behaves as separate.
 	NATOrder NATOrder `json:"nat_order,omitempty"`
-	// StaticNATFirst applies static mappings before dynamic destination NAT
-	// on separate-order vendors.
+	// StaticNATFirst checks both directions of each static mapping before
+	// dynamic NAT. A match bypasses both regular NAT tables (StoneOS BNAT).
 	StaticNATFirst bool `json:"static_nat_first,omitempty"`
 	// PortServicesOnly reports that service objects carry only TCP, UDP or
 	// SCTP ports; other protocols need application matching (PAN-OS).
@@ -166,6 +171,8 @@ type Semantics struct {
 	// IPv4InIPv6Selectors also matches IPv4 packets against their zero-extended
 	// addresses in IPv6 policy selectors. Routes and translation pools keep their family.
 	IPv4InIPv6Selectors bool `json:"ipv4_in_ipv6_selectors,omitempty"`
+	// DeviceResolvedFQDN matches FQDN objects by the device DNS cache.
+	DeviceResolvedFQDN bool `json:"device_resolved_fqdn,omitempty"`
 	// KnownUser and UnknownUser name the policy selectors for the presence
 	// or absence of an IP-to-user mapping. Empty values mean literal names only.
 	KnownUser   string `json:"known_user,omitempty"`

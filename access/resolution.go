@@ -137,13 +137,13 @@ func (s requestPart) regionOf(scopes []requestPart) traffic.Region {
 func resolveTarget(ctx context.Context, part requestPart, tr inventory.Trace, report Assessment, coverage planCoverage) ([]Resolution, error) {
 	domain := part.display().Domain
 	r := resolvedTarget{index: make(map[resolutionKey]int), pending: part.regionOf(coverage.pendingParts)}
-	arrivals := arrivalsFor(tr, part.space, domain)
+	arrivals := tr.ArrivalsFor(part.space, domain)
 	for _, crossing := range tr.Crossings {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		i := slices.IndexFunc(report.Firewalls, func(f Firewall) bool { return f.Cluster == crossing.Cluster })
-		var fw Firewall
+		i := slices.IndexFunc(report.Firewalls, func(f ClusterAssessment) bool { return f.Cluster == crossing.Cluster })
+		var fw ClusterAssessment
 		if i >= 0 {
 			fw = report.Firewalls[i]
 		}
@@ -163,11 +163,11 @@ func resolveTarget(ctx context.Context, part requestPart, tr inventory.Trace, re
 	return r.finish(part, tr.Inside, domain), ctx.Err()
 }
 
-func (r *resolvedTarget) addPath(c inventory.Crossing, p *query.Path, arrivals []arrival, changes []PlannedRule, qualified traffic.Region) {
+func (r *resolvedTarget) addPath(c inventory.Crossing, p *query.Path, arrivals []inventory.Arrival, changes []PlannedRule, qualified traffic.Region) {
 	device := c.EvaluatedMember()
 	key := resolutionKey{member: device.Name, from: p.From, to: p.To, vr: p.VirtualRouter, in: p.Ingress}
 	for _, a := range arrivals {
-		present := a.client(p.Original)
+		present := a.Client(p.Original)
 		if present.IsEmpty() {
 			continue
 		}
@@ -183,10 +183,10 @@ func (r *resolvedTarget) addPath(c inventory.Crossing, p *query.Path, arrivals [
 	}
 }
 
-func (r *resolvedTarget) addDecision(key resolutionKey, device inventory.Device, a arrival, p *query.Path, d query.Decision) {
+func (r *resolvedTarget) addDecision(key resolutionKey, device inventory.Device, a inventory.Arrival, p *query.Path, d query.Decision) {
 	var slots traffic.Region
 	for _, s := range d.Space.Spaces() {
-		slots = slots.Add(a.client(p.OriginalPart(s)))
+		slots = slots.Add(a.Client(p.OriginalPart(s)))
 	}
 	if d.Outcome != query.OutcomePermit {
 		r.denied = r.denied.Union(slots)
@@ -206,12 +206,12 @@ func (r *resolvedTarget) addDecision(key resolutionKey, device inventory.Device,
 	r.add(key, device, slots)
 }
 
-func (r *resolvedTarget) addChanges(key resolutionKey, device inventory.Device, a arrival, p *query.Path, changes []PlannedRule, qualified traffic.Region) {
+func (r *resolvedTarget) addChanges(key resolutionKey, device inventory.Device, a inventory.Arrival, p *query.Path, changes []PlannedRule, qualified traffic.Region) {
 	if qualified.IsEmpty() {
 		return
 	}
 	for _, rule := range changes {
-		s := a.changedOn(traffic.Region{}, p, []PlannedRule{rule}, p.Application)
+		s := changedOn(a, traffic.Region{}, p, []PlannedRule{rule}, p.Application)
 		s = intersectRegions(s, qualified).SubtractRegion(r.pending)
 		key.strategy, key.ruleID = NewRule, rule.Rule.RuleID
 		if rule.Kind == "modify" {

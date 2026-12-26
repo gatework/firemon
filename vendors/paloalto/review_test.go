@@ -28,6 +28,26 @@ func compileSet(t *testing.T, text string) (*firemon.Config, *firemon.Firewall) 
 	return cfg, fw
 }
 
+func TestUnknownSecurityCriterionIsNotAnUnconditionalPermit(t *testing.T) {
+	t.Parallel()
+	for _, attr := range []string{
+		"source-device unknown-group", "rule-type unknown", "unknown-attribute value",
+		"source-user", "service", "source", "disabled invalid", "negate-source invalid", "negate-destination invalid",
+	} {
+		t.Run(attr, func(t *testing.T) {
+			t.Parallel()
+			_, fw := compileSet(t, "set rulebase security rules allow action allow\nset rulebase security rules allow "+attr+"\n")
+			if rule, ok := fw.Rule("allow"); !ok || rule.Decidable() || rule.Conditional() {
+				t.Fatalf("unknown attribute ignored or settled as a premise: %+v", rule)
+			}
+		})
+	}
+	_, fw := compileSet(t, "set rulebase security rules r action allow\nset rulebase security rules r rule-type universal\nset rulebase security rules r tag test\n")
+	if rule, ok := fw.Rule("r"); !ok || !rule.Decidable() {
+		t.Fatalf("known metadata must not affect matching: %+v", rule)
+	}
+}
+
 func TestHb_RuleTypeRestrictsZonePairs(t *testing.T) {
 	t.Parallel()
 	_, fw := compileSet(t, `set zone a network layer3 ethernet1/1
@@ -148,6 +168,45 @@ set rulebase nat rules fb source-translation dynamic-ip-and-port translated-addr
 	}
 }
 
+func TestNAT_UnreadTranslationCannotBecomeExemption(t *testing.T) {
+	t.Parallel()
+	const prefix = "set rulebase nat rules map "
+	for _, attr := range []string{
+		"source-translation", "destination-translation translated-address", "destination-translation translated-port broken",
+		"destination-translation translated-port 8080", "source-translation static-ip bi-directional yes",
+		"source-translation new-mode translated-address 198.51.100.5", "source-translation dynamic-ip-and-port interface-address interface",
+		"source-translation static-ip translated-address 203.0.113.1\n" + prefix + "source-translation static-ip bi-directional yes",
+		"service", "source", "disabled unknown", "unknown-selector value",
+	} {
+		t.Run(attr, func(t *testing.T) {
+			t.Parallel()
+			_, fw := compileSet(t, prefix+"from any\n"+prefix+attr+"\n")
+			gaps := fw.EvaluationGaps()
+			if len(gaps) == 0 || gaps[0].Impact != firemon.DiagnosticForwarding {
+				t.Errorf("unread translation did not block evaluation: %v", gaps)
+			}
+			rules := fw.NATRules()
+			if len(rules) != 1 || rules[0].Decidable() || rules[0].Exempts() {
+				t.Error("an unread mapping must remain undecidable and cannot be an exemption")
+			}
+		})
+	}
+	_, fw := compileSet(t, prefix+"from any\n"+prefix+"service any\n"+prefix+"tag example\n")
+	if len(fw.EvaluationGaps()) != 0 || len(fw.NATRules()) != 1 || !fw.NATRules()[0].Decidable() || !fw.NATRules()[0].Exempts() {
+		t.Fatal("a plain exemption should stay decidable")
+	}
+}
+
+func TestNAT_InterfaceWithExplicitHost(t *testing.T) {
+	t.Parallel()
+	_, fw := compileSet(t, "set rulebase nat rules out source-translation dynamic-ip-and-port interface-address interface ethernet1/2 ip 198.51.100.146/28\n")
+	r := fw.NATRules()[0]
+	if len(fw.EvaluationGaps()) != 0 || !r.Decidable() || r.Spec().TranslatedSource.Interface != "ethernet1/2" ||
+		r.Translated(firemon.NATKindSource).String() != "198.51.100.146" {
+		t.Fatalf("interface selector and address were not preserved: %+v, %v", r.Spec(), r.Issues())
+	}
+}
+
 func equalJSON(t *testing.T, a, b any) bool {
 	t.Helper()
 	x, err1 := json.Marshal(a)
@@ -210,6 +269,17 @@ func TestRules_ExternalListsAndRegionsSayWhatTheyMatch(t *testing.T) {
 	}
 }
 
+func TestWithVersion(t *testing.T) {
+	t.Parallel()
+	info := "hostname: pa1\nip-address: 192.0.2.1\nsw-version: 10.2.4\nmodel: PA-3220\n"
+	if got := paloalto.WithVersion("set deviceconfig system hostname pa1\n", info); got != "sw-version: 10.2.4\nset deviceconfig system hostname pa1\n" {
+		t.Fatalf("got %q", got)
+	}
+	if got := paloalto.WithVersion("set x\n", "error: unknown command\n"); got != "set x\n" {
+		t.Fatalf("no version: got %q", got)
+	}
+}
+
 // TestParse_VersionFromSystemInfo: "show system info" saved with the set
 // output gives the software version; its other lines are not diagnosed.
 func TestParse_VersionFromSystemInfo(t *testing.T) {
@@ -244,8 +314,10 @@ func TestRule_InspectionRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Contains(script.Commands, "set rulebase security rules r1 profile-setting group Protect") {
-		t.Fatalf("commands %q", script.Commands)
+	for _, attr := range []string{"profile-setting group Protect", "source-user alice", "category adult"} {
+		if !slices.Contains(script.Commands, "set rulebase security rules r1 "+attr) {
+			t.Fatalf("commands %q", script.Commands)
+		}
 	}
 }
 
@@ -529,5 +601,37 @@ set network interface ethernet ethernet1/2 layer3 ipv6 address 2001:db8:2::1/64 
 	ordinary, err := planner.Plan(intent)
 	if err != nil || !ordinary.Ready() {
 		t.Fatalf("IPv6-only destination: %+v, %v", ordinary, err)
+	}
+}
+
+func TestEscapedQuotePreservesFollowingSelectors(t *testing.T) {
+	t.Parallel()
+	_, fw := compileSet(t, forwardingLab+`set rulebase security rules allow action allow
+set rulebase security rules allow description "memo \" here"
+set rulebase security rules allow source 10.8.0.1
+set rulebase security rules deny action deny
+`)
+	queryLab(t, query.New(fw, query.Options{}), labRequest(), query.VerdictDenied)
+}
+
+func TestUnclosedQuoteRejectsPartialPolicy(t *testing.T) {
+	t.Parallel()
+	_, err := paloalto.New(paloalto.Options{}).Parse(`set rulebase security rules allow action allow
+set rulebase security rules allow description "unterminated
+set rulebase security rules allow source 10.8.0.1
+`)
+	if err == nil {
+		t.Fatal("accepted a truncated policy")
+	}
+}
+
+func TestMissingPolicyForwardingIngressIsUnknown(t *testing.T) {
+	t.Parallel()
+	for _, ingress := range []string{"", "set rulebase pbf rules drop from zone missing", "set rulebase pbf rules drop from interface missing"} {
+		_, fw := compileSet(t, forwardingLab+ingress+`
+set rulebase pbf rules drop action discard
+set rulebase security rules allow action allow
+`)
+		queryLab(t, query.New(fw, query.Options{}), labRequest(), query.VerdictIndeterminate)
 	}
 }

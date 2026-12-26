@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/gatework/firemon"
+	"github.com/gatework/firemon/platform"
 	"github.com/gatework/firemon/vendors/paloalto"
 	"github.com/gatework/net-connector/driver"
 	"github.com/gatework/netops/bootstrap"
@@ -91,7 +92,7 @@ func TestReadWithRoleArchivesVersionFromSameSession(t *testing.T) {
 			if err != nil || role != tc.want || when.IsZero() != (tc.want == firemon.HARoleUnknown) {
 				t.Fatalf("role=%s observed=%v err=%v", role, when, err)
 			}
-			version := "show system info"
+			version, _ := platform.VersionProbe(firemon.VendorPaloAlto)
 			want := []string{"configuration", version, paloalto.HAStateCommand}
 			if !slices.Equal(port.session.commands, want) || port.opens != 1 {
 				t.Fatalf("unexpected command sequence: %v on %d sessions", port.session.commands, port.opens)

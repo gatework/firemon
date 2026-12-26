@@ -80,7 +80,7 @@ func publicationRequest(located query.Request, intent design.Intent, plans []inv
 }
 
 func verifyPublishedPath(ctx context.Context, inv *inventory.Inventory, public query.Request, plans []inventory.ClusterPlan) (inventory.Trace, ReviewIssue, error) {
-	after, err := inv.Applied(plans)
+	after, err := inv.AppliedContext(ctx, plans)
 	if err != nil {
 		return inventory.Trace{}, ReviewIssue{}, err
 	}

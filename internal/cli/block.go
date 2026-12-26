@@ -97,7 +97,11 @@ func (o *options) block(cmd *cobra.Command, req blockRequest) error {
 		}
 		return &usageError{err}
 	}
-	intent := design.ForScope(in.Scope())
+	scope, err := in.SingleScope()
+	if err != nil {
+		return &usageError{err}
+	}
+	intent := design.ForScope(scope)
 	intent.Name, intent.Description = req.name, req.description
 	intent.NoLog, intent.LogSetting = req.noLog, o.logSetting
 	clusters := inv.Clusters()
@@ -131,7 +135,7 @@ func (o *options) block(cmd *cobra.Command, req blockRequest) error {
 	case undecided > 0:
 		return errUndecided
 	case pending > 0:
-		return errNotAllowed
+		return errFindings
 	default:
 		return nil
 	}

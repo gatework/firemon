@@ -98,43 +98,131 @@ type Options struct {
 	Limits parse.Limits
 }
 
-// Vendors are the supported vendors.
+type definition struct {
+	vendor         firemon.Vendor
+	deployment     firemon.DeploymentProfile
+	build          func(Options) Platform
+	isConfigLine   func(string) bool
+	configTimezone func(string) string
+	versionCommand string
+	withVersion    func(text, info string) string
+	candidate      CandidateChecks
+}
+
+// Device support is explicit and ordered. Return values keep registration
+// immutable without init-time registration or a shared mutable registry.
+func devices() []definition {
+	return []definition{
+		{
+			vendor: firemon.VendorHillstone, deployment: hillstone.DeploymentProfile(),
+			build: stoneOS, isConfigLine: hillstone.IsConfigLine,
+		},
+		{
+			vendor: firemon.VendorPaloAlto, deployment: paloalto.DeploymentProfile(),
+			build: panOS, isConfigLine: paloalto.IsConfigLine, configTimezone: paloalto.ConfigTimezone,
+			versionCommand: paloalto.VersionCommand, withVersion: paloalto.WithVersion,
+			candidate: CandidateChecks{
+				SystemInfo: paloalto.VersionCommand, Diff: paloalto.CandidateDiffCommand,
+				ConfigLocks: paloalto.ConfigLockCommand, CommitLocks: paloalto.CommitLockCommand,
+				Identity: paloalto.CandidateIdentity, Owns: paloalto.OwnsCandidateLock, EditReason: paloalto.CandidateEditReason,
+			},
+		},
+	}
+}
+
+// CandidateChecks describes the read-only probes and evidence for native
+// isolation. Lock transitions and commit procedures belong to the driver.
+type CandidateChecks struct {
+	SystemInfo, Diff, ConfigLocks, CommitLocks string
+	Identity                                   func(prompt, info string) (admin, version string, ok bool)
+	Owns                                       func(listing, admin, token string) bool
+	EditReason                                 func(text string) string
+}
+
+// CandidateFor returns the checks supported for a shared candidate.
+func CandidateFor(vendor firemon.Vendor) (CandidateChecks, bool) {
+	d := deviceFor(vendor)
+	return d.candidate, d.deployment.CandidateBoundary != "" && d.candidate.Identity != nil && d.candidate.Owns != nil
+}
+
+func deviceFor(vendor firemon.Vendor) definition {
+	for _, d := range devices() {
+		if d.vendor != vendor {
+			continue
+		}
+		if d.deployment.Platform == "" || d.deployment.Platform != vendor.PlatformKey() ||
+			(d.versionCommand == "") != (d.withVersion == nil) {
+			return definition{}
+		}
+		return d
+	}
+	return definition{}
+}
+
+// Vendors lists the physical platforms in configuration detection order.
 func Vendors() []firemon.Vendor {
-	return []firemon.Vendor{firemon.VendorHillstone, firemon.VendorPaloAlto}
+	supported := devices()
+	vendors := make([]firemon.Vendor, len(supported))
+	for i, d := range supported {
+		vendors[i] = d.vendor
+	}
+	return vendors
+}
+
+// DeploymentFor returns the physical deployment contract. Managed cloud and
+// unknown vendors have no device platform and cannot use a device session.
+func DeploymentFor(vendor firemon.Vendor) firemon.DeploymentProfile {
+	return deviceFor(vendor).deployment
+}
+
+// VersionProbe returns the read-only command and its configuration annotator.
+// Both are absent for devices whose running configuration is self-contained.
+func VersionProbe(vendor firemon.Vendor) (command string, annotate func(text, info string) string) {
+	d := deviceFor(vendor)
+	return d.versionCommand, d.withVersion
 }
 
 // For returns the platform of vendor.
 func For(vendor firemon.Vendor, opts Options) (Platform, error) {
-	switch vendor {
-	case firemon.VendorHillstone:
-		p := hillstone.New(hillstone.Options{Location: opts.Location, Services: opts.Services, Limits: opts.Limits})
-		return Platform{
-			Vendor: vendor, ServiceOverrides: opts.Services, Services: hillstone.DefaultServices().With(opts.Services), Applications: hillstone.DefaultApplications(),
-			Parse: p.Parse, ParseContext: p.ParseContext, Render: hillstone.Renderer{}.Render, DeployCommands: hillstone.DeployCommands,
-			HitCountCommand: hillstone.HitCountCommand, ParseHits: hillstone.ParseHits,
-			HARole: hillstone.HARole, Capabilities: hillstone.Capabilities(),
-		}, nil
-	case firemon.VendorPaloAlto:
-		p := paloalto.New(paloalto.Options{Location: opts.Location, Services: opts.Services, Limits: opts.Limits})
-		loc := cmp.Or(opts.Location, time.UTC)
-		return Platform{
-			Vendor: vendor, ServiceOverrides: opts.Services, Services: paloalto.DefaultServices().With(opts.Services), Applications: paloalto.DefaultApplications(), Naming: paloalto.Naming(),
-			Parse: p.Parse, ParseContext: p.ParseContext, parseViews: p.ParseViewsContext, Render: paloalto.Renderer{}.Render, DeployCommands: paloalto.DeployCommands,
-			HitCountCommand: paloalto.HitCountCommand, hitCommandFor: paloalto.SecurityHitCommand,
-			parseScopedHits: func(virtualSystem, text, firewall string, taken time.Time) (hits.Snapshot, error) {
-				return paloalto.ParseScopedHits(virtualSystem, text, firewall, taken, loc)
-			},
-			ParseHits: func(text, firewall string, taken time.Time) (hits.Snapshot, error) {
-				return paloalto.ParseHits(text, firewall, taken, loc)
-			},
-			HAStateCommand: paloalto.HAStateCommand, HARole: paloalto.HARole, Capabilities: paloalto.Capabilities(),
-		}, nil
-	case firemon.VendorAliyunCloudFW:
-		return Platform{}, fmt.Errorf("%w: managed cloud firewall requires a scoped API target", ErrVendor)
-	case firemon.VendorUnset:
+	if vendor == firemon.VendorUnset {
 		return Platform{}, fmt.Errorf("%w: vendor required", ErrVendor)
-	default:
+	}
+	if vendor.Valid() && vendor.PlatformKey() == "" {
+		return Platform{}, fmt.Errorf("%w: managed cloud firewall requires a scoped API target", ErrVendor)
+	}
+	d := deviceFor(vendor)
+	if d.build == nil {
 		return Platform{}, fmt.Errorf("%w: %s", ErrVendor, vendor)
+	}
+	p := d.build(opts)
+	p.Vendor, p.ServiceOverrides = d.vendor, opts.Services
+	return p, nil
+}
+
+func stoneOS(opts Options) Platform {
+	p := hillstone.New(hillstone.Options{Location: opts.Location, Services: opts.Services, Limits: opts.Limits})
+	return Platform{
+		Services: hillstone.DefaultServices().With(opts.Services), Applications: hillstone.DefaultApplications(),
+		Parse: p.Parse, ParseContext: p.ParseContext, Render: hillstone.Renderer{}.Render, DeployCommands: hillstone.DeployCommands,
+		HitCountCommand: hillstone.HitCountCommand, ParseHits: hillstone.ParseHits,
+		HARole: hillstone.HARole, Capabilities: hillstone.Capabilities(),
+	}
+}
+
+func panOS(opts Options) Platform {
+	p := paloalto.New(paloalto.Options{Location: opts.Location, Services: opts.Services, Limits: opts.Limits})
+	loc := cmp.Or(opts.Location, time.UTC)
+	return Platform{
+		Services: paloalto.DefaultServices().With(opts.Services), Applications: paloalto.DefaultApplications(), Naming: paloalto.Naming(),
+		Parse: p.Parse, ParseContext: p.ParseContext, parseViews: p.ParseViewsContext, Render: paloalto.Renderer{}.Render, DeployCommands: paloalto.DeployCommands,
+		HitCountCommand: paloalto.HitCountCommand, hitCommandFor: paloalto.SecurityHitCommand,
+		parseScopedHits: func(virtualSystem, text, firewall string, taken time.Time) (hits.Snapshot, error) {
+			return paloalto.ParseScopedHits(virtualSystem, text, firewall, taken, loc)
+		},
+		ParseHits: func(text, firewall string, taken time.Time) (hits.Snapshot, error) {
+			return paloalto.ParseHits(text, firewall, taken, loc)
+		},
+		HAStateCommand: paloalto.HAStateCommand, HARole: paloalto.HARole, Capabilities: paloalto.Capabilities(),
 	}
 }
 
@@ -164,13 +252,17 @@ func (p Platform) DeploymentScript(s design.Script) change.Script {
 
 // IdentifyConfig returns the vendor and any declared time zone of a backup.
 func IdentifyConfig(text string) (firemon.Vendor, string) {
+	supported := devices()
 	for line := range strings.SplitSeq(text, "\n") {
 		line = strings.TrimSpace(line)
-		switch {
-		case hillstone.IsConfigLine(line):
-			return firemon.VendorHillstone, ""
-		case paloalto.IsConfigLine(line):
-			return firemon.VendorPaloAlto, paloalto.ConfigTimezone(text)
+		for _, d := range supported {
+			if !d.isConfigLine(line) {
+				continue
+			}
+			if d.configTimezone != nil {
+				return d.vendor, d.configTimezone(text)
+			}
+			return d.vendor, ""
 		}
 	}
 	return firemon.VendorUnset, ""

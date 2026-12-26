@@ -243,9 +243,10 @@ type Plan struct {
 	// order: the change overrides them for the traffic it permits.
 	Bypassed []string `json:"bypassed,omitempty"`
 
-	parts   []planPart
-	access  []accessProof
-	cleanup *cleanupProof
+	approved []changeSnapshot
+	parts    []planPart
+	access   []accessProof
+	cleanup  *cleanupProof
 }
 
 // Ready reports whether the entire request has a verified change for deployment.
@@ -270,6 +271,7 @@ func Merge(plans ...*Plan) *Plan {
 	out.Unknown = slices.Clone(out.Unknown)
 	out.Warnings = slices.Clone(out.Warnings)
 	out.Searches = slices.Clone(out.Searches)
+	out.approved = slices.Clone(out.approved)
 	out.parts = slices.Clone(out.parts)
 	out.access = slices.Clone(out.access)
 	for _, p := range plans[1:] {
@@ -278,13 +280,10 @@ func Merge(plans ...*Plan) *Plan {
 		out.Unknown = append(out.Unknown, p.Unknown...)
 		out.Warnings = append(out.Warnings, p.Warnings...)
 		out.Searches = append(out.Searches, p.Searches...)
+		out.approved = append(out.approved, p.approved...)
 		out.parts = append(out.parts, p.parts...)
 		out.access = append(out.access, p.access...)
-		for _, id := range p.Bypassed {
-			if !slices.Contains(out.Bypassed, id) {
-				out.Bypassed = append(out.Bypassed, id)
-			}
-		}
+		out.Bypassed = appendBypassed(out.Bypassed, p.Bypassed)
 		out.Status = max(out.Status, p.Status)
 		out.Verified = out.Verified && p.Verified
 		out.VerifyError = cmp.Or(out.VerifyError, p.VerifyError)
@@ -296,6 +295,15 @@ func Merge(plans ...*Plan) *Plan {
 		out.Verified = false // VerifyParts checks all scopes on the combined result.
 	}
 	return &out
+}
+
+func appendBypassed(dst, ids []string) []string {
+	for _, id := range ids {
+		if !slices.Contains(dst, id) {
+			dst = append(dst, id)
+		}
+	}
+	return dst
 }
 
 // recordRuleEffects identifies denied traffic the change bypasses and rules

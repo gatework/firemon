@@ -41,7 +41,11 @@ func (api *liveCloudTable) Collect(_ context.Context, target cloud.Target) (clou
 	result.ObservedAt = time.Now().UTC()
 	return result, nil
 }
-func (api *liveCloudTable) Execute(_ context.Context, target cloud.Target, op cloud.Operation) (aliyun.Receipt, error) {
+func (api *liveCloudTable) Execute(_ context.Context, expected cloud.Snapshot, op cloud.Operation) (aliyun.Receipt, error) {
+	target := expected.Target
+	if ok, err := cloud.Matches(expected, api.table, nil); !ok || err != nil {
+		return aliyun.Receipt{}, fmt.Errorf("%w: unexpected prefix on %v", aliyun.ErrNotSent, target)
+	}
 	if target != api.table.Target || op.Kind != "policy" {
 		return aliyun.Receipt{}, fmt.Errorf("unexpected operation on %v", target)
 	}
@@ -128,7 +132,7 @@ func TestCloudLiveChangeRefreshesOfflineCLI(t *testing.T) {
 		return report.Decision, report.Artifact
 	}
 	outdir := t.TempDir()
-	prior, path := search(cli.ExitNotAllowed, "--plan-out", outdir)
+	prior, path := search(cli.ExitFindings, "--override-deny", "--plan-out", outdir)
 	if prior.Verdict != "denied" || !slices.Equal(prior.Matches, []string{"lab-deny-office"}) || filepath.Dir(path) != outdir {
 		t.Fatal(prior, path)
 	}
@@ -193,7 +197,7 @@ func TestCloudLiveChangeRefreshesOfflineCLI(t *testing.T) {
 	if r.ControlPlane != "confirmed" || api.writes != 2 {
 		t.Fatalf("rollback: %+v", r)
 	}
-	denied, _ := search(cli.ExitNotAllowed, "--no-design")
+	denied, _ := search(cli.ExitFindings, "--no-design")
 	if denied.Verdict != "denied" || !slices.Equal(denied.Matches, prior.Matches) {
 		t.Fatal("post-rollback query", denied)
 	}

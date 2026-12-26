@@ -1,4 +1,4 @@
-package workflow
+package filestore
 
 import (
 	"context"
@@ -11,8 +11,6 @@ import (
 	"github.com/gatework/netops/store"
 
 	"github.com/gatework/firemon"
-	"github.com/gatework/firemon/deploy"
-	"github.com/gatework/firemon/internal/bootstrap"
 	"github.com/gatework/firemon/planfile"
 )
 
@@ -20,9 +18,8 @@ import (
 // its proof even after a successful write changed the running configuration.
 type StoredPlan struct {
 	planfile.Binding
-	Document    *planfile.Document
-	baseline    *firemon.Firewall
-	unversioned bool
+	Document *planfile.Document
+	Baseline *firemon.Firewall
 }
 
 type approval struct {
@@ -142,7 +139,7 @@ func loadPlanBaseline(ctx context.Context, st *store.Store, key string, a approv
 	if cfg.TimeZone != "" {
 		loc, err := time.LoadLocation(cfg.TimeZone)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("filestore: restoring the approved time zone: %w", err)
 		}
 		cfg.Location = loc
 	}
@@ -153,33 +150,5 @@ func loadPlanBaseline(ctx context.Context, st *store.Store, key string, a approv
 	if evidence.Digest(fw.Fingerprint()) != doc.Baseline() {
 		return nil, planfile.ErrReview
 	}
-	return &StoredPlan{Binding: a.Binding, Document: doc, baseline: fw, unversioned: cfg.Vendor == firemon.VendorPaloAlto && cfg.Version == ""}, nil
-}
-
-func (p *StoredPlan) platform() (bootstrap.Platform, error) {
-	loc, err := time.LoadLocation(p.TimeZone)
-	if err != nil {
-		return bootstrap.Platform{}, err
-	}
-	return bootstrap.Lookup(p.Document.Vendor(), loc, p.ServiceOverrides)
-}
-
-func (p *StoredPlan) request(ctx context.Context, root string, open deploy.Opener, guard deploy.Guard, platform bootstrap.Platform, at time.Time) (deploy.Request, error) {
-	var version string
-	if p.baseline == nil {
-		cfg, liveVersion, err := deploy.ReadBaseline(ctx, open, guard, p.Target, p.Document)
-		if err != nil {
-			return deploy.Request{}, fmt.Errorf("the portable approval needs its original baseline: %w", err)
-		}
-		version = liveVersion
-		if err := StorePlan(ctx, root, p.Document, p.Binding, cfg); err != nil {
-			return deploy.Request{}, err
-		}
-		p, err = LoadPlan(ctx, root, string(p.Document.Digest()))
-		if err != nil {
-			return deploy.Request{}, err
-		}
-	}
-	plan, _, err := p.Document.ReplayContext(ctx, p.baseline, platform, at)
-	return deploy.Request{Plan: plan, Review: p.Document, Device: p.Target, UnversionedPAN: p.unversioned, LiveVersion: version}, err
+	return &StoredPlan{Binding: a.Binding, Document: doc, Baseline: fw}, nil
 }

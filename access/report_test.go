@@ -162,6 +162,45 @@ func TestConditionalFallbacksRetainRuleIdentityAndTraffic(t *testing.T) {
 	}
 }
 
+func TestNonWebURLRuleRecordsApplicationPremise(t *testing.T) {
+	t.Parallel()
+	deny := rule("news", firemon.ActionDeny, "", "", "", "")
+	deny.Conditions = []firemon.Condition{firemon.Criterion(firemon.ConditionURLCategory, "category news", "news")}
+	cfg := site(deny, rule("rest", firemon.ActionPermit, "", "", "", "")).Config()
+	cfg.Applications = firemon.ServiceBook{"ssh": {firemon.PortEntry(traffic.ProtocolTCP, traffic.Port(22))}}
+	fw, err := firemon.Compile(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := build(t, fw, "10.1.0.9", "192.0.2.10", "tcp/22", false)
+	if r.Verdict != query.VerdictAllowed || len(r.Premises) != 1 || !slices.Equal(r.Premises[0].Kinds, []string{access.PremiseApplication}) ||
+		len(r.Premises[0].Applications) != 1 || r.Premises[0].Service != "tcp/22" {
+		t.Fatalf("non-web match: %s %+v", r.Verdict, r.Premises)
+	}
+}
+
+func TestDomainPremiseOmitsSuppliedSelectors(t *testing.T) {
+	t.Parallel()
+	deny := rule("restricted", firemon.ActionDeny, "", "", "", "192.0.2.10/32")
+	deny.Destination = append(deny.Destination, firemon.InlineAddress(firemon.FQDNEntry("cdn.example")))
+	deny.Conditions = []firemon.Condition{
+		firemon.Criterion(firemon.ConditionUser, "user ops", "ops"),
+		firemon.Criterion(firemon.ConditionURLCategory, "category news", "news"),
+	}
+	fw := site(deny, rule("rest", firemon.ActionPermit, "", "", "", ""))
+	res, err := query.New(fw, query.Options{}).Query(query.Request{
+		Src: traffic.NewAddressSet(prefix("10.1.0.9/32")), Dst: traffic.NewAddressSet(prefix("192.0.2.10/31")),
+		Service: traffic.PortService(traffic.ProtocolTCP, traffic.Port(443)), Users: []string{"ops"}, URLCategories: []string{"news"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, got := access.ObservedAccess("fw", res)
+	if len(got) != 1 || !slices.Equal(got[0].Kinds, []string{access.PremiseDomain}) || !slices.Equal(got[0].Criteria, []string{"cdn.example"}) {
+		t.Fatalf("domain premise: %+v", got)
+	}
+}
+
 func TestPremiseKeepsNativeIdentifiersWithCommas(t *testing.T) {
 	t.Parallel()
 	permit := rule("ops", firemon.ActionPermit, "", "", "", "")

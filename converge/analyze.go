@@ -214,7 +214,7 @@ func demoteUnrestorable(cfg *firemon.Config, findings []Finding) {
 	unread := unreadNames(cfg)
 	partialRule := map[string]bool{}
 	for _, r := range cfg.Rules {
-		partialRule[r.ID] = len(firemon.Criteria(r.Conditions)) > 0
+		partialRule[r.ID] = r.HasUnrenderedAttributes() || len(firemon.Criteria(r.Conditions)) > 0
 	}
 	for i := range findings {
 		f := &findings[i]
@@ -235,10 +235,8 @@ func demoteUnrestorable(cfg *firemon.Config, findings []Finding) {
 		case CategoryNeverMatches, CategoryIncomplete, CategoryDisabled, CategoryExpired, CategoryRedundant:
 			for _, id := range f.Rules {
 				if partialRule[id] {
-					// Users, URL categories or unread lines: deleting is
-					// fine, but a rollback could not restore the rule.
 					f.Tier = TierReview
-					f.Detail = "the rule has criteria the model does not hold: a rollback could not restore it exactly"
+					f.Detail = "the rule has criteria or traffic controls that need review before rollback"
 				}
 			}
 		case CategoryUnset, CategoryEmptyObject, CategoryShadowed, CategoryMergeable, CategoryBroad, CategoryZeroHit, CategoryDuplicateObject, CategoryNoLog:

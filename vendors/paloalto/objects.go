@@ -223,17 +223,22 @@ func (s *state) schedule(p *path, st statement) {
 		s.cfg.Schedules = append(s.cfg.Schedules, firemon.Schedule{Name: name})
 	}
 	sch := &s.cfg.Schedules[i]
-	if p.next() != "schedule-type" {
-		return
-	}
-	var ok2 bool
+	var valid bool
 	switch p.next() {
-	case "non-recurring":
-		ok2 = s.windows(sch, p.value())
-	case "recurring":
-		ok2 = recurring(sch, p)
+	case "description":
+		sch.Description = p.scalar()
+		return
+	case "tag":
+		return
+	case "schedule-type":
+		switch p.next() {
+		case "non-recurring":
+			valid = s.windows(sch, p.value())
+		case "recurring":
+			valid = recurring(sch, p)
+		}
 	}
-	if !ok2 {
+	if !valid {
 		sch.Unsupported = "unrecognized schedule"
 		s.diagnose(st, "unsupported schedule")
 	}
@@ -244,7 +249,7 @@ func (s *state) windows(sch *firemon.Schedule, values []string) bool {
 		from, to, ok := strings.Cut(v, "-")
 		start, err1 := time.ParseInLocation("2006/1/2@15:04", from, s.loc)
 		end, err2 := time.ParseInLocation("2006/1/2@15:04", to, s.loc)
-		if !ok || err1 != nil || err2 != nil {
+		if !ok || err1 != nil || err2 != nil || end.Before(start) {
 			return false
 		}
 		// PAN-OS end times are inclusive to the minute.
@@ -271,7 +276,7 @@ func recurring(sch *firemon.Schedule, p *path) bool {
 		from, to, ok := strings.Cut(v, "-")
 		start, ok1 := clock(from)
 		end, ok2 := clock(to)
-		if !ok || !ok1 || !ok2 {
+		if !ok || !ok1 || !ok2 || start == 24*time.Hour {
 			return false
 		}
 		sch.Recurrences = append(sch.Recurrences, firemon.Recurrence{Days: days, Start: start, End: min(end+time.Minute, 24*time.Hour)})
@@ -292,7 +297,7 @@ func clock(text string) (time.Duration, bool) {
 	h, m, ok := strings.Cut(text, ":")
 	hh, err1 := strconv.Atoi(h)
 	mm, err2 := strconv.Atoi(m)
-	if !ok || err1 != nil || err2 != nil || hh > 24 || mm > 59 {
+	if !ok || err1 != nil || err2 != nil || hh < 0 || hh > 24 || mm < 0 || mm > 59 || hh == 24 && mm != 0 {
 		return 0, false
 	}
 	return time.Duration(hh)*time.Hour + time.Duration(mm)*time.Minute, true

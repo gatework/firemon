@@ -22,7 +22,7 @@ func (f Flow) PolicyHops() []Hop {
 	return f.Hops
 }
 
-func publicationPlans(firewalls []Firewall) map[string]*design.Plan {
+func publicationPlans(firewalls []ClusterAssessment) map[string]*design.Plan {
 	var plans map[string]*design.Plan
 	for _, fw := range firewalls {
 		p := fw.Plan

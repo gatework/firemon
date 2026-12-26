@@ -128,7 +128,10 @@ func renderPolicyRoute(r firemon.PolicyRoute) ([]string, error) {
 	if len(r.Conditions) > 0 {
 		return nil, fmt.Errorf("paloalto: policy route %s: criteria beyond addresses and services", r.Policy)
 	}
-	if r.Interface == "" {
+	if r.Action != firemon.PolicyRouteForward && (r.Interface != "" || r.NextHop.IsValid() || r.SymmetricReturn || len(r.ReturnNextHops) > 0) {
+		return nil, fmt.Errorf("paloalto: policy route %s: conflicting forwarding options", r.Policy)
+	}
+	if r.Action == firemon.PolicyRouteForward && r.Interface == "" {
 		return nil, fmt.Errorf("paloalto: policy route %s: a PBF rule forwards through an egress interface", r.Policy)
 	}
 	src, err := operandTexts(r.Source)
@@ -151,7 +154,16 @@ func renderPolicyRoute(r firemon.PolicyRoute) ([]string, error) {
 	if r.NegateDestination {
 		out = append(out, p+"negate-destination yes")
 	}
-	out = append(out, p+"action forward egress-interface "+r.Interface)
+	switch r.Action {
+	case firemon.PolicyRouteDiscard:
+		out = append(out, p+"action discard")
+	case firemon.PolicyRouteBypass:
+		out = append(out, p+"action no-pbf")
+	case firemon.PolicyRouteForward:
+		out = append(out, p+"action forward egress-interface "+r.Interface)
+	default:
+		return nil, fmt.Errorf("paloalto: policy route %s: unsupported action %q", r.Policy, r.Action)
+	}
 	if r.NextHop.IsValid() {
 		out = append(out, p+"action forward nexthop ip-address "+r.NextHop.String())
 	}

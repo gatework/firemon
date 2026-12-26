@@ -17,6 +17,8 @@ import (
 // provider write or a pre-execution-ID cloud receipt.
 var ErrCloudVerificationSource = errors.New("cloud verification requires the original apply execution ID")
 
+func cloudAttemptPath(id string) string { return "cloud/attempts/" + id + "/result.json" }
+
 func recordCloudAttempt(ctx context.Context, files *store.Store, order CloudOrder, source string, run func(string) (CloudResult, error)) (CloudResult, error) {
 	at, err := journal.StartAttempt(ctx, filepath.Join(files.Root(), "cloud"), order.Digest)
 	if err != nil {
@@ -28,7 +30,7 @@ func recordCloudAttempt(ctx context.Context, files *store.Store, order CloudOrde
 		operation = "verify"
 	}
 	r := CloudResult{ID: at.ID, Source: source, Operation: operation, Digest: order.Digest, Action: cloudAction(order), Status: "running", ControlPlane: "pending", DataPlane: "pending"}
-	path := "cloud/" + attemptPath(at.ID)
+	path := cloudAttemptPath(at.ID)
 	if _, err := files.WriteJSON(ctx, path, r); err != nil {
 		return r, err
 	}
@@ -53,6 +55,32 @@ func recordCloudAttempt(ctx context.Context, files *store.Store, order CloudOrde
 // ShowCloudAttempt reads the immutable result of one cloud invocation. Missing
 // cloud IDs pass through so the caller can resolve physical-device executions.
 func ShowCloudAttempt(ctx context.Context, root, id string) (CloudResult, bool, error) {
+	r, found, err := readCloudAttempt(ctx, root, id)
+	if err != nil || !found {
+		return r, found, err
+	}
+	if r.Status == "running" {
+		r.Status = "incomplete"
+		// The process can die after recording the dispatch or receiving provider
+		// evidence but before publishing the invocation's final result.
+		if r.Operation == "apply" {
+			current, err := CloudHistory(ctx, root, r.Digest, "")
+			if err != nil && !errors.Is(err, store.ErrNotFound) {
+				return r, true, err
+			}
+			if current.ID == id {
+				// A later verification may have refreshed the plan-wide evidence.
+				// Recover only the dispatch binding for this interrupted attempt.
+				r.Origin = id
+			}
+		}
+	}
+	return r, true, nil
+}
+
+// readCloudAttempt loads only the invocation journal. A proof comparing it
+// with the plan-wide history must not recover one from the other.
+func readCloudAttempt(ctx context.Context, root, id string) (CloudResult, bool, error) {
 	var r CloudResult
 	at, err := journal.OpenAttempt(ctx, filepath.Join(root, "cloud"), id)
 	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, journal.ErrNotFound) {
@@ -66,7 +94,7 @@ func ShowCloudAttempt(ctx context.Context, root, id string) (CloudResult, bool, 
 	if err != nil {
 		return r, true, err
 	}
-	if err := files.ReadJSON(ctx, "cloud/"+attemptPath(id), cloudFileLimit, &r); err != nil {
+	if err := files.ReadJSON(ctx, cloudAttemptPath(id), cloudFileLimit, &r); err != nil {
 		if errors.Is(err, store.ErrNotFound) && evidence.Digest(at.Plan).Valid() {
 			return CloudResult{ID: id, Digest: at.Plan, Status: "incomplete", ControlPlane: "pending", DataPlane: "pending"}, true, nil
 		}
@@ -75,22 +103,6 @@ func ShowCloudAttempt(ctx context.Context, root, id string) (CloudResult, bool, 
 	if !evidence.Digest(at.Plan).Valid() || r.ID != at.ID || r.Digest != at.Plan || (r.Operation != "apply" && r.Operation != "verify") ||
 		(r.Operation == "apply") != (r.Source == "") {
 		return CloudResult{}, true, errors.New("cloud receipt: execution binding mismatch")
-	}
-	if r.Status == "running" {
-		r.Status = "incomplete"
-		// The process can die after recording the dispatch or receiving provider
-		// evidence but before publishing the invocation's final result.
-		if r.Operation == "apply" {
-			current, err := CloudHistory(ctx, root, at.Plan, "")
-			if err != nil && !errors.Is(err, store.ErrNotFound) {
-				return r, true, err
-			}
-			if current.ID == id {
-				// A later verification may have refreshed the plan-wide evidence.
-				// Recover only the dispatch binding for this interrupted attempt.
-				r.Origin = id
-			}
-		}
 	}
 	return r, true, nil
 }

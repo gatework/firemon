@@ -14,9 +14,9 @@ import (
 	"github.com/gatework/firemon"
 )
 
-// Verify reads the original target once under its physical lease. It checks
+// verify reads the original target once under its physical lease. It checks
 // the policy at the time of readback and records the observed fingerprint.
-func Verify(ctx context.Context, open Opener, guard Guard, journal apply.Journal, req Request, previous Receipt, now func() time.Time) (r Receipt, err error) {
+func verify(ctx context.Context, open Opener, guard Guard, journal apply.Journal, req Request, previous Receipt, now func() time.Time) (r Receipt, err error) {
 	if open == nil || journal == nil || req.Review == nil || req.Plan == nil {
 		return r, errors.New("deploy: verification requires an open session, journal and reviewed plan")
 	}
@@ -64,13 +64,15 @@ func observe(ctx context.Context, s Session, attempt *apply.Attempt[*firemon.Fir
 		case p.expected:
 			return change.Satisfied, req.Plan.VerifyResultContext(ctx, fw, now())
 		case p.baseline:
-			return change.Ready, req.Plan.VerifyBeforeContext(ctx, fw, now())
+			// Reconciliation asks whether the exact original configuration
+			// is present. A fresh apply must separately prove current eligibility.
+			return change.Ready, p.checkConfig(fw)
 		default:
 			return 0, failure.Wrap(failure.CodeUnconfirmed, "verify", ErrUnexpectedReadback)
 		}
 	}
 	var err error
-	transport := &readSession{Session: s, unversioned: req.UnversionedPAN, version: &r.LiveVersion}
+	transport := &readSession{Session: s, profile: p.profile, unversioned: req.Unversioned, version: &r.LiveVersion}
 	r.Record, err = attempt.Execute(ctx, transport)
 	r.Readback = Confirmed
 	if err != nil {
@@ -132,6 +134,12 @@ func (v *observationPlan) Commands() []change.Command { return nil }
 // ReadBaseline obtains the source model for a previously portable approval.
 // Deployment repeats the comparison inside its own lease before writing.
 func ReadBaseline(ctx context.Context, open Opener, guard Guard, target device.Device, review Review) (cfg *firemon.Config, liveVersion string, err error) {
+	if open == nil {
+		return nil, "", ErrReviewMismatch
+	}
+	if err := validateTarget(review, target); err != nil {
+		return nil, "", err
+	}
 	target = normalizeTarget(target)
 	err = guard.withDevice(ctx, target, string(review.Digest()), func(ctx context.Context) error {
 		op, closeErr := open(ctx, func(ctx context.Context, s Session) error {
@@ -150,7 +158,7 @@ func ReadBaseline(ctx context.Context, open Opener, guard Guard, target device.D
 			if evidence.Digest(fw.Fingerprint()) == review.Baseline() {
 				return nil
 			}
-			if cfg.Vendor == firemon.VendorPaloAlto && cfg.Version != "" {
+			if review.DeploymentProfile().OptionalVersion && cfg.Version != "" {
 				cfg = cfg.Clone()
 				cfg.Version = ""
 				fw, err = firemon.Compile(cfg)

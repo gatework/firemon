@@ -17,16 +17,19 @@ import (
 )
 
 func (r *cloudRun) verify(ctx context.Context) error {
+	pending, err := readCloudPending(ctx, r.files, r.marker)
+	if err != nil {
+		return err
+	}
+	ownsOriginal := len(r.result.Steps) == 0 && pending == r.order.Original
+	if pending != "" && pending != r.order.Digest && !ownsOriginal {
+		return errors.New("cloud change: another approval requires verification")
+	}
 	if len(r.result.Steps) == 0 {
-		// Nothing was dispatched. Release the account even if the process
-		// stopped after acquiring its marker but before recording a step.
-		if _, err := r.collect(ctx); err != nil {
-			return err
-		}
-		if err := r.clearPending(ctx); err != nil {
-			return err
-		}
-		return errors.New("cloud change: no operation was dispatched")
+		return r.verifyNoDispatch(ctx)
+	}
+	if r.order.Original != "" && r.result.NotSent != nil {
+		return r.verifyRestoration(ctx, pending)
 	}
 	if err := r.observe(ctx); err != nil {
 		return err
@@ -40,23 +43,71 @@ func (r *cloudRun) verify(ctx context.Context) error {
 	return r.verifyTraffic(ctx)
 }
 
+// A crash can leave a zero-step receipt before its reverse link or account
+// marker was written. Only repair the exact predecessor reviewed in the order.
+func (r *cloudRun) verifyNoDispatch(ctx context.Context) error {
+	if r.order.Original != "" {
+		undo, err := linkedCloudRollback(ctx, r.files, r.order.Original)
+		if err != nil {
+			return err
+		}
+		if undo.Digest != r.order.Digest {
+			if undo.Digest != r.order.PreviousRollback {
+				return errors.New("cloud change: superseded rollback")
+			}
+			if _, err := VerifyCloudOrder(ctx, r.files.Root(), r.order); err != nil {
+				return err
+			}
+			if _, err := r.files.WriteJSON(ctx, reversePath(r.order.Original), r.order.Digest); err != nil {
+				return err
+			}
+		}
+	}
+	if _, err := r.collectBaseline(ctx); err != nil {
+		return err
+	}
+	r.result.Status = "not_sent"
+	if err := r.persist(ctx); err != nil {
+		return err
+	}
+	return errors.Join(errors.New("cloud change: no operation was dispatched"), r.clearPending(ctx))
+}
+
 func (r *cloudRun) clearPending(ctx context.Context) error {
-	pending, err := r.pending(ctx)
+	pending, err := readCloudPending(ctx, r.files, r.marker)
 	if err != nil {
 		return err
 	}
-	if pending == r.order.Digest {
-		return r.files.Remove(r.marker)
+	if pending != r.order.Digest {
+		return nil
 	}
-	return nil
+	// A rollback borrows the marker from a partially applied forward order.
+	// Restore it atomically if the rollback did not dispatch a single operation.
+	if len(r.result.Steps) == 0 && r.order.Original != "" {
+		if r.result.PriorPending != "" && r.result.PriorPending != r.order.Original {
+			return errors.New("cloud change: inconsistent previous account owner")
+		}
+		original, err := CloudHistory(ctx, r.files.Root(), r.order.Original, "apply")
+		if err != nil {
+			return err
+		}
+		if original.ReversedBy != "" || original.ControlPlane != "confirmed" {
+			return errors.New("cloud change: cannot establish original pending state")
+		}
+		if r.result.PriorPending != "" || original.Status == "partial" {
+			_, err := r.files.WriteJSON(ctx, r.marker, r.order.Original)
+			return err
+		}
+	}
+	return r.files.Remove(r.marker)
 }
 
 func (r *cloudRun) observe(ctx context.Context) error {
-	live, err := r.collect(ctx)
-	if err != nil {
-		return err
-	}
-	if err := r.matchesPrefix(live); err != nil {
+	r.result.Snapshot = ""
+	if _, err := r.collect(ctx, r.matchesPrefix); err != nil {
+		if r.result.Snapshot == "" {
+			return err
+		}
 		r.result.ControlPlane, r.result.DataPlane, r.result.Status = "pending", "pending", "pending"
 		r.result.Log = nil
 		return errors.Join(err, r.persist(ctx))
@@ -221,14 +272,40 @@ func (r *cloudRun) logFilter(live v.Snapshot) (aliyun.LogFilter, string, bool) {
 // PlanCloudRollback generates a distinct approval using only provider identities
 // and the verified prefix recorded by the original execution.
 func PlanCloudRollback(ctx context.Context, root, original string) (CloudOrder, error) {
-	p, err := buildCloudRollback(ctx, root, original)
+	p, err := buildCloudRollback(ctx, root, original, nil)
 	if err != nil {
 		return CloudOrder{}, err
 	}
 	return p, saveCloudOrder(ctx, root, p)
 }
 
-func buildCloudRollback(ctx context.Context, root, original string) (CloudOrder, error) {
+// A replacement can only follow an attested non-dispatch. Rebuild this
+// binding under the account lock at execution, even for imported approvals.
+func previousCloudRollback(ctx context.Context, files *store.Store, p CloudOrder, review *CloudOrder) (string, error) {
+	previous, err := linkedCloudRollback(ctx, files, p.Digest)
+	if err != nil {
+		return "", err
+	}
+	// Reading the linked approval is required for receipt verification after
+	// interruption or completion. Its existing receipt prevents any replay.
+	if review != nil && previous.Digest == review.Digest {
+		return review.PreviousRollback, nil
+	}
+	if previous.Digest != "" && (previous.Status != "not_sent" || len(previous.Steps) != 0 ||
+		previous.ID == "" || previous.StartedAt.IsZero() || !previous.ConfirmedAt.IsZero()) {
+		return "", errors.New("cloud rollback: previous rollback dispatched or unresolved")
+	}
+	pending, err := readCloudPending(ctx, files, cloudPendingPath(p.Baseline.Target.AccountID))
+	if err != nil {
+		return "", err
+	}
+	if pending != "" && pending != p.Digest {
+		return "", errors.New("cloud rollback: resolve the pending approval first")
+	}
+	return previous.Digest, nil
+}
+
+func buildCloudRollback(ctx context.Context, root, original string, review *CloudOrder) (CloudOrder, error) {
 	p, err := readCloudOrder(ctx, root, original)
 	if err != nil {
 		return CloudOrder{}, err
@@ -246,6 +323,10 @@ func buildCloudRollback(ctx context.Context, root, original string) (CloudOrder,
 	}
 	if h.ControlPlane != "confirmed" || len(h.Steps) == 0 || (h.Status != "partial" && h.Status != "confirmed") {
 		return CloudOrder{}, errors.New("cloud rollback: verify the actual applied prefix first")
+	}
+	previous, err := previousCloudRollback(ctx, files, p, review)
+	if err != nil {
+		return CloudOrder{}, err
 	}
 	forward, err := v.ParseScript(p.Forward)
 	if err != nil {
@@ -278,5 +359,13 @@ func buildCloudRollback(ctx context.Context, root, original string) (CloudOrder,
 	if err := requireCloudMatch(p.Baseline, restored, nil); err != nil {
 		return CloudOrder{}, fmt.Errorf("cloud rollback: cannot restore original scoped policy: %w", err)
 	}
-	return buildCloudOrder(live, p.Intent, inverse, original)
+	undo, err := buildCloudOrder(live, p.Intent, inverse, original)
+	if err != nil || previous == "" {
+		return undo, err
+	}
+	// Re-approval is explicit and bound to the last proven non-dispatch.
+	// The old digest retains its immutable refusal and can never write again.
+	undo.PreviousRollback = previous
+	undo.Digest, err = cloudOrderDigest(undo)
+	return undo, err
 }

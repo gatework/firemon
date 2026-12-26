@@ -18,7 +18,7 @@ func TestDeviceViews_GroupByFirewall(t *testing.T) {
 	deny := HopDecision{Outcome: query.OutcomeDeny, RuleID: "12", RuleNumber: 3}
 	deflt := HopDecision{Outcome: query.OutcomeDefault}
 	r := Assessment{
-		Firewalls: []Firewall{
+		Firewalls: []ClusterAssessment{
 			{Cluster: "a", Devices: []inventory.Device{{Name: "a1", Host: "192.0.2.1"}, {Name: "a2"}}},
 			{Cluster: "b"},
 		},

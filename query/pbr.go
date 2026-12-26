@@ -3,6 +3,7 @@ package query
 import (
 	"context"
 	"slices"
+	"strings"
 
 	"github.com/gatework/firemon"
 	"github.com/gatework/firemon/traffic"
@@ -14,7 +15,8 @@ import (
 type routed struct {
 	piece      natPiece
 	out        *hop
-	natExit    *hop   // original exit to retain when DNAT triggers another route lookup
+	natExit    *hop // original exit to retain when DNAT triggers another route lookup
+	action     firemon.PolicyRouteAction
 	policy     string // policy route that chose out
 	conditions []Condition
 }
@@ -43,7 +45,7 @@ func (e *search) policyRoute(ctx context.Context, pc natPiece, in hop) []routed 
 		}
 		var next []routed
 		for _, w := range work {
-			taken, rest := e.applyPolicyRoute(r, w, e.domain, e.resolved)
+			taken, rest := e.applyPolicyRoute(r, w)
 			done = append(done, taken...)
 			next = append(next, rest...)
 			if e.tooMany(len(next) + len(done)) {
@@ -90,10 +92,62 @@ func fold(parts []routed) []routed {
 	return parts
 }
 
+// routeView only settles supplied identities. An inferred application or
+// an absent user cannot establish a device's actual forwarding decision.
+func (e *search) routeView(r *firemon.PBRRule) view {
+	v := view{match: r.Match(), bound: r.Bound(), decidable: true}
+	conditions := r.Spec().Conditions
+	for _, issue := range r.Issues() {
+		match := appliesMaybe
+		switch {
+		case issue.Kind == firemon.IssueKindDestinationDomain && e.domain != "":
+			continue
+		case issue.Kind == firemon.IssueKindUser:
+			users := firemon.ConditionValues(conditions, firemon.ConditionUser)
+			if len(e.users) > 0 && len(users) > 0 {
+				match = e.userMatch(users, e.users)
+			}
+		case issue.Kind == firemon.IssueKindApplication:
+			match = e.routeApplication(firemon.ConditionValues(conditions, firemon.ConditionApplication))
+		default:
+			match = appliesMaybe
+		}
+		if match == appliesNo {
+			return view{skip: true}
+		}
+		v.decidable = v.decidable && match == appliesYes
+	}
+	return v
+}
+
+func (e *search) routeApplication(apps []string) applicability {
+	if e.member == "" || len(apps) == 0 {
+		return appliesMaybe
+	}
+	result := appliesNo
+	for _, a := range apps {
+		if strings.EqualFold(a, e.member) {
+			return appliesYes
+		}
+		if members, group := e.fw.ApplicationGroupMembers(a); group {
+			if _, known := e.fw.ApplicationPorts(a); !known {
+				result = appliesMaybe
+			} else if anyFold(members, []string{e.member}) {
+				return appliesYes
+			}
+		}
+	}
+	return result
+}
+
 // applyPolicyRoute splits one undecided part by one entry.
-func (e *Engine) applyPolicyRoute(r *firemon.PBRRule, w routed, domain string, resolved bool) (taken, rest []routed) {
+func (e *search) applyPolicyRoute(r *firemon.PBRRule, w routed) (taken, rest []routed) {
 	s := w.piece.translated
-	v := view{match: r.Match(), bound: r.Bound(), decidable: r.DecidableFor(domain != "")}
+	domain, resolved := e.domain, e.resolved
+	v := e.routeView(r)
+	if v.skip {
+		return nil, []routed{w}
+	}
 	if domain != "" {
 		covered, possible := r.DomainBounds(domain)
 		v = domainView(v, covered, possible, resolved, s.Dst)
@@ -104,7 +158,10 @@ func (e *Engine) applyPolicyRoute(r *firemon.PBRRule, w routed, domain string, r
 	match, bound, decidable := v.match, v.bound, v.decidable
 	id := r.Spec().Policy + "/" + r.Spec().ID
 	forward := func(t routed) []routed {
-		t.policy = id
+		t.policy, t.action = id, r.Spec().Action
+		if t.action == firemon.PolicyRouteDiscard || t.action == firemon.PolicyRouteBypass {
+			return []routed{t}
+		}
 		exits := r.Egresses()
 		if len(exits) == 0 {
 			t.out = &hop{prefixLen: -1}

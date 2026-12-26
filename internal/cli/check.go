@@ -1,13 +1,9 @@
 package cli
 
 import (
-	"cmp"
 	"errors"
 	"fmt"
-	"net/netip"
-	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -25,21 +21,21 @@ import (
 // checkFlags are the inputs of the check command: free-form text the
 // operator pastes, read by intake.
 type checkFlags struct {
-	src, dst, service     string
-	fromZone, toZone      string
-	nat                   natFlags
-	name, description     string
-	plan, resolve         bool
-	verbosity, flowPage   int
-	noDesign              bool
-	vr, at, schedule      string
-	evaluatedAt           time.Time
-	noLog                 bool
-	strict                bool
-	overrideDeny          bool
-	users, urlCategories  []string
-	until                 string
-	file, format, planOut string
+	src, dst, service, application string
+	fromZone, toZone               string
+	nat                            natFlags
+	name, description              string
+	plan, resolve                  bool
+	verbosity, flowPage            int
+	noDesign                       bool
+	vr, at, schedule               string
+	evaluatedAt                    time.Time
+	noLog                          bool
+	strict                         bool
+	overrideDeny                   bool
+	users, urlCategories           []string
+	until                          string
+	file, format, planOut          string
 }
 
 func (f *checkFlags) queryOnlyFlag() string {
@@ -75,12 +71,13 @@ func newCheckCmd(o *options) *cobra.Command {
 	}
 	fl := cmd.Flags()
 	bindFlowFlags(cmd, &f.src, &f.dst, &f.service)
+	fl.StringVar(&f.application, "application", "", "限制端口上的具体应用，如 --service 443 --application ssh。独立申请用 --service 443,app:ssh")
 	fl.StringVar(&f.fromZone, "from-zone", "", "报文进入防火墙的安全区域")
 	fl.StringVar(&f.toZone, "to-zone", "", "报文离开防火墙的安全区域")
 	fl.StringVar(&f.vr, "virtual-router", "", "源端虚拟路由器（省略时按保护区域绑定或设备默认路由表定位）")
 	fl.StringVar(&f.at, "at", "", "仅核查指定时刻的访问状态及时间计划，时刻用 RFC 3339 表示")
 	fl.StringVar(&f.schedule, "schedule", "", "新建策略使用的已有时间计划")
-	fl.StringVar(&f.file, "file", "", "批量工单：CSV 文件，每行 工单号,源,目的,服务[,源区域,目的区域,有效期,描述]，首行可为表头；按行评估，后续工单以此前已验证的变更为基础")
+	fl.StringVar(&f.file, "file", "", fmt.Sprintf("批量工单 CSV 文件最多 %d MiB、%d 单，每行 工单号,源,目的,服务[,源区域,目的区域,有效期,描述,应用]，首行可为表头。按行评估，后续工单以此前已验证的变更为基础", maxBatchBytes>>20, maxTickets))
 	fl.IntVar(&f.flowPage, "flow-page", 0, "逐对核对源目组合的页码，从 1 开始，每页最多 64 对；工单结论和变更方案涵盖整个请求")
 	fl.StringVar(&f.planOut, "plan-out", "", "导出已验证的物理设备方案 JSON，整单可判定时另附 .order。云策略变更导出 .cloudplan、.fw 和回退脚本")
 	fl.StringVar(&f.until, "until", "", "限时开通：新建策略到该时刻失效，如 2026-12-31（当天 23:59 止）或 2026-12-31T18:00")
@@ -88,7 +85,7 @@ func newCheckCmd(o *options) *cobra.Command {
 	fl.StringVar(&f.name, "name", "", "新建策略名称，例如工单号（默认按日期和序号生成）")
 	fl.StringVar(&f.description, "description", "", "新建策略描述（默认由策略名生成）")
 	fl.BoolVar(&f.noDesign, "no-design", false, "业务查询，逐项显示源、目的、服务和当前策略的通断结论")
-	fl.BoolVar(&f.resolve, "resolve", false, "在线查询时解析域名，与采用 IP 的策略比对；仅支持在线设备或环境查询")
+	fl.BoolVar(&f.resolve, "resolve", false, fmt.Sprintf("在线设备或环境查询时解析域名。一次命令共用 %d 个不同域名和 %s 解析预算，缺少回答的域名待确认", dns.DefaultMaxNames, dns.DefaultTotalTimeout))
 	fl.BoolVar(&f.strict, "strict", false, "按严格模式核查；对无法判定的匹配条件保留可能命中，不采用默认推断")
 	fl.BoolVar(&f.overrideDeny, "override-deny", false, "为单条工单设计显式拒绝的例外，需核实审批范围与冲突规则")
 	fl.StringSliceVar(&f.users, "user", nil, "源用户、所属组或角色，多个值用逗号分隔；PAN-OS 可用 known-user、unknown 或 pre-logon 表明身份状态（设备登录用 --ssh-user）")
@@ -112,13 +109,7 @@ func (o *options) applySearchReadDefault(cmd *cobra.Command) {
 	}
 }
 
-func (f *checkFlags) validateSearch(cmd *cobra.Command) error {
-	if cmd.Flags().Changed("flow-page") && f.flowPage < 1 {
-		return &usageError{errors.New("--flow-page 从 1 开始，请指定正整数页码")}
-	}
-	if cmd.Flags().Changed("file") && strings.TrimSpace(f.file) == "" {
-		return &usageError{errors.New("--file 需要 CSV 文件路径")}
-	}
+func (f *checkFlags) validateSource(cmd *cobra.Command) error {
 	if f.file == "" {
 		var missing []string
 		for _, field := range []struct{ name, value string }{{"src", f.src}, {"dst", f.dst}, {"service", f.service}} {
@@ -138,11 +129,27 @@ func (f *checkFlags) validateSearch(cmd *cobra.Command) error {
 		if f.overrideDeny {
 			return &usageError{errors.New("--override-deny 仅用于单条工单")}
 		}
-		for _, flag := range []string{"src", "dst", "service", "name"} {
+		for _, flag := range []string{"src", "dst", "service", "application", "name"} {
 			if cmd.Flags().Changed(flag) {
 				return &usageError{fmt.Errorf("--file 从 CSV 读取每单请求，请在工单行中填写 --%s 对应的值", flag)}
 			}
 		}
+	}
+	return nil
+}
+
+func (f *checkFlags) validateSearch(cmd *cobra.Command) error {
+	if cmd.Flags().Changed("flow-page") && f.flowPage < 1 {
+		return &usageError{errors.New("--flow-page 从 1 开始，请指定正整数页码")}
+	}
+	if cmd.Flags().Changed("file") && strings.TrimSpace(f.file) == "" {
+		return &usageError{errors.New("--file 需要 CSV 文件路径")}
+	}
+	if cmd.Flags().Changed("application") && strings.TrimSpace(f.application) == "" {
+		return &usageError{errors.New("--application 需要一个应用名称")}
+	}
+	if err := f.validateSource(cmd); err != nil {
+		return err
 	}
 	if cmd.Flags().Changed("at") {
 		at, err := time.Parse(time.RFC3339, f.at)
@@ -203,7 +210,7 @@ func (o *options) check(cmd *cobra.Command, f checkFlags) error {
 				return err
 			}
 		}
-		row := ticket{Line: 1, ID: f.name, Src: f.src, Dst: f.dst, Service: f.service, FromZone: f.fromZone, ToZone: f.toZone, Until: f.until, Description: f.description}
+		row := ticket{Line: 1, ID: f.name, Src: f.src, Dst: f.dst, Service: f.service, Application: f.application, FromZone: f.fromZone, ToZone: f.toZone, Until: f.until, Description: f.description}
 		if err := o.exportOrder(cmd, f.planOut, inv, platforms, []ticketResult{{Ticket: row, Report: &a.rep}}); err != nil {
 			return err
 		}
@@ -227,6 +234,7 @@ func (o *options) answer(cmd *cobra.Command, f checkFlags, inv *inventory.Invent
 	if !f.plan && f.until != "" {
 		return answer{}, &usageError{fmt.Errorf("工单有效期用于设计限时变更，%s 仅核查现状，请删除有效期或切换到设计模式", f.queryOnlyFlag())}
 	}
+	inputs.Application = f.application
 	in, err := intake.Parse(f.src, f.dst, f.service, inputs)
 	if err != nil {
 		if f.file == "" && f.format != formatJSON {
@@ -239,29 +247,28 @@ func (o *options) answer(cmd *cobra.Command, f checkFlags, inv *inventory.Invent
 	if err != nil {
 		return answer{}, &usageError{err}
 	}
-	scope := in.Scope()
+	if nat != nil && len(in.Targets) > 1 {
+		return answer{}, &usageError{errors.New("一个 NAT 变更只能指定一个服务目标，请分别申请")}
+	}
+	scope := in.BaseScope()
 	scope.FromZone, scope.ToZone, scope.VirtualRouter = f.fromZone, f.toZone, f.vr
 	scope.Users, scope.URLCategories = f.users, f.urlCategories
 	req := query.ForScope(scope)
 	req.Strict, req.At = f.strict, f.evaluatedAt
 	if f.resolve && len(in.DstDomains) > 0 {
-		req.Resolved = dns.Resolver{}.Resolve(cmd.Context(), in.DstDomains)
+		req.RequireResolvedDomains = true
+		req.Resolved = o.dns.resolve(cmd.Context(), in.DstDomains)
+		if err := cmd.Context().Err(); err != nil {
+			return answer{}, err
+		}
 	}
 	analyzer := access.NewAnalyzer(inv).WithOptions(access.Options{
-		Input: in, FlowPage: f.flowPage, Resolved: req.Resolved, MissingConfigurations: o.missingConfigs,
+		Input: in, FlowPage: f.flowPage, Resolved: req.Resolved, RequireResolvedDomains: req.RequireResolvedDomains,
+		MissingConfigurations: o.missingConfigs,
 	})
 	var proposal access.Proposal
 	if f.plan {
-		// A local deadline follows the clocks of the devices the request crosses.
-		var crossings []inventory.Crossing
-		if f.until != "" && nat == nil {
-			trace, err := inv.LocateContext(cmd.Context(), req)
-			if err != nil {
-				return answer{}, err
-			}
-			crossings = trace.Crossings
-		}
-		until, deadlineErr := o.untilTime(f.until, fws, crossings)
+		until, deadlineErr := o.searchDeadline(cmd, f, inv, req, fws, in.Targets, nat != nil)
 		if deadlineErr != nil {
 			return answer{}, deadlineErr
 		}
@@ -270,9 +277,9 @@ func (o *options) answer(cmd *cobra.Command, f checkFlags, inv *inventory.Invent
 		intent.Name, intent.Description, intent.NAT = f.name, f.description, nat
 		intent.NoLog, intent.LogSetting = f.noLog, o.logSetting
 		intent.Override = f.overrideDeny
-		proposal, err = analyzer.Plan(cmd.Context(), intent)
+		proposal, err = analyzer.PlanTargets(cmd.Context(), intent, in.Targets)
 	} else {
-		proposal.Assessment, err = analyzer.Evaluate(cmd.Context(), req)
+		proposal.Assessment, err = analyzer.EvaluateTargets(cmd.Context(), req, in.Targets)
 	}
 	if err != nil {
 		return answer{}, err
@@ -285,6 +292,21 @@ func (o *options) answer(cmd *cobra.Command, f checkFlags, inv *inventory.Invent
 		return answer{}, err
 	}
 	return answer{rep: result, plans: proposal.Plans, trace: result.Trace}, nil
+}
+
+// A local deadline follows the clocks of every device the request crosses.
+func (o *options) searchDeadline(cmd *cobra.Command, f checkFlags, inv *inventory.Inventory, req query.Request, fws map[string]*firemon.Firewall, targets []firemon.ServiceTarget, publication bool) (time.Time, error) {
+	var crossings []inventory.Crossing
+	if f.until != "" && !publication {
+		for _, target := range targets {
+			trace, err := inv.LocateContext(cmd.Context(), req.WithTarget(target))
+			if err != nil {
+				return time.Time{}, err
+			}
+			crossings = append(crossings, trace.Crossings...)
+		}
+	}
+	return o.untilTime(f.until, fws, crossings)
 }
 
 func attachOwnershipCandidates(result *searchReport, candidates []inventory.ClusterPlan, platforms map[string]bootstrap.Platform) error {
@@ -344,261 +366,3 @@ func attachScripts(rep *access.Assessment, platforms map[string]bootstrap.Platfo
 }
 
 // single reports an explicitly addressed device or local configuration.
-func (o *options) single() bool {
-	return o.file != "" || o.device.host != ""
-}
-
-// Policy and NAT lookups use the same configured standalone firewalls and HA primaries.
-func isFleetLookup(cmd *cobra.Command) bool {
-	return cmd.CommandPath() == "firemon search" || cmd.CommandPath() == "firemon nat"
-}
-
-func (o *options) canLookupArchive(cmd *cobra.Command) bool {
-	return (isFleetLookup(cmd) || cmd.Name() == "objects") && !o.cloudInput() && !o.single() &&
-		!o.noSettings && !o.read.Live && o.fleetProfile() == nil && o.fixedSet == nil &&
-		o.read.Environment == "" && o.snapshotID == "" &&
-		!cmd.Flags().Changed("environment") && !cmd.Flags().Changed("snapshot")
-}
-
-// checkFleet builds the inventory for one addressed firewall or the selected fleet.
-func (o *options) checkFleet(cmd *cobra.Command) (*inventory.Inventory, map[string]bootstrap.Platform, map[string]*firemon.Firewall, error) {
-	fws := map[string]*firemon.Firewall{}
-	if o.single() {
-		if o.device.host != "" && !o.read.Live {
-			if err := o.checkPolicyTarget(memberIdentity{name: o.device.host, host: o.device.host}); err != nil {
-				return nil, nil, nil, err
-			}
-		}
-		loaded, p, err := o.load(cmd.Context())
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		name := cmp.Or(loaded.Config.Hostname, "firewall")
-		if o.evidence != nil && o.evidence.identity.Name != "" && o.inventoryFile != "" {
-			name = o.evidence.identity.Name
-		}
-		host := cmp.Or(loaded.Host, o.device.host)
-		member, zones, err := o.singleTopology(name, host)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		opts := inventory.Options{Now: o.deps.Now, Zones: zones, Live: o.read.Live}
-		// A single-device access check evaluates every address. NAT already
-		// searches its native tables in each VR without a synthetic owner.
-		if cmd.Name() != "nat" {
-			opts.Protections = []inventory.Protection{{Firewall: member.Name, Networks: []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0"), netip.MustParsePrefix("::/0")}}}
-		}
-		inv, err := inventory.New([]inventory.Member{{Name: member.Name, Cluster: member.Cluster, DeclaredRole: member.DeclaredRole, Host: host, Evidence: loaded.Evidence, Firewall: loaded.Firewall, Naming: p.Naming, Capabilities: p.Capabilities}},
-			opts)
-		fws[member.ClusterName()] = loaded.Firewall
-		return inv, map[string]bootstrap.Platform{member.Name: p}, fws, err
-	}
-	inv, platforms, err := o.inventory(cmd)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	for _, name := range inv.Clusters() {
-		fws[name] = inv.Firewall(name)
-	}
-	return inv, platforms, fws, nil
-}
-
-// intakeOptions reads service and application names with the books of
-// every platform in the fleet.
-func intakeOptions(platforms map[string]bootstrap.Platform, fws map[string]*firemon.Firewall) intake.Options {
-	books := make([]firemon.ServiceBook, 0, len(platforms))
-	for _, p := range platforms {
-		books = append(books, p.Services)
-	}
-	// Numeric ports and known services never consult application names.
-	// A CSV batch shares this index: its designs only use known applications.
-	applications := sync.OnceValue(func() map[string]bool {
-		named := make(map[string]bool)
-		for _, p := range platforms {
-			for name := range p.Applications {
-				named[strings.ToLower(name)] = true
-			}
-		}
-		for _, fw := range fws {
-			if fw == nil {
-				continue
-			}
-			for _, r := range fw.Rules() {
-				for _, a := range r.Spec().Applications() {
-					named[strings.ToLower(a)] = true
-				}
-			}
-		}
-		return named
-	})
-	return intake.Options{ServiceBooks: books, IsApplication: func(name string) bool {
-		return applications()[strings.ToLower(name)]
-	}}
-}
-
-func printNotes(p *printer, notes []intake.Note) {
-	for _, n := range notes {
-		line := "  " + text(fieldText, n.Field, string(n.Field)) + " " + n.Input + "：" + text(noteText, n.Code, n.Code.String())
-		if n.Result != "" && !n.Skipped() {
-			line += " → " + n.Result
-		}
-		p.f("%s\n", line)
-	}
-}
-
-func printPath(p *printer, path access.Path) {
-	target := ""
-	if path.Domain != "" {
-		target += " 域名 " + path.Domain
-	}
-	if path.Application != "" {
-		target += " 应用 " + path.Application
-	}
-	if path.VirtualRouter != "" {
-		target += " 虚拟路由 " + path.VirtualRouter
-		if path.EgressVirtualRouter != "" && path.EgressVirtualRouter != path.VirtualRouter {
-			target += " → " + path.EgressVirtualRouter
-		}
-	}
-	p.f("  路径 %s → %s%s：%s\n", zoneIface(path.From, path.Ingress), zoneIface(path.To, path.Egress), target, text(verdictText, path.Verdict, path.Verdict.String()))
-	if path.PolicyRoute != "" {
-		p.f("    策略路由 %s 选择出口\n", path.PolicyRoute)
-	}
-	for _, c := range path.Conditions {
-		p.f("    前提：%s\n", conditionText(c))
-	}
-	if len(path.AppPorts) > 0 {
-		var apps []string
-		for _, a := range path.AppPorts {
-			for _, n := range a.Applications {
-				if !slices.Contains(apps, n) {
-					apps = append(apps, n)
-				}
-			}
-		}
-		shown := apps[:min(len(apps), 8)]
-		more := ""
-		if len(apps) > len(shown) {
-			more = " 等"
-		}
-		p.f("    %d 条 application-default 策略（%s%s）的已知默认端口排除了本次请求中的部分服务\n",
-			len(path.AppPorts), strings.Join(shown, "、"), more)
-	}
-	for _, ref := range path.NATSkipped {
-		p.f("    已跳过禁用的 NAT 规则 %s\n", ref.ID())
-	}
-	for _, n := range path.NAT {
-		if n.Uncertain {
-			p.f("    NAT %s 可能生效，无法判定\n", n.RuleID)
-			continue
-		}
-		order := ""
-		if n.RuleNumber > 0 {
-			order = fmt.Sprintf("（第 %d 条，按顺序首条命中）", n.RuleNumber)
-		}
-		if n.Exempt {
-			p.f("    NAT 豁免 %s%s：%s\n", n.RuleID, order, orDash(n.Traffic))
-			continue
-		}
-		kind := text(natSideText, n.Side, n.Side.String())
-		if n.Static {
-			kind += "（静态映射）"
-		}
-		p.f("    %s %s%s：%s → %s\n", kind, n.RuleID, order, orDash(n.Traffic), n.Translated)
-	}
-}
-
-// haNote identifies the peers whose synchronization the operator must verify.
-func haNote(devices []inventory.Device, on string) string {
-	var others []string
-	for _, d := range devices {
-		if d.Name != on {
-			others = append(others, d.Label())
-		}
-	}
-	if len(others) == 0 {
-		return ""
-	}
-	return "，变更后核对 HA 对端 " + strings.Join(others, "、") + " 的同步状态"
-}
-
-// conditionText renders a path condition.
-func conditionText(c query.Condition) string {
-	if c.Matches {
-		return "策略路由 " + c.PolicyRoute + " 命中（含无法离线判定的条件，如用户组）"
-	}
-	return "策略路由 " + c.PolicyRoute + " 不命中"
-}
-
-func zoneIface(zone, iface string) string {
-	if iface == "" {
-		return orDash(zone)
-	}
-	return orDash(zone) + "(" + iface + ")"
-}
-
-func orDash(s string) string {
-	if s == "" {
-		return "-"
-	}
-	return s
-}
-
-// natReview names the publication input or device evidence still needed.
-func natReview(n *design.NATOutcome) string {
-	if n == nil {
-		return ""
-	}
-	switch n.Status {
-	case design.NATStatusNeedsAddress:
-		return cmp.Or(zhReason(n.Reason), "NAT 发布缺少公网地址") + "，请用 --nat-ip 指定"
-	case design.NATStatusConflict:
-		detail := cmp.Or(zhReason(n.Reason), "NAT 映射冲突")
-		if len(n.Existing) > 0 {
-			return "NAT 规则 " + strings.Join(n.Existing, "、") + "：" + detail + "，请核对 --nat-ip 或 --nat-port"
-		}
-		return detail + "，请核对双向转换的地址和首条命中规则"
-	case design.NATStatusIndeterminate:
-		return "请核对 NAT 规则及转发路径：" + zhReason(n.Reason)
-	case design.NATStatusAdded, design.NATStatusSatisfied, design.NATStatusUnset:
-	}
-	return ""
-}
-
-// printNATOutcome writes the NAT part of a plan.
-func printNATOutcome(p *printer, n *design.NATOutcome) {
-	if n != nil {
-		p.f("  NAT 设计：%s\n", natOutcomeText(n))
-	}
-}
-
-func natOutcomeText(n *design.NATOutcome) string {
-	if why := natReview(n); why != "" {
-		return why
-	}
-	line := text(natStatusText, n.Status, n.Status.String())
-	switch {
-	case len(n.Existing) > 0:
-		line += "，已由 NAT 规则 " + strings.Join(n.Existing, ",") + " 按顺序首条命中完成"
-	case n.Rule != "":
-		line += "，新增规则 " + n.Rule
-		if n.Before != "" {
-			line += "，放在规则 " + n.Before + " 之前（NAT 按顺序匹配，越靠前越优先）"
-		} else {
-			line += "，放在列表末尾"
-		}
-	}
-	if n.Address != "" {
-		line += "，地址 " + n.Address
-	}
-	if n.Interface != "" {
-		line += "，使用 " + n.Interface + " 接口地址"
-	}
-	if n.Reused {
-		line += "（复用已有 NAT 地址）"
-	}
-	if n.Reason != "" {
-		line += "：" + zhReason(n.Reason)
-	}
-	return line
-}

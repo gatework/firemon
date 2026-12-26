@@ -330,8 +330,22 @@ func TestEngine_ExplicitIngressZoneKeepsInterfacePolicy(t *testing.T) {
 		if err != nil || len(res.Paths) != len(want) {
 			t.Fatalf("query: %v paths %+v, want %v", err, res, want)
 		}
+		conflict := len(want) > 1
+		if conflict && res.Verdict != query.VerdictIndeterminate {
+			t.Fatalf("mutually exclusive ingresses: %v", res.Verdict)
+		}
 		for _, path := range res.Paths {
-			if w, ok := want[path.Ingress]; !ok || path.Verdict != w {
+			got := path.Verdict
+			if conflict {
+				if len(path.Decisions) != 1 || !path.Decisions[0].PathConflict || path.Decisions[0].Outcome != query.OutcomeUnknown {
+					t.Fatalf("missing branch evidence: %+v", path.Decisions)
+				}
+				got = query.VerdictDenied
+				if path.Decisions[0].FallbackOutcome == query.OutcomePermit {
+					got = query.VerdictAllowed
+				}
+			}
+			if w, ok := want[path.Ingress]; !ok || got != w {
 				t.Fatalf("ingress %q: %v via %q, want %v", path.Ingress, path.Verdict, path.PolicyRoute, want)
 			}
 			delete(want, path.Ingress)
@@ -408,3 +422,22 @@ func TestEngine_Usage(t *testing.T) {
 }
 
 func portOf(p uint16) traffic.PortRange { return traffic.Port(p) }
+
+func TestPolicySpaceDefaultsToEngineClock(t *testing.T) {
+	t.Parallel()
+	first := deny("timed", "", "", "", "")
+	first.Window.Start = at.Add(-time.Minute)
+	e := engine(t, lab(firemon.AddressStageOriginal, first, permit("rest", "", "", "", "")))
+	space := req(t, "10.0.0.9", "172.16.0.10", "tcp/443").Space()
+	for _, p := range []query.Path{
+		e.Evaluate("trust", "dmz", space, time.Time{}),
+		e.EvaluateApplication("trust", "dmz", space, "ssl", time.Time{}),
+	} {
+		if p.Verdict != query.VerdictDenied {
+			t.Errorf("zero time skipped a currently active deny, got %v", p.Verdict)
+		}
+	}
+	if p := e.Evaluate("trust", "dmz", space, at.Add(-time.Hour)); p.Verdict != query.VerdictAllowed {
+		t.Errorf("explicit time before the deny ignored, got %v", p.Verdict)
+	}
+}

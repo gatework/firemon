@@ -7,6 +7,7 @@ import (
 
 	"github.com/gatework/firemon"
 	"github.com/gatework/firemon/inventory"
+	"github.com/gatework/firemon/query"
 	"github.com/gatework/firemon/traffic"
 )
 
@@ -76,7 +77,7 @@ func premisesOf(c inventory.Crossing) []Premise {
 				if !seen {
 					i = len(evidence)
 					index[r] = i
-					evidence = append(evidence, ruleEvidence{premise: rulePremise(c.Cluster, r)})
+					evidence = append(evidence, ruleEvidence{premise: rulePremise(c.Cluster, &p, r)})
 				}
 				e := &evidence[i]
 				decision := ruleDecision(d.Rule, d.FallbackOutcome)
@@ -104,16 +105,17 @@ func premisesOf(c inventory.Crossing) []Premise {
 	return out
 }
 
-func rulePremise(cluster string, r *firemon.SecurityRule) Premise {
+func rulePremise(cluster string, p *query.Path, r *firemon.SecurityRule) Premise {
 	spec := r.Spec()
 	pr := Premise{Cluster: cluster, RuleID: spec.ID, Name: spec.Name, Action: spec.Action}
-	if users := firemon.ConditionValues(spec.Conditions, firemon.ConditionUser); len(users) > 0 {
+	users, cats := p.AssumedSelectors(r)
+	if len(users) > 0 {
 		pr.Kinds, pr.Criteria = append(pr.Kinds, PremiseUser), append(pr.Criteria, users...)
 	}
-	if cats := firemon.ConditionValues(spec.Conditions, firemon.ConditionURLCategory); len(cats) > 0 {
+	if len(cats) > 0 {
 		pr.Kinds, pr.Criteria = append(pr.Kinds, PremiseURLCategory), append(pr.Criteria, cats...)
 	}
-	if byDomainIssue(r) {
+	if p.Domain == "" && byDomainIssue(r) {
 		pr.Kinds = append(pr.Kinds, PremiseDomain)
 		names := r.DstDomains().Patterns()
 		if len(names) > 3 {

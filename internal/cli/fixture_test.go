@@ -143,11 +143,18 @@ func resultJSON(t *testing.T, command, output string) json.RawMessage {
 		Issues      []json.RawMessage
 		NextActions []json.RawMessage `json:"next_actions"`
 	}
-	if err := json.Unmarshal([]byte(output), &doc); err != nil || doc.Schema != "firemon."+command+".v2" || doc.Generated.IsZero() || len(doc.Result) == 0 {
+	if err := json.Unmarshal([]byte(output), &doc); err != nil || doc.Schema != expectedSchema(command) || doc.Generated.IsZero() || len(doc.Result) == 0 {
 		t.Fatalf("invalid %s document: %v: %s", command, err, output)
 	}
 	if doc.Status == "" || doc.Status == "unreported" || doc.Evidence == nil || doc.Issues == nil || doc.NextActions == nil {
 		t.Fatalf("incomplete operation outcome: %s", output)
 	}
 	return doc.Result
+}
+
+func expectedSchema(command string) string {
+	if command == "search" {
+		return "firemon.search.v3"
+	}
+	return "firemon." + command + ".v2"
 }

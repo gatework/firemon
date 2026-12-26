@@ -19,6 +19,7 @@ type resolved[T any] struct {
 	// problem in domainProblems, since IP-based evaluation cannot use it.
 	domains        []domainEntry
 	domainProblems []string
+	needsDNS       bool // device-resolved object with no usable answer
 	// overstated is set when set may contain values the true set lacks: an
 	// exclusion or a membership could not be resolved. Otherwise set is
 	// always part of the true set, the problems only hiding more of it.
@@ -38,6 +39,7 @@ func (r *resolved[T]) absorb(part resolved[T]) {
 			r.domains[i].names = r.domains[i].names.Union(entry.names)
 		}
 	}
+	r.needsDNS = r.needsDNS || part.needsDNS
 	r.domainProblems = append(r.domainProblems, part.domainProblems...)
 	r.overstated = r.overstated || part.overstated
 }
@@ -50,6 +52,7 @@ func (r resolved[T]) allProblems() []string {
 // resolver turns object names into sets, memoizing results and detecting
 // membership cycles. It is used only while compiling.
 type resolver struct {
+	deviceDNS     map[string]traffic.AddressSet
 	semantics     Semantics
 	addresses     map[string]*Address
 	addressGroups map[string]*AddressGroup
@@ -102,7 +105,7 @@ func (r *resolver) address(name string) resolved[traffic.AddressSet] {
 	var res resolved[traffic.AddressSet]
 	switch {
 	case r.addresses[name] != nil:
-		res = entriesSet(withAny(r.addresses[name].Entries), name)
+		res = r.entriesSet(withAny(r.addresses[name].Entries), name)
 		for _, bad := range r.addresses[name].Invalid {
 			res.problems = append(res.problems, "invalid entry "+quote(bad)+" in "+quote(name))
 		}
@@ -120,7 +123,7 @@ func (r *resolver) group(g *AddressGroup) resolved[traffic.AddressSet] {
 	if len(g.Members) == 0 && g.Filter == "" {
 		entries = withAny(entries)
 	}
-	res := entriesSet(entries, g.Name)
+	res := r.entriesSet(entries, g.Name)
 	if g.Filter != "" {
 		res.problems = append(res.problems, "dynamic address group "+quote(g.Name))
 	}
@@ -158,7 +161,7 @@ func (r *resolver) operands(refs []AddressRef) resolved[traffic.AddressSet] {
 	for _, ref := range refs {
 		var part resolved[traffic.AddressSet]
 		if ref.IsInline() {
-			part = entriesSet([]AddressEntry{ref.Entry}, "")
+			part = r.entriesSet([]AddressEntry{ref.Entry}, "")
 		} else {
 			part = r.address(ref.Name)
 		}
@@ -218,12 +221,20 @@ func (r *resolver) serviceList(names []string) resolved[traffic.ServiceSet] {
 }
 
 // entriesSet unions the included entries and subtracts the excluded ones.
-func entriesSet(entries []AddressEntry, owner string) resolved[traffic.AddressSet] {
+func (r *resolver) entriesSet(entries []AddressEntry, owner string) resolved[traffic.AddressSet] {
 	var res resolved[traffic.AddressSet]
 	var included []traffic.AddressSet
 	var names []string
 	for _, e := range entries {
 		s, ok := e.Set()
+		if e.Kind == AddressKindFQDN && !e.Exclude && r.semantics.DeviceResolvedFQDN {
+			var observed bool
+			s, observed = r.deviceDNS[traffic.NormalizeDomain(e.FQDN)]
+			ok = !s.IsEmpty()
+			if observed && !ok {
+				res.problems = append(res.problems, "device DNS answer missing, invalid or expired for "+quote(e.FQDN))
+			}
+		}
 		if !ok {
 			where := ""
 			if owner != "" {
@@ -231,6 +242,7 @@ func entriesSet(entries []AddressEntry, owner string) resolved[traffic.AddressSe
 			}
 			reason := "unresolvable " + e.Kind.String() + " " + quote(e.String()) + where
 			if e.Kind == AddressKindFQDN && !e.Exclude {
+				res.needsDNS = r.semantics.DeviceResolvedFQDN
 				names = append(names, e.FQDN)
 				res.domainProblems = append(res.domainProblems, reason)
 				continue
