@@ -56,7 +56,7 @@ func issueWithBinding(t *testing.T, root string, vendor firemon.Vendor, raw stri
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := filestore.StorePlan(t.Context(), root, doc, b, cfg); err != nil {
+	if err := testJournals(t, root).StorePlan(t.Context(), doc, b, cfg); err != nil {
 		t.Fatal(err)
 	}
 	stored, err := filestore.LoadPlan(t.Context(), root, string(doc.Digest()))
@@ -88,7 +88,7 @@ func TestPersistedAttemptsReconcileOnlyOriginalWrite(t *testing.T) {
 		}}, nil
 	}
 	run := func(source string) (deploy.Attempt, error) {
-		return workflow.RunChange(t.Context(), root, p, source, p.Document.Digest(), connect, func() time.Time { return now })
+		return workflow.RunChange(t.Context(), testJournals(t, root), p, source, p.Document.Digest(), "", connect, func() time.Time { return now })
 	}
 	failed, err := run("")
 	if err == nil || failed.ID == "" || failed.Persistence != deploy.Unconfirmed || failed.Readback != deploy.Confirmed || refreshes != 1 {
@@ -253,7 +253,7 @@ func TestNativeCommitRequiresDeviceIsolation(t *testing.T) {
 			return run(ctx, legacy), nil
 		}, guard, nil, nil
 	}
-	r, err := workflow.RunChange(t.Context(), root, p, "", p.Document.Digest(), connect, func() time.Time { return now })
+	r, err := workflow.RunChange(t.Context(), testJournals(t, root), p, "", p.Document.Digest(), "", connect, func() time.Time { return now })
 	if failure.Primary(err) != failure.CodeUnsupported || s.calls != 0 || r.Record.Sent() || r.Writes != deploy.Skipped {
 		t.Fatalf("unisolated candidate reached submission: writes %s, commits %d, err %v", r.Writes, s.calls, err)
 	}
@@ -281,7 +281,7 @@ func TestNativeCommitRejectsBusyOrDirtyCandidate(t *testing.T) {
 					return run(ctx, s), nil
 				}, guard, nil, nil
 			}
-			r, err := workflow.RunChange(t.Context(), root, p, "", p.Document.Digest(), connect, func() time.Time { return now })
+			r, err := workflow.RunChange(t.Context(), testJournals(t, root), p, "", p.Document.Digest(), "", connect, func() time.Time { return now })
 			if failure.Primary(err) != tc.wantCode || s.closed != tc.wantRelease || s.calls != 0 || r.Record.Sent() || r.Writes != deploy.Skipped {
 				t.Fatalf("candidate check got writes %s, attempts %d, releases %d, error %v", r.Writes, s.calls, s.closed, err)
 			}
@@ -301,7 +301,7 @@ func TestNativeCommitReadbackRecovery(t *testing.T) {
 		}, guard, nil, nil
 	}
 	run := func(source string) (deploy.Attempt, error) {
-		return workflow.RunChange(t.Context(), root, p, source, p.Document.Digest(), connect, func() time.Time { return now })
+		return workflow.RunChange(t.Context(), testJournals(t, root), p, source, p.Document.Digest(), "", connect, func() time.Time { return now })
 	}
 	r, err := run("")
 	commands := p.Document.Script().Commands

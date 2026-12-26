@@ -67,7 +67,11 @@ func statements(ctx context.Context, content *parse.Content) (out []statement, s
 			}
 			text = continued.String()
 		}
-		out = append(out, statement{words: splitWords(strings.TrimPrefix(text, "set ")), first: first, last: lines[i].Number})
+		words, ok := splitWords(strings.TrimPrefix(text, "set "))
+		if !ok {
+			return nil, nil, fmt.Errorf("paloalto: malformed list or quoted value on line %d", first)
+		}
+		out = append(out, statement{words: words, first: first, last: lines[i].Number})
 	}
 	return out, strays, nil
 }
@@ -100,16 +104,41 @@ func oddQuotes(text string) bool {
 
 var unescapeQuoted = strings.NewReplacer(`\\`, `\`, `\"`, `"`)
 
-// splitWords tokenizes a statement body: quoted strings keep spaces and
-// lose their quotes, "[ a b ]" becomes one list word.
-func splitWords(text string) []word {
+// splitWords recognizes brackets only outside quotes. An unterminated
+// list might omit selectors, so it must not be read as a shorter list.
+func splitWords(text string) ([]word, bool) {
 	var out []word
 	var list *word
-	for _, tok := range tokens(text) {
+	for {
+		text = strings.TrimLeft(text, " \t\n\r")
+		if text == "" {
+			return out, list == nil
+		}
+		var tok string
+		quoted := text[0] == '"'
+		if quoted {
+			end := nextQuote(text[1:])
+			if end < 0 {
+				return nil, false
+			}
+			tok, text = unescapeQuoted.Replace(text[1:1+end]), text[end+2:]
+		} else {
+			end := strings.IndexAny(text, " \t\n\r")
+			if end < 0 {
+				end = len(text)
+			}
+			tok, text = text[:end], text[end:]
+		}
 		switch {
-		case tok == "[" && list == nil:
+		case !quoted && tok == "[":
+			if list != nil {
+				return nil, false
+			}
 			list = &word{isSet: true}
-		case tok == "]" && list != nil:
+		case !quoted && tok == "]":
+			if list == nil {
+				return nil, false
+			}
 			out = append(out, *list)
 			list = nil
 		case list != nil:
@@ -118,35 +147,6 @@ func splitWords(text string) []word {
 			out = append(out, word{text: tok})
 		}
 	}
-	if list != nil {
-		out = append(out, *list)
-	}
-	return out
-}
-
-func tokens(text string) []string {
-	var out []string
-	for i := 0; i < len(text); {
-		switch text[i] {
-		case ' ', '\t', '\n', '\r':
-			i++
-		case '"':
-			end := nextQuote(text[i+1:])
-			if end < 0 {
-				return append(out, text[i+1:])
-			}
-			out = append(out, unescapeQuoted.Replace(text[i+1:i+1+end]))
-			i += end + 2
-		default:
-			end := strings.IndexAny(text[i:], " \t\n\r")
-			if end < 0 {
-				end = len(text) - i
-			}
-			out = append(out, text[i:i+end])
-			i += end
-		}
-	}
-	return out
 }
 
 // path is a read cursor over a statement's words.

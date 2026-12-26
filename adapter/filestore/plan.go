@@ -29,7 +29,14 @@ type approval struct {
 }
 
 // StorePlan publishes an authenticated envelope and, when available, its source model.
-func StorePlan(ctx context.Context, root string, doc *planfile.Document, b planfile.Binding, cfg *firemon.Config) error {
+func (s Journals) StorePlan(ctx context.Context, doc *planfile.Document, b planfile.Binding, cfg *firemon.Config) (err error) {
+	if !s.Writable() {
+		return ErrHistoricalJournal
+	}
+	if err := s.Recheck(ctx); err != nil {
+		return err
+	}
+	root := s.root
 	if err := doc.CheckModel(); err != nil {
 		return err
 	}
@@ -54,7 +61,7 @@ func StorePlan(ctx context.Context, root string, doc *planfile.Document, b planf
 	if err != nil {
 		return err
 	}
-	defer lock.Close()
+	defer func() { err = errors.Join(err, lock.Close()) }()
 	var old approval
 	switch err := st.ReadJSON(ctx, key+"/approval.json", 64<<20, &old); {
 	case err == nil:

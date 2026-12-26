@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"cmp"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -42,9 +41,6 @@ func newChangeCmd(o *options) *cobra.Command {
 		Example: "  firemon change --show ./plans/device.json\n  firemon change --plan --src 192.0.2.1 --dst 198.51.100.2 --service 443\n  firemon change --apply PLAN_ID --confirm DIGEST\n  firemon change --verify ATTEMPT",
 		Args:    f.validate,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			if err := o.findJournal(cmd, cmp.Or(f.show, f.apply, f.verify, stringFlag(cmd, "rollback-of"))); err != nil {
-				return err
-			}
 			root := o.changeJournal(cmd)
 			switch changeAction(cmd) {
 			case "plan":
@@ -76,8 +72,9 @@ func newChangeCmd(o *options) *cobra.Command {
 	flags.StringVar(&f.show, "show", "", "离线审阅方案摘要、审批文件或执行记录 REF")
 	flags.StringVar(&f.apply, "apply", "", "执行指定摘要的方案，须用 --confirm 确认完整方案摘要")
 	flags.StringVar(&f.verify, "verify", "", "按原下发执行 ID 回读复核；旧版云回执可使用原方案摘要")
-	flags.String("journal", "", "计划与执行记录的私有目录")
+	flags.String("journal", "", "环境固定写入目录，历史目录仅供查看和复核")
 	flags.StringVar(&f.planFile, "plan-file", "", "规划或执行时核对已导出的单设备 JSON 审批文件")
+	flags.String("confirm-scope", "", "单独确认已验证的分段范围摘要，整单仍待复核")
 	flags.StringVar(&f.confirm, "confirm", "", "确认已审阅的完整方案摘要")
 	flags.StringVar(&f.authz, "authz", "", "设备授权策略文件")
 	flags.DurationVar(&f.leaseTTL, "lease-ttl", time.Hour, "设备租约时长，执行期间自动续约")
@@ -181,6 +178,7 @@ func (f *changeFlags) validateOptions(cmd *cobra.Command, action string) error {
 		{action == "plan" || action == "show", "verbose"},
 		{action == "apply" || action == "plan", "plan-file"},
 		{action == "apply", "confirm"},
+		{action == "apply", "confirm-scope"},
 		{action == "apply" || action == "verify", "authz lease-ttl"},
 		{action != "show", "host vendor ssh-user port known-hosts command-timeout env-file"},
 	} {
@@ -312,7 +310,12 @@ func (o *options) runChange(cmd *cobra.Command, p *filestore.StoredPlan, root, s
 		closePublication = closeFn
 		return client.OpenTarget(p.Target), guard, publication, nil
 	}
-	r, err := workflow.RunChange(cmd.Context(), root, p, source, confirm, connect, o.deps.Now)
+	if source == "" {
+		if err := o.bindJournal(cmd); err != nil {
+			return err
+		}
+	}
+	r, err := workflow.RunChange(cmd.Context(), o.journals, p, source, confirm, stringFlag(cmd, "confirm-scope"), connect, o.deps.Now)
 	if r.ID != "" {
 		err = errors.Join(err, o.indexChange(cmd, p.Environment, root, r.Plan, r.ID, r.Status))
 	}

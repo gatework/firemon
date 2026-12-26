@@ -276,7 +276,8 @@ func recurring(sch *firemon.Schedule, p *path) bool {
 		from, to, ok := strings.Cut(v, "-")
 		start, ok1 := clock(from)
 		end, ok2 := clock(to)
-		if !ok || !ok1 || !ok2 || start == 24*time.Hour {
+		// PAN-OS requires separate ranges before and after midnight.
+		if !ok || !ok1 || !ok2 || start == 24*time.Hour || end < start {
 			return false
 		}
 		sch.Recurrences = append(sch.Recurrences, firemon.Recurrence{Days: days, Start: start, End: min(end+time.Minute, 24*time.Hour)})

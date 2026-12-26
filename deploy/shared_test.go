@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/netip"
+	"path/filepath"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/gatework/netops/apply"
+	nboot "github.com/gatework/netops/bootstrap"
 	"github.com/gatework/netops/change"
 	ndevice "github.com/gatework/netops/device"
 	"github.com/gatework/netops/failure"
@@ -36,9 +38,19 @@ func fixedCommandScript(d *planfile.Document) deploy.Writer {
 
 func (staleApproval) CheckModel() error { return planfile.ErrModelVersion }
 
+func testJournals(t *testing.T, root string) filestore.Journals {
+	t.Helper()
+	env := filestore.JournalEnvironment{Layout: nboot.Env{App: "firemon", Home: root, Environ: map[string]string{"GATEWORK_DATA_HOME": filepath.Join(root, "test-data")}}, Name: "lab"}
+	j, err := env.Bind(t.Context(), root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return j
+}
+
 func historyFor(t *testing.T, root string) *filestore.Executions {
 	t.Helper()
-	j, err := filestore.OpenExecutions(root)
+	j, err := testJournals(t, root).OpenExecutions()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -227,7 +239,7 @@ func TestConcurrentCLIAndSDKShareOnePhysicalExecution(t *testing.T) {
 	var wg sync.WaitGroup
 	wg.Go(func() {
 		<-start
-		cli, cliErr = workflow.RunChange(t.Context(), root, p, "", req.Confirm, connect, clock)
+		cli, cliErr = workflow.RunChange(t.Context(), testJournals(t, root), p, "", req.Confirm, "", connect, clock)
 	})
 	wg.Go(func() {
 		<-start
@@ -274,7 +286,7 @@ func TestPhysicalWriteBarrierAcrossPlansAndEntrypoints(t *testing.T) {
 				r, failureErr := d.Deploy(t.Context(), deploy.Request{Plan: plan, Device: labDevice, Review: a.Document, Confirm: a.Document.Digest()})
 				id, err = r.Origin, failureErr
 			} else {
-				r, failureErr := workflow.RunChange(t.Context(), root, a, "", a.Document.Digest(), connect, clock)
+				r, failureErr := workflow.RunChange(t.Context(), testJournals(t, root), a, "", a.Document.Digest(), "", connect, clock)
 				id, err = r.ID, failureErr
 			}
 			if err == nil || len(dev.writes) == 0 {
@@ -296,7 +308,7 @@ func TestPhysicalWriteBarrierAcrossPlansAndEntrypoints(t *testing.T) {
 				t.Error("second plan requested credentials")
 				return nil, guard, nil, errors.New("unexpected session")
 			}
-			if _, err := workflow.RunChange(t.Context(), root, b, "", b.Document.Digest(), reject, clock); failure.Primary(err) != failure.CodeUnconfirmed {
+			if _, err := workflow.RunChange(t.Context(), testJournals(t, root), b, "", b.Document.Digest(), "", reject, clock); failure.Primary(err) != failure.CodeUnconfirmed {
 				t.Errorf("second CLI plan: %v", err)
 			}
 		})
@@ -323,13 +335,13 @@ func TestExpiredApprovalCanReconcileAProvedBaseline(t *testing.T) {
 	connect := func(bootstrap.Platform) (deploy.Opener, deploy.Guard, *deploy.Publication, error) {
 		return dev.open, guard, nil, nil
 	}
-	failed, err := workflow.RunChange(t.Context(), root, p, "", p.Document.Digest(), connect, clock)
+	failed, err := workflow.RunChange(t.Context(), testJournals(t, root), p, "", p.Document.Digest(), "", connect, clock)
 	if err == nil || !failed.MayHaveWritten() {
 		t.Fatal(failed, err)
 	}
 	instant = in.Until.Add(time.Hour)
 	dev.text = raw
-	check, err := workflow.RunChange(t.Context(), root, p, failed.ID, "", connect, clock)
+	check, err := workflow.RunChange(t.Context(), testJournals(t, root), p, failed.ID, "", "", connect, clock)
 	if !errors.Is(err, deploy.ErrNotApplied) || check.Observation != "baseline" || check.Record.Sent() {
 		t.Fatalf("baseline is independent of current eligibility: %+v %v", check, err)
 	}
@@ -337,7 +349,7 @@ func TestExpiredApprovalCanReconcileAProvedBaseline(t *testing.T) {
 		t.Fatalf("unresolved marker %q, err %v", pending, err)
 	}
 	n := len(dev.writes)
-	if _, err := workflow.RunChange(t.Context(), root, p, "", p.Document.Digest(), connect, clock); err == nil || len(dev.writes) != n {
+	if _, err := workflow.RunChange(t.Context(), testJournals(t, root), p, "", p.Document.Digest(), "", connect, clock); err == nil || len(dev.writes) != n {
 		t.Fatalf("expired approval sent again: %v", err)
 	}
 }
@@ -403,7 +415,7 @@ func TestSDKVerifiesOnlyTheOriginalCLIAttempt(t *testing.T) {
 	connect := func(bootstrap.Platform) (deploy.Opener, deploy.Guard, *deploy.Publication, error) {
 		return dev.open, guard, nil, nil
 	}
-	original, err := workflow.RunChange(t.Context(), root, approval, "", approval.Document.Digest(), connect, clock)
+	original, err := workflow.RunChange(t.Context(), testJournals(t, root), approval, "", approval.Document.Digest(), "", connect, clock)
 	if err == nil || original.Persistence != deploy.Unconfirmed {
 		t.Fatalf("bad fixture: %v", err)
 	}

@@ -49,6 +49,7 @@ func fingerprint(m model) evidence.Digest { return evidence.Digest(m.fw.Fingerpr
 // recipe contains only reproducible inputs. Runtime proof closures, rendered
 // commands and caller-supplied verification flags cannot stand in for a proof.
 type recipe struct {
+	Segment  *Segment        `json:"segment,omitempty"`
 	Binding  *Binding        `json:"binding,omitempty"`
 	Source   Source          `json:"source,omitzero"`
 	Model    int             `json:"model"`
@@ -72,6 +73,9 @@ func (r *recipe) Validate() error {
 	}
 	if (len(r.Steps) == 0) == (len(r.Findings) == 0) || (len(r.Findings) == 0) != r.Analyzed.IsZero() {
 		return fmt.Errorf("%w: expected access steps or a dated cleanup selection", ErrReview)
+	}
+	if r.Segment != nil && (len(r.Steps) == 0 || !r.Segment.valid(len(r.Steps))) {
+		return fmt.Errorf("%w: incomplete segment", ErrReview)
 	}
 	s := r.Source
 	if (s.Environment == "") != (s.Member == "") || (s.View != "" && s.Environment == "") || (s.Environment != "" && s.Snapshot != "") {
@@ -196,26 +200,32 @@ func Seal(fw *firemon.Firewall, platform platform.Platform, p *design.Plan, targ
 
 // SealContext reproduces the reviewed change using the caller's operation context.
 func SealContext(ctx context.Context, fw *firemon.Firewall, platform platform.Platform, p *design.Plan, target device.Device, meta change.Meta, active bool) (change.Envelope, error) {
-	return seal(ctx, fw, platform, p, target, meta, active, nil, Source{})
+	return SealSelection(ctx, fw, platform, p, target, meta, active, Selection{})
 }
 
 // SealBoundContext includes the source inventory, SSH endpoint and parser inputs
 // in the reviewed digest while retaining the physical device as the execution key.
 func SealBoundContext(ctx context.Context, fw *firemon.Firewall, platform platform.Platform, p *design.Plan, meta change.Meta, active bool, b Binding) (change.Envelope, error) {
-	target := b.Target.Clone()
-	target.ID = firemon.ManagementID(target.Mgmt)
-	if err := b.Validate(target); err != nil {
-		return change.Envelope{}, err
-	}
-	return seal(ctx, fw, platform, p, target, meta, active, &b, Source{})
+	return SealSelection(ctx, fw, platform, p, b.Target, meta, active, Selection{Binding: &b})
 }
 
 // SealWithSource binds the observation source to a portable approval.
 func SealWithSource(ctx context.Context, fw *firemon.Firewall, platform platform.Platform, p *design.Plan, target device.Device, meta change.Meta, active bool, source Source) (change.Envelope, error) {
-	return seal(ctx, fw, platform, p, target, meta, active, nil, source)
+	return SealSelection(ctx, fw, platform, p, target, meta, active, Selection{Source: source})
 }
 
-func seal(ctx context.Context, fw *firemon.Firewall, platform platform.Platform, p *design.Plan, target device.Device, meta change.Meta, active bool, binding *Binding, source Source) (change.Envelope, error) {
+// SealSelection binds the observation source and any partial order to the reproduced plan.
+func SealSelection(ctx context.Context, fw *firemon.Firewall, platform platform.Platform, p *design.Plan, target device.Device, meta change.Meta, active bool, selected Selection) (change.Envelope, error) {
+	if b := selected.Binding; b != nil {
+		if selected.Source != (Source{}) || target.Mgmt != b.Target.Mgmt || target.Platform != b.Target.Platform {
+			return change.Envelope{}, ErrReview
+		}
+		target = b.Target.Clone()
+		target.ID = firemon.ManagementID(target.Mgmt)
+		if err := b.Validate(target); err != nil {
+			return change.Envelope{}, err
+		}
+	}
 	if ip, err := netip.ParseAddr(target.ID); target.ID == "" || (err == nil && ip.Unmap() == target.Mgmt.Unmap()) {
 		target.ID = firemon.ManagementID(target.Mgmt)
 	}
@@ -225,8 +235,15 @@ func seal(ctx context.Context, fw *firemon.Firewall, platform platform.Platform,
 	if err := p.VerifyBeforeContext(ctx, fw, meta.Created); err != nil {
 		return change.Envelope{}, err
 	}
-	r := &recipe{Binding: binding, Source: source, Model: firemon.ModelVersion, Vendor: fw.Vendor(), Expected: evidence.Digest(p.ExpectedFingerprint()),
+	r := &recipe{Binding: selected.Binding, Source: selected.Source, Model: firemon.ModelVersion, Vendor: fw.Vendor(), Expected: evidence.Digest(p.ExpectedFingerprint()),
 		Active: active || fw.HAEnabled(), Bypassed: slices.Clone(p.Bypassed), Steps: p.Steps()}
+	if selected.Segment != nil {
+		segment, err := selected.Segment.bind(ctx, target.Mgmt, p.Baseline, r.Steps)
+		if err != nil {
+			return change.Envelope{}, err
+		}
+		r.Segment = segment
+	}
 	r.Findings, r.Analyzed = p.CleanupSelection()
 	if meta.ID == "" {
 		meta.ID = "firemon-" + string(r.Expected)

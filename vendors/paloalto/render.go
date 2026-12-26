@@ -197,8 +197,9 @@ func renderCriterion(c firemon.Condition) (string, bool) {
 		return "", false
 	}
 	value := list(c.Values)
-	p := path{words: splitWords(value)}
-	if strings.ContainsAny(value, "\r\n\x00") || !slices.Equal(anyless(p.value()), c.Values) {
+	words, ok := splitWords(value)
+	p := path{words: words}
+	if !ok || strings.ContainsAny(value, "\r\n\x00") || !slices.Equal(anyless(p.value()), c.Values) {
 		return "", false
 	}
 	return key + " " + value, true

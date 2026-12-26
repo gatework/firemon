@@ -31,6 +31,7 @@ import (
 // connector. Its private state distinguishes a successful historical archive
 // read from a verified observation of the device after a policy write.
 type environmentPublication struct {
+	dns       *firemon.DeviceDNS
 	profile   *bootstrap.Environment
 	member    device.Device
 	key       string
@@ -41,6 +42,7 @@ type environmentPublication struct {
 }
 
 type environmentRevision struct {
+	DNS         evidence.Digest `json:"device_dns_digest,omitempty"`
 	Review      evidence.Digest `json:"write_review,omitempty"`
 	At          time.Time       `json:"observed_at"`
 	Digest      evidence.Digest `json:"readback_digest,omitempty"` // empty while the result of a device write is unknown
@@ -114,6 +116,9 @@ func (p *environmentPublication) read(ctx context.Context) (environmentRevision,
 }
 
 func (m environmentRevision) valid() bool {
+	if m.DNS != "" && (!m.DNS.Valid() || m.Digest == "") {
+		return false
+	}
 	if m.At.IsZero() || m.Review != "" && !m.Review.Valid() {
 		return false
 	}
@@ -217,6 +222,16 @@ func (p *environmentPublication) confirm(ctx context.Context, marker environment
 	}
 	if head.Version.Digest != marker.Digest || head.Checked.Before(marker.At) {
 		return fmt.Errorf("环境缓存已有不同的更新观测：%w", p.pending())
+	}
+	if p.dns != nil {
+		data, err := json.Marshal(p.dns)
+		if err != nil {
+			return err
+		}
+		if _, err := disk.WriteFile(ctx, p.path()+".dns", data); err != nil {
+			return err
+		}
+		marker.DNS = evidence.DigestOf(data)
 	}
 	return p.write(ctx, marker)
 }

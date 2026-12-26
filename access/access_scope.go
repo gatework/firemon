@@ -172,16 +172,14 @@ func ClientCoverage(t inventory.Trace, request traffic.Space, domain, applicatio
 				continue
 			}
 			for _, a := range arrivals[c.Cluster] {
+				if !a.MatchesPath(&p) {
+					continue
+				}
 				cover := a.Client(p.Original)
 				if cover.IsEmpty() {
 					continue
 				}
-				if application != "" && request.Service.IsAny() {
-					cover.Service = request.Service
-				}
-				if domain != "" && !p.DomainResolved {
-					cover.Dst = request.Dst
-				}
+				cover = clientSelector(cover, request, &p, application)
 				missing = missing.Subtract(cover)
 				changed[c.Cluster] = changedOn(a, changed[c.Cluster], &p, rules[c.Cluster], application)
 			}
@@ -190,7 +188,20 @@ func ClientCoverage(t inventory.Trace, request traffic.Space, domain, applicatio
 	return missing, changed
 }
 
+func clientSelector(cover, request traffic.Space, p *query.Path, application string) traffic.Space {
+	if application != "" && request.Service.IsAny() {
+		cover.Service = request.Service
+	}
+	if p.Domain != "" && !p.DomainResolved {
+		cover.Dst = request.Dst
+	}
+	return cover
+}
+
 func changedOn(a inventory.Arrival, region traffic.Region, p *query.Path, rules []PlannedRule, app string) traffic.Region {
+	if !p.AppInferred && len(p.AppFamily) == 1 {
+		app = p.AppFamily[0]
+	}
 	for _, r := range rules {
 		if !r.matchesZones(p.From, p.To) || app != "" && len(r.Rule.Applications) > 0 && !slices.Contains(r.Rule.Applications, app) {
 			continue

@@ -75,7 +75,7 @@ func (o *options) exportOrder(cmd *cobra.Command, dir string, inv *inventory.Inv
 		if res.Report == nil || res.Report.NeedsReview {
 			return nil
 		}
-		row := orderRow{Ticket: res.Ticket, DependsOn: res.DependsOn, DependencyLines: res.dependencyLines, Inside: res.Report.Inside, Premises: res.Report.Premises}
+		row := orderRow{Ticket: res.Ticket, DependsOn: res.DependsOn, DependencyLines: res.DependencyLines, Inside: res.Report.Inside, Premises: res.Report.Premises}
 		for _, fw := range res.Report.Firewalls {
 			intents := fw.Plan.ReviewedIntents()
 			if len(intents) == 0 {

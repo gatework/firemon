@@ -19,6 +19,7 @@ import (
 	nbootstrap "github.com/gatework/netops/bootstrap"
 
 	"github.com/gatework/firemon/adapter/filestore"
+	"github.com/gatework/firemon/adapter/netconnector"
 	"github.com/gatework/firemon/adapter/yamlfile"
 	ncli "github.com/gatework/netops/cli"
 	"github.com/gatework/netops/cli/settings"
@@ -102,7 +103,7 @@ func Run(ctx context.Context, args []string, deps Deps) (exitCode int) {
 		}
 	}
 	if action := changeAction(cmd); action != "" {
-		ncli.SetResultSchema(cmd, "firemon.change."+action+".v2")
+		ncli.SetResultSchema(cmd, ResultSchema("change."+action))
 	}
 	ncli.ConfigureFailure(output, cmd, args, err)
 	code := ncli.ExitCode(err)
@@ -153,8 +154,11 @@ func (e *usageError) Is(target error) bool { return target == ncli.ErrUsage }
 
 // options are the flags shared by every command.
 type options struct {
+	searchStoredDNS  bool
+	deviceDNS        bool
+	deviceDNSFile    string
 	dns              searchDNS
-	indexedJournal   string
+	journals         filestore.Journals
 	topology         *yamlfile.File
 	discoveredCloud  *cloud.Snapshot
 	cloudTarget      string
@@ -233,7 +237,10 @@ func (o *options) root(ctx context.Context) *cobra.Command {
 		if err := o.resolveFormat(cmd); err != nil {
 			return err
 		}
-		return o.resolveDefaults(cmd)
+		if err := o.resolveDefaults(cmd); err != nil {
+			return err
+		}
+		return o.selectJournal(cmd)
 	}
 	root.SetContext(ctx)
 	settingsCmd := settings.Command(deps.layout(), settings.WithSnapshotIDs(func(body []byte) error { _, err := yamlfile.ParseSettings(body); return err }, "snapshot"))
@@ -328,6 +335,7 @@ func (o *options) load(ctx context.Context) (workflow.Loaded, bootstrap.Platform
 	}
 	src := workflow.Source{Platform: p, File: o.file, Host: o.device.host, Now: o.deps.Now}
 	var role inventory.HAObservation
+	var dns netconnector.DNSCapture
 	if o.file == "" {
 		if o.read.Offline {
 			return workflow.Loaded{}, p, &usageError{errors.New("--offline 需要配置备份、快照或环境缓存")}
@@ -336,7 +344,9 @@ func (o *options) load(ctx context.Context) (workflow.Loaded, bootstrap.Platform
 		if err != nil {
 			return workflow.Loaded{}, p, err
 		}
-		if o.read.Live {
+		if o.deviceDNS && o.read.Live {
+			raw, role.Role, role.ObservedAt, err = client.RunningConfigWithEvidence(ctx, &dns)
+		} else if o.read.Live {
 			raw, role.Role, role.ObservedAt, err = client.RunningConfigWithRole(ctx)
 		} else {
 			raw, err = client.RunningConfig(ctx)
@@ -347,5 +357,9 @@ func (o *options) load(ctx context.Context) (workflow.Loaded, bootstrap.Platform
 	}
 	loaded, err := o.parseSource(ctx, src, raw, o.timezone)
 	loaded.Evidence.HA = role
+	if err == nil && o.deviceDNS {
+		o.evidence = &readEvidence{Device: loaded.Host, HA: role, ModelFingerprint: loaded.Firewall.Fingerprint(), Source: "collected"}
+		o.attachDeviceDNS(&loaded, p, dns, o.evidence)
+	}
 	return loaded, p, err
 }

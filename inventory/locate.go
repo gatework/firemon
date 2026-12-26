@@ -20,6 +20,8 @@ type Part struct {
 	DstDomains []string
 	// Applications limits a combined design to the named applications independently proved for this part.
 	Applications []string
+	// ApplicationMember identifies the one forwarded member of a requested group.
+	ApplicationMember string
 	// Service is the service of the part when an earlier firewall's NAT
 	// changed it; empty means the request's.
 	Service                traffic.ServiceSet
@@ -45,7 +47,9 @@ func (p Part) withSpace(s traffic.Space) Part {
 
 func (p Part) request(r query.Request) query.Request {
 	r.Src, r.Dst, r.DstDomains = p.Src, p.Dst, p.DstDomains
-	if len(p.Applications) > 0 {
+	if p.ApplicationMember != "" {
+		r.Applications = []string{p.ApplicationMember}
+	} else if len(p.Applications) > 0 {
 		r.Applications = p.Applications
 	}
 	r.VirtualRouter = cmp.Or(p.VirtualRouter, r.VirtualRouter)
@@ -131,14 +135,15 @@ type ZoneConflict struct {
 
 // ZoneGap is traffic whose path through a bridging cluster needs zone evidence.
 type ZoneGap struct {
-	FromZone         string        `json:"from_zone,omitempty"`
-	ToZone           string        `json:"to_zone,omitempty"`
-	VirtualRouter    string        `json:"virtual_router,omitempty"`
-	IngressInterface string        `json:"ingress_interface,omitempty"`
-	Applications     []string      `json:"applications,omitempty"`
-	Domain           string        `json:"domain,omitempty"`
-	Cluster          string        `json:"cluster"`
-	Traffic          traffic.Space `json:"traffic"`
+	FromZone          string        `json:"from_zone,omitempty"`
+	ToZone            string        `json:"to_zone,omitempty"`
+	VirtualRouter     string        `json:"virtual_router,omitempty"`
+	IngressInterface  string        `json:"ingress_interface,omitempty"`
+	Applications      []string      `json:"applications,omitempty"`
+	ApplicationMember string        `json:"application_member,omitempty"`
+	Domain            string        `json:"domain,omitempty"`
+	Cluster           string        `json:"cluster"`
+	Traffic           traffic.Space `json:"traffic"`
 }
 
 // DomainTarget is a requested name and the DNS answers supplied for routing.
@@ -164,6 +169,7 @@ type Excluded struct {
 
 // Trace is the evaluation of a request across the inventory.
 type Trace struct {
+	placement *placement
 	// At fixes the observation used to locate the packet and design the change.
 	At time.Time
 	// CoverageGaps identifies member or cluster evidence missing from this assessment.
@@ -235,6 +241,7 @@ func (inv *Inventory) LocateContext(ctx context.Context, req query.Request) (Tra
 	if errors.Is(err, errEvaluationLimit) {
 		t.Verdict = query.VerdictIndeterminate
 		t.CoverageGaps = append(t.CoverageGaps, CoverageGap{Reason: EvaluationLimit, Detail: err.Error()})
+		inv.bindPlacement(&t, req)
 		return t, nil
 	}
 	if err != nil {
@@ -274,6 +281,7 @@ func (inv *Inventory) LocateContext(ctx context.Context, req query.Request) (Tra
 	if t.Verdict == query.VerdictPartial && len(t.Crossings) > 1 && !t.permitsAny(req) {
 		t.Verdict = query.VerdictDenied
 	}
+	inv.bindPlacement(&t, req)
 	return t, ctx.Err()
 }
 

@@ -19,8 +19,9 @@ type Source struct {
 
 // Loaded is a parsed and compiled configuration.
 type Loaded struct {
-	Config   *firemon.Config
-	Firewall *firemon.Firewall
+	DeviceDNS []firemon.DeviceDNSRecord
+	Config    *firemon.Config
+	Firewall  *firemon.Firewall
 	// Raw is the configuration text, empty for compiled snapshots.
 	Raw      string
 	Host     string

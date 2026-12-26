@@ -119,10 +119,10 @@ func (a *Analyzer) analyze(ctx context.Context, request query.Request, intent *d
 		return Proposal{}, err
 	}
 	request.At = at
-	return fixed.analyzeAt(ctx, request, intent)
+	return fixed.analyzeAt(ctx, request, intent, nil)
 }
 
-func (a *Analyzer) analyzeAt(ctx context.Context, request query.Request, intent *design.Intent) (Proposal, error) {
+func (a *Analyzer) analyzeAt(ctx context.Context, request query.Request, intent *design.Intent, union *[]requestPart) (Proposal, error) {
 	if request.Src.IsEmpty() || request.Service.IsEmpty() || request.Dst.IsEmpty() && len(request.DstDomains) == 0 {
 		return Proposal{}, query.ErrEmptyRequest
 	}
@@ -172,6 +172,13 @@ func (a *Analyzer) analyzeAt(ctx context.Context, request query.Request, intent 
 	result.Resolutions, err = resolutions(ctx, result, located, coverage, desired.NAT != nil)
 	if err != nil {
 		return Proposal{}, err
+	}
+	if union != nil && designing && !result.NoFirewallTraversal() {
+		if len(coverage.parts) > 0 {
+			*union = append(*union, coverage.parts...)
+		} else if !result.NeedsReview {
+			*union = append(*union, requestPart{request: request, space: request.Space(), trace: trace, plans: coverage.plans})
+		}
 	}
 	return Proposal{Assessment: result, Intent: desired, Plans: coverage.plans, OwnershipCandidates: ownershipCandidates(result, trace, proposed)}, ctx.Err()
 }

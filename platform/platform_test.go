@@ -126,3 +126,22 @@ func TestPlatform_HARole(t *testing.T) {
 		}
 	}
 }
+
+func TestDeviceDNSOnlyOnPANOS(t *testing.T) {
+	t.Parallel()
+	for _, v := range platform.Vendors() {
+		p, err := platform.For(v, platform.Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if v != firemon.VendorPaloAlto {
+			if p.DeviceDNS != nil {
+				t.Errorf("unexpected device DNS probe on %v", v)
+			}
+			continue
+		}
+		if p.DeviceDNS == nil || p.DeviceDNS.Command != "show dns-proxy fqdn all" || p.DeviceDNS.Parse == nil {
+			t.Fatal("missing PAN-OS read-only DNS probe")
+		}
+	}
+}

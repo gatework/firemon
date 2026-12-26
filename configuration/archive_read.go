@@ -128,6 +128,12 @@ func (s *SnapshotSet) restoreMember(ctx context.Context, st *store.Store, raw *s
 		if err != nil {
 			return err
 		}
+		if ref.DeviceDNS != nil && meta != nil && meta.ModelVersion == firemon.ModelVersion {
+			m.DeviceDNS, err = ref.DeviceDNS.Bind(row.Device.Mgmt, m.Firewall)
+			if err != nil {
+				return snapshot.ErrCorrupt
+			}
+		}
 	}
 	s.append(m, ref.Issue)
 	return nil

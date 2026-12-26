@@ -22,12 +22,16 @@ func newCollectCmd(o *options) *cobra.Command {
 			"~/.gatework/environments/lab-devices.yml\n  devices:\n    - {id: edge-a, mgmt: 192.0.2.10, platform: palo_alto}",
 		Example: "  firemon collect\n  firemon collect -p 2\n  firemon collect --select 192.0.2.10",
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if o.cloudInput() && o.deviceDNS {
+				return &usageError{errors.New("--device-dns 只适用于物理防火墙")}
+			}
 			if o.cloudInput() {
 				return o.cloudCollect(cmd)
 			}
 			return o.collectFirewalls(cmd)
 		},
 	}
+	cmd.Flags().BoolVar(&o.deviceDNS, "device-dns", false, "同一会话只读采集设备 FQDN 缓存，并写入本次配置快照")
 	cmd.Flags().IntVarP(&o.collectParallel, "parallel", "p", batch.DefaultWorkers, "最多同时登录的设备数")
 	cmd.Flags().StringVarP(&o.collectDir, "output", "o", "", "快照根目录（默认使用环境中 firemon 的 snapshots 目录）")
 	o.read.Bind(cmd)

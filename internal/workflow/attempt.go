@@ -2,6 +2,7 @@ package workflow
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -39,26 +40,26 @@ func ShowAttempt(ctx context.Context, root, id string) (deploy.Attempt, error) {
 type Connection func(bootstrap.Platform) (deploy.Opener, deploy.Guard, *deploy.Publication, error)
 
 // RunChange supplies the stored approval and lazy CLI connection to the SDK.
-func RunChange(ctx context.Context, root string, p *filestore.StoredPlan, source string, confirm evidence.Digest, connect Connection, now func() time.Time) (deploy.Attempt, error) {
+func RunChange(ctx context.Context, journals filestore.Journals, p *filestore.StoredPlan, source string, confirm evidence.Digest, confirmScope string, connect Connection, now func() time.Time) (result deploy.Attempt, err error) {
 	if p == nil || p.Document == nil || connect == nil {
 		return deploy.Attempt{}, deploy.ErrReviewMismatch
 	}
-	h, err := filestore.OpenExecutions(root)
+	h, err := journals.OpenExecutions()
 	if err != nil {
 		return deploy.Attempt{}, err
 	}
-	defer h.Close()
+	defer func() { err = errors.Join(err, h.Close()) }()
 	d := deploy.NewDeferred(h, now, func(ctx context.Context, at time.Time) (deploy.Preparation, error) {
-		return prepareChange(ctx, root, p, source != "", at, connect)
+		return prepareChange(ctx, journals, p, source != "", at, connect)
 	})
-	req := deploy.Request{Device: p.Target, Review: p.Document, Confirm: confirm}
+	req := deploy.Request{Device: p.Target, Review: p.Document, Confirm: confirm, ConfirmScope: evidence.Digest(confirmScope)}
 	if source != "" {
 		return d.Verify(ctx, req, source)
 	}
 	return d.Deploy(ctx, req)
 }
 
-func prepareChange(ctx context.Context, root string, p *filestore.StoredPlan, verify bool, at time.Time, connect Connection) (deploy.Preparation, error) {
+func prepareChange(ctx context.Context, journals filestore.Journals, p *filestore.StoredPlan, verify bool, at time.Time, connect Connection) (deploy.Preparation, error) {
 	if verify && p.Baseline == nil {
 		return deploy.Preparation{}, fmt.Errorf("%w: verification requires the original model; import its matching snapshot with change --plan --plan-file", planfile.ErrReview)
 	}
@@ -76,7 +77,7 @@ func prepareChange(ctx context.Context, root string, p *filestore.StoredPlan, ve
 	}
 	var version string
 	if p.Baseline == nil {
-		p, version, err = loadPortable(ctx, root, p, open, guard)
+		p, version, err = loadPortable(ctx, journals, p, open, guard)
 		if err != nil {
 			return deploy.Preparation{}, err
 		}
@@ -95,14 +96,14 @@ func prepareChange(ctx context.Context, root string, p *filestore.StoredPlan, ve
 	}, nil
 }
 
-func loadPortable(ctx context.Context, root string, p *filestore.StoredPlan, open deploy.Opener, guard deploy.Guard) (*filestore.StoredPlan, string, error) {
+func loadPortable(ctx context.Context, journals filestore.Journals, p *filestore.StoredPlan, open deploy.Opener, guard deploy.Guard) (*filestore.StoredPlan, string, error) {
 	cfg, version, err := deploy.ReadBaseline(ctx, open, guard, p.Target, p.Document)
 	if err != nil {
 		return nil, "", fmt.Errorf("the portable approval needs its original baseline: %w", err)
 	}
-	if err := filestore.StorePlan(ctx, root, p.Document, p.Binding, cfg); err != nil {
+	if err := journals.StorePlan(ctx, p.Document, p.Binding, cfg); err != nil {
 		return nil, "", err
 	}
-	bound, err := filestore.LoadPlan(ctx, root, string(p.Document.Digest()))
+	bound, err := filestore.LoadPlan(ctx, journals.Root(), string(p.Document.Digest()))
 	return bound, version, err
 }

@@ -19,16 +19,18 @@ func (o *options) printPlan(cmd *cobra.Command, d *planfile.Document, b planfile
 	if o.json {
 		return o.writeReadResult(cmd, struct {
 			planfile.Binding
-			Digest        evidence.Digest `json:"digest"`
-			Vendor        firemon.Vendor  `json:"vendor"`
-			Baseline      evidence.Digest `json:"baseline"`
-			Expected      evidence.Digest `json:"expected"`
-			RequireActive bool            `json:"require_active"`
-			Verified      bool            `json:"verified"`
-			ModelVersion  int             `json:"model_version"`
-			Bypassed      []string        `json:"bypassed_denies,omitempty"`
-			Script        change.Script   `json:"script"`
-		}{b, d.Digest(), d.Vendor(), d.Baseline(), d.Expected(), d.RequireActive(), d.CheckModel() == nil, d.ModelVersion(), d.BypassedDenies(), d.Script()})
+			Digest        evidence.Digest   `json:"digest"`
+			Vendor        firemon.Vendor    `json:"vendor"`
+			Baseline      evidence.Digest   `json:"baseline"`
+			Expected      evidence.Digest   `json:"expected"`
+			RequireActive bool              `json:"require_active"`
+			Verified      bool              `json:"verified"`
+			ModelVersion  int               `json:"model_version"`
+			Bypassed      []string          `json:"bypassed_denies,omitempty"`
+			ScopeDigest   evidence.Digest   `json:"scope_digest,omitempty"`
+			Segment       *planfile.Segment `json:"segment,omitempty"`
+			Script        change.Script     `json:"script"`
+		}{b, d.Digest(), d.Vendor(), d.Baseline(), d.Expected(), d.RequireActive(), d.CheckModel() == nil, d.ModelVersion(), d.BypassedDenies(), d.ScopeDigest(), d.Segment(), d.Script()})
 	}
 	return previewReview(cmd, false, verbosity, d)
 }
@@ -72,6 +74,9 @@ func (o *options) printAttempt(cmd *cobra.Command, r deploy.Attempt, doc *planfi
 	}
 	if r.Observation != "" {
 		out.f("核验 %s  配置指纹 %s\n", r.Observation, r.Record.Observed)
+	}
+	if r.WindowExpired {
+		out.f("已确认历史配置和保存结果，审批窗口已失效，不能据此判定当前放通。\n")
 	}
 	if r.Readback == deploy.Confirmed && !r.ObservedAt.IsZero() && r.Record.Observed.Valid() {
 		if r.Observation == "" {

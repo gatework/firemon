@@ -74,7 +74,7 @@ func (m *operandMatch) record(p *query.Path, d query.Decision) {
 	}
 }
 
-func (m *addressMatch) add(set traffic.AddressSet, records []query.DeviceDNSRecord) {
+func (m *addressMatch) add(set traffic.AddressSet, records []firemon.DeviceDNSRecord) {
 	m.ips = m.ips.Union(set)
 	for _, rec := range records {
 		for _, ip := range rec.Addresses {

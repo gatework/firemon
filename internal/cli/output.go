@@ -11,13 +11,22 @@ import (
 	"github.com/gatework/netops/term"
 )
 
+// ResultSchema maps a dotted command path to its contract, including failures.
+func ResultSchema(path string) string {
+	if path == "firemon" {
+		return "firemon.v2"
+	}
+	version := ".v2"
+	if path == "search" || path == "order.verify" || path == "change" || strings.HasPrefix(path, "change.") {
+		version = ".v4"
+	}
+	return "firemon." + path + version
+}
+
 // Bind schemas before argument validation so failures also identify the wire contract.
 func bindResultSchemas(cmd *cobra.Command) {
-	schema := strings.ReplaceAll(cmd.CommandPath(), " ", ".") + ".v2"
-	if cmd.CommandPath() == "firemon search" {
-		schema = "firemon.search.v3"
-	}
-	ncli.SetResultSchema(cmd, schema)
+	path := strings.TrimPrefix(strings.ReplaceAll(cmd.CommandPath(), " ", "."), "firemon.")
+	ncli.SetResultSchema(cmd, ResultSchema(path))
 	for _, child := range cmd.Commands() {
 		bindResultSchemas(child)
 	}
@@ -29,7 +38,7 @@ func writeJSON(cmd *cobra.Command, v any) error {
 
 func writeResult(cmd *cobra.Command, v, freshness any) error {
 	if action := changeAction(cmd); action != "" {
-		return ncli.WriteResult(cmd.OutOrStdout(), "firemon.change."+action+".v2", v, freshness)
+		return ncli.WriteResult(cmd.OutOrStdout(), ResultSchema("change."+action), v, freshness)
 	}
 	return ncli.WriteCommandResult(cmd, v, freshness)
 }

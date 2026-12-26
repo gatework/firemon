@@ -86,6 +86,10 @@ type Assessment struct {
 	// Trace preserves the located forwarding and policy evidence for further analysis.
 	Trace inventory.Trace `json:"-"`
 
+	// pending keeps the policy coordinates of the withheld slices. A batch
+	// must not compare client addresses after an upstream translation.
+	pending *pendingTraffic
+
 	PendingScopes    []Scope       `json:"pending_scopes,omitempty"`
 	Resolutions      []Resolution  `json:"resolutions,omitempty"`
 	Notes            []intake.Note `json:"notes,omitempty"`
@@ -121,6 +125,7 @@ type Excluded struct {
 
 // ClusterAssessment is the result on one cluster.
 type ClusterAssessment struct {
+	origin       *scopeOrigin
 	ChangeScopes []Scope `json:"change_scopes,omitempty"`
 	// Cluster is the inventory lookup key, including the member name for a standalone firewall.
 	Cluster         string           `json:"-"`

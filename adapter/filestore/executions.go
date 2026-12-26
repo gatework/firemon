@@ -21,9 +21,9 @@ import (
 	"github.com/gatework/firemon/deploy"
 )
 
-// OpenExecutions opens the durable deployment history shared by invocations.
-func OpenExecutions(root string) (*Executions, error) {
-	s, err := store.Open(root)
+// openExecutions opens the durable deployment history shared by invocations.
+func openExecutions(root string) (*Executions, error) {
+	s, err := store.OpenExisting(root)
 	if err != nil {
 		return nil, err
 	}
@@ -31,17 +31,39 @@ func OpenExecutions(root string) (*Executions, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Executions{Journal: j, ReceiptHistory: &ReceiptHistory{files: s}}, nil
+	return &Executions{commands: j, executionHistory: &ReceiptHistory{files: s}}, nil
 }
 
 // Executions journals command progress and the outcomes of subsequent steps.
 type Executions struct {
-	*journal.Journal
-	*ReceiptHistory
+	*executionHistory
+	commands  *journal.Journal
+	selection Journals
 }
 
+type executionHistory = ReceiptHistory
+
+// Close releases the SQLite command journal.
+func (j *Executions) Close() error { return j.commands.Close() }
+
+// Execution returns a command journal only for a bound writer.
+func (j *Executions) Execution(planID, deviceID string) apply.Journal {
+	if !j.selection.Writable() {
+		return historicalCommands{}
+	}
+	return j.commands.Execution(planID, deviceID)
+}
+
+type historicalCommands struct{}
+
+func (historicalCommands) Write(context.Context, apply.Record) error { return ErrHistoricalJournal }
+
 // ReceiptHistory reads physical execution evidence without creating a journal.
-type ReceiptHistory struct{ files *store.Store }
+type ReceiptHistory struct {
+	files *store.Store
+
+	history []string
+}
 
 // OpenReceiptHistory opens an existing private journal for offline verification.
 func OpenReceiptHistory(root string) (*ReceiptHistory, error) {
@@ -59,6 +81,31 @@ func receiptPath(planID, deviceID string) string {
 // Receipt resolves all physical write evidence in one lookup. A sent command
 // journal without phase evidence is returned as an unresolved physical attempt.
 func (j *ReceiptHistory) Receipt(ctx context.Context, id apply.Identity) (deploy.Receipt, bool, error) {
+	r, found, err := j.localReceipt(ctx, id)
+	if err != nil {
+		return r, found, err
+	}
+	for _, root := range j.history {
+		prior, err := OpenReceiptHistory(root)
+		if err != nil {
+			return r, found, err
+		}
+		other, exists, err := prior.localReceipt(ctx, id)
+		if err != nil {
+			return other, exists, err
+		}
+		if !exists || !other.MayHaveWritten() {
+			continue
+		}
+		if found && r.MayHaveWritten() {
+			return r, true, fmt.Errorf("%w: conflicting execution roots", deploy.ErrUnconfirmedExecution)
+		}
+		r, found = other, true
+	}
+	return r, found, nil
+}
+
+func (j *ReceiptHistory) localReceipt(ctx context.Context, id apply.Identity) (deploy.Receipt, bool, error) {
 	r, found, err := j.physicalReceipt(ctx, id.PlanID, id.Device.ID)
 	if err != nil {
 		return r, found, err
@@ -76,7 +123,7 @@ func (j *ReceiptHistory) Receipt(ctx context.Context, id apply.Identity) (deploy
 		var v deploy.Reconciliation
 		switch err := j.files.ReadJSON(ctx, key, 4096, &v); {
 		case err == nil:
-			if err := j.checkReconciliation(ctx, r, v); err != nil {
+			if err := j.checkReconciliation(ctx, r, &v); err != nil {
 				return r, true, errors.Join(deploy.ErrUnconfirmedExecution, err)
 			}
 			r.Reconciliation = &v
@@ -98,7 +145,7 @@ func (j *ReceiptHistory) Receipt(ctx context.Context, id apply.Identity) (deploy
 
 // Reconcile attaches an independently journaled dry read to the exact previous receipt.
 func (j *Executions) Reconcile(ctx context.Context, r deploy.Receipt, v deploy.Reconciliation) error {
-	if err := j.checkReconciliation(ctx, r, v); err != nil {
+	if err := j.checkReconciliation(ctx, r, &v); err != nil {
 		return err
 	}
 	if err := j.confirmCheckpoint(ctx, r); err != nil {
@@ -108,13 +155,17 @@ func (j *Executions) Reconcile(ctx context.Context, r deploy.Receipt, v deploy.R
 	if err != nil {
 		return err
 	}
+	v.Recovery = nil // Only the read-only invocation carries publication proof.
 	_, err = j.files.WriteJSON(ctx, key, v)
 	return err
 }
 
 // A reconciliation is only a pointer. Validate it on both publication and
 // reuse against the attempt binding and the independent read-only journal.
-func (j *ReceiptHistory) checkReconciliation(ctx context.Context, r deploy.Receipt, v deploy.Reconciliation) error {
+func (j *ReceiptHistory) checkReconciliation(ctx context.Context, r deploy.Receipt, v *deploy.Reconciliation) (err error) {
+	if v.Recovery != nil {
+		return deploy.ErrReviewMismatch
+	}
 	check, err := j.Attempt(ctx, v.Attempt)
 	if err != nil {
 		return err
@@ -127,7 +178,7 @@ func (j *ReceiptHistory) checkReconciliation(ctx context.Context, r deploy.Recei
 	if err != nil {
 		return err
 	}
-	defer at.Close()
+	defer func() { err = errors.Join(err, at.Close()) }()
 	id := r.Record.Identity
 	rec, err := at.Record(ctx, at.Plan, firemon.ManagementID(id.Device.Mgmt))
 	if err != nil {
@@ -138,11 +189,27 @@ func (j *ReceiptHistory) checkReconciliation(ctx context.Context, r deploy.Recei
 		string(r.ReviewDigest) != at.Plan || !sameExecution(rec.Identity, id) {
 		return deploy.ErrReviewMismatch
 	}
+	if check.Status == "complete" && check.Settled && !check.ReportUnconfirmed && check.Readback == deploy.Confirmed &&
+		check.Persistence == deploy.Confirmed && check.ReviewDigest == r.ReviewDigest && check.Observation == "expected" {
+		v.Recovery = &deploy.Recovery{WindowExpired: check.WindowExpired}
+		if check.SnapshotName == r.SnapshotName && check.Environment == r.Environment && !check.ObservedAt.IsZero() &&
+			!check.ObservedAt.Before(rec.Started) && !check.ObservedAt.After(rec.Finished) {
+			v.Recovery.ObservedAt, v.Recovery.Snapshot = check.ObservedAt, check.Snapshot
+			v.Recovery.Archive, v.Recovery.ObjectIndex = check.Archive, check.ObjectIndex
+		}
+	}
 	return nil
 }
 
 // SaveReceipt atomically replaces the current receipt.
 func (j *Executions) SaveReceipt(ctx context.Context, r deploy.Receipt) error {
+	if !j.selection.Writable() {
+		return ErrHistoricalJournal
+	}
+	return j.saveReceipt(ctx, r)
+}
+
+func (j *Executions) saveReceipt(ctx context.Context, r deploy.Receipt) error {
 	id := r.Record.Identity
 	_, err := j.files.WriteJSON(ctx, receiptPath(id.PlanID, id.Device.ID), r)
 	return err
@@ -174,7 +241,7 @@ func (j *Executions) confirmCheckpoint(ctx context.Context, r deploy.Receipt) er
 	if original.Operation != "apply" || original.Previous || !reflect.DeepEqual(original.Receipt, r) {
 		return deploy.ErrReviewMismatch
 	}
-	return j.SaveReceipt(ctx, r)
+	return j.saveReceipt(ctx, r)
 }
 
 // Another attempt with the same wire commands has a distinct receipt and cannot
@@ -275,7 +342,7 @@ var batchDirectory = regexp.MustCompile(`^[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0
 
 // commandRecords checks both the previous JSON layout and the SQLite
 // journal. A batch without a SQLite database can still contain a sent write.
-func (j *ReceiptHistory) commandRecords(ctx context.Context, batch, key, deviceID string) ([]apply.Record, error) {
+func (j *ReceiptHistory) commandRecords(ctx context.Context, batch, key, deviceID string) (out []apply.Record, err error) {
 	dir := path.Join(batch, "executions", store.Name(key))
 	prior, err := deviceRecords(ctx, j.files, dir, key, deviceID, func(r apply.Record) apply.Identity { return r.Identity })
 	if err != nil {
@@ -288,7 +355,7 @@ func (j *ReceiptHistory) commandRecords(ctx context.Context, batch, key, deviceI
 	if err != nil {
 		return nil, err
 	}
-	defer log.Close()
+	defer func() { err = errors.Join(err, log.Close()) }()
 	records, err := log.Records(ctx, key)
 	if err != nil {
 		return nil, err

@@ -118,7 +118,7 @@ rules:
 
   - name: reviewed plans replay domain changes on their target platform
     packages: [./planfile]
-    only_local: [., ./design, ./converge, ./platform]
+    only_local: [., ./design, ./converge, ./platform, ./access]
 
   - name: the device adapter consumes the explicit platform capabilities
     packages: [./adapter/netconnector]

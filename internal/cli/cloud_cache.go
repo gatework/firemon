@@ -95,6 +95,12 @@ func (o *options) importCloudSnapshot(cmd *cobra.Command, t cloud.Target, path s
 	}
 	dry, _ := cmd.Flags().GetBool("dry-run")
 	if !dry {
+		if err := o.bindJournal(cmd); err != nil {
+			return err
+		}
+		if err := workflow.CheckCloudHistory(ctx, o.journals, t); err != nil {
+			return err
+		}
 		if _, err := workflow.StoreCloudSnapshot(ctx, root, s); err != nil {
 			return err
 		}

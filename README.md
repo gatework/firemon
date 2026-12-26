@@ -14,22 +14,22 @@ Alibaba Cloud Firewall internet, VPC and NAT ACL tables can be searched, reviewe
 go install github.com/gatework/firemon/cmd/firemon@latest
 ```
 
-## Upgrading to v0.27
+## Upgrading from v0.27
 
-Search now returns `firemon.search.v3`. Update JSON consumers and Go deployment clients using the [migration guide](docs/cli-json-v2.md). Before switching writers, resolve outstanding executions with the previous version and retain their journals. Rebuild and review pending approvals against policy model 18. See the [policy review](docs/policy-review.md) for an offline batch example.
+Search, change actions and order verification use [v4 JSON contracts](docs/cli-json-v2.md). Policy model 19 requires fresh approval. Before switching writers, resolve outstanding executions with the previous version and retain all journals. See the [policy review](docs/policy-review.md) for reproducible cases.
 
 ### Earlier installations on v0.25
 
 Keep the previous binary and its private data together. Resolve outstanding writes against their original receipts. This release uses the [netops v1 data layout](https://github.com/gatework/netops/blob/v1.1.0/docs/v1.md) and a new snapshot format. It does not migrate existing journals. Collect fresh evidence and review a new plan before resuming changes. A missing receipt in the new directory cannot establish whether a previous write succeeded.
 
-- Pass the original private root to the CLI with `--journal` or `EXPECT_RECORD_DIR`. The CLI adds the version directory. In Go, pass the resolved journal path to `filestore.OpenExecutions` and close the returned handle.
+- Keep one write journal per environment. For an initial custom root, pass `--journal` to the CLI. In Go, bind the versioned path once via `filestore.JournalEnvironment.Bind`. Use historical directories for inspection and verification of original attempts.
 - `netconnector.OpenConfigurations` returns `*collection.Configurations`. For HA roles use `OpenRoleConfigurations` and call `Inventory()`. Use `terminal.Recorder` for `SSHConfig.Recorder`. The explicit `--dump` output may include sensitive configuration text. Ordinary diagnostic summaries omit raw lines.
 
 ## Command line
 
 When multiple firewalls explicitly protect the same subnet, search evaluates each participating firewall in policy order. The order includes each crossing and carries changes only for members that need them.
 
-For a multi-device access request, `search --plan-out DIR` exports verified physical member changes. It adds a content-addressed `.order` file when the whole request is settled. Keep these files together. After the change, `firemon order --verify FILE` rechecks the original flows from member receipts and observed configurations. When upgrading from v0.14.0 or v0.15.0, replace `verify --order FILE` with `order --verify FILE`. The current policy model is 18. Rebuild and review older physical orders and member plans from the archived configuration text. Historical receipts remain bound to the original approval. The JSON schema is `firemon.order.verify.v2` and retains the original audit fields. Use `--journal DIR` to read an existing execution journal. Exit 0 closes the ticket. Exit 4 identifies missing evidence, drift or unresolved access.
+For a multi-device access request, `search --plan-out DIR` exports verified physical member changes. It adds a content-addressed `.order` file when the whole request is settled. Keep these files together. After the change, `firemon order --verify FILE` rechecks the original flows from member receipts and observed configurations. When upgrading from v0.14.0 or v0.15.0, replace `verify --order FILE` with `order --verify FILE`. Rebuild and review physical orders and member plans from earlier models using the archived configuration text. Historical receipts remain bound to the original approval. The JSON schema is `firemon.order.verify.v4`. Use `--journal DIR` to read an existing execution journal. Exit 0 confirms the control-plane evidence for the entire order. Exit 4 identifies missing evidence, drift or unresolved access.
 
 For an access query, supply the source, destinations and service. Use `firemon search --help` for usage, examples, and all command and global options.
 
@@ -64,9 +64,9 @@ Both default search and `--no-design` show the current result by source, destina
 | SSH running on TCP/443 | `--service 443 --application ssh` |
 | A client connecting to a DNS name | `--dst api.example.org --service 443 --resolve` |
 
-Quote service lists containing a comma in CSV. An explicit application in the ninth column constrains that row’s ports. Inline `app:` items and an explicit application cannot be combined. A multi-target plan requires a successful combined replay. Each explicit NAT publication requires a single service target. Device FQDN cache observations belong to the individual `inventory.Member.DeviceDNS`. A client DNS answer supplies the destination for routing. PAN-OS may hold a different answer at the same time.
+Quote service lists containing a comma in CSV. An explicit application in the ninth column constrains that row’s ports. Inline `app:` items and an explicit application cannot be combined. Each exported subset requires successful combined replay. For an open order inspect `segment` in `change --show FILE --json` and confirm its `scope_digest` separately with `--confirm-scope`. The order remains open. Each explicit NAT publication requires a single service target. Device FQDN cache observations belong to the individual `inventory.Member.DeviceDNS`. A client DNS answer supplies the destination for routing. PAN-OS may hold a different answer at the same time.
 
-See [service targets and policy replay](docs/adr/0022-service-targets-and-policy-replay.md) and [the search v3 migration](docs/cli-json-v2.md).
+Use `collect --device-dns` or `search --live --device-dns` to request a read-only FQDN cache observation. Without an explicit probe, search uses saved device evidence. A missing remaining lifetime leaves the cache unavailable. To supply a complete observation offline, use `--device-dns-file FILE`. See the [v4 migration guide](docs/cli-json-v2.md) and [approval rules](docs/adr/0023-verified-scopes.md).
 
 ### Operations
 
@@ -251,13 +251,13 @@ From a configured lab environment, use an imported PAN-OS snapshot to generate a
 )
 ```
 
-`change --plan --plan-file FILE` reviews the exported change against the selected evidence and stores the plan. Inspect it with `change --show DIGEST`. Model 18 separates application and transport targets, preserves policy forwarding actions and validates translated policy paths. Earlier approvals and receipts stay readable. Applying a change requires a fresh review under the current model.
+`change --plan --plan-file FILE` reviews the exported change against the selected evidence and stores the plan. Inspect it with `change --show DIGEST`. Model 19 binds approval to the verified scope and checks each step of the translated policy path. Earlier approvals and receipts stay readable. Applying a change requires a fresh review under the current model.
 
 During the change window, StoneOS operators can use `change --apply DIGEST --confirm DIGEST` and retain the execution ID for `change --verify EXECUTION_ID`. Execution checks physical identity, required HA role, current configuration and the exact reviewed commands. PAN-OS candidate execution requires device-native isolation and a clean candidate. The bundled connector supports a preflighted set/delete batch on single-system PAN-OS 11.1, 11.2 and 12.1 when both configuration and commit locks can be verified. A move command, an unrecognized device response or an unverified lock requires manual review. Collect the running configuration after a manual change. The receipt reports writes, readback, persistence, configuration publication and object index readiness.
 
 CLI and SDK writers must share a private execution journal and physical device leases. An unresolved write blocks every new plan on that member, including another inventory alias. Verify with the original apply ID. A confirmed running configuration cannot establish a missing save acknowledgement. A verified return to baseline allows a new, explicitly confirmed apply.
 
-NetOps v1 uses a new private data layout. Keep the old data root for historical lookup and re-import or collect the new baseline. Before upgrading, stop older writers and reconcile outstanding attempts with the version that created them. The first new write on a member checks historical batches and SDK receipts for unresolved dispatches. A legacy write without an attempt ID requires operator reconciliation. Keep the journal intact.
+NetOps v1 uses a new private data layout. Keep the old data root for historical lookup and re-import or collect the new baseline. Before upgrading, stop older writers and reconcile outstanding attempts with the version that created them. Checks cover registered journal roots. Reconcile attempts in unregistered directories before enabling writes. A legacy write without an attempt ID requires operator reconciliation. Keep the journal intact.
 
 The seven operational workflows and their acceptance criteria are described in the [运维生命周期与验收](docs/operations-lifecycle.md).
 
@@ -284,7 +284,7 @@ The seven operational workflows and their acceptance criteria are described in t
 | `adapter/netconnector` | Device access through net-connector `connector` (SSH, Hillstone/PAN-OS drivers, PAN-OS guarded config read and commit) |
 | `adapter/filestore` | Private snapshots, approved envelopes, source models, execution attempts and physical receipts |
 
-Store the approved document and its source model with `filestore.StorePlan` to make the same approval available to the CLI. Open the same directory with `filestore.OpenExecutions`. Use `deploy.New` for a proved plan or `deploy.NewDeferred` for lazy replay. Both return a deployer whose `Deploy` and `Verify` methods return a `deploy.Attempt`. Verification takes the original apply ID and reads the receipt from the journal. See the [SDK migration notes](docs/cli-json-v2.md).
+Store the approved document and its source model with `journals.StorePlan`. Open the bound journal with `journals.OpenExecutions()` and close the handle after use. Use `deploy.New` for a proved plan or `deploy.NewDeferred` for lazy replay. For partial orders, pass the separately reviewed `ScopeDigest()` as `Request.ConfirmScope`. Verification takes the original apply ID and reads the receipt from the journal. See the [SDK migration notes](docs/cli-json-v2.md).
 
 See the package examples (`go doc github.com/gatework/firemon/query`) and the [ADRs](docs/adr) for the model and the semantics.
 

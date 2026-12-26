@@ -1,24 +1,14 @@
 package query
 
 import (
-	"maps"
 	"net/netip"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/gatework/firemon"
 	"github.com/gatework/firemon/traffic"
 )
-
-// DeviceDNSRecord describes the complete answer installed on this firewall
-// at ObservedAt, valid until (but excluding) ExpiresAt. A newer observation
-// supersedes the old one even when it expires earlier.
-type DeviceDNSRecord struct {
-	Name       string       `json:"name"`
-	Addresses  []netip.Addr `json:"addresses"`
-	ObservedAt time.Time    `json:"observed_at"`
-	ExpiresAt  time.Time    `json:"expires_at"`
-}
 
 type dnsObservation struct {
 	name       string
@@ -27,14 +17,20 @@ type dnsObservation struct {
 	start, end time.Time
 }
 
-func observations(records []DeviceDNSRecord) []dnsObservation {
+func observations(records []firemon.DeviceDNSRecord) []dnsObservation {
 	var out []dnsObservation
 	for _, r := range records {
 		name := traffic.NormalizeDomain(r.Name)
 		if name == "" || strings.Contains(name, "*") {
 			continue
 		}
-		out = append(out, dnsObservation{name: name, ips: slices.Clone(r.Addresses), addresses: dnsAddresses(r.Addresses), start: r.ObservedAt, end: r.ExpiresAt})
+		obs := dnsObservation{name: name, start: r.ObservedAt, end: r.ExpiresAt}
+		// An invalid newer answer must still supersede an older observation.
+		if r.Valid() {
+			obs.ips = slices.Clone(r.Addresses)
+			obs.addresses = dnsAddresses(r.Addresses)
+		}
+		out = append(out, obs)
 	}
 	return out
 }
@@ -68,18 +64,56 @@ func (e *Engine) atDNS(at time.Time) *Engine {
 		return e
 	}
 	bound := New(e.fw.WithDeviceDNS(answers), Options{Now: e.now, MaxSpaces: e.max, MaxPaths: e.maxPaths, Schedules: e.schedules, Activity: e.activity})
-	for _, name := range slices.Sorted(maps.Keys(latest)) {
-		if !answers[name].IsEmpty() {
-			bound.activeDNS = append(bound.activeDNS, latest[name])
-		}
-	}
+	bound.activeDNS = latest
 	return bound
 }
 
-func (e *Engine) recordDNS(p *Path) {
-	for _, r := range e.activeDNS {
-		if r.addresses.Overlaps(p.Original.Src) || r.addresses.Overlaps(p.Original.Dst) || r.addresses.Overlaps(p.Translated.Dst) {
-			p.DeviceDNS = append(p.DeviceDNS, DeviceDNSRecord{Name: r.name, Addresses: slices.Clone(r.ips), ObservedAt: r.start, ExpiresAt: r.end})
+// DNSExclusion identifies the security rule selector ruled out by an
+// observed answer. Name refers to the corresponding Path.DeviceDNS record.
+type DNSExclusion struct {
+	RuleID     string `json:"rule_id"`
+	RuleNumber int    `json:"rule_number"`
+	Side       string `json:"side"`
+	Name       string `json:"name"`
+}
+
+// Only visit names on rules reached by first-match evaluation, and only
+// when the other operands still admit some undecided traffic.
+func (ev *evaluator) recordDNS(r *firemon.SecurityRule, bound traffic.Space, active map[string]dnsObservation) {
+	src, dst := r.DeviceDNSNames()
+	if len(src)+len(dst) == 0 {
+		return
+	}
+	hit := ev.reaches(bound)
+	if len(src) != 0 {
+		candidate := bound
+		candidate.Src = traffic.AnyAddress()
+		if ev.reaches(candidate) {
+			ev.recordAnswers(r, src, "source", hit, active)
+		}
+	}
+	if len(dst) != 0 {
+		candidate := bound
+		candidate.Dst = traffic.AnyAddress()
+		if ev.reaches(candidate) {
+			ev.recordAnswers(r, dst, "destination", hit, active)
+		}
+	}
+}
+
+func (ev *evaluator) recordAnswers(r *firemon.SecurityRule, names []string, side string, hit bool, active map[string]dnsObservation) {
+	p := ev.path
+	if ev.dnsSeen == nil {
+		ev.dnsSeen = make(map[string]bool)
+	}
+	for _, name := range names {
+		if !ev.dnsSeen[name] {
+			obs := active[name]
+			p.DeviceDNS = append(p.DeviceDNS, firemon.DeviceDNSRecord{Name: name, Addresses: slices.Clone(obs.ips), ObservedAt: obs.start, ExpiresAt: obs.end})
+			ev.dnsSeen[name] = true
+		}
+		if !hit {
+			p.DNSExclusions = append(p.DNSExclusions, DNSExclusion{RuleID: r.ID(), RuleNumber: r.RuleNumber(), Side: side, Name: name})
 		}
 	}
 }

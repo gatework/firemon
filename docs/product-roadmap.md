@@ -1,6 +1,6 @@
 # 防火墙策略查询与设计 · 功能清单和路线图
 
-当前功能以模型 18 和 search v3 为准，覆盖 Hillstone StoneOS、Palo Alto PAN-OS 和阿里云云防火墙。下文历史样本与性能数据保留原测量范围，不能据此确认新版本的现场行为。详见[查询与变更复验决策](adr/0022-service-targets-and-policy-replay.md)。面对一笔访问申请，值班工程师需要知道哪些流量已经放通，哪一跳的哪条规则拦截了其余流量，经地址转换后设备实际检查什么，以及现有规则应如何复用、修改或新增才能恰好满足申请。安全审核人据此核对授权范围，变更执行人据此确认目标成员、命令顺序与回退条件。
+当前功能以模型 19 和 search v4 为准，覆盖 Hillstone StoneOS、Palo Alto PAN-OS 和阿里云云防火墙。下文历史样本与性能数据保留原测量范围，不能据此确认新版本的现场行为。详见[查询与变更复验决策](adr/0022-service-targets-and-policy-replay.md)。面对一笔访问申请，值班工程师需要知道哪些流量已经放通，哪一跳的哪条规则拦截了其余流量，经地址转换后设备实际检查什么，以及现有规则应如何复用、修改或新增才能恰好满足申请。安全审核人据此核对授权范围，变更执行人据此确认目标成员、命令顺序与回退条件。
 
 建议从两类工单开始只读试点：已有区域归属的访问核查，以及路由上下文明确的端口发布核查。策略设计可进入人工审阅试点。启用设备写入的条件是目标版本已通过现场提交、回退和回读验收。
 
@@ -38,7 +38,9 @@ FireMon Policy Planner 的访问申请工作流贯穿规则设计、实施和验
 
 AlgoSec Firewall Analyzer 的多设备模拟先追踪路由和 NAT，再在各设备上检查实际到达的流量。FireFlow 在实施后按原访问申请复核。对应到本项目，产品验收应贯穿公网映射、逐跳 ACL、变更后重查三个环节，且能将三者还原到同一条申请。[AlgoSec 流量模拟](https://techdocs.algosec.com/en/asms/a32.60/asms-help/content/afa-ug/running-traffic-simulation.htm) · [FireFlow 变更验证](https://techdocs.algosec.com/en/asms/a33.10/asms-help/content/ff-ug/working-with-traffic-change.htm)
 
-## 模型 18 的验收重点
+## 模型 19 的验收重点
+
+新增验收包括月度与跨时区时段、设备 DNS 证据绑定、应用成员逐跳一致性、分段审批及跨日志根恢复。详见[分段与复核决策](adr/0023-verified-scopes.md)。
 
 | 申请 | 预期行为 | 复核入口 |
 | --- | --- | --- |

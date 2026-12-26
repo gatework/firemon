@@ -71,6 +71,9 @@ func (tr *translator) verifyCommands(ctx context.Context, res *Result, expected 
 func (tr *translator) checkItems(ctx context.Context, res *Result, expected, out *firemon.Firewall, back *firemon.Config) {
 	want := targetRecords(tr.out, expected)
 	got := targetRecords(back, out)
+	if res.ReadbackIssue == "" {
+		res.ReadbackIssue = want.difference(got)
+	}
 	src := tr.fw.Rules()
 	rule := 0
 	sameDefaults := defaultAction(tr.out.Semantics.IntrazoneAction) == defaultAction(back.Semantics.IntrazoneAction) &&

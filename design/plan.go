@@ -265,21 +265,23 @@ func Merge(plans ...*Plan) *Plan {
 		return nil
 	}
 	out := *plans[0]
-	out.Changes = slices.Clone(out.Changes)
+	out.Intent = cloneIntent(out.Intent)
+	out.NAT = cloneNATOutcome(out.NAT)
+	out.Changes = cloneChanges(out.Changes)
 	out.Bypassed = slices.Clone(out.Bypassed)
 	out.Conflicts = slices.Clone(out.Conflicts)
 	out.Unknown = slices.Clone(out.Unknown)
 	out.Warnings = slices.Clone(out.Warnings)
-	out.Searches = slices.Clone(out.Searches)
+	out.Searches = cloneSearches(out.Searches)
 	out.approved = slices.Clone(out.approved)
 	out.parts = slices.Clone(out.parts)
 	out.access = slices.Clone(out.access)
 	for _, p := range plans[1:] {
-		out.Changes = append(out.Changes, p.Changes...)
+		out.Changes = append(out.Changes, cloneChanges(p.Changes)...)
 		out.Conflicts = append(out.Conflicts, p.Conflicts...)
 		out.Unknown = append(out.Unknown, p.Unknown...)
 		out.Warnings = append(out.Warnings, p.Warnings...)
-		out.Searches = append(out.Searches, p.Searches...)
+		out.Searches = append(out.Searches, cloneSearches(p.Searches)...)
 		out.approved = append(out.approved, p.approved...)
 		out.parts = append(out.parts, p.parts...)
 		out.access = append(out.access, p.access...)
@@ -288,7 +290,7 @@ func Merge(plans ...*Plan) *Plan {
 		out.Verified = out.Verified && p.Verified
 		out.VerifyError = cmp.Or(out.VerifyError, p.VerifyError)
 		if out.NAT == nil {
-			out.NAT = p.NAT
+			out.NAT = cloneNATOutcome(p.NAT)
 		}
 	}
 	if len(plans) > 1 {

@@ -35,6 +35,9 @@ func (o *options) cloudPlan(cmd *cobra.Command) error {
 		if path != "" || edit != "" || o.cloudInput() {
 			return &usageError{errors.New("--rollback-of 仅接受已执行的云方案摘要")}
 		}
+		if err := o.bindJournal(cmd); err != nil {
+			return err
+		}
 		order, err = workflow.PlanCloudRollback(ctx, root, undo)
 	case path != "":
 		if o.cloudInput() {
@@ -74,6 +77,9 @@ func (o *options) importCloud(cmd *cobra.Command, path string) (workflow.CloudOr
 }
 
 func (o *options) saveImportedCloud(cmd *cobra.Command, order workflow.CloudOrder) (workflow.CloudOrder, error) {
+	if err := o.bindJournal(cmd); err != nil {
+		return order, err
+	}
 	order, err := workflow.ImportCloud(cmd.Context(), o.changeJournal(cmd), order)
 	if err == nil {
 		err = o.indexChange(cmd, "", o.changeJournal(cmd), order.Digest, "", "")
@@ -173,13 +179,21 @@ func (o *options) runCloudChange(cmd *cobra.Command, ref string, verify bool) (b
 	if err := o.checkOperatorTarget(order.Baseline.Target); err != nil {
 		return true, err
 	}
+	if cmd.Flags().Changed("confirm-scope") {
+		return true, &usageError{errors.New("云方案不接受 --confirm-scope")}
+	}
 	action, confirm := "apply", stringFlag(cmd, "confirm")
 	if verify {
 		action = "verify"
 	} else if order.Original != "" {
 		action = "rollback"
 	}
-	r, runErr := workflow.RunCloudWithClient(cmd.Context(), o.changeJournal(cmd), ref, action, confirm, func() (workflow.CloudAPI, error) {
+	if !verify {
+		if err := o.bindJournal(cmd); err != nil {
+			return true, err
+		}
+	}
+	r, runErr := workflow.RunJournalCloud(cmd.Context(), o.journals, ref, action, confirm, func() (workflow.CloudAPI, error) {
 		return o.openCloud(order.Baseline.Target.Region)
 	})
 	if runErr != nil && r.ID == "" {
@@ -300,6 +314,9 @@ func (o *options) issueCloudPlan(cmd *cobra.Command) error {
 	}
 	if len(script.Operations) == 0 {
 		return o.printCloudAccess(cmd, report)
+	}
+	if err := o.bindJournal(cmd); err != nil {
+		return err
 	}
 	order, err := workflow.SealCloud(cmd.Context(), o.changeJournal(cmd), s, i, script)
 	if err != nil {

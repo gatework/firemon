@@ -33,6 +33,8 @@ type Archive struct {
 
 // Target binds one expected physical member to the declarations that apply to it.
 type Target struct {
+	// DeviceDNS is a cache observation bound to this member and model.
+	DeviceDNS        *firemon.DeviceDNS
 	topologyDeclared bool
 	Device           device.Device
 	Topology         yamlfile.Firewall
@@ -58,6 +60,8 @@ type Gap = inventory.CoverageGap
 // Device, Digest, ObservedAt and TimeBasis belong to the archived bytes.
 type Member struct {
 	snapshot.Member
+
+	DeviceDNS []firemon.DeviceDNSRecord
 
 	// Views holds each parsed catalog namespace. A multi-system export can
 	// expose object evidence while its single policy Config remains unavailable.
@@ -157,6 +161,7 @@ type viewRef struct {
 }
 
 type modelRef struct {
+	DeviceDNS        *firemon.DeviceDNS      `json:"device_dns,omitempty"`
 	Views            []viewRef               `json:"views,omitempty"`
 	TopologyDeclared bool                    `json:"topology_declared,omitempty"`
 	DeviceID         string                  `json:"device_id"`
@@ -192,7 +197,7 @@ func (s *SnapshotSet) inventory() error {
 		}
 		selected.Firewalls = append(selected.Firewalls, f)
 		fleet = append(fleet, inventory.Member{Name: f.Name, ID: m.Device.ID, Host: m.Device.Mgmt.String(), Cluster: f.Cluster, DeclaredRole: member.DeclaredRole,
-			DeclaredOwnershipOnly: f.DeclaredOwnershipOnly, HA: m.Config.HAEnabled, Firewall: m.Firewall, Evidence: m.Evidence, Naming: m.Platform.Naming, Capabilities: m.Platform.Capabilities})
+			DeclaredOwnershipOnly: f.DeclaredOwnershipOnly, HA: m.Config.HAEnabled, Firewall: m.Firewall, DeviceDNS: m.DeviceDNS, Evidence: m.Evidence, Naming: m.Platform.Naming, Capabilities: m.Platform.Capabilities})
 	}
 	zones, err := selected.ZoneBindings()
 	if err != nil {

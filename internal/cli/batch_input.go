@@ -40,7 +40,7 @@ type ticketResult struct {
 	Error  string        `json:"error,omitempty"`
 	// DependsOn names the prior changes used by this ticket's verdict or plan.
 	DependsOn       []string `json:"depends_on,omitempty"`
-	dependencyLines []int
+	DependencyLines []int    `json:"depends_on_lines,omitempty"`
 }
 
 // readTickets reads a CSV batch file: ticket, source, destination,

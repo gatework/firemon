@@ -41,7 +41,7 @@ func TestPlanCoverageRejectsSharedNATArrival(t *testing.T) {
 	pending.space.Src, _ = traffic.ParseAddressSet("10.0.0.2")
 	settled := requestPart{request: req, space: translated, trace: tr, plans: plans}
 	settled.space.Src, _ = traffic.ParseAddressSet("10.0.0.1")
-	d, err := scopePlans(t.Context(), inv, []requestPart{settled, pending}, intent, true)
+	d, err := scopePlans(t.Context(), inv, []requestPart{settled, pending}, true)
 	if err != nil || len(d.plans) != 0 || len(d.pending) != 2 {
 		t.Fatalf("indistinguishable arrivals yielded %d plans and %d pending scopes: %v", len(d.plans), len(d.pending), err)
 	}
@@ -49,7 +49,7 @@ func TestPlanCoverageRejectsSharedNATArrival(t *testing.T) {
 	// zone-binding conflict. Its observed packet still owns the exclusion.
 	conflict := pending
 	conflict.trace = inventory.Trace{Crossings: []inventory.Crossing{{Cluster: "edge", ZoneConflicts: []inventory.ZoneConflict{{Space: translated, BoundZone: "out", RouteZone: "other"}}}}}
-	guarded, err := scopePlans(t.Context(), inv, []requestPart{settled, conflict}, intent, true)
+	guarded, err := scopePlans(t.Context(), inv, []requestPart{settled, conflict}, true)
 	if err != nil || len(guarded.plans) != 0 {
 		t.Fatalf("zone conflict opened through an indistinguishable packet: %v, %v", guarded.plans, err)
 	}

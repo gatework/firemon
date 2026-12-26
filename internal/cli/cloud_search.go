@@ -245,6 +245,9 @@ func (o *options) renderCloudChange(cmd *cobra.Command, s cloud.Snapshot, r *clo
 	if out == "" {
 		return nil
 	}
+	if err := o.bindJournal(cmd); err != nil {
+		return err
+	}
 	order, err := workflow.SealCloud(cmd.Context(), o.changeJournal(cmd), s, r.Intent, change)
 	if err != nil {
 		return err

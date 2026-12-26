@@ -388,3 +388,82 @@ func TestDomainPermitAfterUserDenyNeedsIdentity(t *testing.T) {
 		t.Fatalf("expected permit, got %v", res.Verdict)
 	}
 }
+
+func TestClientDNSCanonicalNamesAndCollisions(t *testing.T) {
+	t.Parallel()
+	cfg := lab(firemon.AddressStageOriginal, deny("internal", "", "dmz", "", ""), permit("outbound", "", "untrust", "", ""))
+	e := engine(t, cfg)
+	const target = "API.Example.Test."
+	inside := netip.MustParseAddr("172.16.0.10")
+	mapped := netip.MustParseAddr("::ffff:172.16.0.10")
+	outside := netip.MustParseAddr("198.51.100.4")
+	for _, tc := range []struct {
+		name    string
+		answers map[string][]netip.Addr
+		want    query.Verdict
+	}{
+		{"canonical key", map[string][]netip.Addr{"api.example.test": {inside}}, query.VerdictDenied},
+		{"equal answer sets", map[string][]netip.Addr{target: {inside, outside}, "api.example.test": {outside, mapped, inside}}, query.VerdictPartial},
+		{"conflict", map[string][]netip.Addr{target: {outside}, "api.example.test": {inside}}, query.VerdictIndeterminate},
+		{"invalid duplicate", map[string][]netip.Addr{target: {outside}, "api.example.test": {{}}}, query.VerdictIndeterminate},
+		{"empty duplicate", map[string][]netip.Addr{target: {outside}, "api.example.test": nil}, query.VerdictIndeterminate},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			for _, required := range []bool{true, false} {
+				q := query.Request{
+					Src: addrs(t, "10.0.0.9"), Service: svc(t, "tcp/443"), DstDomains: []string{target}, Resolved: tc.answers,
+					RequireResolvedDomains: required, Strict: true,
+				}
+				res, err := e.Query(q)
+				if err != nil || res.Verdict != tc.want {
+					t.Fatalf("required=%v got %v, %v, want %v", required, res.Verdict, err, tc.want)
+				}
+				invalid := tc.want == query.VerdictIndeterminate
+				if q.MissingResolution(target) != invalid || q.DomainAddresses(target).IsEmpty() != invalid {
+					t.Fatal("placement and evaluation disagree on the answer")
+				}
+				if invalid && (len(res.Paths) != 0 || !slices.Equal(res.UnlocatedDomains, q.DstDomains)) {
+					t.Fatal("malformed or conflicting answer selected a path")
+				}
+			}
+		})
+	}
+}
+
+func TestExhaustedBudgetDoesNotPublishRacingDecisions(t *testing.T) {
+	t.Parallel()
+	cfg := lab(firemon.AddressStageOriginal, permit("allow", "", "", "", ""))
+	e := engine(t, cfg)
+	q := query.Request{Src: addrs(t, "10.0.0.9"), Service: svc(t, "tcp/443"), DstDomains: []string{"a.test", "b.test"}}
+	// One request, two steps per path and only one of two evaluations.
+	res, err := e.QueryContext(query.WithWorkBudget(t.Context(), 6), q)
+	if err != nil || !res.Incomplete || res.Verdict != query.VerdictIndeterminate || len(res.Paths) != 2 {
+		t.Fatalf("expected two discovered paths with insufficient work: %+v, %v", res, err)
+	}
+	for _, p := range res.Paths {
+		if !p.Incomplete || p.Verdict != query.VerdictIndeterminate || len(p.Decisions) != 1 || p.Decisions[0].Outcome != query.OutcomeUnknown || p.Decisions[0].Rule != nil {
+			t.Fatalf("partial batch exposed a worker's result: %+v", p)
+		}
+	}
+}
+
+func TestUnknownForwardingInterfaceCannotEstablishAccess(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{"missing", "mgmt", "wrong-router", "passive"} {
+		cfg := lab(firemon.AddressStageOriginal, permit("allow", "", "", "", ""))
+		cfg.Zones = append(cfg.Zones, firemon.Zone{Name: "tap", Mode: firemon.ZoneModeTap})
+		cfg.Interfaces = append(cfg.Interfaces,
+			firemon.Interface{Name: "mgmt", Zone: "dmz", Management: true},
+			firemon.Interface{Name: "wrong-router", Zone: "dmz", VirtualRouter: "other"},
+			firemon.Interface{Name: "passive", Zone: "tap"},
+		)
+		cfg.PolicyRoutes = []firemon.PolicyRoute{{Policy: "route", ID: "1", Interface: name, VirtualRouter: "vr"}}
+		cfg.PolicyBindings = []firemon.PolicyBinding{{Zone: "trust", Policy: "route"}}
+		q := req(t, "10.0.0.9", "172.16.0.10", "tcp/443")
+		q.Strict = true
+		if got := queryOne(t, cfg, q); got.Verdict != query.VerdictIndeterminate {
+			t.Errorf("invalid policy route interface %q decided %v", name, got.Verdict)
+		}
+	}
+}

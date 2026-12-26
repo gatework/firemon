@@ -109,6 +109,9 @@ func (o *options) approvedPlan(cmd *cobra.Command, root, ref, path, confirm stri
 		if string(doc.Digest()) != ref {
 			return nil, &usageError{errors.New("--plan-file 与指定摘要不一致")}
 		}
+		if err := checkScope(cmd, doc); err != nil {
+			return nil, err
+		}
 		portable = doc
 	}
 	if err := ncli.ConfirmDigest(evidence.Digest(ref), confirm); err != nil {
@@ -116,6 +119,9 @@ func (o *options) approvedPlan(cmd *cobra.Command, root, ref, path, confirm stri
 	}
 	p, err := filestore.LoadPlan(cmd.Context(), root, ref)
 	if portable == nil || !(errors.Is(err, store.ErrNotFound) || errors.Is(err, os.ErrNotExist)) {
+		if err == nil {
+			err = checkScope(cmd, p.Document)
+		}
 		return p, err
 	}
 	b, err := o.portableBinding(cmd, portable)
@@ -125,7 +131,10 @@ func (o *options) approvedPlan(cmd *cobra.Command, root, ref, path, confirm stri
 	if err := o.matchEndpoint(cmd, &filestore.StoredPlan{Binding: b, Document: portable}); err != nil {
 		return nil, err
 	}
-	if err := filestore.StorePlan(cmd.Context(), root, portable, b, nil); err != nil {
+	if err := o.bindJournal(cmd); err != nil {
+		return nil, err
+	}
+	if err := o.journals.StorePlan(cmd.Context(), portable, b, nil); err != nil {
 		return nil, err
 	}
 	if err := o.indexChange(cmd, b.Environment, root, ref, "", ""); err != nil {
@@ -213,7 +222,10 @@ func (o *options) issuePlan(cmd *cobra.Command, in intentFlags, root, path strin
 			return err
 		}
 	}
-	if err := filestore.StorePlan(cmd.Context(), root, doc, b, loaded.Config); err != nil {
+	if err := o.bindJournal(cmd); err != nil {
+		return err
+	}
+	if err := o.journals.StorePlan(cmd.Context(), doc, b, loaded.Config); err != nil {
 		return err
 	}
 	if err := o.indexChange(cmd, b.Environment, root, string(doc.Digest()), "", ""); err != nil {
@@ -272,6 +284,17 @@ func (o *options) bindSource(cmd *cobra.Command, b *planfile.Binding, fw *firemo
 		if cmd.Flags().Changed("port") && o.device.port != b.SSHPort {
 			return &usageError{errors.New("SSH 端口与设备环境不同")}
 		}
+	}
+	return nil
+}
+
+func checkScope(cmd *cobra.Command, doc *planfile.Document) error {
+	expected := doc.ScopeDigest()
+	if expected == "" && cmd.Flags().Changed("confirm-scope") {
+		return &usageError{errors.New("完整方案不接受 --confirm-scope")}
+	}
+	if string(expected) != stringFlag(cmd, "confirm-scope") {
+		return &usageError{errors.New("整单待复核，请用 change --show 核对已验证范围并用 --confirm-scope 单独确认范围摘要")}
 	}
 	return nil
 }

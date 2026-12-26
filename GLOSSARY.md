@@ -5,11 +5,14 @@
 
 | Term | 中文 | Meaning in firemon |
 |---|---|---|
+| Device DNS observation | 设备 DNS 证据 | A complete, time-bounded FQDN answer on one physical member and policy view. |
+| Scope digest | 分段范围摘要 | Separate confirmation bound to a member approval with verified and outstanding ticket ranges. |
+| Write journal | 写入日志 | An environment's single active history for new physical and cloud changes. |
 | Address object | 地址对象 | Named set of hosts, subnets, ranges or domain names (`firemon.Address`). |
 | Address group | 地址组 | Named collection of address objects and groups (`firemon.AddressGroup`). Hillstone expresses it as an address with `member` lines. |
 | Service object | 服务 | Named set of protocol and port tuples (`firemon.Service`). |
 | Service group | 服务组 | Named collection of services (`firemon.ServiceGroup`). |
-| Schedule | 时间表 | Absolute windows and weekly recurrences restricting a rule. |
+| Schedule | 时间表 | Absolute windows and weekly or monthly recurrences restricting a rule. |
 | Security zone | 安全区域 | Group of interfaces that security rules are written between. |
 | Virtual router | 虚拟路由器 | Routing context (Hillstone vrouter, PAN-OS virtual-router). |
 | Static route | 静态路由 | Route declared in a virtual router; connected routes come from interface addresses. |

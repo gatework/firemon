@@ -19,7 +19,8 @@ type resolved[T any] struct {
 	// problem in domainProblems, since IP-based evaluation cannot use it.
 	domains        []domainEntry
 	domainProblems []string
-	needsDNS       bool // device-resolved object with no usable answer
+	observed       []string // valid device DNS names used to build set
+	needsDNS       bool     // device-resolved object with no usable answer
 	// overstated is set when set may contain values the true set lacks: an
 	// exclusion or a membership could not be resolved. Otherwise set is
 	// always part of the true set, the problems only hiding more of it.
@@ -39,6 +40,7 @@ func (r *resolved[T]) absorb(part resolved[T]) {
 			r.domains[i].names = r.domains[i].names.Union(entry.names)
 		}
 	}
+	r.observed = append(r.observed, part.observed...)
 	r.needsDNS = r.needsDNS || part.needsDNS
 	r.domainProblems = append(r.domainProblems, part.domainProblems...)
 	r.overstated = r.overstated || part.overstated
@@ -148,6 +150,8 @@ func (r *resolver) group(g *AddressGroup) resolved[traffic.AddressSet] {
 func (r *resolver) selector(refs []AddressRef) resolved[traffic.AddressSet] {
 	result := r.operands(refs)
 	result.set = r.semantics.PolicyAddresses(result.set)
+	slices.Sort(result.observed)
+	result.observed = slices.Compact(result.observed)
 	return result
 }
 
@@ -229,8 +233,12 @@ func (r *resolver) entriesSet(entries []AddressEntry, owner string) resolved[tra
 		s, ok := e.Set()
 		if e.Kind == AddressKindFQDN && !e.Exclude && r.semantics.DeviceResolvedFQDN {
 			var observed bool
-			s, observed = r.deviceDNS[traffic.NormalizeDomain(e.FQDN)]
+			name := traffic.NormalizeDomain(e.FQDN)
+			s, observed = r.deviceDNS[name]
 			ok = !s.IsEmpty()
+			if ok {
+				res.observed = append(res.observed, name)
+			}
 			if observed && !ok {
 				res.problems = append(res.problems, "device DNS answer missing, invalid or expired for "+quote(e.FQDN))
 			}

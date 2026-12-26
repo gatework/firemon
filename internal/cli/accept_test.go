@@ -329,6 +329,7 @@ T3,10.0.5.2,203.0.113.208,udp/53
 	if code != cli.ExitOK {
 		t.Fatalf("reading partial approval: exit %d: %s", code, diag)
 	}
+	checkSegmentHandoff(t, env, fw.Artifact)
 	for _, format := range []string{"text", "markdown"} {
 		code, text, diag := runEnv(t, env, "", slices.Concat(args, []string{"--format", format})...)
 		if code != cli.ExitUndecided {

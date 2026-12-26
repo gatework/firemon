@@ -41,7 +41,7 @@ func NewCleanupPlanContext(ctx context.Context, fw *firemon.Firewall, changes []
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	p := &Plan{Kind: PlanKindCleanup, Baseline: fw.Fingerprint(), VirtualSystem: fw.VirtualSystem(), Status: StatusChange, Changes: changes}
+	p := &Plan{Kind: PlanKindCleanup, Baseline: fw.Fingerprint(), VirtualSystem: fw.VirtualSystem(), Status: StatusChange, Changes: cloneChanges(changes)}
 	if gaps := fw.EvaluationGaps(); len(gaps) > 0 {
 		p.Status, p.Changes, p.VerifyError = StatusIndeterminate, nil, gaps[0].Reason
 		return p, nil
@@ -63,7 +63,7 @@ func NewCleanupPlanContext(ctx context.Context, fw *firemon.Firewall, changes []
 		return nil, cancelErr
 	}
 	if err == nil {
-		p.approved, err = snapshotChanges(changes)
+		p.approved, err = snapshotChanges(p.Changes)
 		if err != nil {
 			return nil, err
 		}

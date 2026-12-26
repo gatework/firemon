@@ -85,12 +85,26 @@ func activities(fw *firemon.Firewall, intent Intent, at time.Time) func(*firemon
 		// yet: the period is bounded by Until alone.
 		schedule = ""
 	}
+	type period struct {
+		schedule string
+		window   firemon.TimeWindow
+	}
+	// A device often binds the same schedule to many rules. Their
+	// activities coincide when their absolute windows also match.
+	periods := make(map[period]query.Activity)
 	out := map[*firemon.SecurityRule]query.Activity{}
 	for _, r := range fw.Rules() {
 		if r.Ignored() || !r.Scheduled() {
 			continue
 		}
-		out[r] = activity(fw, r, schedule, intent.Until, at)
+		spec := r.Spec()
+		key := period{schedule: spec.Schedule, window: spec.Window}
+		a, ok := periods[key]
+		if !ok {
+			a = activity(fw, r, schedule, intent.Until, at)
+			periods[key] = a
+		}
+		out[r] = a
 	}
 	return func(r *firemon.SecurityRule) query.Activity { return out[r] }
 }

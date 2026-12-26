@@ -153,8 +153,8 @@ func resultJSON(t *testing.T, command, output string) json.RawMessage {
 }
 
 func expectedSchema(command string) string {
-	if command == "search" {
-		return "firemon.search.v3"
+	if command == "search" || command == "order.verify" || strings.HasPrefix(command, "change.") || command == "change" {
+		return "firemon." + command + ".v4"
 	}
 	return "firemon." + command + ".v2"
 }

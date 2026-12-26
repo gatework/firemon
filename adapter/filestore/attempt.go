@@ -38,7 +38,7 @@ func (j *ReceiptHistory) Attempt(ctx context.Context, id string) (r deploy.Attem
 	if err != nil {
 		return r, err
 	}
-	defer at.Close()
+	defer func() { err = errors.Join(err, at.Close()) }()
 	if err := j.files.ReadJSON(ctx, attemptPath(id), 0, &r); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			return deploy.Attempt{ID: at.ID, Plan: at.Plan, Status: "incomplete"}, nil
@@ -81,6 +81,16 @@ func sameExecution(a, b apply.Identity) bool {
 // Begin binds the approval and persists a running result before any
 // connection. The member lock is independent of which plan is running.
 func (j *Executions) Begin(ctx context.Context, initial deploy.Attempt, host netip.Addr) (deploy.AttemptLog, error) {
+	if !j.selection.Writable() && (initial.Operation != "verify" || initial.Source == "") {
+		return nil, ErrHistoricalJournal
+	}
+	if err := j.selection.Recheck(ctx); err != nil {
+		return nil, err
+	}
+	active, err := store.OpenExisting(j.selection.Active())
+	if err != nil {
+		return nil, err
+	}
 	if !host.IsValid() || !evidence.Digest(initial.Plan).Valid() {
 		return nil, deploy.ErrReviewMismatch
 	}
@@ -88,7 +98,7 @@ func (j *Executions) Begin(ctx context.Context, initial deploy.Attempt, host net
 	if err != nil {
 		return nil, err
 	}
-	l := &attemptLog{history: j.ReceiptHistory, at: at, host: host.Unmap()}
+	l := &attemptLog{active: active, history: j.executionHistory, at: at, host: host.Unmap()}
 	initial.ID = l.ID()
 	if err := l.Save(ctx, initial); err != nil {
 		return nil, errors.Join(err, at.Close())
@@ -97,6 +107,7 @@ func (j *Executions) Begin(ctx context.Context, initial deploy.Attempt, host net
 }
 
 type attemptLog struct {
+	active  *store.Store
 	history *ReceiptHistory
 	at      *journal.Attempt
 	host    netip.Addr
@@ -107,9 +118,16 @@ func (l *attemptLog) Close() error { return l.at.Close() }
 func (l *attemptLog) ID() string { return l.at.ID }
 
 func (l *attemptLog) Lock(ctx context.Context) (string, func() error, error) {
-	lock, err := l.history.files.Lock(ctx, pendingPath(l.host), 30*time.Second)
+	active := l.active
+	lock, err := active.Lock(ctx, pendingPath(l.host), 30*time.Second)
 	if err != nil {
 		return "", nil, err
+	}
+	if active.Root() != l.history.files.Root() {
+		current := ReceiptHistory{files: active}
+		if pending, err := current.Pending(ctx, l.host); err != nil || pending != "" {
+			return "", nil, errors.Join(deploy.ErrUnconfirmedExecution, err, lock.Close())
+		}
 	}
 	id, err := l.history.Pending(ctx, l.host)
 	if err != nil {

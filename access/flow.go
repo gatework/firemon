@@ -270,6 +270,9 @@ func finishFlowPolicy(f *Flow, t inventory.Trace, arrivals map[string][]inventor
 					continue
 				}
 				for _, arrival := range arrivals[c.Cluster] {
+					if !arrival.MatchesPath(&p) {
+						continue
+					}
 					if client := arrival.Client(p.Original); !client.IsEmpty() {
 						ports = ports.Union(client.Service)
 					}

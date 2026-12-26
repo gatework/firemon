@@ -3,7 +3,6 @@ package cli
 import (
 	"cmp"
 	"errors"
-	"slices"
 
 	"github.com/spf13/cobra"
 
@@ -60,7 +59,7 @@ func newParseCmd(o *options) *cobra.Command {
 				switch {
 				case i.Kind == firemon.IssueKindConfig:
 					label = "配置问题"
-				case slices.Contains(firemon.ConditionKinds, i.Kind):
+				case i.Kind.Conditional():
 					label = "按条件匹配（查询时按前提判定）"
 				}
 				p.f("%s：%s\n", label, zhIssue(i))

@@ -14,7 +14,7 @@ import (
 	"github.com/gatework/firemon/traffic"
 )
 
-func detailAssessment(t *testing.T, cfg *firemon.Config, req query.Request, dns ...query.DeviceDNSRecord) access.ClusterAssessment {
+func detailAssessment(t *testing.T, cfg *firemon.Config, req query.Request, dns ...firemon.DeviceDNSRecord) access.ClusterAssessment {
 	t.Helper()
 	fw, err := firemon.Compile(cfg)
 	if err != nil {
@@ -135,7 +135,7 @@ func TestRuleMatchDomainAndDeviceDNS(t *testing.T) {
 	cfg.Semantics.DeviceResolvedFQDN = true
 	cfg.Addresses[0].Entries[0] = firemon.FQDNEntry("api.example.test")
 	req.DstDomains, req.Dst = nil, s.Dst
-	rec := query.DeviceDNSRecord{Name: "api.example.test", Addresses: []netip.Addr{netip.MustParseAddr("198.51.100.1")}, ObservedAt: now.Add(-time.Minute), ExpiresAt: now.Add(time.Minute)}
+	rec := firemon.DeviceDNSRecord{Name: "api.example.test", Addresses: []netip.Addr{netip.MustParseAddr("198.51.100.1")}, ObservedAt: now.Add(-time.Minute), ExpiresAt: now.Add(time.Minute)}
 	f := detailAssessment(t, cfg, req, rec)
 	d = f.Rules[0].Destination[0]
 	if !d.Matched || !slices.Equal(d.Members[0].MatchedValues, []string{"api.example.test"}) || len(f.Paths[0].DeviceDNS) != 1 {

@@ -62,7 +62,17 @@ func observe(ctx context.Context, s Session, attempt *apply.Attempt[*firemon.Fir
 		v.observed = evidence.Digest(fw.Fingerprint())
 		switch v.observed {
 		case p.expected:
-			return change.Satisfied, req.Plan.VerifyResultContext(ctx, fw, now())
+			at := now()
+			if r.Persistence == Confirmed && approvalExpired(req, fw, at) {
+				// Prove the saved result at approval time only for this read.
+				// An expired grant cannot authorize a new write or live access.
+				if err := req.Plan.VerifyResultContext(ctx, fw, req.Review.ReviewedAt()); err != nil {
+					return 0, err
+				}
+				r.WindowExpired = true
+				return change.Satisfied, nil
+			}
+			return change.Satisfied, req.Plan.VerifyResultContext(ctx, fw, at)
 		case p.baseline:
 			// Reconciliation asks whether the exact original configuration
 			// is present. A fresh apply must separately prove current eligibility.
@@ -101,6 +111,37 @@ func observe(ctx context.Context, s Session, attempt *apply.Attempt[*firemon.Fir
 		return errors.Join(err, step.publish(pctx, persistence))
 	}
 	return err
+}
+
+func approvalExpired(req Request, fw *firemon.Firewall, at time.Time) bool {
+	if issued := req.Review.ReviewedAt(); issued.IsZero() || !issued.Before(at) {
+		return false
+	}
+	for _, step := range req.Plan.Steps() {
+		if end := step.Intent.Until; !end.IsZero() && !at.Before(end) {
+			return true
+		}
+		if name := step.Intent.Schedule; name != "" {
+			for _, s := range fw.Config().Schedules {
+				if s.Name == name && ended(s, at) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func ended(s firemon.Schedule, at time.Time) bool {
+	if len(s.Windows) == 0 || len(s.Recurrences) != 0 || s.Unsupported != "" {
+		return false
+	}
+	for _, w := range s.Windows {
+		if w.End.IsZero() || at.Before(w.End) {
+			return false
+		}
+	}
+	return true
 }
 
 type observationJournal struct {

@@ -34,7 +34,7 @@ type Recurrence struct {
 // Contains reports whether the wall-clock time of t falls inside the
 // recurrence. t must already be in the device time zone.
 func (r Recurrence) Contains(t time.Time) bool {
-	offset := time.Duration(t.Hour())*time.Hour + time.Duration(t.Minute())*time.Minute + time.Duration(t.Second())*time.Second
+	offset := timeOfDay(t)
 	onDay := func(d time.Time) bool {
 		return (len(r.Days) == 0 || slices.Contains(r.Days, d.Weekday())) &&
 			(len(r.MonthDays) == 0 || slices.Contains(r.MonthDays, d.Day()))
@@ -47,7 +47,18 @@ func (r Recurrence) Contains(t time.Time) bool {
 	}
 	// Wrapping interval: the evening part belongs to today, the morning part
 	// to the interval that started yesterday.
-	return (onDay(t) && offset >= r.Start) || (onDay(t.AddDate(0, 0, -1)) && offset < r.End)
+	if offset >= r.Start {
+		return onDay(t)
+	}
+	// Local midnight (or this time yesterday) need not exist during a
+	// clock change. Only the previous calendar date matters here.
+	date := time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.UTC)
+	return offset < r.End && onDay(date.Add(-dayLength))
+}
+
+func timeOfDay(t time.Time) time.Duration {
+	return time.Duration(t.Hour())*time.Hour + time.Duration(t.Minute())*time.Minute +
+		time.Duration(t.Second())*time.Second + time.Duration(t.Nanosecond())
 }
 
 // Schedule is a named time restriction. A schedule is active when any

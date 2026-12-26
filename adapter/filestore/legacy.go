@@ -25,6 +25,23 @@ import (
 // could record a partial write without creating any pending marker. Check
 // those files once per member. After cutover every writer must use Mark.
 func (l *attemptLog) CheckHistory(ctx context.Context) error {
+	for _, root := range l.history.history {
+		other, err := OpenReceiptHistory(root)
+		if err != nil {
+			return err
+		}
+		pending, err := other.Pending(ctx, l.host)
+		if err != nil {
+			return err
+		}
+		if pending != "" {
+			return unresolvedHistory(l.host.String(), root+" ("+pending+")")
+		}
+		prior := attemptLog{host: l.host, history: other}
+		if err := prior.checkLegacy(ctx); err != nil {
+			return err
+		}
+	}
 	files := l.history.files
 	key := "history-v1/" + store.Name(l.host.String()) + ".json"
 	var checked netip.Addr
@@ -82,7 +99,7 @@ func (l *attemptLog) checkLegacy(ctx context.Context) error {
 	return nil
 }
 
-func (l *attemptLog) checkCommands(ctx context.Context, batch string) error {
+func (l *attemptLog) checkCommands(ctx context.Context, batch string) (err error) {
 	if err := l.checkJSONCommands(ctx, batch); err != nil {
 		return err
 	}
@@ -93,7 +110,7 @@ func (l *attemptLog) checkCommands(ctx context.Context, batch string) error {
 	if err != nil {
 		return err
 	}
-	defer log.Close()
+	defer func() { err = errors.Join(err, log.Close()) }()
 	plans, err := log.ExecutionPlans(ctx)
 	if err != nil {
 		return err

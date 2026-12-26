@@ -29,6 +29,7 @@ const (
 // evaluator holds the state of one first-match evaluation.
 type evaluator struct {
 	path      *Path
+	dnsSeen   map[string]bool
 	pieces    []piece
 	decisions []Decision
 	// spaces gathers the pieces of each decision, made a region once in
@@ -44,7 +45,6 @@ type evaluator struct {
 // evaluate runs ordered first-match over p.Policy and fills its decisions
 // and verdict.
 func (e *Engine) evaluate(ctx context.Context, p *Path, at time.Time) {
-	e.recordDNS(p)
 	if len(e.gaps) > 0 {
 		p.Incomplete, p.Verdict = true, VerdictIndeterminate
 		p.Decisions = []Decision{{Outcome: OutcomeUnknown, Space: traffic.NewRegion(p.Policy)}}
@@ -112,6 +112,9 @@ func (e *Engine) apply(ev *evaluator, r *firemon.SecurityRule, at time.Time) {
 		return
 	}
 	v := e.ruleView(r, p)
+	if len(e.activeDNS) > 0 && (!v.skip || v.domainExcluded) {
+		ev.recordDNS(r, v.bound, e.activeDNS)
+	}
 	if p.AppInferred && !p.AppDecisive && (v.appExcluded || !v.skip && (len(r.Applications()) > 0 || r.DefaultPorts())) && ev.reaches(v.bound) {
 		p.AppDecisive = true
 	}

@@ -160,11 +160,20 @@ func (o *options) cloudCandidates(cmd *cobra.Command, targets []cloud.Target, re
 }
 
 func (o *options) discoveryRead(cmd *cobra.Command, t cloud.Target) (cloud.Snapshot, error) {
+	// A physical-only search does not require a healthy deployment journal.
+	if o.journals.Root() == "" {
+		if err := o.resolveJournal(cmd); err != nil {
+			return cloud.Snapshot{}, err
+		}
+	}
 	ctx := cmd.Context()
 	if o.snapshotID != "" {
 		return workflow.LoadFixedCloudSnapshot(ctx, o.changeJournal(cmd), t, o.snapshotID)
 	}
 	if o.read.Offline || o.file != "" {
+		if err := workflow.CheckCloudHistory(ctx, o.journals, t); err != nil {
+			return cloud.Snapshot{}, err
+		}
 		return workflow.LoadCloudSnapshot(ctx, o.changeJournal(cmd), t)
 	}
 	o.cloudTarget = t.ID

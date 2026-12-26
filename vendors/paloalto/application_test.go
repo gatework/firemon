@@ -103,7 +103,7 @@ set rulebase security rules permit action allow
 `)
 	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	first, second, third := netip.MustParseAddr("172.16.0.10"), netip.MustParseAddr("172.16.0.11"), netip.MustParseAddr("172.16.0.12")
-	records := []query.DeviceDNSRecord{
+	records := []firemon.DeviceDNSRecord{
 		{Name: "API.example.test.", Addresses: []netip.Addr{first, second}, ObservedAt: start, ExpiresAt: start.Add(time.Hour)},
 		{Name: "api.example.test", Addresses: []netip.Addr{third}, ObservedAt: start.Add(time.Minute), ExpiresAt: start.Add(2 * time.Minute)},
 	}
@@ -161,6 +161,8 @@ func TestUnparsedSchedulePreservesPossibleDeny(t *testing.T) {
 		"future-period value",
 		"schedule-type recurring daily [ 15:00-24:59 ]",
 		"schedule-type recurring daily [ 24:00-24:00 ]",
+		"schedule-type recurring daily [ 22:00-05:00 ]",
+		"schedule-type recurring weekly monday [ 08:00-07:59 ]",
 		"schedule-type non-recurring [ 2027/12/31@23:59-2026/01/01@00:00 ]",
 	} {
 		t.Run(spec, func(t *testing.T) {
@@ -174,5 +176,26 @@ set rulebase security rules fallback action allow
 			req.At = time.Date(2026, 2, 1, 10, 0, 0, 0, time.UTC)
 			queryLab(t, query.New(fw, query.Options{}), req, query.VerdictIndeterminate)
 		})
+	}
+}
+
+func TestSplitOvernightSchedule(t *testing.T) {
+	t.Parallel()
+	_, fw := compileSet(t, forwardingLab+`set schedule office schedule-type recurring daily [ 22:00-23:59 00:00-05:00 ]
+set rulebase security rules first schedule office
+set rulebase security rules first action deny
+set rulebase security rules fallback action allow
+`)
+	e := query.New(fw, query.Options{})
+	req := labRequest()
+	for _, tc := range []struct {
+		hour, minute int
+		want         query.Verdict
+	}{
+		{23, 59, query.VerdictDenied}, {0, 0, query.VerdictDenied},
+		{5, 0, query.VerdictDenied}, {5, 1, query.VerdictAllowed},
+	} {
+		req.At = time.Date(2026, 2, 1, tc.hour, tc.minute, 0, 0, fw.Location())
+		queryLab(t, e, req, tc.want)
 	}
 }

@@ -38,7 +38,7 @@ func cloudArtifactCommand(cmd *cobra.Command) bool {
 func (o *options) changeJournal(cmd *cobra.Command) string {
 	// Only the explicit flag is an unversioned user root. Both the
 	// environment tool directory and indexed absolute paths are resolved.
-	return cmp.Or(nboot.VersionedDir(stringFlag(cmd, "journal")), o.indexedJournal, filepath.Join(o.toolDir, "deploy"))
+	return cmp.Or(o.journals.Root(), nboot.VersionedDir(stringFlag(cmd, "journal")), filepath.Join(o.toolDir, "deploy"))
 }
 
 func (o *options) bindCloudCommands(root *cobra.Command) {
@@ -165,11 +165,17 @@ func (o *options) cloudRead(cmd *cobra.Command) (cloud.Snapshot, error) {
 		}
 		return workflow.LoadFixedCloudSnapshot(ctx, o.changeJournal(cmd), t, o.snapshotID)
 	}
+	if err := workflow.CheckCloudHistory(ctx, o.journals, t); err != nil {
+		return s, err
+	}
 	if o.read.Offline {
 		if cmd.CommandPath() == "firemon collect" {
 			return s, &usageError{errors.New("collect 需要在线读取云端配置")}
 		}
 		return workflow.LoadCloudSnapshot(ctx, o.changeJournal(cmd), t)
+	}
+	if err := o.bindJournal(cmd); err != nil {
+		return s, err
 	}
 	api, err := o.openCloud(t.Region)
 	if err != nil {

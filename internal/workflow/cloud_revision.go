@@ -69,8 +69,13 @@ func currentCloudRevision(ctx context.Context, files *store.Store, t v.Target) (
 // pending marker. Re-verifying an old receipt must not stale fresh aliases.
 func (r *cloudRun) advanceRevision(ctx context.Context, at time.Time, drift bool) error {
 	pending, err := readCloudPending(ctx, r.files, r.marker)
-	if err != nil || pending != r.order.Digest {
+	if err != nil || (!drift && pending != r.order.Digest) {
 		return err
+	}
+	if at.IsZero() {
+		// Bad provider timestamps must never poison the revision file. Use the
+		// local invalidation instant only, never as proof of a successful read.
+		at = time.Now().UTC()
 	}
 	t := r.order.Baseline.Target
 	key := cloudTableRevision(t)

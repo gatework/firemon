@@ -38,9 +38,9 @@ func tasks() []task {
 	const query = "src dst service application from-zone to-zone virtual-router strict at user url-category flow-page require-explicit "
 	const design = "description egress name nat nat-ip nat-port no-log schedule "
 	return []task{
-		{path: "search", effect: "read", flags: selectors + query, files: sources + " file", fixed: []string{"--no-design"}, description: "离线核查访问、规则和路径。提供源、目的、服务，或 CSV 工单 file。"},
-		{path: "search", action: "plan", effect: "plan", flags: selectors + query + design + "until", files: sources + " file", fixed: []string{"--offline"}, description: "设计单条访问或批量 CSV 工单，可导出已验证的变更及整单文件。"},
-		{path: "search", action: "live", effect: "collect", flags: "src dst service application from-zone to-zone virtual-router strict user url-category cloud-target require-explicit resolve", fixed: []string{"--live", "--no-design"}, required: "src dst service", description: "在所选环境中在线核查访问，支持实时解析域名。"},
+		{path: "search", effect: "read", flags: selectors + query, files: sources + " file device-dns-file", fixed: []string{"--no-design"}, description: "离线核查访问、规则和路径。提供源、目的、服务，或 CSV 工单 file。"},
+		{path: "search", action: "plan", effect: "plan", flags: selectors + query + design + "until", files: sources + " file device-dns-file", fixed: []string{"--offline"}, description: "设计单条访问或批量 CSV 工单，可导出已验证的变更及整单文件。"},
+		{path: "search", action: "live", effect: "collect", flags: "src dst service application from-zone to-zone virtual-router strict user url-category cloud-target require-explicit resolve device-dns", fixed: []string{"--live", "--no-design"}, required: "src dst service", description: "在所选环境中在线核查访问，支持实时解析域名。"},
 		{path: "objects", effect: "read", flags: deviceScope + "kind name address service vsys offset limit", files: "device-config predefined-service topology", fixed: []string{"--offline"}},
 		{path: "parse", effect: "read", flags: selectors + "dump", files: sources},
 		{path: "zones.suggest", effect: "read", flags: deviceScope, files: sources},
@@ -58,7 +58,7 @@ func tasks() []task {
 		{path: "hits.show", effect: "read", flags: "name", files: "hits-dir", required: "name"},
 		{path: "hits.import", effect: "collect", flags: deviceScope + "name", files: "file predefined-service", required: "file name"},
 		{path: "predefined-service", effect: "read", flags: deviceScope, files: sources},
-		{path: "collect", effect: "collect", flags: "parallel cloud-target vendor timezone", files: "predefined-service"},
+		{path: "collect", effect: "collect", flags: "parallel cloud-target vendor timezone device-dns", files: "predefined-service"},
 		{path: "block", effect: "plan", flags: selectors + "src dst service description name no-log", files: sources, fixed: []string{"--offline"}},
 		{path: "migrate", effect: "plan", flags: deviceScope + "to", files: sources + " mapping", required: "to", fixed: []string{"--offline"}},
 		{path: "migrate", action: "template", effect: "plan", flags: deviceScope + "to", files: sources, required: "to", fixed: []string{"--offline"}, description: "从源配置生成目标厂商迁移映射模板。"},
@@ -143,14 +143,11 @@ func catalog(s scope) []op.Operation {
 // An operator may expose distinct read and plan operations backed by one CLI
 // command. All outcomes carry the command's machine contract.
 func operationSchema(id string, t task) string {
-	if t.path == "search" {
-		return "firemon.search.v3"
-	}
 	if t.path == "" {
 		return id + ".v2"
 	}
 	if t.path != "change" {
-		return "firemon." + t.path + ".v2"
+		return domain.ResultSchema(t.path)
 	}
 	action := t.action
 	switch action {
@@ -159,7 +156,7 @@ func operationSchema(id string, t task) string {
 	case "cloud_review", "cloud_rollback":
 		action = "plan"
 	}
-	return "firemon.change." + action + ".v2"
+	return domain.ResultSchema("change." + action)
 }
 
 func configure(item *op.Operation, t task, cmd *cobra.Command, s scope) {
