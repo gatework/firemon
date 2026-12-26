@@ -9,8 +9,8 @@ require (
 	github.com/alibabacloud-go/tea v1.5.2
 	github.com/alibabacloud-go/vpc-20160428/v7 v7.4.0
 	github.com/aliyun/credentials-go v1.4.5
-	github.com/gatework/net-connector v0.26.0
-	github.com/gatework/netops v1.1.0
+	github.com/gatework/net-connector v0.27.0
+	github.com/gatework/netops v1.2.0
 	github.com/google/go-cmp v0.7.0
 	github.com/spf13/cobra v1.10.2
 	github.com/spf13/pflag v1.1.0
@@ -36,7 +36,7 @@ require (
 	github.com/clipperhouse/displaywidth v0.11.0 // indirect
 	github.com/clipperhouse/uax29/v2 v2.7.0 // indirect
 	github.com/dustin/go-humanize v1.1.0 // indirect
-	github.com/gatework/expect v0.10.1 // indirect
+	github.com/gatework/expect v0.10.2 // indirect
 	github.com/gobwas/glob v1.1.0 // indirect
 	github.com/gofrs/flock v0.13.2 // indirect
 	github.com/google/jsonschema-go v0.4.3 // indirect
