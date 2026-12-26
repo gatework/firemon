@@ -115,7 +115,11 @@ func (p binaryProbe) json(t *testing.T, result any, report string, args ...strin
 		Generated string
 		Result    json.RawMessage
 	}
-	if json.Unmarshal(out, &doc) != nil || doc.Schema != "firemon."+report+".v2" || doc.Generated == "" || json.Unmarshal(doc.Result, result) != nil {
+	schema := "firemon." + report + ".v2"
+	if report == "search" {
+		schema = "firemon.search.v3"
+	}
+	if json.Unmarshal(out, &doc) != nil || doc.Schema != schema || doc.Generated == "" || json.Unmarshal(doc.Result, result) != nil {
 		return -1
 	}
 	return code

@@ -16,4 +16,6 @@ Operators ask by five-tuple. Under 0016, each application, user, URL-category an
 
 ## Consequences
 
+Model 17 checks supplied users and URL categories in both modes. An explicit category takes precedence over an application inferred from ports. For a positive list of literals and names, a matching literal still decides once the other criteria are satisfied. A negated unresolved list cannot supply that proof. A missing path for a named destination keeps the request indeterminate even if every other destination is allowed. When DNS is explicitly required, an absent answer for a concrete name remains unresolved.
+
 The result of a five-tuple query is now determinate, under premises the report lists. An operator who knows the traffic is another application asks with `--service app:NAME`, or uses `--strict` for the conservative reading. Design plans are verified under the same premises as the query (`Intent.Strict`, `Users`, `URLCategories`). The application books are part of the model: an application missing from a book with a broad default (unknown apps) only keeps rules possible on unclaimed ports. The stored model is version 5 (`ApplicationGroups`).

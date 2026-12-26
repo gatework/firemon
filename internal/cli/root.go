@@ -53,10 +53,9 @@ const (
 	ExitOK    = term.ExitOK
 	ExitError = term.ExitError
 	ExitUsage = term.ExitUsage
-	// ExitNotAllowed reports traffic that is not (fully) allowed; search
-	// returns it when every firewall that needs a change has a verified
-	// one, ready to deploy.
-	ExitNotAllowed = term.ExitFindings
+	// ExitFindings reports a definite finding, such as a policy that
+	// needs a change to allow or block the requested traffic.
+	ExitFindings = term.ExitFindings
 	// ExitUndecided reports a result that needs a person: rules that
 	// cannot be evaluated offline, a NAT publication that would take over
 	// another server's address, or a change that failed verification.
@@ -64,8 +63,8 @@ const (
 )
 
 var (
-	// errNotAllowed makes Run return ExitNotAllowed after printing the result.
-	errNotAllowed = errors.New("not allowed")
+	// errFindings makes Run return ExitFindings after printing the result.
+	errFindings = errors.New("policy change required")
 	// errUndecided makes Run return ExitUndecided after printing the result.
 	errUndecided = errors.New("needs confirmation")
 )
@@ -83,7 +82,7 @@ func Run(ctx context.Context, args []string, deps Deps) (exitCode int) {
 	root.SetOut(deps.Stdout)
 	root.SetErr(deps.Stderr)
 	cmd, err := executeCLI(ctx, root, args, deps.Program)
-	if o.readErr != nil && (err == nil || errors.Is(err, errNotAllowed) || errors.Is(err, errUndecided)) {
+	if o.readErr != nil && (err == nil || errors.Is(err, errFindings) || errors.Is(err, errUndecided)) {
 		err = o.readErr
 	}
 	if input, ok := errors.AsType[*intake.InputError](err); ok {
@@ -112,8 +111,8 @@ func Run(ctx context.Context, args []string, deps Deps) (exitCode int) {
 		return code
 	case errors.Is(err, errCollectIncomplete):
 		return ExitError
-	case code != term.ExitInterrupted && errors.Is(err, errNotAllowed):
-		return ExitNotAllowed
+	case code != term.ExitInterrupted && errors.Is(err, errFindings):
+		return ExitFindings
 	case code != term.ExitInterrupted && errors.Is(err, errUndecided):
 		return ExitUndecided
 	default:
@@ -154,6 +153,7 @@ func (e *usageError) Is(target error) bool { return target == ncli.ErrUsage }
 
 // options are the flags shared by every command.
 type options struct {
+	dns              searchDNS
 	indexedJournal   string
 	topology         *yamlfile.File
 	discoveredCloud  *cloud.Snapshot

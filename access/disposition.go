@@ -35,6 +35,7 @@ const (
 	ZoneConflictEvidence     IssueCode = "conflicting_zones"
 	Forwarding               IssueCode = "unresolved_forwarding"
 	Truncated                IssueCode = "evaluation_truncated"
+	PolicyDiscard            IssueCode = "policy_route_discard"
 	Unrouted                 IssueCode = "unrouted"
 	UncertainNAT             IssueCode = "uncertain_nat"
 	PublicationPath          IssueCode = "unverified_publication"
@@ -69,7 +70,7 @@ func setDisposition(a *Assessment, designed bool) {
 	switch {
 	case a.NeedsReview:
 		a.Disposition = ReviewRequired
-	case slices.ContainsFunc(a.Firewalls, func(f Firewall) bool { return f.Plan.Ready() }):
+	case slices.ContainsFunc(a.Firewalls, func(f ClusterAssessment) bool { return f.Plan.Ready() }):
 		a.Disposition = VerifiedChange
 	case a.NoFirewallTraversal() || a.Status == StatusFullMatch:
 		a.Disposition = NoChange
@@ -111,7 +112,7 @@ func (r Assessment) ticketIssue(designed bool) ReviewIssue {
 }
 
 // ReviewIssue identifies a gap in the current policy or the requested change proof.
-func (f Firewall) ReviewIssue(designed bool) ReviewIssue {
+func (f ClusterAssessment) ReviewIssue(designed bool) ReviewIssue {
 	for _, conflict := range f.ZoneConflicts {
 		if conflict.UnselectedVR {
 			return ReviewIssue{Code: UnselectedRouter, Detail: conflict.VirtualRouter}
@@ -124,6 +125,8 @@ func (f Firewall) ReviewIssue(designed bool) ReviewIssue {
 		return ReviewIssue{Code: Forwarding, Detail: f.ForwardingIssue}
 	case f.Incomplete:
 		return ReviewIssue{Code: Truncated}
+	case len(f.Discarded) > 0:
+		return ReviewIssue{Code: PolicyDiscard, Detail: f.Discarded[0].PolicyRoute}
 	case f.Unrouted != "":
 		return ReviewIssue{Code: Unrouted, Detail: f.Unrouted}
 	}

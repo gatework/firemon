@@ -70,7 +70,7 @@ func deviceViews(r Assessment) []DeviceView {
 	}
 	out := make([]DeviceView, 0, len(order))
 	for _, cluster := range order {
-		i := slices.IndexFunc(r.Firewalls, func(f Firewall) bool { return f.Cluster == cluster })
+		i := slices.IndexFunc(r.Firewalls, func(f ClusterAssessment) bool { return f.Cluster == cluster })
 		if i < 0 {
 			continue
 		}
@@ -79,7 +79,7 @@ func deviceViews(r Assessment) []DeviceView {
 	return out
 }
 
-func deviceView(r Assessment, f Firewall) DeviceView {
+func deviceView(r Assessment, f ClusterAssessment) DeviceView {
 	v := DeviceView{Cluster: f.Cluster, ClusterID: f.ClusterID, EvaluatedMember: Device(f), Risks: f.Risks, Designed: f.Plan != nil}
 	if len(f.Devices) > 1 {
 		v.Peers = f.Devices[1:]
@@ -121,7 +121,7 @@ func deviceView(r Assessment, f Firewall) DeviceView {
 }
 
 // Device is the evaluated member of a firewall's cluster.
-func Device(f Firewall) inventory.Device {
+func Device(f ClusterAssessment) inventory.Device {
 	if f.EvaluatedMember.Name != "" {
 		return f.EvaluatedMember
 	}
@@ -132,7 +132,7 @@ func Device(f Firewall) inventory.Device {
 }
 
 // ruleUse describes the rule of a decision from the firewall's details.
-func ruleUse(f Firewall, d HopDecision) RuleUse {
+func ruleUse(f ClusterAssessment, d HopDecision) RuleUse {
 	u := RuleUse{RuleID: d.RuleID, Name: d.Name, RuleNumber: d.RuleNumber}
 	if i := slices.IndexFunc(f.Rules, func(rd RuleDetail) bool { return rd.RuleID == d.RuleID }); i >= 0 && d.RuleID != "" {
 		rd := f.Rules[i]
@@ -170,10 +170,7 @@ func plannedFlows(r Assessment, cluster string, pr PlannedRule) []int {
 	var out []int
 	for n, fl := range r.Flows {
 		for _, h := range fl.PolicyHops() {
-			if h.Cluster != cluster || hopOutcome(h) == query.OutcomePermit {
-				continue
-			}
-			if pr.OpensTraffic(h.space) {
+			if h.Cluster == cluster && slices.ContainsFunc(h.changeCandidates, pr.opensSlice) {
 				out = append(out, n+1)
 				break
 			}

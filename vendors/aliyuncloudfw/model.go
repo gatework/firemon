@@ -149,6 +149,8 @@ type Intent struct {
 	Action          string `json:"action"`
 	Description     string `json:"description,omitempty"`
 	RequireExplicit bool   `json:"require_explicit,omitempty"`
+	// OverrideDeny authorizes exceptions to explicit first-match drops for this exact scope.
+	OverrideDeny bool `json:"override_deny,omitempty"`
 }
 
 // Decision reports all first matches in the requested traffic space.

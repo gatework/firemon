@@ -46,8 +46,11 @@ func (m ZoneMode) String() string {
 	}
 }
 
+// Valid reports whether m is a declared ZoneMode value.
+func (m ZoneMode) Valid() bool { return m <= ZoneModeTunnel }
+
 // MarshalText implements encoding.TextMarshaler.
-func (m ZoneMode) MarshalText() ([]byte, error) { return []byte(m.String()), nil }
+func (m ZoneMode) MarshalText() ([]byte, error) { return marshalEnum(m) }
 
 // Zone is a security zone: the unit security rules are written between.
 type Zone struct {

@@ -79,7 +79,11 @@ func (s *state) address(b block, head *words) {
 func addressEntry(kind string, w *words) (firemon.AddressEntry, bool) {
 	switch kind {
 	case "ip":
-		p, ok := parsePrefix(w.next(), w.peek())
+		addr := w.next()
+		p, ok := parsePrefix(addr, w.peek())
+		if _, mask := maskBits(w.peek()); mask && !strings.Contains(addr, "/") && p.Addr().Is4() {
+			w.next()
+		}
 		return firemon.PrefixEntry(p), ok
 	case "range":
 		from, err1 := netip.ParseAddr(w.next())

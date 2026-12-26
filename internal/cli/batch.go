@@ -1,11 +1,8 @@
 package cli
 
 import (
-	"encoding/csv"
 	"errors"
 	"fmt"
-	"io"
-	"os"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -18,93 +15,12 @@ import (
 	"github.com/gatework/firemon/inventory"
 )
 
-// ticket is one row of a batch file: an access request with its ticket
-// number, which names the rules designed for it.
-type ticket struct {
-	Line        int    `json:"line"`
-	ID          string `json:"ticket"`
-	Src         string `json:"src"`
-	Dst         string `json:"dst"`
-	Service     string `json:"service"`
-	FromZone    string `json:"from_zone,omitempty"`
-	ToZone      string `json:"to_zone,omitempty"`
-	Until       string `json:"until,omitempty"`
-	Description string `json:"description,omitempty"`
-}
-
-// ticketResult is a ticket answered, or why it could not be.
-type ticketResult struct {
-	Ticket ticket        `json:"ticket"`
-	Report *searchReport `json:"report,omitempty"`
-	Error  string        `json:"error,omitempty"`
-	// DependsOn names the prior changes used by this ticket's verdict or plan.
-	DependsOn       []string `json:"depends_on,omitempty"`
-	dependencyLines []int
-}
-
-// readTickets reads a CSV batch file: ticket, source, destination,
-// service, then optional source zone, destination zone, end of access and
-// description. A first row naming the columns is skipped; so are blank
-// rows and rows starting with #.
-func readTickets(path string) ([]ticket, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, &usageError{fmt.Errorf("读取批量文件 %s 失败：%w", path, err)}
-	}
-	defer f.Close()
-	r := csv.NewReader(f)
-	r.FieldsPerRecord, r.TrimLeadingSpace, r.Comment = -1, true, '#'
-	var out []ticket
-	first := true
-	for {
-		rec, err := r.Read()
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			return nil, &usageError{fmt.Errorf("读取批量文件 %s：%w", path, err)}
-		}
-		for i := range rec {
-			rec[i] = strings.TrimSpace(strings.TrimPrefix(rec[i], "\uFEFF"))
-		}
-		if len(rec) == 0 || strings.Join(rec, "") == "" {
-			continue
-		}
-		isHeader := first && header(rec[0])
-		first = false
-		if isHeader {
-			continue
-		}
-		line, _ := r.FieldPos(0)
-		if len(rec) < 4 || len(rec) > 8 {
-			return nil, &usageError{fmt.Errorf("批量文件 %s 第 %d 行有 %d 列，应有 4 至 8 列；含逗号的字段须用双引号括起", path, line, len(rec))}
-		}
-		t := ticket{Line: line, ID: rec[0], Src: rec[1], Dst: rec[2], Service: rec[3]}
-		for i, dst := range []*string{&t.FromZone, &t.ToZone, &t.Until, &t.Description} {
-			if len(rec) > 4+i {
-				*dst = rec[4+i]
-			}
-		}
-		out = append(out, t)
-	}
-	if len(out) == 0 {
-		return nil, &usageError{fmt.Errorf("批量文件 %s 没有工单", path)}
-	}
-	return out, nil
-}
-
-// header reports a first cell that names the ticket column.
-func header(cell string) bool {
-	low := strings.ToLower(cell)
-	return cell == "工单号" || cell == "工单" || cell == "工单编号" || low == "ticket" || low == "id" || low == "no" || cell == "编号"
-}
-
 // batch answers every ticket of --file in order. On a firewall several
 // tickets change, each is designed on the configuration the verified
 // plans before it leave: their objects are reused and their rule IDs do
 // not collide. The summary comes first, then each ticket in full.
 func (o *options) batch(cmd *cobra.Command, f checkFlags, format string, inv *inventory.Inventory, platforms map[string]bootstrap.Platform, inputs intake.Options) error {
-	tickets, err := readTickets(f.file)
+	tickets, err := readTickets(cmd.Context(), f.file)
 	if err != nil {
 		return err
 	}
@@ -117,7 +33,7 @@ func (o *options) batch(cmd *cobra.Command, f checkFlags, format string, inv *in
 		}
 		tf := f
 		tf.src, tf.dst, tf.service = t.Src, t.Dst, t.Service
-		tf.name = t.ID
+		tf.name, tf.application = t.ID, t.Application
 		tf.fromZone, tf.toZone = firstOf(t.FromZone, f.fromZone), firstOf(t.ToZone, f.toZone)
 		tf.until, tf.description = firstOf(t.Until, f.until), firstOf(t.Description, f.description)
 		fws := clusterFirewalls(inv)
@@ -133,7 +49,7 @@ func (o *options) batch(cmd *cobra.Command, f checkFlags, format string, inv *in
 			res.DependsOn, res.dependencyLines = history.dependencies(a)
 			if len(a.plans) > 0 {
 				history.record(a.rep.Assessment, t)
-				inv, err = inv.Applied(a.plans)
+				inv, err = inv.AppliedContext(cmd.Context(), a.plans)
 				if err != nil {
 					return err
 				}
@@ -200,7 +116,7 @@ func (o *options) prepareBatch(cmd *cobra.Command, dir string, inv *inventory.In
 type memberBatch struct {
 	plans   []*design.Plan
 	intents []design.Intent
-	changed []*access.Firewall
+	changed []*access.ClusterAssessment
 	lines   []int
 }
 

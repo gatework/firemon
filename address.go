@@ -38,8 +38,11 @@ func (k AddressKind) String() string {
 	}
 }
 
+// Valid reports whether k is a declared AddressKind value.
+func (k AddressKind) Valid() bool { return k <= AddressKindFQDN }
+
 // MarshalText implements encoding.TextMarshaler.
-func (k AddressKind) MarshalText() ([]byte, error) { return []byte(k.String()), nil }
+func (k AddressKind) MarshalText() ([]byte, error) { return marshalEnum(k) }
 
 // AddressEntry is one member of an address object.
 type AddressEntry struct {
@@ -146,7 +149,8 @@ type AddressGroup struct {
 }
 
 // AddressRef is an address operand of a rule: either the name of an
-// address object or group, or an inline entry.
+// address object or group, or an inline entry. The zero value is an
+// unreadable inline entry. It never denotes a wildcard.
 type AddressRef struct {
 	Name  string       `json:"name,omitempty"`
 	Entry AddressEntry `json:"entry,omitzero"`
@@ -185,7 +189,7 @@ func resolvedDomains(dst resolved[traffic.AddressSet], negated bool) destination
 	if negated && !dst.exact() {
 		return destinationDomains{unknown: true}
 	}
-	return destinationDomains{entries: dst.domains, unknown: len(dst.problems) > 0, overstated: dst.overstated}
+	return destinationDomains{entries: dst.domains, unknown: dst.needsDNS || len(dst.problems) > 0, overstated: dst.overstated || dst.needsDNS}
 }
 
 // DstDomains returns the domain patterns declared among the destination operands.

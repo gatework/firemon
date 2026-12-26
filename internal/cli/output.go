@@ -13,7 +13,11 @@ import (
 
 // Bind schemas before argument validation so failures also identify the wire contract.
 func bindResultSchemas(cmd *cobra.Command) {
-	ncli.SetResultSchema(cmd, strings.ReplaceAll(cmd.CommandPath(), " ", ".")+".v2")
+	schema := strings.ReplaceAll(cmd.CommandPath(), " ", ".") + ".v2"
+	if cmd.CommandPath() == "firemon search" {
+		schema = "firemon.search.v3"
+	}
+	ncli.SetResultSchema(cmd, schema)
 	for _, child := range cmd.Commands() {
 		bindResultSchemas(child)
 	}

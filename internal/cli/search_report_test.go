@@ -15,7 +15,7 @@ import (
 
 func TestModelOnlyPolicyEvidence(t *testing.T) {
 	t.Parallel()
-	f := access.Firewall{
+	f := access.ClusterAssessment{
 		Status:    access.StatusFullMatch,
 		Rules:     []access.RuleDetail{{RuleID: "42", RuleNumber: 1, Action: firemon.ActionPermit, From: []string{"trust"}}},
 		Permitted: []access.Hit{{RuleID: "42"}},
@@ -27,7 +27,7 @@ func TestModelOnlyPolicyEvidence(t *testing.T) {
 		if !strings.Contains(text, "原文") || strings.Contains(text, "rule id 42") || strings.Contains(text, "set rulebase ") {
 			t.Fatalf("detail=%t: missing source must be disclosed: %s", detail, text)
 		}
-		if strings.Contains(text, "区域：trust") != detail {
+		if !strings.Contains(text, "区域：trust") {
 			t.Errorf("detail=%t: missing source should direct the operator to the parsed evidence: %s", detail, text)
 		}
 	}
@@ -35,10 +35,10 @@ func TestModelOnlyPolicyEvidence(t *testing.T) {
 
 func TestFullMatchCannotCertifyUnverifiedChanges(t *testing.T) {
 	t.Parallel()
-	f := access.Firewall{Status: access.StatusFullMatch, Plan: &design.Plan{
+	f := access.ClusterAssessment{Status: access.StatusFullMatch, Plan: &design.Plan{
 		Kind: design.PlanKindAccess, Status: design.StatusChange, Changes: []design.Change{design.AddRule{}},
 	}}
-	rep := access.Assessment{Status: access.StatusFullMatch, Firewalls: []access.Firewall{f}}
+	rep := access.Assessment{Status: access.StatusFullMatch, Firewalls: []access.ClusterAssessment{f}}
 	if issue := f.ReviewIssue(true); issue.Code != access.MissingPlan {
 		t.Fatalf("uncertified change with a current permit: %+v", issue)
 	}
@@ -82,7 +82,7 @@ func TestDetailedEmptyFlowPage(t *testing.T) {
 	t.Parallel()
 	r := searchReport{Assessment: access.Assessment{
 		FlowMatrix:  &access.FlowMatrix{Page: 2, Pages: 1, Pairs: 1},
-		Firewalls:   []access.Firewall{{EvaluatedMember: inventory.Device{Name: "edge"}, Status: access.StatusBlocked, Blocked: []access.Hit{{RuleID: "id", Traffic: "OFF_PAGE_ACCESS_ROW"}}, FlowCounts: access.FlowCounts{NeedChange: 1}}},
+		Firewalls:   []access.ClusterAssessment{{EvaluatedMember: inventory.Device{Name: "edge"}, Status: access.StatusBlocked, Blocked: []access.Hit{{RuleID: "id", Traffic: "OFF_PAGE_ACCESS_ROW"}}, FlowCounts: access.FlowCounts{NeedChange: 1}}},
 		Disposition: access.ReviewRequired, NeedsReview: true,
 	}}
 	for _, render := range []func(io.Writer, searchReport, reportView) error{printReport, printMarkdown} {
@@ -142,7 +142,7 @@ func TestMultiHopCurrentFlow(t *testing.T) {
 
 func TestReferenceAnchorDoesNotClaimAMatch(t *testing.T) {
 	t.Parallel()
-	f := access.Firewall{Planned: []access.PlannedRule{{
+	f := access.ClusterAssessment{Planned: []access.PlannedRule{{
 		Kind: "add", Before: "20", Anchor: &access.RuleDetail{
 			RuleID: "20", Name: "anchor", RuleNumber: 2, Action: firemon.ActionDeny,
 			ConfigLines: []string{"rule id 20", "  action deny", "exit"},
@@ -160,7 +160,7 @@ func TestReferenceAnchorDoesNotClaimAMatch(t *testing.T) {
 }
 
 func TestConditionalRouteFirstMatch(t *testing.T) {
-	f := access.Firewall{
+	f := access.ClusterAssessment{
 		Rules:     []access.RuleDetail{{RuleID: "early", RuleNumber: 1}, {RuleID: "fallback", RuleNumber: 2}},
 		Permitted: []access.Hit{{RuleID: "early"}, {RuleID: "fallback"}},
 		Paths: []access.Path{
@@ -188,12 +188,12 @@ func TestDomainBriefShowsPolicyAndPreservesPendingVerdict(t *testing.T) {
 	const domain = "api.example.test"
 	flow := access.Flow{Src: "10.0.0.9", Dst: domain, Domain: domain, Service: "tcp/443"}
 	reason := "bridge：" + reviewBridge
-	edge := access.Firewall{EvaluatedMember: inventory.Device{Name: "edge"}, Status: access.StatusFullMatch,
+	edge := access.ClusterAssessment{EvaluatedMember: inventory.Device{Name: "edge"}, Status: access.StatusFullMatch,
 		Rules:     []access.RuleDetail{{RuleID: "31", Name: "allowed domains", Action: firemon.ActionPermit, RuleNumber: 2, ConfigLines: []string{"rule id 31", "  action permit", "  dst-addr approved", "exit"}, ObjectLines: []string{"address approved", "  host *.example.test", "exit"}, Destination: []access.Object{{Name: "approved"}}}},
 		Permitted: []access.Hit{{RuleID: "31"}}, Paths: []access.Path{{Domain: domain, From: "inside", To: "outside", DomainMatches: []access.DomainMatch{{RuleID: "31", Patterns: []string{"*.example.test"}}}, ConditionalHits: []access.PathHit{{RuleID: "31", Earlier: []string{"25"}}}}},
 	}
 	rep := searchReport{ReviewReason: reason, Assessment: access.Assessment{Disposition: access.ReviewRequired, NeedsReview: true,
-		Flows: []access.Flow{flow}, ZonesNeeded: []string{"bridge"}, Firewalls: []access.Firewall{edge},
+		Flows: []access.Flow{flow}, ZonesNeeded: []string{"bridge"}, Firewalls: []access.ClusterAssessment{edge},
 		PendingScopes: []access.Scope{{Src: flow.Src, Dst: domain, Domain: domain, Service: flow.Service, ReviewIssue: access.ReviewIssue{Code: access.BridgeZones, Detail: "bridge"}}},
 	}}
 	for _, markdown := range []bool{false, true} {
@@ -210,5 +210,19 @@ func TestDomainBriefShowsPolicyAndPreservesPendingVerdict(t *testing.T) {
 		if strings.Contains(body, "候选路径") || strings.Contains(body, "待确认范围") {
 			t.Fatal(body)
 		}
+	}
+}
+
+func TestServicePageCountsEndpointPairs(t *testing.T) {
+	t.Parallel()
+	rep := access.Assessment{Targets: make([]firemon.ServiceTarget, 2), FlowMatrix: &access.FlowMatrix{
+		First: 65, Pairs: 65, PageSize: 64, Page: 2, Pages: 2, Items: make([]access.Flow, 2),
+	}}
+	r := searchReport{Assessment: rep}
+	if s := r.flowSummary(); !strings.Contains(s, "本页 1 对") || !strings.Contains(s, "2 条流") {
+		t.Errorf("wrong pair count: %q", s)
+	}
+	if first, second := flowNumber(rep, 0), flowNumber(rep, 1); first != 129 || second != 130 {
+		t.Errorf("row numbers %d and %d overlap the first page", first, second)
 	}
 }

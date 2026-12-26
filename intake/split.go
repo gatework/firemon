@@ -9,13 +9,16 @@ import (
 // full-width and Chinese forms.
 func fields(text string) []string {
 	return strings.FieldsFunc(text, func(r rune) bool {
-		switch r {
-		case ',', ';', '，', '；', '、', '|':
-			return true
-		default:
-			return unicode.IsSpace(r)
-		}
+		return listSeparator(r) || unicode.IsSpace(r)
 	})
+}
+
+func listSeparator(r rune) bool {
+	switch r {
+	case ',', ';', '，', '；', '、', '|', '\r', '\n':
+		return true
+	}
+	return false
 }
 
 // halfWidth folds full-width ASCII forms and the Chinese full stop, colon,

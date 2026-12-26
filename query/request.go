@@ -3,6 +3,8 @@ package query
 import (
 	"errors"
 	"net/netip"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/gatework/firemon"
@@ -33,8 +35,12 @@ type Request struct {
 	// Resolved, or are possible matches when the name is not resolved.
 	// Unresolved names leave through the default route.
 	DstDomains []string `json:"dst_domains,omitempty"`
-	// Resolved maps a domain name to its addresses, when known.
+	// Resolved maps a domain to its complete set of unscoped IP addresses.
+	// One invalid entry makes the entire answer unusable.
 	Resolved map[string][]netip.Addr `json:"resolved,omitempty"`
+	// RequireResolvedDomains leaves a concrete name unplaced when its
+	// requested DNS lookup has no answer. Wildcards stay symbolic.
+	RequireResolvedDomains bool `json:"require_resolved_domains,omitempty"`
 	// domainRoute is the packet destination at this hop for one named
 	// target. A NAT hand-off may change it without changing the requested name.
 	domainRoute traffic.AddressSet
@@ -73,13 +79,33 @@ func (r Request) Space() traffic.Space {
 	return traffic.Space{Src: r.Src, Dst: r.Dst, Service: r.Service}
 }
 
-// DomainAddresses returns the known DNS answers for domain.
+// MissingResolution reports a missing required answer or a malformed
+// supplied answer. An absent optional answer can still be routed by name.
+func (r Request) MissingResolution(domain string) bool {
+	if domain == "" {
+		return false
+	}
+	if ips := r.Resolved[domain]; len(ips) != 0 {
+		return slices.ContainsFunc(ips, invalidDNSAddress)
+	}
+	return r.RequireResolvedDomains && !strings.Contains(domain, "*")
+}
+
+func invalidDNSAddress(a netip.Addr) bool { return !a.IsValid() || a.Zone() != "" }
+
+// DomainAddresses returns the complete DNS answer or an empty set.
 func (r Request) DomainAddresses(domain string) traffic.AddressSet {
-	var prefixes []netip.Prefix
-	for _, a := range r.Resolved[domain] {
-		if a = a.Unmap(); a.IsValid() {
-			prefixes = append(prefixes, netip.PrefixFrom(a, a.BitLen()))
+	return dnsAddresses(r.Resolved[domain])
+}
+
+func dnsAddresses(ips []netip.Addr) traffic.AddressSet {
+	prefixes := make([]netip.Prefix, 0, len(ips))
+	for _, a := range ips {
+		if invalidDNSAddress(a) {
+			return traffic.AddressSet{}
 		}
+		a = a.Unmap()
+		prefixes = append(prefixes, netip.PrefixFrom(a, a.BitLen()))
 	}
 	return traffic.NewAddressSet(prefixes...)
 }
@@ -91,6 +117,13 @@ func (r Request) ForDestinationDomain(domain string, addresses traffic.AddressSe
 	return r
 }
 
+// WithTarget selects one arm of a service union without changing routing or evidence.
+func (r Request) WithTarget(t firemon.ServiceTarget) Request {
+	s := (firemon.Scope{}).WithTarget(t)
+	r.Service, r.Applications = s.Service, s.Applications
+	return r
+}
+
 // empty reports whether the request has nothing to evaluate.
 func (r Request) empty() bool {
 	return (r.Src.IsEmpty() || r.Service.IsEmpty()) || (r.Dst.IsEmpty() && len(r.DstDomains) == 0)
@@ -99,6 +132,9 @@ func (r Request) empty() bool {
 // Options configures an Engine. The zero value uses time.Now and a budget
 // of DefaultMaxSpaces.
 type Options struct {
+	// DeviceDNS holds this member's observed cache, separate from the
+	// client's Request.Resolved addresses.
+	DeviceDNS []DeviceDNSRecord
 	// Now supplies the evaluation instant when a request leaves At zero.
 	Now func() time.Time
 	// MaxSpaces bounds the number of disjoint spaces tracked per path.

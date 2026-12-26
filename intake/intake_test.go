@@ -62,6 +62,10 @@ func TestParse_Services(t *testing.T) {
 		name, in, want string
 	}{
 		{"bare port is tcp", "443", "tcp/443"},
+		{"protocol numbers are bare ports", "17,443", "tcp/17,tcp/443"},
+		{"port six is a port", "6 443", "tcp/6,tcp/443"},
+		{"numeric inherited ports", "udp/53,132,443", "udp/53,udp/132,udp/443"},
+		{"whole protocol", "tcp", "tcp"},
 		{"protocol and port", "tcp 80, udp:53", "tcp/80,udp/53"},
 		{"port then protocol", "8080/tcp", "tcp/8080"},
 		{"inherited protocol", "udp/53,54", "udp/53-54"},
@@ -80,6 +84,21 @@ func TestParse_Services(t *testing.T) {
 			}
 			if req.Service.String() != tt.want {
 				t.Fatalf("got %s, want %s (notes %v)", req.Service, tt.want, req.Notes)
+			}
+		})
+	}
+}
+
+func TestParse_IncompleteService(t *testing.T) {
+	t.Parallel()
+	for _, service := range []string{"tcp/", "tcp/ 443", "tcp: 443", "udp/53,tcp/", "tcp,443", "udp；53", "icmp/", "6/"} {
+		t.Run(service, func(t *testing.T) {
+			t.Parallel()
+			if _, err := intake.ParseService(service); !errors.Is(err, intake.ErrInvalidItem) {
+				t.Errorf("filter %q accepted: %v", service, err)
+			}
+			if _, err := intake.Parse("any", "any", service, intake.Options{}); !errors.Is(err, intake.ErrInvalidItem) {
+				t.Errorf("request %q accepted: %v", service, err)
 			}
 		})
 	}
@@ -179,6 +198,8 @@ func TestParse_ScopedAddressFailsTheRequest(t *testing.T) {
 }
 
 func FuzzParse(f *testing.F) {
+	f.Add("any", "any", "tcp/ 443")
+	f.Add("any", "any", "17,443")
 	f.Add("10.0.0.1-9，10.1.*.*", "a.example.com 10.2.0.0 255.255.0.0", "tcp 80, 443/udp, https")
 	f.Fuzz(func(t *testing.T, src, dst, svc string) {
 		req, _ := intake.Parse(src, dst, svc, intake.Options{Services: book()})
@@ -211,5 +232,35 @@ func TestParse_FullWidthAndNetworkHost(t *testing.T) {
 	}
 	if len(req.SrcItems) != 1 || len(req.DstItems) != 2 {
 		t.Fatalf("items %v %v", req.SrcItems, req.DstItems)
+	}
+}
+
+func TestServiceTargets(t *testing.T) {
+	parse := func(s, app string) (intake.Request, error) {
+		return intake.Parse("192.0.2.1", "198.51.100.1", s, intake.Options{Application: app})
+	}
+	mixed, err := parse("443,app:ssh,app:ssh", "")
+	if err != nil || len(mixed.Targets) != 2 || mixed.Targets[0].Service.String() != "tcp/443" || mixed.Targets[0].Application != "" || !mixed.Targets[1].Service.IsAny() || mixed.Targets[1].Application != "ssh" {
+		t.Fatalf("independent targets: %+v %v", mixed.Targets, err)
+	}
+	if _, err := mixed.SingleScope(); !errors.Is(err, intake.ErrInvalidItem) {
+		t.Fatal("flattened a union into one scope")
+	}
+	constrained, err := parse("443", "SSH")
+	if err != nil || len(constrained.Targets) != 1 || constrained.Targets[0].Application != "ssh" || constrained.Targets[0].Service.String() != "tcp/443" {
+		t.Fatalf("constrained target: %+v %v", constrained.Targets, err)
+	}
+	if _, err := parse("443,app:ssh", "ssh"); !errors.Is(err, intake.ErrInvalidItem) {
+		t.Fatal("ambiguous application accepted")
+	}
+	if _, err := intake.ParseService("443,app:ssh"); !errors.Is(err, intake.ErrInvalidItem) {
+		t.Fatal("filter discarded application")
+	}
+	for input, expected := range map[string]string{"icmp,443": "tcp/443,icmp", "udp/53,54": "udp/53-54", "sctp/50,51": "sctp/50-51"} {
+		got, err := intake.ParseService(input)
+		want, parseErr := traffic.ParseServiceSet(expected)
+		if err != nil || parseErr != nil || !got.Equal(want) {
+			t.Errorf("%s = %v, %v, want %s (%v)", input, got, err, want, parseErr)
+		}
 	}
 }

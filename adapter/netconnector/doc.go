@@ -2,8 +2,7 @@
 // github.com/gatework/net-connector.
 //
 // A Client reads running configurations and lends deployment sessions for
-// one Hillstone or PAN-OS device. Hillstone commands are sent one at a time
-// and saved after verification. PAN-OS receives the reviewed batch in one
-// native commit operation, which also confirms persistence. Dialogues and success evidence belong to the
-// net-connector drivers.
+// physical platforms. Running changes are saved after verification. Candidate
+// writes require verified device-side configuration and commit locks.
+// Dialogues and success evidence belong to the net-connector drivers.
 package netconnector

@@ -28,8 +28,11 @@ func (k NATKind) String() string {
 	}
 }
 
+// Valid reports whether k is a declared NATKind value.
+func (k NATKind) Valid() bool { return k <= NATKindDestination }
+
 // MarshalText implements encoding.TextMarshaler.
-func (k NATKind) MarshalText() ([]byte, error) { return []byte(k.String()), nil }
+func (k NATKind) MarshalText() ([]byte, error) { return marshalEnum(k) }
 
 // TranslationMode tells how a NAT rule chooses the translated address.
 type TranslationMode uint8
@@ -61,8 +64,11 @@ func (m TranslationMode) String() string {
 	}
 }
 
+// Valid reports whether m is a declared TranslationMode value.
+func (m TranslationMode) Valid() bool { return m <= TranslationModeInterface }
+
 // MarshalText implements encoding.TextMarshaler.
-func (m TranslationMode) MarshalText() ([]byte, error) { return []byte(m.String()), nil }
+func (m TranslationMode) MarshalText() ([]byte, error) { return marshalEnum(m) }
 
 // Translation describes the rewritten side of a NAT rule.
 type Translation struct {

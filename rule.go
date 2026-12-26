@@ -32,8 +32,11 @@ func (a Action) String() string {
 	}
 }
 
+// Valid reports whether a is a declared Action value.
+func (a Action) Valid() bool { return a <= ActionDeny }
+
 // MarshalText implements encoding.TextMarshaler.
-func (a Action) MarshalText() ([]byte, error) { return []byte(a.String()), nil }
+func (a Action) MarshalText() ([]byte, error) { return marshalEnum(a) }
 
 // ZoneScope restricts which zone pairs of its From and To lists a rule
 // applies to (PAN-OS rule-type).
@@ -63,8 +66,11 @@ func (z ZoneScope) String() string {
 	}
 }
 
+// Valid reports whether z is a declared ZoneScope value.
+func (z ZoneScope) Valid() bool { return z <= ZoneScopeInter }
+
 // MarshalText implements encoding.TextMarshaler.
-func (z ZoneScope) MarshalText() ([]byte, error) { return []byte(z.String()), nil }
+func (z ZoneScope) MarshalText() ([]byte, error) { return marshalEnum(z) }
 
 // UnmarshalText implements encoding.TextUnmarshaler.
 func (z *ZoneScope) UnmarshalText(text []byte) error {
@@ -128,6 +134,9 @@ type SecurityRuleSpec struct {
 	Services          []string `json:"services,omitempty"`
 	// ServiceEntries are inline services, matched in addition to Services.
 	ServiceEntries []ServiceEntry `json:"service_entries,omitempty"`
+	// InvalidServices holds unread inline service operands. They may match
+	// additional services, even when no other service was specified.
+	InvalidServices []string `json:"invalid_services,omitempty"`
 	// DefaultPorts makes the services the standard ports of the rule's
 	// applications.
 	DefaultPorts bool `json:"default_ports,omitempty"`
@@ -135,9 +144,15 @@ type SecurityRuleSpec struct {
 	// services; all of them must hold.
 	Conditions []Condition `json:"conditions,omitempty"`
 
-	Action   Action  `json:"action"`
-	Disabled bool    `json:"disabled,omitempty"`
-	Log      Logging `json:"logging,omitzero"`
+	Action Action `json:"action"`
+	// DenyResponse records the vendor's non-default refusal behaviour.
+	// Empty means the ordinary deny action. It never changes matching.
+	DenyResponse string `json:"deny_response,omitempty"`
+	// Handling preserves ordered traffic controls whose effects cannot be
+	// reproduced safely. These are evidence, never commands to replay.
+	Handling []string `json:"handling,omitempty"`
+	Disabled bool     `json:"disabled,omitempty"`
+	Log      Logging  `json:"logging,omitzero"`
 	// Schedule names a Schedule; Window is an inline validity period
 	// (Hillstone start-time/expire-time).
 	Schedule string     `json:"schedule,omitempty"`
@@ -159,6 +174,19 @@ type SecurityRuleSpec struct {
 // any application.
 func (r SecurityRuleSpec) Applications() []string {
 	return ConditionValues(r.Conditions, ConditionApplication)
+}
+
+// HasUnrenderedAttributes reports whether a rule carries opaque attributes
+// that cannot be restored by an automatic rollback. A vendor renderer still
+// checks the typed criteria and responses it can express on the device.
+func (r SecurityRuleSpec) HasUnrenderedAttributes() bool {
+	if len(r.InvalidServices) != 0 || len(r.Handling) != 0 || r.DenyResponse != "" && r.Action != ActionDeny {
+		return true
+	}
+	if r.Action != ActionPermit && r.Action != ActionDeny && !(r.Action == ActionUnset && r.Incomplete != "") {
+		return true
+	}
+	return slices.ContainsFunc(r.Conditions, func(c Condition) bool { return c.Kind == ConditionOther })
 }
 
 // ActiveAt reports whether the rule's inline window allows t.
@@ -211,8 +239,11 @@ func (k ConditionKind) String() string {
 	}
 }
 
+// Valid reports whether k is a declared ConditionKind value.
+func (k ConditionKind) Valid() bool { return k <= ConditionOther }
+
 // MarshalText implements encoding.TextMarshaler.
-func (k ConditionKind) MarshalText() ([]byte, error) { return []byte(k.String()), nil }
+func (k ConditionKind) MarshalText() ([]byte, error) { return marshalEnum(k) }
 
 // UnmarshalText implements encoding.TextUnmarshaler.
 func (k *ConditionKind) UnmarshalText(text []byte) error {

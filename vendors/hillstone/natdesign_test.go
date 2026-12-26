@@ -190,7 +190,7 @@ func TestNATDesign_ChoosePublication(t *testing.T) {
 			{"both serve client", "203.0.113.9", "", "", 80, design.NATStatusNeedsAddress},
 			{"one serves client", "203.0.113.10", "", "198.51.100.60", 80, design.NATStatusSatisfied},
 			{"new port", "203.0.113.9", "", "", 9000, design.NATStatusNeedsAddress},
-			{"assigned port", "203.0.113.9", "198.51.100.61", "198.51.100.61", 9000, design.NATStatusAdded},
+			{"assigned port also opens two existing VIPs", "203.0.113.9", "198.51.100.61", "198.51.100.61", 9000, design.NATStatusIndeterminate},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				t.Parallel()
@@ -202,6 +202,9 @@ func TestNATDesign_ChoosePublication(t *testing.T) {
 				p, script := natPlan(t, conf, in)
 				if p.NAT.Status != tc.status || p.NAT.Address != tc.want {
 					t.Fatalf("NAT result %+v", p.NAT)
+				}
+				if tc.status == design.NATStatusIndeterminate && (p.Verified || len(script.Commands) != 0 || len(p.Changes) != 0) {
+					t.Fatalf("unverified publication: %+v, commands %v", p.NAT, script.Commands)
 				}
 				if tc.status == design.NATStatusNeedsAddress && (p.Verified || p.Ready() || len(script.Commands) != 0 ||
 					!strings.Contains(p.NAT.Reason, "198.51.100.60 198.51.100.61")) {
@@ -287,8 +290,8 @@ func TestNATDesign_Static(t *testing.T) {
 	// This second request names the real IP only. A post-NAT security rule
 	// could also expose the same port through the first ticket's public IP.
 	next, err := design.New(compileConfig(t, changed), design.Options{Now: natNow}).Plan(other)
-	if err != nil || !next.Ready() {
-		t.Fatalf("design direct access: %v", err)
+	if err != nil || next.Ready() || next.Verified || len(next.Changes) != 0 {
+		t.Fatalf("direct access would expose the existing public mapping: %v", err)
 	}
 	combined := design.Merge(p, next)
 	if err := design.VerifyParts(fw, combined, []design.Intent{in, other}, natNow()); err == nil || combined.Ready() {

@@ -39,8 +39,11 @@ func (k ObjectKind) String() string {
 	}
 }
 
+// Valid reports whether k is a declared ObjectKind value.
+func (k ObjectKind) Valid() bool { return k <= ObjectKindSchedule }
+
 // MarshalText implements encoding.TextMarshaler.
-func (k ObjectKind) MarshalText() ([]byte, error) { return []byte(k.String()), nil }
+func (k ObjectKind) MarshalText() ([]byte, error) { return marshalEnum(k) }
 
 // ObjectRef names one object of a kind.
 type ObjectRef struct {
@@ -99,8 +102,11 @@ func (s UseSite) String() string {
 	}
 }
 
+// Valid reports whether s is a declared UseSite value.
+func (s UseSite) Valid() bool { return s <= UseSiteOther }
+
 // MarshalText implements encoding.TextMarshaler.
-func (s UseSite) MarshalText() ([]byte, error) { return []byte(s.String()), nil }
+func (s UseSite) MarshalText() ([]byte, error) { return marshalEnum(s) }
 
 // ExternalUse is a reference to an object from a construct the model does
 // not evaluate (QoS pipes, DoS rules). Parsers record them so that objects

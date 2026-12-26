@@ -21,7 +21,7 @@ func (inv *Inventory) lookupNAT(call context.Context, m *member, ctx routingCont
 			return inv.natRequests(call, m, ctx, req)
 		}
 	}
-	return m.engine.NATLookupInContext(call, addr, scope.Service, opts)
+	return m.engine.At(scope.At).NATLookupInContext(call, addr, scope.Service, opts)
 }
 
 type natArrivals map[routingContext][]query.NATArrival

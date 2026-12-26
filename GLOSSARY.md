@@ -24,7 +24,10 @@
 | Region | 流量区域 | Union of disjoint spaces (`traffic.Region`). |
 | Hit | 命中 | Part of a request a rule decides. |
 | Shadowing | 遮蔽 | An earlier rule decides traffic a later rule also matches. |
-| Undecidable rule | 不可判定规则 | Rule whose match cannot be computed offline; evaluation reports `Indeterminate`. |
+| Undecidable rule | 不可判定规则 | A rule whose match is only partially known. Possible matches stay in device order until the outcome can be determined or is reported indeterminate. |
+| Certain match | 确定命中范围 | Traffic known to match a rule even if additional unresolved operands might also match (`SecurityRule.Certain`). |
+| Match bound | 可能命中范围 | A superset of the packets a rule can match (`SecurityRule.Bound`). |
+| Deny response | 拒绝响应 | Device behavior for a denied packet or session, such as dropping it or issuing a reset. |
 | Intent | 访问意图 | Requested access: sources, destinations, services. |
 | Plan | 变更计划 | Vendor-neutral list of changes that realizes an intent. |
 | Baseline fingerprint | 基线指纹 | Digest of the configuration a plan was designed against. |
@@ -32,6 +35,8 @@
 | Shadowed rule | 被遮蔽策略 | Rule fully covered by earlier rules, at least one with the opposite action. |
 | Reviewed artifact | 设备变更制品 | A netops change envelope binding the original requests or safe cleanup findings to a physical target, baseline, expected configuration and both command sequences. |
 | Execution receipt | 下发回执 | Durable command, readback, persistence and snapshot results for one physical execution. |
+| Attempt | 执行记录 | One invocation of apply or verify (`deploy.Attempt`). A repeat gets a new ID and carries the original write ID in `Receipt.Origin`. |
+| Reconciliation | 复核 | A separately journaled read tied to the original attempt, physical member and approval. |
 | Snapshot | 配置快照 | Immutable set of member observations, raw configurations, model versions and the interpretation context used for assessment. |
 | Inventory | 防火墙清单 | Set of firewalls a flow is located across. |
 | Owner | 归属防火墙 | Firewall protecting an endpoint by zone declaration or route evidence. An internal firewall and an Internet edge can both protect the same prefix. |
@@ -56,7 +61,7 @@
 | Inferred application | 推断应用 | Application family a firewall identifies on the standard ports of the requested service (`firemon.AppGuess`). |
 | Flow | 流 | One source item to one destination item of a request, followed through every firewall it crosses (`access.Flow`). |
 | Hop | 跳 | One firewall on a flow's way and the rules deciding the flow there (`access.Hop`). |
-| Strict reading | 保守判定 | Evaluation without premises: application, user, URL and domain rules stay possible matches (`--strict`). |
+| Strict reading | 保守判定 | The evaluator uses explicit selectors and keeps unsupplied criteria possible without inferring the application from ports (`--strict`). |
 | Hand-off | NAT 接力 | Traffic one firewall's NAT translates, evaluated as translated on the next firewall its routes reach (`inventory.Upstream`). |
 | Change risk | 变更风险 | Grade of what a planned change opens or bypasses (`design.Risk`): any address, wide network, any service, sensitive service across zones, bypassed isolation deny. |
 | Temporary access | 限时开通 | Access that ends at `--until`: a rule validity window or a one-time schedule. |
@@ -66,6 +71,7 @@
 | Ineffective rule | 不生效策略 | A rule that never decides traffic: redundant, shadowed, disabled, expired, incomplete or never matching. |
 | Conditional rule | 按条件匹配的策略 | A rule unresolved only by application, user, URL category or domain criteria, which a query settles under premises (`SecurityRule.Conditional`). |
 | Assessment | 访问判定 | Current first-match verdict for the request, the evaluated members, original traffic scopes and outstanding evidence (`access.Assessment`). |
+| Cluster assessment | 集群判定 | One logical firewall's contribution to the assessment, including the physical member evaluated (`access.ClusterAssessment`, JSON `firewalls[]`). |
 | Proposal | 访问方案 | Current assessment and verified plans for the members participating in a requested change (`access.Proposal`). |
 | Rule ID | 原生策略标识 | Device key or name in a native rule table. |
 | Rule number | 策略顺序 | One-based ordinal in that rule table. |

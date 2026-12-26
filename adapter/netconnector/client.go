@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
-	"strings"
 	"time"
 
 	"github.com/gatework/net-connector/connector"
@@ -25,6 +24,7 @@ import (
 	"github.com/gatework/firemon"
 	"github.com/gatework/firemon/deploy"
 	"github.com/gatework/firemon/hits"
+	"github.com/gatework/firemon/platform"
 )
 
 // ErrUnsupportedVendor reports a vendor without a net-connector platform.
@@ -32,10 +32,6 @@ var ErrUnsupportedVendor = errors.New("netconnector: unsupported vendor")
 
 // ErrHitsDrift reports that the device configuration changed while reading its counters.
 var ErrHitsDrift = errors.New("netconnector: configuration changed during hit collection")
-
-// CommitCommand ends a PAN-OS deployment: the set commands before it are
-// collected and committed as one candidate batch.
-const CommitCommand = "commit"
 
 // ParseFunc converts running-configuration text.
 type ParseFunc func(text string) (*firemon.Config, error)
@@ -109,6 +105,9 @@ func NewSSH(vendor firemon.Vendor, s SSHConfig, parse ParseFunc) (*Client, error
 
 // NewSSHWithParser passes the live operation context to the configuration parser.
 func NewSSHWithParser(vendor firemon.Vendor, s SSHConfig, parse ContextParser) (*Client, error) {
+	if platform.DeploymentFor(vendor).Platform == "" {
+		return nil, ErrUnsupportedVendor
+	}
 	sd, err := ssh.New(ssh.Options{KnownHosts: s.KnownHosts, HostKeys: ssh.Strict, Jump: s.SSH.Jump, Timeout: s.SSH.LoginTimeout, Legacy: s.SSH.Legacy})
 	if err != nil {
 		return nil, fmt.Errorf("netconnector: %w", err)
@@ -147,15 +146,15 @@ func newClient(vendor firemon.Vendor, host string, t transport.Dialer, creds cre
 
 // Target returns the physical device identity used by collection, review and deployment.
 func Target(vendor firemon.Vendor, host string) (device.Device, error) {
-	platform := vendor.PlatformKey()
-	if platform == "" {
+	key := platform.DeploymentFor(vendor).Platform
+	if key == "" {
 		return device.Device{}, ErrUnsupportedVendor
 	}
 	addr, err := netip.ParseAddr(host)
 	if err != nil {
 		return device.Device{}, fmt.Errorf("netconnector: device address %q: %w", host, err)
 	}
-	return device.Device{ID: firemon.ManagementID(addr), Mgmt: addr.Unmap(), Platform: platform}, nil
+	return device.Device{ID: firemon.ManagementID(addr), Mgmt: addr.Unmap(), Platform: key}, nil
 }
 
 // Device returns the identity of the target.
@@ -216,8 +215,7 @@ func (c *Client) ReadHits(ctx context.Context, command func(virtualSystem string
 	return snap, nil
 }
 
-// RunningConfig returns the device's running configuration text. On PAN-OS
-// the software version from "show system info" is put at its head.
+// RunningConfig includes a software version when the platform can supply one.
 func (c *Client) RunningConfig(ctx context.Context) (string, error) {
 	var text string
 	err := c.with(ctx, func(ctx context.Context, s *connector.Session) error {
@@ -257,6 +255,10 @@ type configSource interface {
 // readConfig supplies the same version-bearing configuration during collection,
 // precheck and readback. A missing version never substitutes for a known one.
 func readConfig(ctx context.Context, s configSource, vendor firemon.Vendor) (string, error) {
+	profile := platform.DeploymentFor(vendor)
+	if profile.Platform == "" {
+		return "", ErrUnsupportedVendor
+	}
 	text, err := s.Config(ctx)
 	if err != nil {
 		return "", err
@@ -264,29 +266,24 @@ func readConfig(ctx context.Context, s configSource, vendor firemon.Vendor) (str
 	return annotateVersion(ctx, s, vendor, text)
 }
 
+// annotateVersion uses the same session as the verified configuration read.
 func annotateVersion(ctx context.Context, s commandSource, vendor firemon.Vendor, text string) (string, error) {
-	if vendor == firemon.VendorPaloAlto {
-		if info, err := s.Show(ctx, "show system info"); err == nil {
-			text = WithVersion(text, info)
-		}
+	command, annotate := platform.VersionProbe(vendor)
+	if command == "" {
+		return text, nil
 	}
-	return text, nil
-}
-
-// WithVersion puts the sw-version line of "show system info" output at
-// the head of a PAN-OS set configuration, where the parser reads it; text
-// is unchanged when info has none.
-func WithVersion(text, info string) string {
-	for line := range strings.SplitSeq(info, "\n") {
-		if v, ok := strings.CutPrefix(strings.TrimSpace(line), "sw-version:"); ok && strings.TrimSpace(v) != "" {
-			return "sw-version: " + strings.TrimSpace(v) + "\n" + text
+	info, err := s.Show(ctx, command)
+	if err != nil {
+		if !platform.DeploymentFor(vendor).OptionalVersion || ctx.Err() != nil {
+			return "", errors.Join(err, ctx.Err())
 		}
+		return text, nil
 	}
-	return text
+	return annotate(text, info), nil
 }
 
 // Open lends one session for a deployment and reports the operation and
-// close errors separately, as apply.Settle needs.
+// close errors separately, for apply.Attempt.Finalize.
 func (c *Client) Open(ctx context.Context, run func(context.Context, deploy.Session) error) (opErr, closeErr error) {
 	return c.OpenTarget(c.dev)(ctx, run)
 }
@@ -319,6 +316,7 @@ type session struct {
 	raw         string
 	firewall    *firemon.Firewall
 	observedAt  time.Time
+	candidate   *candidateTransaction
 }
 
 // Read observes the device on every call. Identical bytes on this session
@@ -336,6 +334,9 @@ func (s *session) Read(ctx context.Context) (*firemon.Firewall, error) {
 	}
 	at := time.Now().UTC()
 	if s.firewall != nil && s.raw == text {
+		if s.candidate != nil && s.firewall.Version() != s.candidate.version {
+			return nil, deploy.ErrDrift
+		}
 		s.observedAt = at
 		return s.firewall, nil
 	}
@@ -350,29 +351,19 @@ func (s *session) Read(ctx context.Context) (*firemon.Firewall, error) {
 	if fw.Vendor() != s.vendor {
 		return nil, errors.New("netconnector: configuration vendor differs from the target")
 	}
+	if s.candidate != nil && fw.Version() != s.candidate.version {
+		return nil, deploy.ErrDrift
+	}
 	s.raw, s.firewall, s.observedAt = text, fw, at
 	return fw, nil
 }
 
 // Write sends a running-configuration command. Candidate changes require the full batch.
 func (s *session) Write(ctx context.Context, cmd change.Command) error {
-	if s.vendor == firemon.VendorPaloAlto {
-		return failure.New(failure.CodeInvalid, "netconnector: candidate batch required")
+	if err := s.requireRunning(); err != nil {
+		return err
 	}
 	return s.s.Write(ctx, cmd)
-}
-
-// Commit refuses a candidate submission through the current connector. The
-// PAN-OS driver's guarded read detects pending edits at read time, but its
-// commit procedure has no device-native configuration or commit lock.
-func (s *session) Commit(ctx context.Context, body []string) error {
-	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("netconnector: candidate commit: %w", err)
-	}
-	if s.vendor != firemon.VendorPaloAlto || len(body) == 0 {
-		return failure.New(failure.CodeInvalid, "netconnector: invalid candidate batch")
-	}
-	return failure.Wrap(failure.CodeUnsupported, "netconnector: candidate commit", deploy.ErrCandidateIsolation).Because("candidate_isolation_unavailable")
 }
 
 // Device returns the target to which this connection was opened.
@@ -393,16 +384,33 @@ func (s *session) Role(ctx context.Context) (firemon.HARole, error) {
 }
 
 // Save persists a running configuration after an exact readback.
-func (s *session) Save(ctx context.Context) error { return s.s.Save(ctx) }
+func (s *session) Save(ctx context.Context) error {
+	if err := s.requireRunning(); err != nil {
+		return err
+	}
+	return s.s.Save(ctx)
+}
 
-// CommitState describes the platform transaction mode and records whether a
-// candidate submission reached the device. The current connector cannot
-// acquire PAN-OS candidate isolation, so no commit is attempted.
+// CommitState preserves affirmative evidence even if a later step fails.
 func (s *session) CommitState() (bool, bool, bool) {
-	return s.vendor == firemon.VendorPaloAlto, false, false
+	if tx := s.candidate; tx != nil {
+		return true, tx.attempted, tx.confirmed
+	}
+	return platform.DeploymentFor(s.vendor).CandidateBoundary != "", false, false
 }
 
 // Readback returns the last configuration read on this connection.
 func (s *session) Readback() (*firemon.Firewall, string, time.Time) {
 	return s.firewall, s.raw, s.observedAt
+}
+
+func (s *session) requireRunning() error {
+	profile := platform.DeploymentFor(s.vendor)
+	if profile.Platform == "" {
+		return ErrUnsupportedVendor
+	}
+	if profile.CandidateBoundary != "" {
+		return failure.New(failure.CodeInvalid, "netconnector: candidate batch required")
+	}
+	return nil
 }

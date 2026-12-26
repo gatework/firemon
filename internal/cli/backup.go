@@ -239,11 +239,11 @@ func (o *options) fixedFirewallMembers(cmd *cobra.Command) ([]backupMember, erro
 	}
 	fleetLookup := isFleetLookup(cmd) && !o.pinned.UsesObservedRoles()
 	policy := make(map[string]bool)
+	devices := make([]device.Device, len(o.pinned.Members))
+	for i := range o.pinned.Members {
+		devices[i] = o.pinned.Members[i].Device
+	}
 	if fleetLookup {
-		devices := make([]device.Device, len(o.pinned.Members))
-		for i, m := range o.pinned.Members {
-			devices[i] = m.Device
-		}
 		entries, err := o.policyMembers(o.pinned.Topology.Firewalls, devices)
 		if err != nil {
 			return nil, err
@@ -265,18 +265,14 @@ func (o *options) fixedFirewallMembers(cmd *cobra.Command) ([]backupMember, erro
 			o.fleetEvidence = append(o.fleetEvidence, readEvidence{identity: m.Device, Device: m.Device.ID, Environment: o.pinned.Environment, View: m.Device.Labels["view"], Source: cache.SourceUnavailable})
 			continue
 		}
-		loaded, p, err := o.readMember(cmd.Context(), m.Device.Mgmt)
+		loaded, p, err := readFixedMember(cmd.Context(), m.Device.Mgmt, &pinned)
 		if err != nil {
 			return nil, err
 		}
 		o.fleetEvidence = append(o.fleetEvidence, fixedEvidence(o.fixedSet, m, loaded))
 		out = append(out, backupMember{name: pinned.Topology.Name, id: m.Device.ID, host: m.Device.Mgmt.String(), loaded: loaded, platform: p, ha: loaded.Config.HAEnabled})
 	}
-	all := make([]device.Device, 0, len(o.pinned.Members))
-	for _, m := range o.pinned.Members {
-		all = append(all, m.Device)
-	}
-	if err := o.rememberRoster(targets, all); err != nil {
+	if err := o.rememberRoster(targets, devices); err != nil {
 		return nil, err
 	}
 	if o.pinned.UsesObservedRoles() {

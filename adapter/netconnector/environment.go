@@ -7,6 +7,7 @@ import (
 	"net/netip"
 
 	"github.com/gatework/firemon"
+	"github.com/gatework/firemon/platform"
 	ncboot "github.com/gatework/net-connector/bootstrap"
 	nboot "github.com/gatework/netops/bootstrap"
 	"github.com/gatework/netops/cache"
@@ -83,16 +84,13 @@ func (f FirewallFilter) Select(inv *device.Inventory, sel device.Selector) (devi
 }
 
 // FirewallVendor maps a supported inventory platform to its policy vendor.
-func FirewallVendor(platform string) (firemon.Vendor, bool) {
-	switch platform {
-	case "hillstone":
-		return firemon.VendorHillstone, true
-	case "palo_alto":
-		return firemon.VendorPaloAlto, true
-	default:
-		var zero firemon.Vendor
-		return zero, false
+func FirewallVendor(key string) (firemon.Vendor, bool) {
+	for _, vendor := range platform.Vendors() {
+		if key != "" && key == platform.DeploymentFor(vendor).Platform {
+			return vendor, true
+		}
 	}
+	return firemon.VendorUnset, false
 }
 
 func environmentPort(env nboot.Env, profile nboot.Environment) ops.Dialer {

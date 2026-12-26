@@ -21,27 +21,34 @@ var (
 )
 
 // verify applies changes to a copy of the configuration and checks the
-// plan's guarantees for each need.
-func (p *Planner) verify(ctx context.Context, changes []Change, intent Intent, needs []accessGap, at time.Time) error {
+// plan's guarantees for each need. Only a successful proof yields the
+// fingerprint of the exact configuration it checked.
+func (p *Planner) verify(ctx context.Context, changes []Change, intent Intent, needs []accessGap, at time.Time) (string, error) {
 	cfg := p.fw.Config()
 	if err := applyChanges(cfg, changes); err != nil {
-		return err
+		return "", err
 	}
 	after, err := firemon.Compile(cfg)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if err := p.checkScope(after, needs, intent); err != nil {
-		return err
+		return "", err
 	}
 	res, err := p.engine(after, intent).QueryContext(ctx, intent.proofRequest(at))
 	if err != nil {
-		return err
+		return "", err
 	}
 	if res.Incomplete || len(res.ConfigurationGaps) > 0 {
-		return ErrUnverifiable
+		return "", ErrUnverifiable
 	}
-	return checkAccessGaps(res, needs)
+	if err := checkAccessGaps(res, needs); err != nil {
+		return "", err
+	}
+	if err := checkClientScope(ctx, after, needs, at, nil); err != nil {
+		return "", err
+	}
+	return after.Fingerprint(), nil
 }
 
 func checkAccessGaps(res *query.Result, needs []accessGap) error {
@@ -183,6 +190,3 @@ func policyPermits(res *query.Result, from, to string) (anyPermit, allPermit tra
 	}
 	return allowed, allowed.SubtractRegion(unsettled)
 }
-
-// narrowing reports issue kinds that only narrow a rule within its
-// address and service match.

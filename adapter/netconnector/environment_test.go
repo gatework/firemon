@@ -9,7 +9,23 @@ import (
 
 	"github.com/gatework/firemon"
 	"github.com/gatework/firemon/adapter/netconnector"
+	"github.com/gatework/firemon/platform"
 )
+
+func TestFirewallVendor(t *testing.T) {
+	t.Parallel()
+	for _, vendor := range platform.Vendors() {
+		key := platform.DeploymentFor(vendor).Platform
+		if got, ok := netconnector.FirewallVendor(key); !ok || got != vendor {
+			t.Errorf("inventory platform %q: %s, %t", key, got, ok)
+		}
+	}
+	for _, key := range []string{"", "paloalto", "aliyun-cloudfw", "cisco_ios"} {
+		if _, ok := netconnector.FirewallVendor(key); ok {
+			t.Errorf("unexpected transport platform %q", key)
+		}
+	}
+}
 
 func TestFirewallSelectionHint(t *testing.T) {
 	t.Parallel()

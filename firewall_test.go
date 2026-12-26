@@ -12,6 +12,18 @@ import (
 
 func mustPrefix(s string) netip.Prefix { return netip.MustParsePrefix(s) }
 
+func TestSecurityRule_ZeroValue(t *testing.T) {
+	t.Parallel()
+	var r firemon.SecurityRule
+	now := time.Unix(1, 0)
+	if !r.Ignored() || r.ActiveAt(now) || !r.InactiveAt(now) || r.ExpiredAt(now) {
+		t.Fatal("an uncompiled rule must be inactive")
+	}
+	if r.ID() != "" || r.Spec().ID != "" || r.Action() != firemon.ActionUnset || r.Scheduled() {
+		t.Fatal("an uncompiled rule has no definition")
+	}
+}
+
 func sampleConfig() *firemon.Config {
 	return &firemon.Config{
 		Vendor:         firemon.VendorHillstone,
@@ -110,6 +122,29 @@ func TestRoutingTable_Lookup(t *testing.T) {
 		if got[k] != v {
 			t.Errorf("%s: got %q want %q", k, got[k], v)
 		}
+	}
+}
+
+func TestRoutingTable_LookupOwnsRouteObjects(t *testing.T) {
+	t.Parallel()
+	cfg := sampleConfig()
+	cfg.Routes[0].Objects = []string{"gateway"}
+	fw, err := firemon.Compile(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	table, _ := fw.RoutingTable("trust-vr")
+	dst, _ := traffic.ParseAddressSet("203.0.113.208")
+	for range 3 {
+		exits, _ := table.Lookup(dst)
+		if len(exits) != 1 || !slices.Equal(exits[0].Route.Objects, []string{"gateway"}) {
+			t.Fatalf("a previous caller changed the route cache: %+v", exits)
+		}
+		exits[0].Route.Objects[0] = "changed"
+	}
+	rebuilt, err := firemon.Compile(fw.Config())
+	if err != nil || rebuilt.Fingerprint() != fw.Fingerprint() {
+		t.Fatal("route lookup changed the compiled model")
 	}
 }
 

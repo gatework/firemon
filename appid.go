@@ -91,29 +91,48 @@ func (fw *Firewall) IdentifyApplications(s traffic.ServiceSet) []AppGuess {
 	return out
 }
 
-// ApplicationGroupMembers returns the applications a predefined group
+// ApplicationGroupMembers returns the applications a group
 // holds, recursively and lowercase; false when name is not a group.
 func (fw *Firewall) ApplicationGroupMembers(name string) ([]string, bool) {
 	members, ok := fw.appGroups[strings.ToLower(name)]
 	return slices.Clone(members), ok
 }
 
-// expandAppGroups resolves application groups into their members, keeping
-// the group names; cycles stop at the first repetition.
-func expandAppGroups(groups map[string][]string) map[string][]string {
+// expandAppGroups resolves static membership. Filters and empty groups have
+// no offline enumeration. Keep that uncertainty even in containing groups.
+func expandAppGroups(groups map[string][]string, book ServiceBook) (map[string][]string, map[string]bool) {
 	lower := make(map[string][]string, len(groups))
 	for g, ms := range groups {
+		g = strings.ToLower(g)
+		lower[g] = slices.Grow(lower[g], len(ms))
 		for _, m := range ms {
-			lower[strings.ToLower(g)] = append(lower[strings.ToLower(g)], strings.ToLower(m))
+			lower[g] = append(lower[g], strings.ToLower(m))
 		}
 	}
 	out := make(map[string][]string, len(lower))
+	incomplete := make(map[string]bool)
 	for g := range lower {
+		_, predefined := book.Lookup(g)
 		seen := map[string]bool{g: true}
+		stack := make(map[string]bool)
 		var walk func(string)
 		var members []string
 		walk = func(name string) {
-			for _, m := range lower[name] {
+			children, group := lower[name]
+			if !group {
+				if _, ok := book.Lookup(name); !ok && !predefined {
+					incomplete[g] = true
+				}
+				return
+			}
+			if len(children) == 0 {
+				incomplete[g] = true
+			}
+			stack[name] = true
+			for _, m := range children {
+				if stack[m] {
+					incomplete[g] = true
+				}
 				if seen[m] {
 					continue
 				}
@@ -121,13 +140,18 @@ func expandAppGroups(groups map[string][]string) map[string][]string {
 				members = append(members, m)
 				walk(m)
 			}
+			delete(stack, name)
 		}
 		walk(g)
 		slices.Sort(members)
 		out[g] = members
 	}
-	return out
+	return out, incomplete
 }
+
+// ApplicationsIncomplete reports whether a filter, cycle or unknown group
+// member prevents a conclusive comparison with a requested application.
+func (r *SecurityRule) ApplicationsIncomplete() bool { return r.appsIncomplete }
 
 // MatchesAnyApplication reports whether the rule admits one of apps,
 // through its own list or a group it names. A rule without applications
@@ -148,10 +172,10 @@ func (r *SecurityRule) MatchesAnyApplication(apps []string) bool {
 // OverlapsApplications reports whether two rules admit a common application,
 // including members of distinct application groups.
 func (r *SecurityRule) OverlapsApplications(other *SecurityRule) bool {
-	return len(other.apps) == 0 || r.MatchesAnyApplication(other.appSet)
+	return r.appsIncomplete || other.appsIncomplete || len(other.apps) == 0 || r.MatchesAnyApplication(other.appSet)
 }
 
-// KnowsApplication reports whether the application book or a predefined
+// KnowsApplication reports whether the application book or a declared
 // group names app.
 func (fw *Firewall) KnowsApplication(app string) bool {
 	if _, ok := fw.cfg.Applications.Lookup(app); ok {
@@ -167,7 +191,7 @@ func (fw *Firewall) KnowsApplication(app string) bool {
 func (fw *Firewall) RuleServices(r *SecurityRule, apps []string) (traffic.ServiceSet, bool) {
 	spec := r.Spec()
 	var set traffic.ServiceSet
-	exact := true
+	exact := len(spec.InvalidServices) == 0
 	for _, name := range spec.Services {
 		service, ok := fw.services[name]
 		exact = exact && ok && service.exact()
@@ -179,7 +203,7 @@ func (fw *Firewall) RuleServices(r *SecurityRule, apps []string) (traffic.Servic
 		set = set.Union(e.Set())
 	}
 	if !r.DefaultPorts() {
-		if len(spec.Services)+len(spec.ServiceEntries) == 0 {
+		if len(spec.Services)+len(spec.ServiceEntries)+len(spec.InvalidServices) == 0 {
 			set = traffic.AnyService()
 		}
 		return set, exact

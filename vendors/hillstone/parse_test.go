@@ -199,6 +199,26 @@ func TestParse_GoldenRoundTrip(t *testing.T) {
 	}
 }
 
+func TestParse_ApplicationBookOwnership(t *testing.T) {
+	t.Parallel()
+	book, err := firemon.ParseServiceBook([]byte(`{"custom":["tcp/8443"]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := hillstone.New(hillstone.Options{Applications: book})
+	for range 2 {
+		cfg, err := p.Parse("hostname lab\n")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, ok := cfg.Applications.Lookup("custom"); !ok || got.String() != "tcp/8443" || cfg.Applications["extra"] != nil {
+			t.Fatal("a previous parse changed the parser's application book")
+		}
+		cfg.Applications["custom"][0] = firemon.ServiceEntry{}
+		cfg.Applications["extra"] = book["custom"]
+	}
+}
+
 func TestParse_ServiceBookOverride(t *testing.T) {
 	t.Parallel()
 	text := "rule id 1\n  action permit\n  src-addr \"Any\"\n  dst-addr \"Any\"\n  service \"MODEL-PORTS\"\n  service \"HTTP\"\nexit\n"

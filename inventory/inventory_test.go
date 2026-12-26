@@ -97,7 +97,7 @@ func TestInventory_Locate(t *testing.T) {
 		{"internal flow crosses only core", lab(t, webOut), request("10.1.0.5", "10.2.0.9", "tcp/22"),
 			[]string{"core(users>servers)"}, query.VerdictDenied},
 		{"denied on one firewall denies the trace", lab(t), request("10.1.0.5", "203.0.113.208", "tcp/443"),
-			[]string{"core(users>transit)", "edge(inside>internet)"}, query.VerdictPartial},
+			[]string{"core(users>transit)", "edge(inside>internet)"}, query.VerdictDenied},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

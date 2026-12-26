@@ -151,10 +151,7 @@ func (w *pathWalk) walk(ctx context.Context, c Crossing, at gateway, domain stri
 // the source owner's path (or a traced arrival) cannot establish its NAT.
 // Known arrivals on physical interfaces remain independently reviewable.
 func (w *pathWalk) withdrawEstimates(ctx context.Context, c Crossing, at gateway, domain string, packets traffic.Space, chain []query.Translation) error {
-	for _, p := range c.Paths {
-		if len(p.NATUncertain) == 0 {
-			continue
-		}
+	for p := range blockedPaths(c) {
 		local := p.Original
 		if at.iface == "" {
 			local.Src = local.Src.Intersect(sourceAddresses(c.Basis))
@@ -201,6 +198,29 @@ func (w *pathWalk) withdrawEstimates(ctx context.Context, c Crossing, at gateway
 		}
 	}
 	return nil
+}
+
+// blockedPaths returns arrivals for which an independent destination
+// estimate cannot prove a crossing. A possible discard never suppresses a
+// real forwarding branch. Applications may share the same service.
+func blockedPaths(c Crossing) iter.Seq[query.Path] {
+	return func(yield func(query.Path) bool) {
+		for _, p := range c.Paths {
+			if len(p.NATUncertain) > 0 && !yield(p) {
+				return
+			}
+		}
+		for _, d := range c.Discarded {
+			if slices.ContainsFunc(c.Paths, func(p query.Path) bool {
+				return p.Domain == d.Domain && p.Original.Overlaps(d.Original)
+			}) {
+				continue
+			}
+			if !yield(query.Path{Original: d.Original, Domain: d.Domain, Ingress: d.Ingress, VirtualRouter: d.VirtualRouter}) {
+				return
+			}
+		}
+	}
 }
 
 func sourceAddresses(basis []Basis) traffic.AddressSet {
@@ -312,7 +332,7 @@ func (inv *Inventory) forwardingPeers(m *member, p query.Path, dst traffic.Addre
 		}
 		ambiguous = ambiguous || count > 1
 	}
-	if p.PolicyRoute != "" {
+	if p.PolicyRoute != "" && (p.PolicyNextHop.IsValid() || p.DestinationNAT == nil) {
 		add(p.PolicyNextHop, dst)
 		return peers, ambiguous
 	}

@@ -35,7 +35,11 @@ func (s *simulatedCloud) Collect(_ context.Context, t v.Target) (v.Snapshot, err
 	return s.live, nil
 }
 
-func (s *simulatedCloud) Execute(_ context.Context, target v.Target, op v.Operation) (aliyun.Receipt, error) {
+func (s *simulatedCloud) Execute(_ context.Context, expected v.Snapshot, op v.Operation) (aliyun.Receipt, error) {
+	target := expected.Target
+	if err := requireCloudMatch(expected, s.live, nil); err != nil {
+		return aliyun.Receipt{}, errors.Join(aliyun.ErrNotSent, err)
+	}
 	if s.refuseStep == s.writes+1 {
 		return aliyun.Receipt{}, aliyun.ErrNotSent
 	}
@@ -410,4 +414,63 @@ func TestCloudExecutionIDBeforeDispatchAndLegacyReadback(t *testing.T) {
 	if _, found, err := CloudVerificationSource(ctx, root, repeat.ID); err != nil || !found {
 		t.Fatalf("repeat lost its historical binding: %v", err)
 	}
+}
+
+// Change a selector after the workflow's last read, retaining the UUID,
+// position, policy count and all other identifying metadata.
+type driftAtDispatch struct{ *simulatedCloud }
+
+func (d driftAtDispatch) Execute(ctx context.Context, expected v.Snapshot, op v.Operation) (aliyun.Receipt, error) {
+	if d.writes == 1 {
+		d.live.Rules[0].DestPort = "8443/8443"
+	}
+	if err := requireCloudMatch(expected, d.live, nil); err != nil {
+		return aliyun.Receipt{}, errors.Join(aliyun.ErrNotSent, aliyun.ErrDrift, err)
+	}
+	return d.simulatedCloud.Execute(ctx, expected, op)
+}
+
+func TestCloudDriftAtDispatch(t *testing.T) {
+	t.Parallel()
+	t.Run("rollback", func(t *testing.T) {
+		t.Parallel()
+		root, api, order := cloudScenario(t)
+		ctx := t.Context()
+		if _, err := RunCloud(ctx, root, order.Digest, "apply", order.Digest, api); err != nil {
+			t.Fatal(err)
+		}
+		undo, err := PlanCloudRollback(ctx, root, order.Digest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		result, err := RunCloud(ctx, root, undo.Digest, "rollback", undo.Digest, driftAtDispatch{api})
+		if !errors.Is(err, aliyun.ErrDrift) || result.Status != "not_sent" || api.writes != 1 || len(result.Steps) != 0 {
+			t.Fatalf("dispatch of stale rollback: %s writes=%d err=%v", result.Status, api.writes, err)
+		}
+		if _, err := LoadCloudSnapshot(ctx, root, order.Baseline.Target); err == nil {
+			t.Fatal("stale observation was selected after discovering drift")
+		}
+	})
+	t.Run("second operation", func(t *testing.T) {
+		t.Parallel()
+		root, api, order := cloudScenario(t)
+		ctx := t.Context()
+		in := order.Intent
+		in.Service = "tcp/80,tcp/443"
+		script, err := v.Design(order.Baseline, in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		order, err = SealCloud(ctx, root, order.Baseline, in, script)
+		if err != nil {
+			t.Fatal(err)
+		}
+		result, err := RunCloud(ctx, root, order.Digest, "apply", order.Digest, driftAtDispatch{api})
+		if !errors.Is(err, aliyun.ErrDrift) || result.Status != "partial" || api.writes != 1 || len(result.Steps) != 1 || result.NotSent == nil || result.NotSent.Index != 2 {
+			t.Fatalf("stale prefix: %s writes=%d err=%v", result.Status, api.writes, err)
+		}
+		if _, err := LoadCloudSnapshot(ctx, root, order.Baseline.Target); err == nil {
+			t.Fatal("offered partial prefix as latest")
+		}
+	})
 }

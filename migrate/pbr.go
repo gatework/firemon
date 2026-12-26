@@ -72,7 +72,17 @@ func (tr *translator) pbrEntry(r firemon.PolicyRoute) (firemon.PolicyRoute, rule
 			out.Services = append(out.Services, name)
 		}
 	}
-	tr.pbrForwarding(&res, &out, r)
+	switch r.Action {
+	case firemon.PolicyRouteForward:
+		tr.pbrForwarding(&res, &out, r)
+	case firemon.PolicyRouteDiscard, firemon.PolicyRouteBypass:
+		if !tr.caps.PolicyRouteActions || r.Interface != "" || r.NextHop.IsValid() {
+			res.untranslatable("the target cannot preserve the policy route action")
+		}
+		out.Action = r.Action
+	default:
+		res.untranslatable("unknown policy route action")
+	}
 	return out, res
 }
 
@@ -293,7 +303,8 @@ func (tr *translator) verifyPolicyRoutes(items []Item, back *firemon.Firewall) {
 			after := target[id]
 			if after == nil || !before.DecidableFor(false) || !after.DecidableFor(false) ||
 				before.Spec().Disabled != after.Spec().Disabled || !before.Match().ContainsSpace(after.Match()) || !after.Match().ContainsSpace(before.Match()) ||
-				!tr.sameForwardingExits(before.Egresses(), after.Egresses(), false) {
+				before.Spec().Action != after.Spec().Action ||
+				before.Spec().Action == firemon.PolicyRouteForward && !tr.sameForwardingExits(before.Egresses(), after.Egresses(), false) {
 				it.review("the policy route's match or forwarding could not be verified against the source")
 				break
 			}

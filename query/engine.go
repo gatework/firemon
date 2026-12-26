@@ -21,13 +21,16 @@ type Engine struct {
 	maxPaths  int
 	schedules ScheduleMode
 	activity  func(*firemon.SecurityRule) Activity
+	deviceDNS []dnsObservation
+	activeDNS []dnsObservation
 	bridges   bool // some zone forwards at layer 2
 	pre       []natEntry
 	gaps      []firemon.Diagnostic
 	// appPorts bounds application-default rules whose applications all
 	// have known standard ports.
 	appPorts map[*firemon.SecurityRule]traffic.ServiceSet
-	// appRules are the rules restricted to applications, in order.
+	// appRules require application identity, even with an unrestricted
+	// application list when the service is application-default.
 	appRules []*firemon.SecurityRule
 	// unknownApps marks application rules naming an application neither
 	// the book nor a group knows: on unidentified ports they may match.
@@ -44,18 +47,22 @@ func New(fw *firemon.Firewall, opts Options) *Engine {
 		now = time.Now
 	}
 	e := &Engine{
-		fw: fw, rules: fw.Rules(), now: now,
+		fw: fw, rules: fw.Rules(), now: now, deviceDNS: observations(opts.DeviceDNS),
 		max: positiveOr(opts.MaxSpaces, DefaultMaxSpaces), maxPaths: positiveOr(opts.MaxPaths, DefaultMaxPaths),
 		schedules: opts.Schedules, activity: opts.Activity, bridges: fw.Bridges(), gaps: fw.EvaluationGaps(),
 	}
 	e.pre = e.preEntries()
 	e.appPorts = applicationPorts(fw, e.rules)
 	for _, r := range e.rules {
-		if len(r.Applications()) > 0 {
+		if r.Ignored() {
+			continue
+		}
+		apps := r.Applications()
+		if len(apps) > 0 || r.DefaultPorts() {
 			e.appRules = append(e.appRules, r)
 		}
 		e.urlRules = e.urlRules || len(firemon.ConditionValues(r.Spec().Conditions, firemon.ConditionURLCategory)) > 0
-		for _, a := range r.Applications() {
+		for _, a := range apps {
 			if !fw.KnowsApplication(a) {
 				if e.unknownApps == nil {
 					e.unknownApps = map[*firemon.SecurityRule]bool{}
@@ -94,6 +101,17 @@ func positiveOr(v, def int) int {
 // Firewall returns the evaluated firewall.
 func (e *Engine) Firewall() *firemon.Firewall { return e.fw }
 
+// At fixes the default time for all lookups on a read-only view of the
+// engine. A zero instant samples the original clock once.
+func (e *Engine) At(at time.Time) *Engine {
+	if at.IsZero() {
+		at = e.now()
+	}
+	fixed := *e
+	fixed.now = func() time.Time { return at }
+	return &fixed
+}
+
 // Query evaluates req. It fails only for an empty request or an unknown
 // virtual router; everything the engine cannot decide is reported in the
 // result as unknown.
@@ -120,6 +138,7 @@ func (e *Engine) QueryContext(ctx context.Context, req Request) (*Result, error)
 	if at.IsZero() {
 		at = e.now()
 	}
+	e = e.atDNS(at)
 	if err := e.resolveIngress(&req); err != nil {
 		return nil, err
 	}
@@ -147,7 +166,9 @@ func (e *Engine) QueryContext(ctx context.Context, req Request) (*Result, error)
 			return nil, fmt.Errorf("query: unknown virtual router %q", vr)
 		}
 	}
-	res.Paths, res.Unrouted, res.Incomplete = (&search{Engine: e}).discoverTargets(ctx, req, table)
+	search := &search{Engine: e}
+	search.discoverTargets(ctx, res, table)
+	res.Discarded = search.discarded
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -158,12 +179,16 @@ func (e *Engine) QueryContext(ctx context.Context, req Request) (*Result, error)
 	// possibly bridged.
 	res.ZonesNeeded = (req.FromZone == "" || req.ToZone == "") && e.bridges
 	res.Unplaced = res.ZonesNeeded &&
-		(!res.Unrouted.IsEmpty() || slices.ContainsFunc(res.Paths, func(p Path) bool { return p.From == "" || p.To == "" }))
+		(!res.Unrouted.IsEmpty() || len(res.UnlocatedDomains) > 0 || slices.ContainsFunc(res.Paths, func(p Path) bool { return p.From == "" || p.To == "" }))
 	for i := range res.Paths {
 		res.Paths[i].users, res.Paths[i].urlCategories, res.Paths[i].strict = req.Users, req.URLCategories, req.Strict
 	}
 	// Paths are independent: each evaluation writes only its own path.
 	Each(len(res.Paths), func(i int) { e.evaluate(ctx, &res.Paths[i], at) })
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	search.reconcile(ctx, res.Paths)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -180,7 +205,7 @@ func (res *Result) finish(workExhausted bool) {
 		}
 	}
 	res.Incomplete = res.Incomplete || workExhausted
-	if res.Incomplete {
+	if res.Incomplete || len(res.UnlocatedDomains) > 0 || len(res.UnresolvedApplications) > 0 {
 		outcomes[OutcomeUnknown] = true
 	}
 	if !res.Unrouted.IsEmpty() {
@@ -197,7 +222,7 @@ func (e *Engine) QueryFromInterface(req Request, name string) (*Result, error) {
 }
 
 // Evaluate runs ordered first-match on a policy space between two zones
-// without path discovery. Design uses it to verify candidate changes.
+// without path discovery. A zero time uses the engine clock, as in Query.
 func (e *Engine) Evaluate(from, to string, policy traffic.Space, at time.Time) Path {
 	return e.EvaluateContext(context.Background(), from, to, policy, at)
 }
@@ -205,17 +230,13 @@ func (e *Engine) Evaluate(from, to string, policy traffic.Space, at time.Time) P
 // EvaluateContext evaluates a known zone pair with cancellation. When canceled,
 // the result is incomplete.
 func (e *Engine) EvaluateContext(ctx context.Context, from, to string, policy traffic.Space, at time.Time) Path {
-	p := Path{From: from, To: to, Original: policy, Policy: policy}
-	e.evaluate(ctx, &p, at)
-	if ctx.Err() != nil {
-		p.Incomplete, p.Verdict = true, VerdictIndeterminate
-	}
-	return p
+	return e.evaluatePolicy(ctx, Path{From: from, To: to, Original: policy, Policy: policy}, at)
 }
 
 // EvaluateApplication evaluates policy-space packets of a named application.
 // An empty application keeps all application matches possible. Unspecified
-// criteria remain possible during proofs of a block.
+// criteria remain possible during proofs of a block. Groups need separate
+// paths for their members. Use Query for groups.
 func (e *Engine) EvaluateApplication(from, to string, policy traffic.Space, application string, at time.Time) Path {
 	return e.EvaluateApplicationContext(context.Background(), from, to, policy, application, at)
 }
@@ -223,7 +244,19 @@ func (e *Engine) EvaluateApplication(from, to string, policy traffic.Space, appl
 // EvaluateApplicationContext evaluates a named application's policy space with cancellation.
 func (e *Engine) EvaluateApplicationContext(ctx context.Context, from, to string, policy traffic.Space, application string, at time.Time) Path {
 	p := Path{From: from, To: to, Original: policy, Policy: policy, Application: application, strict: true}
-	e.evaluate(ctx, &p, at)
+	if _, group := e.fw.ApplicationGroupMembers(application); group {
+		p.Incomplete, p.Verdict = true, VerdictIndeterminate
+		p.Decisions = []Decision{{Outcome: OutcomeUnknown, Space: traffic.NewRegion(policy)}}
+		return p
+	}
+	return e.evaluatePolicy(ctx, p, at)
+}
+
+func (e *Engine) evaluatePolicy(ctx context.Context, p Path, at time.Time) Path {
+	if at.IsZero() {
+		at = e.now()
+	}
+	e.atDNS(at).evaluate(ctx, &p, at)
 	if ctx.Err() != nil {
 		p.Incomplete, p.Verdict = true, VerdictIndeterminate
 	}

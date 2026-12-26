@@ -23,7 +23,7 @@ type serviceSide struct {
 // ParseService reads a port or protocol filter using the same syntax as a policy request.
 func ParseService(text string) (traffic.ServiceSet, error) {
 	side := parseServices(halfWidth(text), Options{})
-	if slices.ContainsFunc(side.notes, func(n Note) bool { return n.Code == CodeInvalid || n.Code == CodeUnknownApplication }) {
+	if len(side.apps) != 0 || slices.ContainsFunc(side.notes, func(n Note) bool { return n.Code == CodeInvalid || n.Code == CodeUnknownApplication }) {
 		return traffic.ServiceSet{}, ErrInvalidItem
 	}
 	if side.set.IsEmpty() {
@@ -38,19 +38,38 @@ func parseServices(text string, opts Options) serviceSide {
 		opts.ServiceBooks = append(slices.Clip(opts.ServiceBooks), opts.Services)
 	}
 	side := serviceSide{opts: opts}
-	tokens := fields(text)
-	for i := 0; i < len(tokens); i++ {
-		tok := tokens[i]
-		// "tcp 80": a protocol keyword followed by its ports.
-		if p, err := traffic.ParseProtocol(tok); err == nil && p.HasPorts() && i+1 < len(tokens) {
-			dst, _, _ := strings.Cut(tokens[i+1], "<-")
-			if isPortSpec(dst) {
-				side.explicit(tok+" "+tokens[i+1], p, tokens[i+1])
-				i++
+	// Only a keyword and a port in the same list item form "tcp 80".
+	// Do not turn "tcp,80" into an accidental request for every TCP port.
+	var keyword string
+	var protocol traffic.Protocol
+	for item := range strings.FieldsFuncSeq(text, listSeparator) {
+		first := true
+		for tok := range strings.FieldsSeq(item) {
+			join := !first
+			first = false
+			if keyword != "" {
+				prev := keyword
+				keyword = ""
+				dst, _, _ := strings.Cut(tok, "<-")
+				if isPortSpec(dst) {
+					if join {
+						side.explicit(prev+" "+tok, protocol, tok)
+					} else {
+						side.notes = append(side.notes, Note{Field: FieldService, Code: CodeInvalid, Input: prev + "," + tok})
+					}
+					continue
+				}
+				side.item(prev)
+			}
+			if p, err := traffic.ParseProtocol(tok); err == nil && p.HasPorts() && strings.EqualFold(tok, p.String()) {
+				keyword, protocol = tok, p
 				continue
 			}
+			side.item(tok)
 		}
-		side.item(tok)
+	}
+	if keyword != "" {
+		side.item(keyword)
 	}
 	return side
 }
@@ -59,6 +78,7 @@ func (s *serviceSide) item(tok string) {
 	low := strings.ToLower(tok)
 	switch {
 	case low == "any" || low == "all":
+		s.last = 0
 		s.merge(tok, traffic.AnyService(), CodeUnset)
 	case strings.HasPrefix(low, "app:"):
 		s.application(tok, tok[4:])
@@ -84,7 +104,11 @@ func (s *serviceSide) item(tok string) {
 // "icmp/8" and "proto/89" (protocol numbers).
 func (s *serviceSide) protocolForm(tok string) bool {
 	norm := strings.ToLower(strings.ReplaceAll(tok, ":", "/"))
-	head, rest, _ := strings.Cut(norm, "/")
+	head, rest, separated := strings.Cut(norm, "/")
+	if separated && rest == "" {
+		s.notes = append(s.notes, Note{Field: FieldService, Code: CodeInvalid, Input: tok})
+		return true
+	}
 	if isPortSpec(head) && rest != "" { // "80/tcp"
 		head, rest = rest, head
 	}
@@ -99,7 +123,8 @@ func (s *serviceSide) protocolForm(tok string) bool {
 	if err != nil {
 		return false
 	}
-	if p, err := traffic.ParseProtocol(head); err == nil {
+	s.last = 0
+	if p, err := traffic.ParseProtocol(head); err == nil && p.HasPorts() {
 		s.last = p
 	}
 	s.merge(tok, set, CodeUnset)
@@ -139,7 +164,7 @@ func (s *serviceSide) barePort(tok string) {
 		return
 	}
 	p, code := traffic.ProtocolTCP, CodeDefaultTCP
-	if s.last != 0 {
+	if s.last.HasPorts() {
 		p, code = s.last, CodeInheritedProtocol
 	}
 	s.merge(tok, traffic.PortService(p, r), code)
@@ -195,7 +220,6 @@ func (s *serviceSide) merge(input string, set traffic.ServiceSet, code Code) {
 	}
 }
 
-// isPortSpec reports "80" or "80-90".
 // errPortZero rejects port 0: no connection is made to it, so a request
 // for it is a typing error.
 var errPortZero = errors.New("intake: port 0")
@@ -210,6 +234,7 @@ func parsePorts(text string) (traffic.PortRange, error) {
 	return r, err
 }
 
+// isPortSpec reports "80" or "80-90".
 func isPortSpec(s string) bool {
 	lo, hi, isRange := strings.Cut(s, "-")
 	if _, err := strconv.ParseUint(lo, 10, 16); err != nil {

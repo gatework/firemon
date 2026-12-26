@@ -36,13 +36,17 @@ func TestCloudOperatorLifecycle(t *testing.T) {
 	run(0, append([]string{"snapshot", "show", id}, topology...)...)
 	outdir := t.TempDir()
 	q := []string{"search", "--snapshot", id, "--src", "192.0.2.45", "--dst", "203.0.113.80", "--service", "443"}
-	out := run(3, append(append(q, topology...), "--plan-out", outdir)...)
+	review := run(4, append(q, topology...)...)
+	if !strings.Contains(review, "lab-deny-office") || !strings.Contains(review, "--override-deny") || strings.Contains(review, "create policy") {
+		t.Fatalf("implicit deny override: %s", review)
+	}
+	out := run(3, append(append(q, topology...), "--override-deny", "--plan-out", outdir)...)
 	if !strings.Contains(out, "已通过配置模拟") || !strings.Contains(out, "delete policy ref") ||
 		!strings.Contains(out, "命中策略 · Firemon 云策略脚本") || !strings.Contains(out, "      description \"Deny office HTTPS\"") ||
-		strings.Contains(out, "引用对象") || strings.Contains(out, "访问判定") {
+		!strings.Contains(out, "引用对象") || !strings.Contains(out, "访问判定") {
 		t.Fatalf("default cloud report: %s", out)
 	}
-	q = []string{"search", "--cloud-snapshot", data + "internet-in.json", "--src", "192.0.2.45", "--dst", "203.0.113.80", "--service", "443", "-vv"}
+	q = []string{"search", "--cloud-snapshot", data + "internet-in.json", "--src", "192.0.2.45", "--dst", "203.0.113.80", "--service", "443", "--override-deny", "-vv"}
 	detail := run(3, q...)
 	if !strings.Contains(detail, "引用对象") || strings.Index(detail, "引用对象") > strings.Index(detail, "命中策略") || !strings.Contains(detail, "官方 API 策略记录") {
 		t.Fatal(detail)
@@ -64,12 +68,12 @@ func TestCloudOperatorLifecycle(t *testing.T) {
 	if !containsIndentedCloudScript(out, string(edit)) || !containsIndentedCloudScript(out, string(rollback)) {
 		t.Fatal(out)
 	}
-	md := run(3, "search", "--cloud-snapshot", data+"internet-in.json", "--src", "192.0.2.45", "--dst", "203.0.113.80", "--service", "443", "--format", "markdown")
+	md := run(3, "search", "--cloud-snapshot", data+"internet-in.json", "--src", "192.0.2.45", "--dst", "203.0.113.80", "--service", "443", "--override-deny", "--format", "markdown")
 	if !strings.Contains(md, "~~~~\n"+string(edit)+"~~~~") || !strings.Contains(md, "~~~~\n"+string(rollback)+"~~~~") ||
-		!strings.Contains(md, "命中策略 · Firemon 云策略脚本") || strings.Contains(md, "访问判定") {
+		!strings.Contains(md, "命中策略 · Firemon 云策略脚本") || !strings.Contains(md, "访问判定") {
 		t.Fatal(md)
 	}
-	page := run(3, "search", "--cloud-snapshot", data+"internet-in.json", "--src", "192.0.2.45", "--dst", "203.0.113.80", "--service", "443", "--flow-page", "1")
+	page := run(3, "search", "--cloud-snapshot", data+"internet-in.json", "--src", "192.0.2.45", "--dst", "203.0.113.80", "--service", "443", "--override-deny", "--flow-page", "1")
 	if !strings.Contains(page, "访问判定") || !strings.Contains(page, "第 1/1 页") {
 		t.Fatal(page)
 	}
@@ -200,12 +204,12 @@ func TestCloudRequesterSearch(t *testing.T) {
 					t.Fatalf("no %s row for %s\n%s", verdict, src, out)
 				}
 			}
-			for _, want := range []string{"部分放通", "已拒绝", "已放通", "192.0.2.45", "198.51.100.2", "203.0.113.80", "tcp/443"} {
+			for _, want := range []string{"部分放通", "已拒绝", "已放通", "lab-deny-office", "引用对象", "192.0.2.45", "198.51.100.2", "203.0.113.80", "tcp/443"} {
 				if !strings.Contains(out, want) {
 					t.Fatalf("missing %q\n%s", want, out)
 				}
 			}
-			for _, absent := range []string{"lab-internet-in", "lab-deny-office", "123456789", "拟议变更", "回退脚本"} {
+			for _, absent := range []string{"lab-internet-in", "123456789", "拟议变更", "回退脚本"} {
 				if strings.Contains(out, absent) {
 					t.Fatalf("unexpected %q\n%s", absent, out)
 				}
@@ -236,7 +240,7 @@ func TestCloudRuleShowsItsExactFirstMatchTraffic(t *testing.T) {
 	}
 	for _, format := range []string{"text", "markdown"} {
 		code, out, diag := runEnv(t, env, "", "search", "--cloud-snapshot", path, "--src", "192.0.2.45,198.51.100.2",
-			"--dst", "203.0.113.80", "--service", "443,8443", "--format", format)
+			"--dst", "203.0.113.80", "--service", "443,8443", "--override-deny", "--format", format)
 		blocks := strings.Split(out, "命中策略 · Firemon 云策略脚本")
 		if code != 3 || len(blocks) != 3 {
 			t.Fatalf("exit %d\n%s\n%s", code, out, diag)

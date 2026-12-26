@@ -333,7 +333,7 @@ func checkEvidence(t *testing.T, args []string, want int, source cache.Source, f
 			Failure failure.Code
 		}
 	}
-	if code != want || json.Unmarshal([]byte(out), &doc) != nil || len(doc.Freshness) != 1 || doc.Schema != "firemon."+command+".v2" || doc.Freshness[0].Receipt.Source != source || (doc.Freshness[0].Failure != "") != failed || (string(doc.Result) == "null") != (want == cli.ExitError) {
+	if code != want || json.Unmarshal([]byte(out), &doc) != nil || len(doc.Freshness) != 1 || doc.Schema != expectedSchema(command) || doc.Freshness[0].Receipt.Source != source || (doc.Freshness[0].Failure != "") != failed || (string(doc.Result) == "null") != (want == cli.ExitError) {
 		t.Fatalf("%v: code=%d stdout=%s stderr=%s", args, code, out, diag)
 	}
 	if source == cache.SourceFallback && doc.Freshness[0].Skipped == "" && len(doc.Freshness[0].Attempt) == 0 {

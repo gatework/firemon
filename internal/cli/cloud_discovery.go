@@ -44,7 +44,7 @@ func (o *options) discoverCloudSearch(cmd *cobra.Command, f checkFlags) (bool, e
 	if f.file != "" {
 		return true, o.discoveryReview(cmd, f, nil, []string{"批量申请可能跨越不同云策略表，需要逐单核对经过的网络边界。"})
 	}
-	req, err := intake.Parse(f.src, f.dst, f.service, intake.Options{})
+	req, err := intake.Parse(f.src, f.dst, f.service, intake.Options{Application: f.application})
 	if err != nil {
 		return true, &usageError{err}
 	}
@@ -108,7 +108,9 @@ func (o *options) discoveryReview(cmd *cobra.Command, f checkFlags, req *intake.
 		if req != nil {
 			view := reportView{access: f.noDesign, detail: f.verbosity > 0, markdown: o.format == formatMarkdown}
 			if !view.access && !view.detail && f.flowPage == 0 {
-				o.cloudHeading(p, "待确认范围", cloudRequestScope(*req, r.Verdict).scope())
+				for _, row := range cloudRequestScope(*req, r.Verdict).targets(*req) {
+					o.cloudHeading(p, "待确认范围", row.scope())
+				}
 			}
 			r.Flows.print(p, view)
 		}

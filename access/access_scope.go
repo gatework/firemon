@@ -37,7 +37,7 @@ func ClientScopeCuts(t inventory.Trace, request traffic.Space, domain string) it
 				return
 			}
 		}
-		arrivals := arrivalsFor(t, request, domain)
+		arrivals := t.ArrivalsFor(request, domain)
 		for _, c := range t.Crossings {
 			for s := range localCuts(c, request, domain) {
 				if !yieldArrivals(arrivals[c.Cluster], s, yield) {
@@ -48,9 +48,9 @@ func ClientScopeCuts(t inventory.Trace, request traffic.Space, domain string) it
 	}
 }
 
-func yieldArrivals(arrivals []arrival, s traffic.Space, yield func(traffic.Space) bool) bool {
+func yieldArrivals(arrivals []inventory.Arrival, s traffic.Space, yield func(traffic.Space) bool) bool {
 	for _, a := range arrivals {
-		if c := a.client(s); !c.IsEmpty() && !yield(c) {
+		if c := a.Client(s); !c.IsEmpty() && !yield(c) {
 			return false
 		}
 	}
@@ -165,14 +165,14 @@ func ClientCoverage(t inventory.Trace, request traffic.Space, domain, applicatio
 			missing = missing.Subtract(in.Traffic(request.Service))
 		}
 	}
-	arrivals := arrivalsFor(t, request, domain)
+	arrivals := t.ArrivalsFor(request, domain)
 	for _, c := range t.Crossings {
 		for _, p := range c.Paths {
 			if p.Domain != domain || application != "" && p.Application != application {
 				continue
 			}
 			for _, a := range arrivals[c.Cluster] {
-				cover := a.client(p.Original)
+				cover := a.Client(p.Original)
 				if cover.IsEmpty() {
 					continue
 				}
@@ -183,28 +183,20 @@ func ClientCoverage(t inventory.Trace, request traffic.Space, domain, applicatio
 					cover.Dst = request.Dst
 				}
 				missing = missing.Subtract(cover)
-				changed[c.Cluster] = a.changedOn(changed[c.Cluster], &p, rules[c.Cluster], application)
+				changed[c.Cluster] = changedOn(a, changed[c.Cluster], &p, rules[c.Cluster], application)
 			}
 		}
 	}
 	return missing, changed
 }
 
-func (a arrival) client(s traffic.Space) traffic.Space {
-	s = s.Intersect(a.space)
-	for _, step := range slices.Backward(a.chain) {
-		s = step.Before(s)
-	}
-	return s
-}
-
-func (a arrival) changedOn(region traffic.Region, p *query.Path, rules []PlannedRule, app string) traffic.Region {
+func changedOn(a inventory.Arrival, region traffic.Region, p *query.Path, rules []PlannedRule, app string) traffic.Region {
 	for _, r := range rules {
 		if !r.matchesZones(p.From, p.To) || app != "" && len(r.Rule.Applications) > 0 && !slices.Contains(r.Rule.Applications, app) {
 			continue
 		}
 		for _, opened := range r.opens {
-			if client := a.client(p.OriginalPart(opened)); !client.IsEmpty() {
+			if client := a.Client(p.OriginalPart(opened)); !client.IsEmpty() {
 				region = region.Add(client)
 			}
 		}

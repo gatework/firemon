@@ -168,7 +168,7 @@ func TestLocate_HandsTranslatedTrafficOn(t *testing.T) {
 		want  query.Verdict
 	}{
 		{"core permits the translated server port", []firemon.SecurityRuleSpec{toServer}, query.VerdictAllowed},
-		{"core denies it by default", nil, query.VerdictPartial},
+		{"core denies it by default", nil, query.VerdictDenied},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
@@ -490,6 +490,25 @@ func TestUnknownSourceNATStopsAtGateway(t *testing.T) {
 					t.Fatalf("core received guessed packet: %s", p.Original)
 				}
 			}
+		}
+	}
+}
+
+func TestTranslatedClientPartition(t *testing.T) {
+	rule := firemon.SecurityRuleSpec{ID: "srv", From: []string{"transit"}, To: []string{"servers"}, Action: firemon.ActionPermit,
+		Source: []firemon.AddressRef{firemon.InlineAddress(firemon.HostEntry(netip.MustParseAddr("198.51.100.5")))}}
+	a := access.NewAnalyzer(natLab(t, rule))
+	for _, tc := range []struct {
+		source string
+		want   query.Verdict
+	}{
+		{"198.51.100.4/31", query.VerdictPartial},
+		{"198.51.100.5", query.VerdictAllowed},
+		{"198.51.100.4", query.VerdictDenied},
+	} {
+		r, err := a.Evaluate(t.Context(), request(tc.source, "203.0.113.10", "tcp/443"))
+		if err != nil || r.Verdict != tc.want {
+			t.Errorf("source %s: got %s, %v, want %s", tc.source, r.Verdict, err, tc.want)
 		}
 	}
 }

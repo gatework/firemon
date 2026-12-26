@@ -90,10 +90,10 @@ exit
 	if err != nil {
 		panic(err)
 	}
-	intent := design.ForScope(input.Scope())
+	intent := design.ForScope(input.BaseScope())
 	intent.Name, intent.Override = "REQ-22", true
 	analyzer := access.NewAnalyzer(set.Inventory)
-	current, err := analyzer.Evaluate(ctx, intent.Request(time.Time{}))
+	current, err := analyzer.EvaluateTargets(ctx, intent.Request(time.Time{}), input.Targets)
 	if err != nil {
 		panic(err)
 	}
@@ -105,7 +105,7 @@ exit
 	entry := nat.Mappings[0].Entries[0]
 	fmt.Println("outbound NAT", entry.RuleID, entry.Translated, "PAT", entry.PortTranslation)
 
-	proposal, err := analyzer.Plan(ctx, intent)
+	proposal, err := analyzer.PlanTargets(ctx, intent, input.Targets)
 	if err != nil {
 		panic(err)
 	}

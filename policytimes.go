@@ -90,8 +90,8 @@ func timeSources(loc *time.Location, want *Schedule, timed []*SecurityRule) []ti
 	}
 	for _, r := range timed {
 		src := timeSource{loc: cmpLoc(r.loc), schedule: r.schedule}
-		if r.spec.Window != (TimeWindow{}) {
-			src.windows = []TimeWindow{r.spec.Window}
+		if w := r.definition().Window; w != (TimeWindow{}) {
+			src.windows = []TimeWindow{w}
 		}
 		if src.schedule != nil {
 			if src.schedule.Unsupported != "" {

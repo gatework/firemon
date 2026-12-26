@@ -19,7 +19,7 @@ import (
 )
 
 func (o *options) cloudPlan(cmd *cobra.Command) error {
-	if err := cloudFlags(cmd, "plan-file", "script", "rollback-of", "journal", "verbose", "require-explicit", "src", "dst", "service", "description", "name"); err != nil {
+	if err := cloudFlags(cmd, "plan-file", "script", "rollback-of", "journal", "verbose", "require-explicit", "override-deny", "src", "dst", "service", "description", "name"); err != nil {
 		return err
 	}
 	ctx := cmd.Context()
@@ -260,7 +260,7 @@ func (o *options) readCloudOrder(cmd *cobra.Command, path string) (workflow.Clou
 }
 
 func cloudScopeFlags(cmd *cobra.Command) bool {
-	for _, f := range []string{"src", "dst", "service", "description", "name", "require-explicit"} {
+	for _, f := range []string{"src", "dst", "service", "description", "name", "require-explicit", "override-deny"} {
 		if cmd.Flags().Changed(f) {
 			return true
 		}
@@ -278,7 +278,8 @@ func (o *options) issueCloudPlan(cmd *cobra.Command) error {
 		return &usageError{errors.New("云策略设计需要 IP 地址和协议端口")}
 	}
 	explicit, _ := cmd.Flags().GetBool("require-explicit")
-	i := cloud.Intent{Source: in.Src.String(), Destination: in.Dst.String(), Service: in.Service.String(), Action: "accept", RequireExplicit: explicit, Description: cmp.Or(stringFlag(cmd, "description"), stringFlag(cmd, "name"))}
+	override, _ := cmd.Flags().GetBool("override-deny")
+	i := cloud.Intent{Source: in.Src.String(), Destination: in.Dst.String(), Service: in.Service.String(), Action: "accept", OverrideDeny: override, RequireExplicit: explicit, Description: cmp.Or(stringFlag(cmd, "description"), stringFlag(cmd, "name"))}
 	s, err := o.cloudRead(cmd)
 	if err != nil {
 		return err

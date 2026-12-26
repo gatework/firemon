@@ -20,7 +20,7 @@ func TestNewPublicationChangeScopeIsTheClientPacket(t *testing.T) {
 			ChangeScopes []access.Scope `json:"change_scopes"`
 		}
 	}
-	if err := json.Unmarshal(resultJSON(t, "search", out), &r); err != nil || code != cli.ExitNotAllowed || len(r.Firewalls) != 1 || len(r.Firewalls[0].ChangeScopes) != 1 {
+	if err := json.Unmarshal(resultJSON(t, "search", out), &r); err != nil || code != cli.ExitFindings || len(r.Firewalls) != 1 || len(r.Firewalls[0].ChangeScopes) != 1 {
 		t.Fatalf("exit %d, decode %v, %s", code, err, diag)
 	}
 	s := r.Firewalls[0].ChangeScopes[0]

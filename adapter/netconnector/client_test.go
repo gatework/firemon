@@ -75,17 +75,6 @@ func TestTargetManagementAddress(t *testing.T) {
 	}
 }
 
-func TestWithVersion(t *testing.T) {
-	t.Parallel()
-	info := "hostname: pa1\nip-address: 192.0.2.1\nsw-version: 10.2.4\nmodel: PA-3220\n"
-	if got := netconnector.WithVersion("set deviceconfig system hostname pa1\n", info); got != "sw-version: 10.2.4\nset deviceconfig system hostname pa1\n" {
-		t.Fatalf("got %q", got)
-	}
-	if got := netconnector.WithVersion("set x\n", "error: unknown command\n"); got != "set x\n" {
-		t.Fatalf("no version: got %q", got)
-	}
-}
-
 // A collected PAN-OS baseline, its precheck and its readback come through
 // separate public paths but observe the same software version and fingerprint.
 func TestClient_PANOSFingerprintAcrossSessions(t *testing.T) {
@@ -198,7 +187,7 @@ func TestClient_PANOSFingerprintAcrossSessions(t *testing.T) {
 	}
 }
 
-func TestClient_PANOSRejectsCandidateWithoutIsolation(t *testing.T) {
+func TestClient_PANOSRejectsMoveBeforeLocks(t *testing.T) {
 	t.Parallel()
 	const op = "\r\nadmin@fw(active)> "
 	const line = "set deviceconfig system hostname fw"
@@ -210,17 +199,25 @@ func TestClient_PANOSRejectsCandidateWithoutIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	opErr, closeErr := c.Open(t.Context(), func(ctx context.Context, s deploy.Session) error {
+	target := c.Device()
+	target.Name = "fw"
+	opErr, closeErr := c.OpenTarget(target)(t.Context(), func(ctx context.Context, s deploy.Session) error {
 		if err := s.Write(ctx, change.Command{Text: line}); err == nil {
 			t.Fatal("candidate line acknowledged without a device commit")
 		}
-		err := s.(deploy.CandidateSession).Commit(ctx, []string{line})
+		if err := s.Save(ctx); err == nil {
+			t.Fatal("saved a candidate outside its native transaction")
+		}
+		tx, err := s.(deploy.GuardedCandidateSession).LockCandidate(ctx, change.Commands(line, "move rulebase security rules web top"))
+		if tx != nil {
+			err = errors.Join(err, tx.Close(ctx))
+		}
 		if candidate, attempted, confirmed := s.CommitState(); !candidate || attempted || confirmed {
 			t.Fatalf("rejected commit reached the device: %t %t %t", candidate, attempted, confirmed)
 		}
 		return err
 	})
-	if closeErr != nil || !errors.Is(opErr, deploy.ErrCandidateIsolation) || failure.Primary(opErr) != failure.CodeUnsupported {
+	if closeErr != nil || failure.Reason(opErr) != "candidate_move_unsupported" || failure.Primary(opErr) != failure.CodeUnsupported {
 		t.Fatalf("commit result %v, close %v", opErr, closeErr)
 	}
 }

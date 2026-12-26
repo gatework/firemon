@@ -28,14 +28,14 @@ func TestSearch_Operations(t *testing.T) {
 		want   []string
 		absent string
 	}{
-		{"a rule placed before a deny carries its risk", []string{"search", "-v", "--src", "203.0.113.9", "--dst", "10.0.0.5", "--service", "tcp/80", "--override-deny"}, cli.ExitNotAllowed, []string{"风险："}, ""},
+		{"a rule placed before a deny carries its risk", []string{"search", "-v", "--src", "203.0.113.9", "--dst", "10.0.0.5", "--service", "tcp/80", "--override-deny"}, cli.ExitFindings, []string{"风险："}, ""},
 		{"temporary access expires on the device", []string{"search", "--src", "10.0.0.5", "--dst", "203.0.113.208", "--service", "tcp/80", "--until", "2026-12-31", "-vv"},
-			cli.ExitNotAllowed, []string{"expire-time 12/31/2026 23:59:00", "时间：有效期 至 2026-12-31"}, ""},
+			cli.ExitFindings, []string{"expire-time 12/31/2026 23:59:00", "时间：有效期 至 2026-12-31"}, ""},
 		{"an end in the past is refused", []string{"search", "--src", "10.0.0.5", "--dst", "203.0.113.208", "--service", "tcp/80", "--until", "2026-01-01"}, cli.ExitUsage, []string{"已经过去"}, ""},
 		{"markdown for a ticket", []string{"search", "--format", "markdown", "--src", "10.0.0.5,10.0.0.6", "--dst", "203.0.113.208", "--service", "tcp/80"},
-			cli.ExitNotAllowed, []string{"**结论**", "拟议变更", "回退命令："}, "| # | 源 | 目的 |"},
+			cli.ExitFindings, []string{"**结论**", "拟议变更", "回退命令：", "| # | 源 | 目的 |"}, ""},
 		{"batch tickets: summary, then each on the one before", []string{"search", "-v", "--file", batch},
-			cli.ExitNotAllowed, []string{"批量工单汇总（2 单）", "新增策略 T-1", "修改策略 11 T-1", "工单 T-1 执行后：需要变更", "lab-fw1(192.0.2.1)（CSV 第 2、3 行）"}, ""},
+			cli.ExitFindings, []string{"批量工单汇总（2 单）", "新增策略 T-1", "修改策略 11 T-1", "工单 T-1 执行后：需要变更", "lab-fw1(192.0.2.1)（CSV 第 2、3 行）"}, ""},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
@@ -73,7 +73,7 @@ func TestBatchPriorRuleEvidence(t *testing.T) {
 	base := []string{"search", "--file", path, fixtureDeviceConfig, hillstoneConf, "--timezone", "UTC"}
 	code, out, diag := run(t, "", append(base, "--json")...)
 	var results []batchTicketStatus
-	if code != cli.ExitNotAllowed || json.Unmarshal(resultJSON(t, "search", out), &results) != nil || len(results) != 6 {
+	if code != cli.ExitFindings || json.Unmarshal(resultJSON(t, "search", out), &results) != nil || len(results) != 6 {
 		t.Fatalf("exit %d: %s", code, diag)
 	}
 	for i, want := range [][]string{nil, {"A"}, {"A"}, {"A"}, {"A", "C"}, nil} {
@@ -86,7 +86,7 @@ func TestBatchPriorRuleEvidence(t *testing.T) {
 	}
 	for _, flags := range [][]string{nil, {"-v"}, {"--format", "markdown"}} {
 		code, text, _ := run(t, "", append(base, flags...)...)
-		if code != cli.ExitNotAllowed || strings.Count(text, "需先执行工单 A，执行后此申请已放通") < 4 ||
+		if code != cli.ExitFindings || strings.Count(text, "需先执行工单 A，执行后此申请已放通") < 4 ||
 			strings.Count(text, "需先执行工单 A、C，执行后此申请已放通") < 2 {
 			t.Errorf("%v: prior changes missing from the summary or ticket detail", flags)
 		}
@@ -112,7 +112,7 @@ func TestBatchPriorPublication(t *testing.T) {
 	code, out, diag := run(t, "", "search", "--file", path, fixtureDeviceConfig, hillstoneConf, "--nat", "dnat",
 		"--nat-ip", "198.51.100.82", "--nat-port", "9000", "--json")
 	var tickets []batchTicketStatus
-	if code != cli.ExitNotAllowed || json.Unmarshal(resultJSON(t, "search", out), &tickets) != nil || len(tickets) != 2 ||
+	if code != cli.ExitFindings || json.Unmarshal(resultJSON(t, "search", out), &tickets) != nil || len(tickets) != 2 ||
 		tickets[1].Report.Status != "full-match" || !slices.Equal(tickets[1].DependsOn, []string{"A"}) {
 		t.Fatalf("second ticket should use the first ticket's NAT: exit %d, %v, %s", code, tickets, diag)
 	}
@@ -214,7 +214,7 @@ func TestSearch_MixedSourceOutputLevels(t *testing.T) {
 			Scripts []struct{ Commands, Rollback []string }
 		}
 	}
-	if err := json.Unmarshal(resultJSON(t, "search", out), &ticket); err != nil || code != cli.ExitNotAllowed || len(ticket.Firewalls) != 1 || len(ticket.Firewalls[0].Scripts) != 1 || len(ticket.Firewalls[0].Rules) != 2 {
+	if err := json.Unmarshal(resultJSON(t, "search", out), &ticket); err != nil || code != cli.ExitFindings || len(ticket.Firewalls) != 1 || len(ticket.Firewalls[0].Scripts) != 1 || len(ticket.Firewalls[0].Rules) != 2 {
 		t.Fatalf("missing raw ticket evidence: %v %s", err, diag)
 	}
 	device := ticket.Firewalls[0]
@@ -222,7 +222,7 @@ func TestSearch_MixedSourceOutputLevels(t *testing.T) {
 	for _, format := range []string{"text", "markdown"} {
 		for _, detail := range [][]string{nil, {"-v"}, {"-vv"}} {
 			code, out, diag := run(t, "", slices.Concat(args, []string{"--format", format}, detail)...)
-			if code != cli.ExitNotAllowed {
+			if code != cli.ExitFindings {
 				t.Fatalf("%s %v: exit %d: %s", format, detail, code, diag)
 			}
 			values := []string{"结论", "192.0.2.7", "block-bad", "web-in", "REQ-MIXED"}
@@ -396,7 +396,7 @@ func TestSearch_CurrentPermitWithWiderRequest(t *testing.T) {
 	for _, scope := range [][]string{request, slices.Concat(request, []string{"--until", "2026-11-19"}), {"--file", csv}} {
 		for _, opts := range [][]string{nil, {"-v"}, {"--format", "markdown"}, {"--format", "markdown", "-v"}, {"--json"}} {
 			code, out, diag := run(t, "", slices.Concat(cfg, scope, opts)...)
-			if code != cli.ExitNotAllowed {
+			if code != cli.ExitFindings {
 				t.Fatalf("%v %v: exit %d, expected verified change: %s%s", scope, opts, code, out, diag)
 			}
 			if slices.Contains(opts, "--json") {
@@ -442,7 +442,7 @@ func TestSnapshotDeadlineUsesRecordedZone(t *testing.T) {
 	} {
 		args := append([]string{"search", "-vv", "--src", "10.0.0.5", "--dst", "203.0.113.208", "--service", "tcp/80", "--until", tc.until}, source...)
 		code, out, diag := runEnv(t, env, "", args...)
-		if code != cli.ExitNotAllowed || !strings.Contains(out, "expire-time "+tc.want) {
+		if code != cli.ExitFindings || !strings.Contains(out, "expire-time "+tc.want) {
 			t.Errorf("--until %s: exit %d %s%s", tc.until, code, out, diag)
 		}
 	}
@@ -484,10 +484,10 @@ func TestSearchAccessAndChangeViews(t *testing.T) {
 				flags = append(flags, "--override-deny")
 			}
 			code, out, diag := run(t, "", slices.Concat(args, flags)...)
-			if code != cli.ExitNotAllowed || diag != "" {
+			if code != cli.ExitFindings || diag != "" {
 				t.Fatalf("%s access=%t: %d %s", format, access, code, diag)
 			}
-			for _, device := range []string{"lab-pa1", "block-bad", "变更命令：", "回退命令："} {
+			for _, device := range []string{"变更命令：", "回退命令："} {
 				if strings.Contains(out, device) == access {
 					t.Errorf("%s access=%t: wrong visibility of %q\n%s", format, access, device, out)
 				}
@@ -495,13 +495,13 @@ func TestSearchAccessAndChangeViews(t *testing.T) {
 			if !strings.Contains(out, "203.0.113.9") {
 				t.Errorf("%s access=%t: missing requested source", format, access)
 			}
-			for _, flow := range []string{"明确拒绝", "访问判定"} {
-				if strings.Contains(out, flow) != access {
+			for _, flow := range []string{"lab-pa1", "block-bad", "明确拒绝", "访问判定"} {
+				if !strings.Contains(out, flow) {
 					t.Errorf("%s access=%t: wrong visibility of %q\n%s", format, access, flow, out)
 				}
 			}
 			for _, original := range []string{"set rulebase security rules block-bad source ", "set rulebase security rules web-in action allow"} {
-				if strings.Contains(out, original) == access {
+				if strings.Count(out, original) != 1 {
 					t.Errorf("%s access=%t: wrong visibility of original %q\n%s", format, access, original, out)
 				}
 			}

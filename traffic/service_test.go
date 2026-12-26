@@ -43,7 +43,7 @@ func TestParseServiceSet_RoundTrip(t *testing.T) {
 
 func TestParseServiceSet_Rejects(t *testing.T) {
 	t.Parallel()
-	for _, in := range []string{"", "tcp/70000", "tcp/90-80", "foo", "89/1", "icmp/300"} {
+	for _, in := range []string{"", "tcp/70000", "tcp/90-80", "foo", "89/1", "icmp/300", "tcp/", "6/", "udp/53,icmp/"} {
 		if _, err := traffic.ParseServiceSet(in); !errors.Is(err, traffic.ErrInvalidService) {
 			t.Errorf("%q: got %v, want ErrInvalidService", in, err)
 		}

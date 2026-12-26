@@ -112,7 +112,13 @@ func (d *device) open(ctx context.Context, run func(context.Context, deploy.Sess
 }
 
 // journal keeps every execution record in memory.
+func newJournal(t *testing.T) *journal {
+	t.Helper()
+	return &journal{Executions: historyFor(t, t.TempDir())}
+}
+
 type journal struct {
+	*filestore.Executions
 	failFirstIntent        bool
 	failAfterSave          bool
 	failReadbackCheckpoint bool
@@ -188,7 +194,7 @@ func TestDeployer_Deploy(t *testing.T) {
 	text := fixture(t)
 	p, commands := planFor(t, text)
 	dev := &device{text: text}
-	j := &journal{}
+	j := newJournal(t)
 	writer := deploy.WriterFunc(func(p *design.Plan) (change.Script, error) {
 		script, err := fixed(commands).Script(p)
 		if err == nil {
@@ -216,7 +222,7 @@ func TestDeployer_PersistsCloseFailure(t *testing.T) {
 	text := fixture(t)
 	p, commands := planFor(t, text)
 	dev := &device{text: text}
-	j := &journal{}
+	j := newJournal(t)
 	_, review := sealedAccess(t, text, p, labDevice, false)
 	closeErr := errors.New("session close failed")
 	open := func(ctx context.Context, run func(context.Context, deploy.Session) error) (error, error) {
@@ -243,7 +249,7 @@ func TestDeployer_RefusesDrift(t *testing.T) {
 	text := fixture(t)
 	p, commands := planFor(t, text)
 	dev := &device{text: text + "address \"late\"\n  ip 192.0.2.1/32\nexit\n"}
-	d := deploy.New(dev.open, deploy.Options{Guard: testGuard(t), Writer: fixed(commands), Journal: &journal{}, Now: func() time.Time { return now }})
+	d := deploy.New(dev.open, deploy.Options{Guard: testGuard(t), Writer: fixed(commands), Journal: newJournal(t), Now: func() time.Time { return now }})
 	_, err := d.Deploy(t.Context(), approved(t, p, labDevice, fixed(commands)))
 	if !errors.Is(err, deploy.ErrDrift) || len(dev.writes) != 0 {
 		t.Fatalf("err %v writes %d", err, len(dev.writes))
@@ -255,7 +261,7 @@ func TestDeployer_StopsOnRejectedCommand(t *testing.T) {
 	text := fixture(t)
 	p, commands := planFor(t, text)
 	dev := &device{text: text, failOn: commands[2]}
-	d := deploy.New(dev.open, deploy.Options{Guard: testGuard(t), Writer: fixed(commands), Journal: &journal{}, Now: func() time.Time { return now }})
+	d := deploy.New(dev.open, deploy.Options{Guard: testGuard(t), Writer: fixed(commands), Journal: newJournal(t), Now: func() time.Time { return now }})
 	receipt, err := d.Deploy(t.Context(), approved(t, p, labDevice, fixed(commands)))
 	if err == nil || receipt.Record.Status == apply.StatusVerified || len(dev.writes) != 2 {
 		t.Fatalf("err %v status %s writes %d", err, receipt.Record.Status, len(dev.writes))
@@ -269,7 +275,7 @@ func TestD7_UnexpectedReadbackFails(t *testing.T) {
 	text := fixture(t)
 	p, commands := planFor(t, text)
 	dev := &device{text: text, extra: "address \"device-added\"\n  ip 192.0.2.77/32\nexit\n"}
-	d := deploy.New(dev.open, deploy.Options{Guard: testGuard(t), Writer: fixed(commands), Journal: &journal{}, Now: func() time.Time { return now }})
+	d := deploy.New(dev.open, deploy.Options{Guard: testGuard(t), Writer: fixed(commands), Journal: newJournal(t), Now: func() time.Time { return now }})
 	_, err := d.Deploy(t.Context(), approved(t, p, labDevice, fixed(commands)))
 	if !errors.Is(err, deploy.ErrUnexpectedReadback) {
 		t.Fatalf("got %v", err)
@@ -316,7 +322,7 @@ func TestDeployer_ReviewedWireAndBaseline(t *testing.T) {
 				t.Fatal("opened a device for an unreviewed script or baseline")
 				return nil, nil
 			}
-			d := deploy.New(open, deploy.Options{Guard: testGuard(t), Writer: writer, Journal: &journal{}})
+			d := deploy.New(open, deploy.Options{Guard: testGuard(t), Writer: writer, Journal: newJournal(t)})
 			if _, err := d.Deploy(t.Context(), deploy.Request{Device: labDevice, Plan: &p, Review: review, Confirm: review.Digest()}); !errors.Is(err, deploy.ErrReviewMismatch) {
 				t.Fatalf("got %v", err)
 			}
@@ -329,7 +335,7 @@ func TestDeployer_RefreshAfterDeviceAcknowledgement(t *testing.T) {
 	text := fixture(t)
 	p, commands := planFor(t, text)
 	dev := &device{text: text}
-	d := deploy.New(dev.open, deploy.Options{Guard: testGuard(t), Writer: fixed(commands), Journal: &journal{failAfterSave: true}, Now: func() time.Time { return now }})
+	d := deploy.New(dev.open, deploy.Options{Guard: testGuard(t), Writer: fixed(commands), Journal: &journal{Executions: historyFor(t, t.TempDir()), failAfterSave: true}, Now: func() time.Time { return now }})
 	refreshed := 0
 	req := approved(t, p, labDevice, fixed(commands))
 	req.Publication = &deploy.Publication{Name: "edge", Snapshot: func(context.Context, *firemon.Firewall, string, time.Time, deploy.Phase) error {
@@ -371,7 +377,7 @@ func TestDeployer_PublishesVerifiedRunningState(t *testing.T) {
 				dev.beforeSave = func(context.Context) { cancel() }
 				dev.saveErr = context.Canceled
 			}
-			j := &journal{failReadbackCheckpoint: tc.name == "lost verification checkpoint"}
+			j := &journal{Executions: historyFor(t, t.TempDir()), failReadbackCheckpoint: tc.name == "lost verification checkpoint"}
 			_, review := sealedAccess(t, start, p, labDevice, false)
 			d := deploy.New(dev.open, deploy.Options{Guard: testGuard(t), Writer: fixed(cmds), Journal: j, Now: func() time.Time { return now }})
 			seen := 0
@@ -407,6 +413,9 @@ func TestDeployer_PublishesVerifiedRunningState(t *testing.T) {
 				t.Fatalf("incomplete publication: %+v, %v, destinations=%d marks=%d", r, err, seen, marks)
 			}
 			previous, repeatErr := d.Deploy(t.Context(), req)
+			if tc.save == deploy.Confirmed && (r.Record.Status != apply.StatusVerified || previous.Record.Status != apply.StatusVerified || errors.Is(repeatErr, deploy.ErrUnconfirmedExecution)) {
+				t.Fatalf("local publication failure obscured verified physical execution: %+v, %v", previous, repeatErr)
+			}
 			if repeatErr == nil || !previous.Previous || len(dev.writes) != len(cmds) || seen != 2 || marks != 1 ||
 				errors.Is(repeatErr, deploy.ErrArchive) != (tc.archive == deploy.Failed) ||
 				errors.Is(repeatErr, deploy.ErrSnapshot) != (tc.snapshot == deploy.Failed) {
@@ -445,12 +454,12 @@ func TestDeployer_ReceiptsAcrossInvocations(t *testing.T) {
 			}
 			dir := t.TempDir()
 			guard := testGuard(t)
-			run := func() (deploy.Receipt, error) {
+			run := func() (deploy.Attempt, error) {
 				j, err := filestore.OpenExecutions(nboot.VersionedDir(dir))
 				if err != nil {
 					t.Fatal(err)
 				}
-				t.Cleanup(func() { _ = j.Close() })
+				defer j.Close()
 				d := deploy.New(dev.open, deploy.Options{Guard: guard, Writer: fixed(commands), Journal: j, Now: func() time.Time { return now }})
 				return d.Deploy(t.Context(), deploy.Request{Plan: plan, Device: labDevice, Review: review, Confirm: review.Digest(),
 					Publication: &deploy.Publication{Name: "edge", Snapshot: func(_ context.Context, fw *firemon.Firewall, raw string, at time.Time, persistence deploy.Phase) error {
@@ -510,7 +519,7 @@ func TestDeployer_BindsPhysicalTargetAndRole(t *testing.T) {
 				dev.identity = target
 				dev.identity.Mgmt = netip.MustParseAddr("192.0.2.3")
 			}
-			d := deploy.New(dev.open, deploy.Options{Writer: fixed(commands), Journal: &journal{}, Guard: testGuard(t), Now: func() time.Time { return now }})
+			d := deploy.New(dev.open, deploy.Options{Writer: fixed(commands), Journal: newJournal(t), Guard: testGuard(t), Now: func() time.Time { return now }})
 			r, err := d.Deploy(t.Context(), deploy.Request{Device: target, Plan: plan, Review: review, Confirm: review.Digest()})
 			if tt.name == "active" {
 				if err != nil || dev.saves != 1 || r.ReviewDigest != review.Digest() || r.Role != firemon.HARoleActive {
@@ -538,7 +547,7 @@ func TestDeployer_HoldsLeaseDuringSave(t *testing.T) {
 		case <-release:
 		}
 	}}
-	d := deploy.New(dev.open, deploy.Options{Guard: guard, Journal: &journal{}, Writer: fixed(cmds), Now: func() time.Time { return now }})
+	d := deploy.New(dev.open, deploy.Options{Guard: guard, Journal: newJournal(t), Writer: fixed(cmds), Now: func() time.Time { return now }})
 	req := approved(t, plan, labDevice, fixed(cmds))
 	done := make(chan error, 1)
 	go func() { _, err := d.Deploy(t.Context(), req); done <- err }()
@@ -549,7 +558,9 @@ func TestDeployer_HoldsLeaseDuringSave(t *testing.T) {
 	case <-t.Context().Done():
 		t.Fatal("save did not start")
 	}
-	_, err := d.Deploy(t.Context(), req)
+	// An independent journal must still contend for the physical lease.
+	other := deploy.New(dev.open, deploy.Options{Guard: guard, Journal: newJournal(t), Writer: fixed(cmds), Now: func() time.Time { return now }})
+	_, err := other.Deploy(t.Context(), req)
 	close(release)
 	if !errors.Is(err, lease.ErrHeld) {
 		t.Errorf("concurrent save: %v", err)
@@ -595,15 +606,20 @@ func TestDeployer_JournalFailureBeforeFirstWrite(t *testing.T) {
 	text := fixture(t)
 	p, cmds := planFor(t, text)
 	dev := &device{text: text}
-	j := &journal{failFirstIntent: true}
+	j := &journal{Executions: historyFor(t, t.TempDir()), failFirstIntent: true}
 	d := deploy.New(dev.open, deploy.Options{Writer: fixed(cmds), Journal: j, Guard: testGuard(t), Now: func() time.Time { return now }})
 	req := approved(t, p, labDevice, fixed(cmds))
+	var publications int
+	req.Publication = &deploy.Publication{Begin: func(context.Context, *firemon.Firewall, string, time.Time, time.Time) error {
+		publications++
+		return nil
+	}}
 	r, err := d.Deploy(t.Context(), req)
-	if err == nil || r.Writes != deploy.Skipped || r.Record.Sent() || dev.saves != 0 || len(dev.writes) != 0 {
-		t.Fatalf("first attempt %+v, writes %d, error %v", r, len(dev.writes), err)
+	if err == nil || r.Writes != deploy.Skipped || r.Record.Sent() || dev.saves != 0 || len(dev.writes) != 0 || publications != 0 {
+		t.Fatalf("first attempt: phase %s, publications %d, writes %d, error %v", r.Writes, publications, len(dev.writes), err)
 	}
 	r, err = d.Deploy(t.Context(), req)
-	if err != nil || r.Previous || r.Persistence != deploy.Confirmed || dev.saves != 1 {
+	if err != nil || r.Previous || r.Persistence != deploy.Confirmed || dev.saves != 1 || publications != 1 {
 		t.Fatalf("retry of unsent intent: %+v, %v", r, err)
 	}
 }
@@ -613,7 +629,7 @@ func TestDeployer_LiveHARequiresActive(t *testing.T) {
 	text := fixture(t) + "\nha cluster 1\nexit\n"
 	plan, cmds := planFor(t, text)
 	dev := &device{text: text}
-	d := deploy.New(dev.open, deploy.Options{Writer: fixed(cmds), Journal: &journal{}, Guard: testGuard(t), Now: func() time.Time { return now }})
+	d := deploy.New(dev.open, deploy.Options{Writer: fixed(cmds), Journal: newJournal(t), Guard: testGuard(t), Now: func() time.Time { return now }})
 	_, err := d.Deploy(t.Context(), approved(t, plan, labDevice, fixed(cmds)))
 	if err == nil || len(dev.writes) != 0 || dev.saves != 0 {
 		t.Fatalf("unconfirmed HA member: %d writes, %d saves, %v", len(dev.writes), dev.saves, err)
@@ -625,7 +641,7 @@ func TestDeployer_HAFailoverBeforeSave(t *testing.T) {
 	text := fixture(t) + "\nha cluster 1\nexit\n"
 	plan, cmds := planFor(t, text)
 	dev := &device{text: text, role: firemon.HARoleActive, readbackRole: firemon.HARoleStandby}
-	d := deploy.New(dev.open, deploy.Options{Writer: fixed(cmds), Journal: &journal{}, Guard: testGuard(t)})
+	d := deploy.New(dev.open, deploy.Options{Writer: fixed(cmds), Journal: newJournal(t), Guard: testGuard(t)})
 	req := approved(t, plan, labDevice, fixed(cmds))
 	r, err := d.Deploy(t.Context(), req)
 	if err == nil || dev.saves != 0 || r.Role != firemon.HARoleStandby || r.Readback != deploy.Confirmed || r.Persistence != deploy.Skipped {
@@ -644,7 +660,7 @@ func TestDeployer_ChecksPlatformOfTheReadback(t *testing.T) {
 	target := labDevice
 	target.Platform = firemon.VendorPaloAlto.PlatformKey()
 	dev := &device{text: text, identity: target}
-	d := deploy.New(dev.open, deploy.Options{Writer: fixed(cmds), Journal: &journal{}, Guard: testGuard(t)})
+	d := deploy.New(dev.open, deploy.Options{Writer: fixed(cmds), Journal: newJournal(t), Guard: testGuard(t)})
 	r, err := d.Deploy(t.Context(), approved(t, plan, target, fixed(cmds)))
 	if err == nil || r.Record.Sent() || len(dev.writes) != 0 || dev.saves != 0 {
 		t.Errorf("sent StoneOS instructions to a session claiming PAN-OS: writes %d, saves %d, error %v", len(dev.writes), dev.saves, err)
@@ -730,7 +746,7 @@ func TestDeployerChecksPolicyNamespace(t *testing.T) {
 		return f(ctx, s), nil
 	}
 	writer := fixed([]string{"set address web ip-netmask 192.0.2.20", "commit"})
-	d := deploy.New(open, deploy.Options{Writer: writer, Journal: &journal{}, Guard: testGuard(t)})
+	d := deploy.New(open, deploy.Options{Writer: writer, Journal: newJournal(t), Guard: testGuard(t)})
 	r, err := d.Deploy(t.Context(), approved(t, bp.Plan, target, writer))
 	if failure.Primary(err) != failure.CodeInvalid || r.Record.Stage != apply.StagePrecheck || r.Record.Sent() || len(s.writes) != 0 || s.saves != 0 {
 		t.Fatalf("non-default scope reached device changes: writes %d, saves %d, error %v", len(s.writes), s.saves, err)

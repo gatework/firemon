@@ -1,6 +1,7 @@
 package deploy
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -66,6 +67,7 @@ type Options struct {
 
 // Deployer applies plans through one opener.
 type Deployer struct {
+	prepare Prepare
 	open    Opener
 	write   Writer
 	journal Executions
@@ -82,7 +84,33 @@ func New(open Opener, opts Options) *Deployer {
 	return &Deployer{open: open, write: opts.Writer, journal: opts.Journal, now: now, guard: opts.Guard}
 }
 
-// Request is one deployment.
+// Preparation supplies the live resources of a stored approval. Its device
+// and review remain fixed by the original Request.
+type Preparation struct {
+	Plan        *design.Plan
+	Open        Opener
+	Guard       Guard
+	Writer      Writer
+	Publication *Publication
+	Unversioned bool
+	LiveVersion string
+}
+
+// Prepare resolves a stored model and connection only after the physical
+// history check. The replay time is the original review time for verification.
+type Prepare func(ctx context.Context, at time.Time) (Preparation, error)
+
+// NewDeferred uses the same journal and safety checks as New for a plan
+// that must be replayed at invocation time. A previously settled request
+// can be answered before loading credentials or fetching a portable model.
+func NewDeferred(journal Executions, now func() time.Time, prepare Prepare) *Deployer {
+	d := New(nil, Options{Journal: journal, Now: now})
+	d.prepare = prepare
+	return d
+}
+
+// Request binds one approved change to the authorized inventory identity.
+// For NewDeferred the preparation supplies the plan and observation settings.
 type Request struct {
 	Plan   *design.Plan
 	Device device.Device
@@ -90,8 +118,8 @@ type Request struct {
 	// Confirm is the digest explicitly authorized by the caller for this write.
 	Confirm     evidence.Digest
 	Publication *Publication
-	// UnversionedPAN permits a set-format baseline without system metadata.
-	UnversionedPAN bool
+	// Unversioned permits a set-format baseline without system metadata.
+	Unversioned bool
 	// LiveVersion pins a software version observed while loading a portable baseline.
 	LiveVersion string
 }
@@ -113,22 +141,14 @@ func CheckPlan(plan *design.Plan) error {
 	return ErrNothingToDeploy
 }
 
-// Deploy applies req in one session. The error is nil only when the
-// readback verified.
-func (d *Deployer) Deploy(ctx context.Context, req Request) (Receipt, error) {
+func (d *Deployer) apply(ctx context.Context, req Request) (Receipt, error) {
 	if err := CheckPlan(req.Plan); err != nil {
 		return Receipt{}, err
 	}
-	if req.Review == nil || !req.Confirm.Valid() || req.Confirm != req.Review.Digest() {
-		return Receipt{}, ErrReviewMismatch
-	}
-	if d.journal == nil || d.write == nil || d.open == nil {
-		return Receipt{}, errors.New("deploy: opener, journal and writer required")
+	if d.write == nil || d.open == nil {
+		return Receipt{}, errors.New("deploy: opener and writer required")
 	}
 	req.Device = normalizeTarget(req.Device)
-	if err := req.Device.Validate(); err != nil || req.Device.Platform == "" {
-		return Receipt{}, fmt.Errorf("deploy: target device needs an identity, address and platform: %w", errors.Join(err, failure.New(failure.CodeInvalid, "device")))
-	}
 	script, err := d.write.Script(req.Plan)
 	if err != nil {
 		return Receipt{}, fmt.Errorf("deploy: render: %w", err)
@@ -156,7 +176,7 @@ func (d *Deployer) Deploy(ctx context.Context, req Request) (Receipt, error) {
 
 func (d *Deployer) execute(ctx context.Context, req Request, p *checkedPlan) (Receipt, error) {
 	id := apply.Identity{PlanID: p.meta.ID, Device: p.target.Clone(), PlanDigest: p.digest, Baseline: p.Baseline()}
-	if prev, found, err := previous(ctx, d.journal, id, p.reviewDigest, p.commands, p.expected); found || err != nil {
+	if prev, found, err := previous(ctx, d.journal, id, p.reviewDigest, p.commands, p.expected, p.profile); found || err != nil {
 		return prev, err
 	}
 	r := Receipt{
@@ -167,7 +187,7 @@ func (d *Deployer) execute(ctx context.Context, req Request, p *checkedPlan) (Re
 		r.SnapshotName, r.Environment, r.Archive = pub.Name, pub.Environment, Skipped
 	}
 	journal := d.journal.Execution(p.meta.ID, p.target.ID)
-	p.nativeCommit = p.target.Platform == firemon.VendorPaloAlto.PlatformKey()
+	p.nativeCommit = p.profile.CandidateBoundary != ""
 	step := &progress{store: d.journal, journal: journal, receipt: &r, plan: p, publication: req.Publication}
 	attempt, err := apply.Begin(ctx, apply.Request[*firemon.Firewall]{Mode: apply.ModeExecute, Plan: p, Journal: step, Now: d.now})
 	if err != nil {
@@ -191,7 +211,7 @@ func (d *Deployer) execute(ctx context.Context, req Request, p *checkedPlan) (Re
 	r.Settled = true
 	r.Record, err = attempt.Finalize(ctx, stage, opErr, closeErr)
 	r.ReportUnconfirmed = r.ReportUnconfirmed || r.Record.Unconfirmed
-	return r, err
+	return r, errors.Join(err, step.publicationErr)
 }
 
 func (d *Deployer) runSession(ctx context.Context, req Request, step *progress, attempt *apply.Attempt[*firemon.Firewall]) (runErr error) {
@@ -204,46 +224,31 @@ func (d *Deployer) runSession(ctx context.Context, req Request, step *progress, 
 		return step.active(ctx, req.Device, p.requireActive)
 	}
 	p.verifyResult = func(fw *firemon.Firewall) error { return p.plan.VerifyResultContext(ctx, fw, p.now()) }
-	transport, err := p.transport(step.session, req.UnversionedPAN, r)
+	transport, err := p.transport(step.session, req.Unversioned, r)
 	if err != nil {
 		return err
 	}
 	step.transport = transport
 	defer func() {
+		if r.CandidateBatch {
+			r.CandidateIssue = cmp.Or(transport.candidateIssue, failure.Reason(runErr))
+		}
 		if err := transport.closeCandidate(ctx); err != nil {
 			r.ReportUnconfirmed = true
+			r.CandidateIssue = failure.Reason(err)
 			runErr = errors.Join(runErr, err)
 		}
 	}()
 	if transport.candidateBody != nil {
+		if err := step.active(ctx, req.Device, p.requireActive); err != nil {
+			return err
+		}
 		if err := p.guardCandidate(ctx, transport); err != nil {
 			return err
 		}
 	}
 	rec, err := attempt.Execute(ctx, transport)
-	r.Record = rec
-	if !rec.Sent() {
-		r.Writes = Skipped
-		if r.CandidateBatch {
-			r.Persistence = Skipped
-		}
-	} else if rec.Pending != nil {
-		r.Writes = Unconfirmed
-		if r.CandidateBatch {
-			_, attempted, committed := step.session.CommitState()
-			switch {
-			case !attempted:
-				r.Writes, r.Persistence = Skipped, Skipped
-			case committed:
-				r.Writes, r.Persistence = Confirmed, Confirmed
-			default:
-				r.Persistence = Unconfirmed
-			}
-		}
-	}
-	if rec.Stage == apply.StageVerify {
-		r.Readback = Unconfirmed
-	}
+	step.recordResult(rec)
 	if p.verified == transport.normalized {
 		p.observed = transport.raw
 	}
@@ -264,7 +269,35 @@ func (d *Deployer) runSession(ctx context.Context, req Request, step *progress, 
 	}
 	// The verified running state is observed independently of a startup
 	// save or the local journal checkpoint. Publish it even if either failed.
-	return errors.Join(err, step.publish(ctx, r.Persistence))
+	step.publicationErr = step.publish(ctx, r.Persistence)
+	return errors.Join(err, step.checkpointErr)
+}
+
+func (p *progress) recordResult(rec apply.Record) {
+	r := p.receipt
+	r.Record = rec
+	if !rec.Sent() {
+		r.Writes = Skipped
+		if r.CandidateBatch {
+			r.Persistence = Skipped
+		}
+	} else if rec.Pending != nil {
+		r.Writes = Unconfirmed
+		if r.CandidateBatch {
+			_, attempted, committed := p.session.CommitState()
+			switch {
+			case !attempted:
+				r.Writes, r.Persistence = Skipped, Skipped
+			case committed:
+				r.Writes, r.Persistence = Confirmed, Confirmed
+			default:
+				r.Persistence = Unconfirmed
+			}
+		}
+	}
+	if rec.Stage == apply.StageVerify {
+		r.Readback = Unconfirmed
+	}
 }
 
 // checkedPlan adapts a design plan to apply.Plan.
@@ -280,6 +313,7 @@ type checkedPlan struct {
 	digest        evidence.Digest
 	reviewDigest  evidence.Digest
 	nativeCommit  bool
+	profile       firemon.DeploymentProfile
 	requireActive bool
 	now           func() time.Time
 	checkTarget   func(*firemon.Firewall, bool) error
@@ -295,7 +329,8 @@ func newCheckedPlan(req Request, script change.Script, now func() time.Time) (*c
 	if review := req.Review; review != nil {
 		target, original := normalizeTarget(review.Target()), review.Script()
 		p.reviewDigest, p.requireActive = review.Digest(), review.RequireActive()
-		if target.ID != p.target.ID || target.Mgmt != p.target.Mgmt || target.Platform != p.target.Platform ||
+		p.profile = review.DeploymentProfile()
+		if target.ID != p.target.ID || target.Mgmt != p.target.Mgmt || target.Platform != p.target.Platform || p.profile.Platform != target.Platform ||
 			!p.reviewDigest.Valid() || review.Baseline() != p.Baseline() || !p.expected.Valid() || review.Expected() != p.expected ||
 			!slices.Equal(original.Commands, script.Commands) || !slices.Equal(original.Rollback, script.Rollback) {
 			return nil, ErrReviewMismatch

@@ -342,7 +342,10 @@ func parseServiceItem(item string) (ServiceSet, error) {
 	if strings.EqualFold(item, "any") {
 		return AnyService(), nil
 	}
-	head, rest, _ := strings.Cut(item, "/")
+	head, rest, separated := strings.Cut(item, "/")
+	if separated && rest == "" {
+		return ServiceSet{}, fmt.Errorf("%w: missing service after slash", ErrInvalidService)
+	}
 	if strings.EqualFold(head, "ip") {
 		return parseProtocolRange(rest)
 	}

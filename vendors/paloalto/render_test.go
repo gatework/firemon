@@ -10,6 +10,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 
 	"github.com/gatework/firemon"
+	"github.com/gatework/firemon/converge"
 	"github.com/gatework/firemon/design"
 	"github.com/gatework/firemon/query"
 	"github.com/gatework/firemon/traffic"
@@ -99,5 +100,110 @@ func TestRenderer_Groups(t *testing.T) {
 	want := []string{`set address-group g static [ a "b c" ]`, "set service-group s members [ x ]"}
 	if strings.Join(s.Commands, "\n") != strings.Join(want, "\n") || s.Rollback[0] != "delete service-group s" {
 		t.Fatalf("got %q / %q", s.Commands, s.Rollback)
+	}
+}
+
+func TestRenderer_DenyResponse(t *testing.T) {
+	t.Parallel()
+	seen := map[string]string{}
+	const base = "set rulebase security rules block action "
+	for _, action := range []string{"deny", "drop", "reset-client", "reset-server", "reset-both"} {
+		cfg, fw := compileSet(t, base+action+"\n")
+		r, ok := fw.Rule("block")
+		if !ok || r.Action() != firemon.ActionDeny || !r.Decidable() {
+			t.Fatalf("unexpected policy decision for %s", action)
+		}
+		if prev := seen[fw.Fingerprint()]; prev != "" {
+			t.Errorf("%s and %s share a fingerprint", action, prev)
+		}
+		seen[fw.Fingerprint()] = action
+		p := &design.Plan{Changes: []design.Change{design.DeleteRule{Rule: cfg.Rules[0]}}}
+		s, err := paloalto.Renderer{}.Render(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		text := strings.Join(s.Rollback, "\n") + "\n"
+		_, restored := compileSet(t, text)
+		if !strings.Contains(text, base+action+"\n") || restored.Fingerprint() != fw.Fingerprint() {
+			t.Errorf("rollback lost %s: %v", action, s.Rollback)
+		}
+	}
+}
+
+func TestParse_DefaultDenyResponse(t *testing.T) {
+	t.Parallel()
+	for _, zone := range []string{"interzone", "intrazone"} {
+		prefix := "set rulebase default-security-rules rules " + zone + "-default action "
+		_, deny := compileSet(t, prefix+"deny\n")
+		_, drop := compileSet(t, prefix+"drop\n")
+		if deny.Fingerprint() == drop.Fingerprint() {
+			t.Errorf("%s default denial response missing from fingerprint", zone)
+		}
+		_, unknown := compileSet(t, prefix+"unsupported\n")
+		if len(unknown.EvaluationGaps()) == 0 {
+			t.Errorf("%s default action could not be evaluated", zone)
+		}
+	}
+}
+
+func TestRenderer_UnknownAction(t *testing.T) {
+	t.Parallel()
+	cfg, fw := compileSet(t, "set rulebase security rules block action unsupported\n")
+	r, ok := fw.Rule("block")
+	if !ok || r.Ignored() || r.Decidable() {
+		t.Fatal("unknown actions must remain possible matches")
+	}
+	p := &design.Plan{Changes: []design.Change{design.DeleteRule{Rule: cfg.Rules[0]}}}
+	if s, err := (paloalto.Renderer{}).Render(p); err == nil || len(s.Commands) != 0 {
+		t.Fatal("unrestorable rule was deleted")
+	}
+}
+
+func TestRenderer_CleanupDenyResponses(t *testing.T) {
+	t.Parallel()
+	const first = "set rulebase security rules first source 192.0.2.1\nset rulebase security rules first action reset-client\n"
+	const last = "set rulebase security rules last source 192.0.2.2\nset rulebase security rules last action "
+	for _, response := range []string{"reset-client", "reset-server"} {
+		_, fw := compileSet(t, first+last+response+"\n")
+		rep := converge.Analyze(fw, converge.Options{})
+		if response != "reset-client" {
+			if rep.Count(converge.CategoryMergeable) != 0 {
+				t.Error("rules with different denial responses proposed for merge")
+			}
+			// The independent plan proof must also reject a supplied merge.
+			rep.Findings = []converge.Finding{{Category: converge.CategoryMergeable, Tier: converge.TierSafe,
+				Rules: []string{"first", "last"}, Merge: &converge.Merge{Keep: "first", Remove: []string{"last"}, Field: design.FieldSource}}}
+		}
+		plan, err := converge.Plan(fw, rep, converge.Selection{}, converge.PlanOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if response != "reset-client" {
+			if plan.Verified {
+				t.Error("cleanup proof ignored different denial responses")
+			}
+			continue
+		}
+		s, err := paloalto.Renderer{}.Render(plan)
+		if err != nil || !plan.Verified || !strings.Contains(strings.Join(s.Rollback, "\n"), "last action reset-client\n") {
+			t.Errorf("matching responses must merge and roll back faithfully: %v, %v", s.Rollback, err)
+		}
+	}
+}
+
+func TestRenderer_RejectsUnrestorableAttributes(t *testing.T) {
+	t.Parallel()
+	for _, r := range []firemon.SecurityRuleSpec{
+		{ID: "foreign", Action: firemon.ActionDeny, DenyResponse: "reject"},
+		{ID: "contradiction", Action: firemon.ActionPermit, DenyResponse: "drop"},
+		{ID: "unexpected", Action: firemon.ActionDeny, DenyResponse: "drop\nextra"},
+		{ID: "invalid", Action: firemon.ActionPermit, Conditions: []firemon.Condition{
+			firemon.Criterion(firemon.ConditionUser, "source-user any", "any"),
+		}},
+	} {
+		p := &design.Plan{Changes: []design.Change{design.DeleteRule{Rule: r}}}
+		if s, err := (paloalto.Renderer{}).Render(p); err == nil || len(s.Commands)+len(s.Rollback) != 0 {
+			t.Errorf("accepted unrestorable rule %s", r.ID)
+		}
 	}
 }

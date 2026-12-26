@@ -2,6 +2,7 @@ package paloalto
 
 import (
 	"context"
+	"fmt"
 	"strings"
 
 	"github.com/gatework/netops/parse"
@@ -47,17 +48,20 @@ func statements(ctx context.Context, content *parse.Content) (out []statement, s
 			continue
 		}
 		first := lines[i].Number
-		if strings.Count(text, `"`)%2 == 1 {
+		if oddQuotes(text) {
 			var continued strings.Builder
 			continued.WriteString(text)
-			for i+1 < len(lines) {
+			for {
+				if i+1 == len(lines) {
+					return nil, nil, fmt.Errorf("paloalto: unterminated quoted value on line %d", first)
+				}
 				if err := ctx.Err(); err != nil {
 					return nil, nil, err
 				}
 				i++
 				continued.WriteByte('\n')
 				continued.WriteString(lines[i].Text)
-				if strings.Count(lines[i].Text, `"`)%2 == 1 {
+				if oddQuotes(lines[i].Text) {
 					break
 				}
 			}
@@ -67,6 +71,34 @@ func statements(ctx context.Context, content *parse.Content) (out []statement, s
 	}
 	return out, strays, nil
 }
+
+// Both statement boundaries and token boundaries must ignore escaped quotes.
+// A pair of backslashes leaves the following quote unescaped.
+func nextQuote(text string) int {
+	for i := 0; i < len(text); i++ {
+		switch text[i] {
+		case '\\':
+			i++
+		case '"':
+			return i
+		}
+	}
+	return -1
+}
+
+func oddQuotes(text string) bool {
+	odd := false
+	for {
+		i := nextQuote(text)
+		if i < 0 {
+			return odd
+		}
+		odd = !odd
+		text = text[i+1:]
+	}
+}
+
+var unescapeQuoted = strings.NewReplacer(`\\`, `\`, `\"`, `"`)
 
 // splitWords tokenizes a statement body: quoted strings keep spaces and
 // lose their quotes, "[ a b ]" becomes one list word.
@@ -99,11 +131,11 @@ func tokens(text string) []string {
 		case ' ', '\t', '\n', '\r':
 			i++
 		case '"':
-			end := strings.IndexByte(text[i+1:], '"')
+			end := nextQuote(text[i+1:])
 			if end < 0 {
 				return append(out, text[i+1:])
 			}
-			out = append(out, text[i+1:i+1+end])
+			out = append(out, unescapeQuoted.Replace(text[i+1:i+1+end]))
 			i += end + 2
 		default:
 			end := strings.IndexAny(text[i:], " \t\n\r")
@@ -157,7 +189,8 @@ func (st statement) virtualSystem() string {
 	switch st.words[0].text {
 	case "vsys":
 		return st.words[1].text
-	case "rulebase", "zone", "address", "address-group", "service", "service-group", "schedule", "external-list", "region":
+	case "rulebase", "zone", "address", "address-group", "service", "service-group", "schedule", "external-list", "region",
+		"application-group", "application-filter":
 		return "vsys1"
 	default:
 		return ""

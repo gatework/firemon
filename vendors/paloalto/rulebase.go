@@ -24,9 +24,15 @@ func (s *state) rulebase(p *path, st statement) {
 		if base == "nat" {
 			book = s.nat
 		}
-		book.add(name, st.first, p.value())
+		attr := p.value()
+		if base == "security" && (name == "" || malformedSecurityAttribute(attr)) {
+			// A malformed negation, list or zone can move matching traffic
+			// outside the apparent bounds of the rest of the rule.
+			s.diagnoseImpact(st, "malformed security rule attribute", firemon.DiagnosticPolicy)
+		}
+		book.add(name, st.first, attr)
 	case "default-security-rules":
-		s.defaultRules(p)
+		s.defaultRules(p, st)
 	default:
 		// pbf, qos, dos, decryption, authentication, application-override,
 		// tunnel-inspect, ...: pbf is modelled; for the others only their
@@ -61,8 +67,25 @@ func (s *state) buildSecurityRules() {
 	}
 }
 
-func (s *state) securityAttribute(r *firemon.SecurityRuleSpec, attr []string) {
+func malformedSecurityAttribute(attr []string) bool {
 	if len(attr) == 0 {
+		return true
+	}
+	values := attr[1:]
+	switch attr[0] {
+	case "disabled", "negate-source", "negate-destination":
+		return !validSwitch(values)
+	case "from", "to", "source", "destination", "application", "service", "schedule", "rule-type", "action",
+		"source-user", "category", "hip-profiles", "source-hip", "destination-hip", "source-imei", "source-imsi", "source-nw-slice":
+		return len(values) == 0 || slices.Contains(values, "")
+	default:
+		return false
+	}
+}
+
+func (s *state) securityAttribute(r *firemon.SecurityRuleSpec, attr []string) {
+	if malformedSecurityAttribute(attr) {
+		r.Conditions = append(r.Conditions, firemon.Criterion(firemon.ConditionOther, "malformed security rule attribute", attr...))
 		return
 	}
 	key, values := attr[0], attr[1:]
@@ -74,17 +97,11 @@ func (s *state) securityAttribute(r *firemon.SecurityRuleSpec, attr []string) {
 	case "source", "destination":
 		s.addressAttribute(r, key, values)
 	case "service":
-		for _, v := range anyless(values) {
-			if v == "application-default" {
-				r.DefaultPorts = true
-				continue
-			}
-			r.Services = append(r.Services, v)
-		}
+		ruleServices(r, values)
 	case "application":
 		r.Conditions = firemon.AddApplications(r.Conditions, anyless(values)...)
 	case "action":
-		r.Action = securityAction(strings.Join(values, " "))
+		setSecurityAction(r, strings.Join(values, " "))
 	case "disabled":
 		r.Disabled = yes(values)
 	case "negate-source":
@@ -96,12 +113,7 @@ func (s *state) securityAttribute(r *firemon.SecurityRuleSpec, attr []string) {
 	case "description":
 		r.Description = strings.Join(values, " ")
 	case "rule-type":
-		switch strings.Join(values, " ") {
-		case "intrazone":
-			r.Scope = firemon.ZoneScopeIntra
-		case "interzone":
-			r.Scope = firemon.ZoneScopeInter
-		}
+		setRuleScope(r, values)
 	case "log-start":
 		r.Log.Start = yes(values)
 	case "log-end":
@@ -116,6 +128,34 @@ func (s *state) securityAttribute(r *firemon.SecurityRuleSpec, attr []string) {
 		if vs := anyless(values); len(vs) > 0 {
 			r.Conditions = append(r.Conditions, firemon.Criterion(criterionKind(key), key+" "+strings.Join(vs, ","), vs...))
 		}
+	case "tag", "uuid":
+		// Labels and device-assigned identities do not constrain matching.
+	default:
+		// A new criterion must never silently turn into an unconditional rule.
+		r.Conditions = append(r.Conditions, firemon.Criterion(firemon.ConditionOther, "unknown security rule attribute", attr...))
+	}
+}
+
+func setRuleScope(r *firemon.SecurityRuleSpec, values []string) {
+	switch strings.Join(values, " ") {
+	case "universal":
+		r.Scope = firemon.ZoneScopeAny
+	case "intrazone":
+		r.Scope = firemon.ZoneScopeIntra
+	case "interzone":
+		r.Scope = firemon.ZoneScopeInter
+	default:
+		r.Conditions = append(r.Conditions, firemon.Criterion(firemon.ConditionOther, "unknown rule type", values...))
+	}
+}
+
+func ruleServices(r *firemon.SecurityRuleSpec, values []string) {
+	for _, v := range anyless(values) {
+		if v == "application-default" {
+			r.DefaultPorts = true
+			continue
+		}
+		r.Services = append(r.Services, v)
 	}
 }
 
@@ -143,139 +183,6 @@ func inspection(values []string) []string {
 		return []string{values[1] + " " + strings.Join(values[2:], " ")}
 	default:
 		return nil
-	}
-}
-
-// buildNATRules materializes the NAT rule drafts. A static-ip translation
-// marked bi-directional becomes a static NAT; every other rule becomes an
-// ordered dynamic NAT, one per translated side.
-func (s *state) buildNATRules() {
-	for i, d := range s.nat.drafts {
-		n := firemon.NATRuleSpec{ID: d.name, Name: d.name, Precedence: i + 1}
-		var src, dst firemon.Translation
-		bidirectional := false
-		for _, attr := range d.attrs {
-			if len(attr) == 0 {
-				continue
-			}
-			key, values := attr[0], attr[1:]
-			switch key {
-			case "from":
-				n.From = append(n.From, anyless(values)...)
-			case "to":
-				n.To = append(n.To, anyless(values)...)
-			case "source":
-				n.Source = append(n.Source, s.operands(values)...)
-			case "destination":
-				n.Destination = append(n.Destination, s.operands(values)...)
-			case "service":
-				n.Services = append(n.Services, anyless(values)...)
-			case "to-interface":
-				if v := strings.Join(values, " "); v != "any" {
-					n.Egress = v
-				}
-			case "disabled":
-				n.Disabled = yes(values)
-			case "description":
-				n.Description = strings.Join(values, " ")
-			case "nat-type":
-				if t := strings.Join(values, " "); t != "ipv4" {
-					n.Conditions = append(n.Conditions, firemon.Criterion(firemon.ConditionOther, "nat-type "+t))
-				}
-			case "source-translation":
-				// fallback addresses apply when the pool runs out and a
-				// floating IP follows HA state: neither is in the model.
-				for _, v := range values {
-					if v == "fallback" || v == "floating-ip" {
-						n.Conditions = append(n.Conditions, firemon.Criterion(firemon.ConditionOther, "source-translation "+strings.Join(values, " ")))
-						break
-					}
-				}
-				bidirectional = s.sourceTranslation(&src, values) || bidirectional
-			case "destination-translation", "dynamic-destination-translation":
-				dst.StaticIP = key == "destination-translation"
-				s.destinationTranslation(&dst, values)
-			}
-		}
-		s.emitNAT(n, src, dst, bidirectional)
-	}
-}
-
-// emitNAT records one PAN-OS NAT rule. The rulebase is a single
-// first-match list, so the rule keeps both translations; a rule without
-// translation exempts traffic. A bi-directional static-ip rule also adds
-// its reverse half as an inbound-only static mapping at the same precedence.
-func (s *state) emitNAT(n firemon.NATRuleSpec, src, dst firemon.Translation, bidirectional bool) {
-	if src.Mode == firemon.TranslationModeUnset && dst.Mode == firemon.TranslationModeUnset {
-		src.Mode, dst.Mode = firemon.TranslationModeNone, firemon.TranslationModeNone
-	}
-	n.TranslatedSource, n.TranslatedDestination = src, dst
-	s.cfg.NATRules = append(s.cfg.NATRules, n)
-	if bidirectional && (len(n.Source) != 1 || len(src.Addresses) != 1) {
-		s.cfg.Diagnostics = append(s.cfg.Diagnostics, firemon.Diagnostic{Text: "nat rule " + n.Name + " bi-directional",
-			Reason: "bi-directional static NAT with several or any sources: the reverse mapping is not modelled"})
-	}
-	if bidirectional && len(n.Source) == 1 && len(src.Addresses) == 1 {
-		s.cfg.StaticMappings = append(s.cfg.StaticMappings, firemon.StaticMappingSpec{
-			ID: n.ID, Name: n.Name, Real: n.Source[0], Mapped: src.Addresses[0], Zones: slices.Clone(n.To),
-			Disabled: n.Disabled, Precedence: n.Precedence, InboundOnly: true,
-		})
-	}
-}
-
-// sourceTranslation parses the words after "source-translation" and
-// reports whether the rule is a bi-directional static mapping:
-//
-//	dynamic-ip-and-port interface-address interface IF [ip A]
-//	dynamic-ip-and-port translated-address [ ADDRS ]
-//	dynamic-ip translated-address [ ADDRS ]
-//	static-ip translated-address A [bi-directional yes|no]
-func (s *state) sourceTranslation(t *firemon.Translation, values []string) bool {
-	if len(values) < 2 {
-		return false
-	}
-	t.PortTranslation = values[0] == "dynamic-ip-and-port"
-	t.StaticIP = values[0] == "static-ip"
-	rest := values[1:]
-	switch rest[0] {
-	case "interface-address":
-		if t.Mode != firemon.TranslationModeAddress {
-			t.Mode = firemon.TranslationModeInterface
-		}
-		if len(rest) >= 3 && rest[1] == "interface" {
-			t.Interface = rest[2]
-		}
-		if len(rest) >= 3 && rest[1] == "ip" {
-			// The interface address is written with the interface mask
-			// (103.24.178.130/28): it is one host, not the subnet.
-			t.Mode = firemon.TranslationModeAddress
-			if _, named := s.hostBits[rest[2]]; named {
-				t.InterfaceAddressObject = rest[2]
-			}
-			t.Addresses = s.operands(s.hostAddresses(rest[2:]))
-		}
-	case "translated-address":
-		t.Mode = firemon.TranslationModeAddress
-		t.Addresses = append(t.Addresses, s.operands(rest[1:])...)
-	case "bi-directional":
-		return len(rest) > 1 && rest[1] == "yes"
-	}
-	return false
-}
-
-// destinationTranslation parses translated-address A | translated-port N.
-func (s *state) destinationTranslation(t *firemon.Translation, values []string) {
-	if len(values) < 2 {
-		return
-	}
-	switch values[0] {
-	case "translated-address":
-		t.Mode = firemon.TranslationModeAddress
-		t.Addresses = s.operands(values[1:])
-	case "translated-port":
-		if p, err := parseUint32(values[1]); err == nil && p <= 0xffff {
-			t.Port = uint16(p)
-		}
 	}
 }
 
@@ -333,20 +240,33 @@ func (s *state) externalKind(name string) string {
 	return ""
 }
 
-func securityAction(text string) firemon.Action {
+func setSecurityAction(r *firemon.SecurityRuleSpec, text string) {
+	r.Action, r.DenyResponse = securityAction(text)
+	if r.Action == firemon.ActionUnset {
+		r.Conditions = append(r.Conditions, firemon.Criterion(firemon.ConditionOther, "action "+text))
+	}
+}
+
+func securityAction(text string) (firemon.Action, string) {
 	switch text {
 	case "allow":
-		return firemon.ActionPermit
-	case "deny", "drop", "reset-client", "reset-server", "reset-both":
-		return firemon.ActionDeny
+		return firemon.ActionPermit, ""
+	case "deny":
+		return firemon.ActionDeny, ""
+	case "drop", "reset-client", "reset-server", "reset-both":
+		return firemon.ActionDeny, text
 	default:
-		return firemon.ActionUnset
+		return firemon.ActionUnset, ""
 	}
 }
 
 // anyless drops the "any" keyword: an empty list means any.
 func anyless(values []string) []string {
 	return slices.DeleteFunc(slices.Clone(values), func(v string) bool { return v == "any" })
+}
+
+func validSwitch(values []string) bool {
+	return len(values) == 1 && (values[0] == "yes" || values[0] == "no")
 }
 
 func yes(values []string) bool { return len(values) == 1 && values[0] == "yes" }
@@ -371,7 +291,7 @@ func (s *state) hostAddresses(values []string) []string {
 
 // defaultRules reads the actions of the predefined intrazone and interzone
 // default rules.
-func (s *state) defaultRules(p *path) {
+func (s *state) defaultRules(p *path, st statement) {
 	if p.next() != "rules" {
 		return
 	}
@@ -379,11 +299,15 @@ func (s *state) defaultRules(p *path) {
 	if p.next() != "action" {
 		return
 	}
-	action := securityAction(p.scalar())
+	action, response := securityAction(p.scalar())
+	if action == firemon.ActionUnset {
+		s.diagnoseImpact(st, "unsupported default security rule action", firemon.DiagnosticPolicy)
+	}
+	sem := &s.cfg.Semantics
 	switch rule {
 	case "intrazone-default":
-		s.cfg.Semantics.IntrazoneAction = action
+		sem.IntrazoneAction, sem.IntrazoneDenyResponse = action, response
 	case "interzone-default":
-		s.cfg.Semantics.InterzoneAction = action
+		sem.InterzoneAction, sem.InterzoneDenyResponse = action, response
 	}
 }

@@ -18,7 +18,9 @@ import (
 // CloudAPI addresses one account and policy scope through the provider API.
 type CloudAPI interface {
 	Collect(ctx context.Context, target v.Target) (v.Snapshot, error)
-	Execute(ctx context.Context, target v.Target, operation v.Operation) (aliyun.Receipt, error)
+	// Execute must compare the entire current table, objects and protection
+	// evidence with expected before sending at most one mutation.
+	Execute(ctx context.Context, expected v.Snapshot, operation v.Operation) (aliyun.Receipt, error)
 }
 
 // CloudStep records a write intent before dispatch and its provider identity
@@ -52,6 +54,7 @@ type CloudResult struct {
 	Previous     bool         `json:"previous,omitempty"`
 	NotSent      *CloudStep   `json:"not_sent,omitempty"`
 	ReversedBy   string       `json:"reversed_by,omitempty"`
+	PriorPending string       `json:"prior_pending,omitempty"`
 	Log          *aliyun.Log  `json:"traffic_log,omitempty"`
 }
 
@@ -88,27 +91,31 @@ func CloudHistory(ctx context.Context, root, digest, action string) (CloudResult
 	if err != nil || p.Original != "" {
 		return r, err
 	}
-	var reverse string
-	if err := files.ReadJSON(ctx, reversePath(p.Digest), 4096, &reverse); errors.Is(err, store.ErrNotFound) {
-		return r, nil
-	} else if err != nil {
-		return r, err
-	}
-	undo, err := readCloudOrder(ctx, root, reverse)
-	if err != nil || undo.Original != digest {
-		return r, errors.New("cloud receipt: rollback binding mismatch")
-	}
-	undone, err := readCloudResult(ctx, files, undo, "rollback")
+	undone, err := linkedCloudRollback(ctx, files, digest)
 	if err != nil {
 		return r, err
 	}
 	if len(undone.Steps) > 0 {
-		r.ReversedBy, r.Status, r.ControlPlane, r.DataPlane = reverse, "rolling_back", "pending", "pending"
-		if undone.Status == "confirmed" {
+		r.ReversedBy, r.Status, r.ControlPlane, r.DataPlane = undone.Digest, "rolling_back", "pending", "pending"
+		if undone.Status == "confirmed" || undone.Status == "rolled_back" {
 			r.Status = "rolled_back"
 		}
 	}
 	return r, nil
+}
+
+func linkedCloudRollback(ctx context.Context, files *store.Store, digest string) (CloudResult, error) {
+	var reverse string
+	if err := files.ReadJSON(ctx, reversePath(digest), 4096, &reverse); errors.Is(err, store.ErrNotFound) {
+		return CloudResult{}, nil
+	} else if err != nil {
+		return CloudResult{}, err
+	}
+	undo, err := readCloudOrder(ctx, files.Root(), reverse)
+	if err != nil || undo.Original != digest {
+		return CloudResult{}, errors.New("cloud receipt: rollback binding mismatch")
+	}
+	return readCloudResult(ctx, files, undo, "rollback")
 }
 
 func cloudPendingPath(account string) string {
@@ -121,6 +128,17 @@ func readCloudResult(ctx context.Context, files *store.Store, p CloudOrder, acti
 	var r CloudResult
 	if err := files.ReadJSON(ctx, cloudResultPath(p.Digest), cloudFileLimit, &r); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
+			// A lost receipt must not turn a dispatched approval into a new
+			// one, even if a subsequent change restored its baseline.
+			names, err := files.List("cloud/plans/" + p.Digest)
+			if err != nil {
+				return r, err
+			}
+			for _, name := range names {
+				if strings.HasPrefix(name, "readback-") || name == "reversed-by.json" || name == "dispatch.json" {
+					return r, errors.New("cloud receipt: missing result for previously dispatched approval")
+				}
+			}
 			return r, missingCloudResultError{p.Digest}
 		}
 		return r, err
@@ -132,7 +150,7 @@ func readCloudResult(ctx context.Context, files *store.Store, p CloudOrder, acti
 		if err := checkCloudReceipt(ctx, files, p, r); err != nil {
 			return CloudResult{}, err
 		}
-	} else if r.DataPlane == "confirmed" {
+	} else if r.Status == "confirmed" || r.Status == "rolled_back" || r.Status == "partial" || r.DataPlane == "confirmed" {
 		return CloudResult{}, errors.New("cloud receipt: missing control-plane proof")
 	}
 	return r, nil
@@ -153,6 +171,9 @@ func checkCloudReceipt(ctx context.Context, files *store.Store, p CloudOrder, re
 	}
 	if err := r.matchesPrefix(live); err != nil {
 		return err
+	}
+	if result.Status == "rolled_back" {
+		return r.checkRestoration(ctx, live)
 	}
 	if result.DataPlane == "confirmed" {
 		f, action, ok := r.logFilter(live)
@@ -208,14 +229,14 @@ func RunCloudWithClient(ctx context.Context, root, ref, action, confirm string, 
 	})
 }
 
-func runCloudAction(ctx context.Context, files *store.Store, p CloudOrder, id, action string, open func() (CloudAPI, error)) (CloudResult, error) {
+func runCloudAction(ctx context.Context, files *store.Store, p CloudOrder, id, action string, open func() (CloudAPI, error)) (result CloudResult, err error) {
 	// Address books can be shared by multiple rule groups or local aliases.
 	marker := cloudPendingPath(p.Baseline.Target.AccountID)
 	lock, err := files.Lock(ctx, marker, 30*time.Second)
 	if err != nil {
 		return CloudResult{}, err
 	}
-	defer lock.Close()
+	defer func() { err = errors.Join(err, lock.Close()) }()
 
 	verify := action == "verify"
 	run := cloudRun{files: files, order: p, marker: marker, origin: id}
@@ -271,23 +292,26 @@ func (r *cloudRun) persist(ctx context.Context) error {
 		// A later verification updates the canonical evidence and its own receipt.
 		progress := r.result
 		progress.Operation, progress.Origin = "apply", r.origin
-		_, err := r.files.WriteJSON(save, "cloud/"+attemptPath(r.origin), progress)
+		_, err := r.files.WriteJSON(save, cloudAttemptPath(r.origin), progress)
 		return err
 	}
 	return nil
 }
 
-func (r *cloudRun) pending(ctx context.Context) (string, error) {
+func readCloudPending(ctx context.Context, files *store.Store, marker string) (string, error) {
 	var digest string
-	err := r.files.ReadJSON(ctx, r.marker, 4096, &digest)
+	err := files.ReadJSON(ctx, marker, 4096, &digest)
 	if errors.Is(err, store.ErrNotFound) {
 		return "", nil
+	}
+	if err == nil && !evidence.Digest(digest).Valid() {
+		return "", errors.New("cloud change: invalid pending approval")
 	}
 	return digest, err
 }
 
 func (r *cloudRun) apply(ctx context.Context) error {
-	pending, err := r.pending(ctx)
+	pending, err := readCloudPending(ctx, r.files, r.marker)
 	if err != nil {
 		return err
 	}
@@ -298,12 +322,9 @@ func (r *cloudRun) apply(ctx context.Context) error {
 	if _, err := VerifyCloudOrder(ctx, r.files.Root(), p); err != nil {
 		return err
 	}
-	live, err := r.collect(ctx)
+	live, err := r.collectBaseline(ctx)
 	if err != nil {
 		return err
-	}
-	if err := requireCloudMatch(p.Baseline, live, nil); err != nil {
-		return fmt.Errorf("cloud change: baseline drift: %w", err)
 	}
 	// Re-evaluate protection and policy against the freshly collected baseline.
 	if p.Original == "" {
@@ -311,8 +332,13 @@ func (r *cloudRun) apply(ctx context.Context) error {
 			return err
 		}
 	}
-	r.result = CloudResult{ID: r.origin, Digest: p.Digest, Action: cloudAction(p), Status: "pending", ControlPlane: "pending", DataPlane: "pending", StartedAt: time.Now().UTC(), Snapshot: r.result.Snapshot}
+	r.result = CloudResult{ID: r.origin, Digest: p.Digest, Action: cloudAction(p), Status: "pending", ControlPlane: "pending", DataPlane: "pending", StartedAt: time.Now().UTC(), Snapshot: r.result.Snapshot, PriorPending: pending}
 	if err := r.persist(ctx); err != nil {
+		return err
+	}
+	// Retain an independent dispatch marker after readback clears the
+	// account lockout. A missing result is never proof of a fresh approval.
+	if _, err := r.files.WriteJSON(ctx, "cloud/plans/"+p.Digest+"/dispatch.json", r.origin); err != nil {
 		return err
 	}
 	if p.Original != "" {
@@ -334,7 +360,18 @@ func (r *cloudRun) apply(ctx context.Context) error {
 	return r.clearPending(ctx)
 }
 
-func (r *cloudRun) collect(ctx context.Context) (v.Snapshot, error) {
+func (r *cloudRun) collectBaseline(ctx context.Context) (v.Snapshot, error) {
+	return r.collect(ctx, func(s v.Snapshot) error {
+		if err := requireCloudMatch(r.order.Baseline, s, nil); err != nil {
+			return fmt.Errorf("cloud change: baseline drift: %w", err)
+		}
+		return nil
+	})
+}
+
+// collect runs under the account lock. A failed proof or an intermediate
+// prefix remains available by ID but cannot be selected as the latest policy.
+func (r *cloudRun) collect(ctx context.Context, check func(v.Snapshot) error) (v.Snapshot, error) {
 	s, err := r.api.Collect(ctx, r.order.Baseline.Target)
 	if err != nil {
 		return s, err
@@ -342,12 +379,19 @@ func (r *cloudRun) collect(ctx context.Context) (v.Snapshot, error) {
 	if s.Target != r.order.Baseline.Target {
 		return v.Snapshot{}, errors.New("cloud readback: target mismatch")
 	}
-	path, err := StoreCloudSnapshot(ctx, r.files.Root(), s)
+	proofErr := check(s)
+	partial := len(r.result.Steps) > 0 && len(r.result.Steps) < len(r.script.Operations)
+	if proofErr == nil && !partial && len(r.result.Steps) > 0 {
+		if err := r.advanceRevision(ctx, s.ObservedAt, false); err != nil {
+			return v.Snapshot{}, err
+		}
+	}
+	path, err := storeCloudSnapshot(ctx, r.files, s, proofErr != nil || partial)
 	if err != nil {
-		return v.Snapshot{}, err
+		return v.Snapshot{}, errors.Join(proofErr, err)
 	}
 	r.result.Snapshot = path
-	return s, nil
+	return s, proofErr
 }
 
 func (r *cloudRun) send(ctx context.Context, op v.Operation, index int) error {
@@ -358,13 +402,25 @@ func (r *cloudRun) send(ctx context.Context, op v.Operation, index int) error {
 	if err != nil {
 		return err
 	}
+	// A confirmed prefix includes authoritative UUIDs from the provider.
+	// Use its fixed observation, never a moving latest cache entry.
+	expected := r.order.Baseline
+	if index > 0 {
+		expected, err = r.readConfirmed(ctx)
+		if err != nil {
+			return err
+		}
+		if err := r.matchesPrefix(expected); err != nil {
+			return err
+		}
+	}
 	step := CloudStep{Index: index + 1, Verb: op.Verb, Kind: op.Kind, Ref: op.Ref, UUID: bound.UUID, State: "pending"}
 	r.result.Steps = append(r.result.Steps, step)
 	r.result.Status, r.result.ControlPlane = "pending", "pending"
 	if err := r.persist(ctx); err != nil {
 		return err
 	}
-	receipt, callErr := r.api.Execute(ctx, r.order.Baseline.Target, bound)
+	receipt, callErr := r.api.Execute(ctx, expected, bound)
 	if errors.Is(callErr, aliyun.ErrNotSent) {
 		return r.notSent(ctx, step, callErr)
 	}
@@ -402,6 +458,11 @@ func (r *cloudRun) notSent(ctx context.Context, step CloudStep, err error) error
 	r.result.Status, r.result.ControlPlane = "not_sent", "pending"
 	if e := r.persist(ctx); e != nil {
 		return errors.Join(err, e)
+	}
+	if errors.Is(err, aliyun.ErrDrift) {
+		if e := r.advanceRevision(ctx, time.Now().UTC(), true); e != nil {
+			return errors.Join(err, e)
+		}
 	}
 	return errors.Join(err, r.clearPending(ctx))
 }

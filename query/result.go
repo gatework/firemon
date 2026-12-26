@@ -102,6 +102,8 @@ type Decision struct {
 	// Outcome unless a possible rule with a different action makes the
 	// outcome unknown.
 	FallbackOutcome Outcome
+	// PathConflict marks packets with different fates on alternative paths.
+	PathConflict bool
 }
 
 // NATHit records a NAT rule applied on a path.
@@ -157,9 +159,13 @@ type Path struct {
 	// domain's addresses were known.
 	Domain         string
 	DomainResolved bool
-	Application    string
+	// DeviceDNS contains valid device observations overlapping this path.
+	// Their presence alone does not establish which object a rule used.
+	DeviceDNS   []DeviceDNSRecord
+	Application string
 	// AppFamily are the applications matched against rules: those sharing
-	// the standard ports of an inferred target, or Application alone.
+	// the standard ports of an inferred target, or the individual group
+	// member when Application names a requested group.
 	AppFamily []string
 	// AppInferred reports that the application was inferred from the
 	// standard ports of the service, a premise of the result.
@@ -167,16 +173,17 @@ type Path struct {
 	// AppUnidentified reports traffic on ports no application of the book
 	// uses: rules restricted to applications do not match it.
 	AppUnidentified bool
-	// AppDecisive reports that a rule restricted to applications reached
-	// undecided traffic of an inferred path: the inference decided which
-	// rules match, so the result rests on it.
+	// AppDecisive reports that an inferred application affected a rule
+	// reaching undecided traffic, including non-web URL exclusions.
 	AppDecisive bool
 	// Conditions hold for this path to be taken, when policy routes that
 	// cannot be decided offline split the traffic.
 	Conditions []Condition
 	// PolicyRoute names the policy route that chose the egress, if any.
 	PolicyRoute string
-	natExit     *hop // policy-forwarded exit used during pre-NAT rule selection
+	// BypassPolicyRoute stopped policy routing in favor of ordinary routing.
+	BypassPolicyRoute string
+	natExit           *hop // policy-forwarded exit used during pre-NAT rule selection
 	// PolicyNextHop is the directly reachable gateway selected by that entry.
 	PolicyNextHop netip.Addr
 	// NATUncertain names NAT rules that may apply to this path but cannot
@@ -234,6 +241,21 @@ func (p *Path) Region(o Outcome) traffic.Region {
 	return traffic.DisjointRegion(spaces...)
 }
 
+// Discard records the packets a policy route discards before security
+// policy. Translated reflects any translation that preceded policy routing.
+type Discard struct {
+	PolicyRoute       string        `json:"policy_route"`
+	Original          traffic.Space `json:"original"`
+	Translated        traffic.Space `json:"translated"`
+	Domain            string        `json:"domain,omitempty"`
+	Application       string        `json:"application,omitempty"`
+	ApplicationMember string        `json:"application_member,omitempty"`
+	DomainResolved    bool          `json:"domain_resolved,omitempty"`
+	Ingress           string        `json:"ingress,omitempty"`
+	VirtualRouter     string        `json:"virtual_router,omitempty"`
+	Conditions        []Condition   `json:"conditions,omitempty"`
+}
+
 // Result is the evaluation of one request.
 type Result struct {
 	// ConfigurationGaps identify a view without a complete policy or forwarding model.
@@ -242,9 +264,17 @@ type Result struct {
 	UnknownZones []string
 	Request      Request
 	Paths        []Path
-	// Unrouted is the destination part no route forwards.
+	// Discarded retains policy routing evidence for explicit drops.
+	Discarded []Discard
+	// Unrouted covers original packet destinations with no forwarding
+	// path, including policy route discards.
 	Unrouted traffic.AddressSet
-	Verdict  Verdict
+	// UnresolvedApplications names group targets with uncertain membership.
+	UnresolvedApplications []string
+	// UnlocatedDomains lists names with no path and no unrouted address
+	// to report, for example an unresolved name without a default route.
+	UnlocatedDomains []string
+	Verdict          Verdict
 	// Incomplete reports that the path or evaluation budget was exhausted;
 	// the verdict then covers only the evaluated part.
 	Incomplete bool

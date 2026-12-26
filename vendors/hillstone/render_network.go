@@ -113,6 +113,8 @@ func renderRoute(r firemon.Route) (do, undo []string, err error) {
 // evaluated in the order they are written.
 func renderPolicyRoute(r firemon.PolicyRoute) (do, undo []string, err error) {
 	switch {
+	case r.Action != firemon.PolicyRouteForward:
+		return nil, nil, fmt.Errorf("hillstone: policy route %s/%s: unsupported action %q", r.Policy, r.ID, r.Action)
 	case len(r.Conditions) > 0:
 		return nil, nil, fmt.Errorf("hillstone: policy route %s/%s: criteria beyond addresses and services", r.Policy, r.ID)
 	case r.SymmetricReturn || len(r.ReturnNextHops) != 0:

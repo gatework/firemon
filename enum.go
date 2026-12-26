@@ -2,6 +2,19 @@ package firemon
 
 import "fmt"
 
+// marshalEnum rejects values constructed outside the declaration range.
+// Serializing them all as "invalid" would give different policies one digest.
+func marshalEnum[T interface {
+	~uint8
+	fmt.Stringer
+	Valid() bool
+}](v T) ([]byte, error) {
+	if !v.Valid() {
+		return nil, fmt.Errorf("firemon: invalid %T value %d", v, uint8(v))
+	}
+	return []byte(v.String()), nil
+}
+
 // unmarshalEnum sets *dst to the value among values whose String form is
 // text, rejecting unknown names (OOP-7).
 func unmarshalEnum[T interface {

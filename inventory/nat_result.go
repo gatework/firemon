@@ -49,7 +49,7 @@ func (inv *Inventory) LookupNAT(ctx context.Context, request NATQuery) (NATResul
 	if request.Address.IsEmpty() {
 		return NATResult{}, errors.New("inventory: NAT lookup requires an address")
 	}
-	scope := query.Request{Src: request.Source, Dst: request.Destination, Service: request.Service, VirtualRouter: request.VirtualRouter}
+	scope := query.Request{Src: request.Source, Dst: request.Destination, Service: request.Service, VirtualRouter: request.VirtualRouter, At: inv.now()}
 	placement, err := inv.placeNAT(ctx, request.Address, scope)
 	if errors.Is(err, errEvaluationLimit) {
 		return NATResult{Mappings: []MemberNATResult{}, CoverageGaps: []CoverageGap{{Reason: EvaluationLimit, Detail: err.Error()}}}, nil

@@ -59,9 +59,11 @@ func (o *options) preparePublication(ctx context.Context, storeRoot string, plat
 		member: filestore.Snapshot{Device: name, Vendor: platform.Vendor, Host: target.Mgmt.String(), ServiceBook: platform.Services},
 	}
 	pub := &deploy.Publication{Name: name, Begin: s.begin, Snapshot: s.publish, Index: s.checkIndex}
+	if review != nil {
+		s.member.WriteReview = string(review.Digest())
+	}
 	if env != nil {
 		s.member.Environment, s.member.Member, s.member.View = env.name(), env.member.ID, env.member.Labels["view"]
-		s.member.WriteReview = string(env.review)
 		pub.Environment = env.name()
 		pub.Archive = func(ctx context.Context, _ *firemon.Firewall, raw string, at time.Time, persistence deploy.Phase) error {
 			return env.publish(ctx, raw, at, persistence)

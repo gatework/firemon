@@ -17,7 +17,7 @@ func TestBatchNATDependenciesUsePhysicalTable(t *testing.T) {
 	}
 	record := func(line int, c design.Change) {
 		p := &design.Plan{Kind: design.PlanKindAccess, Status: design.StatusChange, Verified: true, Changes: []design.Change{c}}
-		h.record(access.Assessment{Firewalls: []access.Firewall{{Cluster: "edge", Plan: p}}}, ticket{Line: line})
+		h.record(access.Assessment{Firewalls: []access.ClusterAssessment{{Cluster: "edge", Plan: p}}}, ticket{Line: line})
 	}
 	record(5, dnat("blue"))
 	record(6, dnat("red"))
@@ -30,7 +30,7 @@ func TestBatchNATDependenciesUsePhysicalTable(t *testing.T) {
 		{"1", "blue", false, []int{5}}, {"1", "red", false, []int{6}}, {"1", "green", false, nil}, {"web", "", true, []int{7}},
 	} {
 		n := access.NAT{RuleID: tc.id, VirtualRouter: tc.vr, Static: tc.static, Side: firemon.NATKindDestination}
-		a := answer{rep: searchReport{Assessment: access.Assessment{Firewalls: []access.Firewall{{Cluster: "edge", Paths: []access.Path{{NAT: []access.NAT{n}}}}}}}}
+		a := answer{rep: searchReport{Assessment: access.Assessment{Firewalls: []access.ClusterAssessment{{Cluster: "edge", Paths: []access.Path{{NAT: []access.NAT{n}}}}}}}}
 		_, got := h.dependencies(a)
 		if !slices.Equal(got, tc.want) {
 			t.Errorf("rule %s in %q dependencies %v, want %v", tc.id, tc.vr, got, tc.want)

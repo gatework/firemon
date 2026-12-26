@@ -21,6 +21,8 @@ type CloudSnapshotRef struct {
 	ID          string    `json:"id"`
 	Fingerprint string    `json:"fingerprint"`
 	ObservedAt  time.Time `json:"observed_at"`
+	Unverified  bool      `json:"unverified,omitempty"`
+	Revision    string    `json:"revision,omitempty"`
 }
 
 func cloudSnapshotKey(t v.Target) string {
@@ -52,36 +54,99 @@ func readCloudRefs(ctx context.Context, files *store.Store, key string) ([]Cloud
 	if errors.Is(err, store.ErrNotFound) {
 		return nil, nil
 	}
-	return refs, err
+	if err != nil {
+		return nil, err
+	}
+	for i, ref := range refs {
+		if !evidence.Digest(ref.ID).Valid() || !evidence.Digest(ref.Fingerprint).Valid() || ref.ObservedAt.IsZero() ||
+			(i > 0 && ref.ObservedAt.After(refs[i-1].ObservedAt)) {
+			return nil, errors.New("cloud snapshot: invalid observation index")
+		}
+	}
+	return refs, nil
 }
 
-// StoreCloudSnapshot publishes an immutable observation followed by an atomic
-// index update. The scope lease serializes concurrent collectors and writers.
-// Latest is always chosen by observation time, independent of arrival order.
+// StoreCloudSnapshot imports a complete observation under the account lock.
 func StoreCloudSnapshot(ctx context.Context, root string, s v.Snapshot) (string, error) {
+	_, path, err := publishCloudSnapshot(ctx, root, s.Target, func(context.Context, v.Target) (v.Snapshot, error) {
+		return s, nil
+	})
+	return path, err
+}
+
+// CollectCloudSnapshot serializes the entire live read and publication with
+// changes to this account, including updates to shared address books.
+func CollectCloudSnapshot(ctx context.Context, root string, t v.Target, collect func(context.Context, v.Target) (v.Snapshot, error)) (v.Snapshot, error) {
+	s, _, err := publishCloudSnapshot(ctx, root, t, collect)
+	return s, err
+}
+
+func publishCloudSnapshot(ctx context.Context, root string, t v.Target, collect func(context.Context, v.Target) (v.Snapshot, error)) (s v.Snapshot, path string, err error) {
+	if err := t.Validate(); err != nil {
+		return s, "", err
+	}
+	if collect == nil {
+		return s, "", errors.New("cloud snapshot: missing collector")
+	}
+	files, err := store.Open(root)
+	if err != nil {
+		return s, "", err
+	}
+	marker := cloudPendingPath(t.AccountID)
+	lock, err := files.Lock(ctx, marker, 30*time.Second)
+	if err != nil {
+		return s, "", err
+	}
+	defer func() { err = errors.Join(err, lock.Close()) }()
+	if err := checkCloudAccount(ctx, files, t); err != nil {
+		return s, "", err
+	}
+	s, err = collect(ctx, t)
+	if err != nil {
+		return v.Snapshot{}, "", err
+	}
+	if s.Target != t {
+		return v.Snapshot{}, "", errors.New("cloud snapshot: collected target mismatch")
+	}
+	path, err = storeCloudSnapshot(ctx, files, s, false)
+	if err != nil {
+		return v.Snapshot{}, "", err
+	}
+	return s, path, nil
+}
+
+// The caller holds the account lock. Store immutable evidence first, then
+// publish the index atomically in observation order, independent of arrival.
+func storeCloudSnapshot(ctx context.Context, files *store.Store, s v.Snapshot, unverified bool) (string, error) {
 	ref, err := snapshotRef(s)
 	if err != nil {
 		return "", err
 	}
-	files, err := store.Open(root)
+	revision, since, err := currentCloudRevision(ctx, files, s.Target)
 	if err != nil {
 		return "", err
 	}
+	ref.Revision, ref.Unverified = revision, unverified || ref.ObservedAt.Before(since)
 	key := cloudSnapshotKey(s.Target)
-	lock, err := files.Lock(ctx, key, 30*time.Second)
-	if err != nil {
-		return "", err
-	}
-	defer lock.Close()
 	refs, err := readCloudRefs(ctx, files, key)
 	if err != nil {
 		return "", err
 	}
 	path := key + "/" + ref.ID + ".json"
-	for _, prev := range refs {
+	for i, prev := range refs {
 		if prev.ID == ref.ID {
-			if _, err := LoadFixedCloudSnapshot(ctx, root, s.Target, ref.ID); err != nil {
+			if _, err := LoadFixedCloudSnapshot(ctx, files.Root(), s.Target, ref.ID); err != nil {
 				return "", err
+			}
+			if prev.Fingerprint != ref.Fingerprint || !prev.ObservedAt.Equal(ref.ObservedAt) {
+				return "", errors.New("cloud snapshot: observation index mismatch")
+			}
+			// Reimporting the same observation cannot turn it into new proof.
+			if !prev.Unverified && unverified {
+				refs[i] = ref
+				if _, err := files.WriteJSON(ctx, key+"/index.json", refs); err != nil {
+					return "", err
+				}
 			}
 			return files.Path(path)
 		}
@@ -142,37 +207,85 @@ func LoadCloudSnapshot(ctx context.Context, root string, t v.Target) (v.Snapshot
 	if err != nil {
 		return v.Snapshot{}, err
 	}
-	var pending string
-	err = files.ReadJSON(ctx, cloudPendingPath(t.AccountID), 4096, &pending)
-	if err != nil && !errors.Is(err, store.ErrNotFound) {
-		return v.Snapshot{}, err
-	}
-	if pending != "" {
-		return v.Snapshot{}, fmt.Errorf("cloud snapshot: verify pending approval %s or select a fixed historical snapshot", pending)
-	}
-	refs, err := CloudSnapshots(ctx, root, t)
+	first, err := latestCloudRef(ctx, files, t)
 	if err != nil {
 		return v.Snapshot{}, err
 	}
-	if len(refs) == 0 {
-		return v.Snapshot{}, fmt.Errorf("%w: no observation for cloud target %s", store.ErrNotFound, t.ID)
+	return loadCurrentCloudSnapshot(ctx, files, t, first)
+}
+
+func checkCloudAccount(ctx context.Context, files *store.Store, t v.Target) error {
+	pending, err := readCloudPending(ctx, files, cloudPendingPath(t.AccountID))
+	if err != nil {
+		return err
 	}
-	first := refs[0]
-	for _, r := range refs[1:] {
+	if pending != "" {
+		return fmt.Errorf("cloud snapshot: verify pending approval %s or select a fixed historical snapshot", pending)
+	}
+	return nil
+}
+
+func latestCloudRef(ctx context.Context, files *store.Store, t v.Target) (CloudSnapshotRef, error) {
+	if err := t.Validate(); err != nil {
+		return CloudSnapshotRef{}, err
+	}
+	if err := checkCloudAccount(ctx, files, t); err != nil {
+		return CloudSnapshotRef{}, err
+	}
+	refs, err := readCloudRefs(ctx, files, cloudSnapshotKey(t))
+	if err != nil {
+		return CloudSnapshotRef{}, err
+	}
+	if len(refs) == 0 {
+		return CloudSnapshotRef{}, fmt.Errorf("%w: no observation for cloud target %s", store.ErrNotFound, t.ID)
+	}
+	revision, since, err := currentCloudRevision(ctx, files, t)
+	if err != nil {
+		return CloudSnapshotRef{}, err
+	}
+	// Evidence imported before a write can have a clock ahead of ours.
+	// Never let it shadow a fresh observation under the new revision.
+	i := slices.IndexFunc(refs, func(r CloudSnapshotRef) bool {
+		return r.Revision == revision && !r.ObservedAt.Before(since)
+	})
+	if i < 0 {
+		return CloudSnapshotRef{}, errors.New("cloud snapshot: stale after a policy or shared-book change; refresh or select a fixed observation")
+	}
+	first := refs[i]
+	for _, r := range refs[i:] {
 		if !first.ObservedAt.Equal(r.ObservedAt) {
 			break
 		}
+		if r.Revision != revision {
+			continue
+		}
+		if r.Unverified {
+			return CloudSnapshotRef{}, errors.New("cloud snapshot: latest observation requires reconciliation")
+		}
 		if first.Fingerprint != r.Fingerprint {
-			return v.Snapshot{}, errors.New("cloud snapshot: observations at the same time disagree; select a fixed observation")
+			return CloudSnapshotRef{}, errors.New("cloud snapshot: observations at the same time disagree; select a fixed observation")
 		}
 	}
-	s, err := LoadFixedCloudSnapshot(ctx, root, t, first.ID)
+	return first, nil
+}
+
+func loadCurrentCloudSnapshot(ctx context.Context, files *store.Store, t v.Target, first CloudSnapshotRef) (v.Snapshot, error) {
+	s, err := LoadFixedCloudSnapshot(ctx, files.Root(), t, first.ID)
 	if err != nil {
 		return v.Snapshot{}, err
 	}
 	fp, err := s.Fingerprint()
 	if err != nil || !s.ObservedAt.Equal(first.ObservedAt) || fp != first.Fingerprint {
 		return v.Snapshot{}, errors.New("cloud snapshot: observation index mismatch")
+	}
+	// Offline reads must not create a lock file. Check both the account and
+	// the selected ID again: a complete change can occur between marker reads.
+	current, err := latestCloudRef(ctx, files, t)
+	if err != nil {
+		return v.Snapshot{}, err
+	}
+	if current.ID != first.ID || current.Fingerprint != fp || !current.ObservedAt.Equal(s.ObservedAt) {
+		return v.Snapshot{}, errors.New("cloud snapshot: latest observation changed during read")
 	}
 	return s, nil
 }

@@ -44,6 +44,20 @@ func reaches(s Snapshot, d Decision, i Intent, action string) bool {
 	return true
 }
 
+// Check the original first matches even for an edited script. Verification
+// of the effective result alone cannot establish authorization to bypass a drop.
+func checkDenyOverride(s Snapshot, d Decision, i Intent, action string) error {
+	if i.OverrideDeny || action == "drop" {
+		return nil
+	}
+	for _, r := range s.Rules {
+		if strings.EqualFold(r.Action, "drop") && slices.Contains(d.Matches, r.UUID) {
+			return fmt.Errorf("cloudfw: 策略 %s 明确拒绝申请流量，需单独批准拒绝例外（--override-deny）", r.UUID)
+		}
+	}
+	return nil
+}
+
 // Design generates exact first-match changes only after a determinate observation.
 // A covered default permit needs no rule unless explicitly requested.
 func Design(s Snapshot, i Intent) (Script, error) {
@@ -58,6 +72,9 @@ func Design(s Snapshot, i Intent) (Script, error) {
 	}
 	if d.Verdict == "indeterminate" {
 		return script, fmt.Errorf("cloudfw: 无法设计：%s", d.Reason)
+	}
+	if err := checkDenyOverride(s, d, i, action); err != nil {
+		return script, err
 	}
 	if reaches(s, d, i, action) {
 		return script, nil
@@ -134,6 +151,9 @@ func Verify(s Snapshot, script Script, i Intent) error {
 	}
 	if before.Verdict == "indeterminate" {
 		return fmt.Errorf("cloudfw: %s", before.Reason)
+	}
+	if err := checkDenyOverride(s, before, i, action); err != nil {
+		return err
 	}
 	space, err := intentSpace(s.Target, i)
 	if err != nil {

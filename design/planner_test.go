@@ -16,6 +16,30 @@ import (
 
 var now = time.Date(2026, 11, 17, 10, 0, 0, 0, time.UTC)
 
+func TestAccessProofBindsFinalChanges(t *testing.T) {
+	t.Parallel()
+	cfg := lab()
+	p := plan(t, cfg, intent(t, "10.0.1.5", "172.16.0.10", "tcp/443"))
+	fw, err := firemon.Compile(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !p.Ready() || p.ExpectedFingerprint() == fw.Fingerprint() {
+		t.Fatal("missing verified access change")
+	}
+	if err := p.VerifyBefore(fw, now); err != nil {
+		t.Fatal(err)
+	}
+	// An unrelated object leaves the policy verdict unchanged. A fresh
+	// replay must still detect the difference from the verified result.
+	extra := cfg.Addresses[0]
+	extra.Name = "outside-review"
+	p.Changes = append(p.Changes, design.AddAddress{Address: extra})
+	if err := p.VerifyBefore(fw, now); !errors.Is(err, design.ErrPlanChanged) {
+		t.Fatalf("expected changed configuration to fail replay, got %v", err)
+	}
+}
+
 func prefix(s string) netip.Prefix { return netip.MustParsePrefix(s) }
 
 func inline(s string) firemon.AddressRef {
@@ -89,6 +113,18 @@ func describe(changes []design.Change) []string {
 	return out
 }
 
+func TestPlanner_NoChangeRequiresEveryDestination(t *testing.T) {
+	t.Parallel()
+	cfg := lab(rule("1", firemon.ActionPermit, "", "", nil, nil))
+	cfg.Routes = nil
+	in := intent(t, "10.0.1.9", "172.16.0.10", "tcp/443")
+	in.DstDomains = []string{"missing.example"}
+	got := plan(t, cfg, in)
+	if got.Status != design.StatusIndeterminate || got.Verified || len(got.Changes) != 0 || !strings.Contains(got.VerifyError, in.DstDomains[0]) {
+		t.Fatalf("unplaced domain: %+v", got)
+	}
+}
+
 func TestPlanner_Plan(t *testing.T) {
 	t.Parallel()
 	permitWeb := rule("5", firemon.ActionPermit, "trust", "dmz", []firemon.AddressRef{firemon.NamedAddress("ops")}, []firemon.AddressRef{firemon.NamedAddress("web")}, "HTTPS")
@@ -146,6 +182,30 @@ func TestPlanner_Plan(t *testing.T) {
 			}
 			if got := describe(p.Changes); !slices.Equal(got, tt.changes) {
 				t.Fatalf("changes:\n got %v\nwant %v", got, tt.changes)
+			}
+		})
+	}
+}
+
+func TestPlanner_CatchAllForAffectedFamily(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name     string
+		src, dst []firemon.AddressRef
+	}{
+		{"specific IPv4 source", []firemon.AddressRef{inline("10.0.2.5/32"), inline("::/0")}, nil},
+		{"specific IPv4 destination", nil, []firemon.AddressRef{inline("172.16.0.10/32"), inline("::/0")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := lab(rule("3", firemon.ActionDeny, "", "", tc.src, tc.dst))
+			in := intent(t, "10.0.2.5", "172.16.0.10", "tcp/443")
+			if p := plan(t, cfg, in); p.Status != design.StatusConflict || len(p.Changes) != 0 || len(p.Conflicts) != 1 {
+				t.Fatalf("specific deny was treated as default: %+v", p)
+			}
+			in.Override = true
+			if p := plan(t, cfg, in); p.Status != design.StatusChange || !p.Verified {
+				t.Fatalf("explicit override not respected: %+v", p)
 			}
 		})
 	}
@@ -238,5 +298,16 @@ func TestApplyFailedReductionPreservesBaseline(t *testing.T) {
 		if err != nil || before.Fingerprint() != after.Fingerprint() {
 			t.Fatal("failed reduction changed baseline")
 		}
+	}
+}
+
+func TestPlanner_SkipsRulesWithUnmodelledHandling(t *testing.T) {
+	t.Parallel()
+	r := rule("5", firemon.ActionPermit, "trust", "dmz",
+		[]firemon.AddressRef{firemon.NamedAddress("ops")}, []firemon.AddressRef{firemon.NamedAddress("web")}, "HTTPS")
+	r.Handling = []string{"per-rule limit"}
+	p := plan(t, lab(r), intent(t, "10.0.2.5", "172.16.0.10", "tcp/443"))
+	if !p.Verified || !slices.Equal(describe(p.Changes), []string{"add address Host_10.0.2.5 10.0.2.5", "add rule 6 at end"}) {
+		t.Errorf("a new grant must not share the existing limit: %v", describe(p.Changes))
 	}
 }

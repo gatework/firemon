@@ -44,7 +44,7 @@ func mergeable(ctx context.Context, fw *firemon.Firewall, flagged map[string]boo
 
 func mergeEligible(r *firemon.SecurityRule, flagged map[string]bool, at time.Time) bool {
 	spec := r.Spec()
-	return !r.Ignored() && r.Decidable() && !r.Scheduled() && !r.ExpiredAt(at) && !flagged[r.ID()] &&
+	return !spec.HasUnrenderedAttributes() && !r.Ignored() && r.Decidable() && !r.Scheduled() && !r.ExpiredAt(at) && !flagged[r.ID()] &&
 		(r.Action() == firemon.ActionPermit || r.Action() == firemon.ActionDeny) &&
 		!spec.NegateSource && !spec.NegateDestination && !r.Match().IsEmpty()
 }
@@ -52,6 +52,8 @@ func mergeEligible(r *firemon.SecurityRule, flagged map[string]bool, at time.Tim
 // treatment holds the effects and labels applied to a matched packet.
 type treatment struct {
 	action     firemon.Action
+	response   string
+	handling   string
 	log        firemon.Logging
 	group      string
 	inspection string
@@ -59,7 +61,15 @@ type treatment struct {
 
 func treatmentOf(r *firemon.SecurityRule) treatment {
 	spec := r.Spec()
-	return treatment{spec.Action, spec.Log, spec.Group, sortedNames(spec.Inspection)}
+	t := treatment{
+		action: spec.Action, response: spec.DenyResponse, log: spec.Log,
+		group: spec.Group, inspection: sortedNames(spec.Inspection),
+	}
+	if len(spec.Handling) > 0 {
+		// Opaque controls can have per-rule state. Retain their order.
+		t.handling = fmt.Sprintf("%q", spec.Handling)
+	}
+	return t
 }
 
 type mergeClass struct {

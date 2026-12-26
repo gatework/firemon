@@ -8,6 +8,25 @@ import (
 	"github.com/gatework/firemon/migrate"
 )
 
+func TestMigrationRejectsUnresolvedInlineService(t *testing.T) {
+	t.Parallel()
+	const source = `rule id 3
+  action permit
+  src-addr "Any"
+  dst-addr "Any"
+  service-rule unexpected
+exit
+`
+	res, _, back := translate(t, firemon.VendorHillstone, firemon.VendorPaloAlto, source, migrate.Mapping{})
+	it := item(res, migrate.ItemKindRule, "3")
+	if !res.NeedsReview() || it.Fidelity != migrate.FidelityUntranslatable || len(it.Target) != 1 {
+		t.Fatalf("unread rule was lost: %+v", it)
+	}
+	if r, ok := back.Rule(it.Target[0]); !ok || !r.Spec().Disabled {
+		t.Fatalf("unread service became active: %+v", r)
+	}
+}
+
 func TestMigrationReviewFollowsActiveRules(t *testing.T) {
 	t.Parallel()
 	const source = `set rulebase default-security-rules rules intrazone-default action deny
@@ -84,4 +103,39 @@ func containsReview(result migrate.Result, code migrate.ReviewCode, source strin
 	return slices.ContainsFunc(result.ReviewIssues, func(issue migrate.ReviewIssue) bool {
 		return issue.Code == code && issue.Source == source
 	})
+}
+
+func TestMigrationReviewsNativeTreatment(t *testing.T) {
+	t.Parallel()
+	const base = "set rulebase default-security-rules rules intrazone-default action deny\n"
+	for _, action := range []string{"drop", "reset-client", "reset-server", "reset-both"} {
+		res, _, target := translate(t, firemon.VendorPaloAlto, firemon.VendorHillstone,
+			base+"set rulebase security rules block action "+action+"\n", migrate.Mapping{})
+		it := item(res, migrate.ItemKindRule, "block")
+		if !containsReview(res, migrate.ReviewSecurityRule, "block") || it.Fidelity != migrate.FidelityApproximate {
+			t.Errorf("unverified %s response: %+v", action, it)
+		}
+		if len(target.Rules()) != 1 || target.Rules()[0].Action() != firemon.ActionDeny || target.Rules()[0].Ignored() {
+			t.Errorf("target lost active deny for %s", action)
+		}
+	}
+	res, _, _ := translate(t, firemon.VendorPaloAlto, firemon.VendorHillstone,
+		base+"set rulebase default-security-rules rules interzone-default action drop\n", migrate.Mapping{})
+	if !containsReview(res, migrate.ReviewDefaultAction, "interzone") {
+		t.Errorf("lost default denial response: %+v", res.ReviewIssues)
+	}
+
+	const rule = "rule id 1\n  src-addr Any\n  dst-addr Any\n  service Any\n  action "
+	for _, line := range []string{"reject", "permit\n  session-limit 1", "unknown"} {
+		res, _, target := translate(t, firemon.VendorHillstone, firemon.VendorPaloAlto, rule+line+"\nexit\n", migrate.Mapping{})
+		it := item(res, migrate.ItemKindRule, "1")
+		if !containsReview(res, migrate.ReviewSecurityRule, "1") || it.Fidelity == migrate.FidelityExact {
+			t.Errorf("unverified treatment %q: %+v", line, it)
+		}
+		if line != "reject" && len(it.Target) > 0 {
+			if r, ok := target.Rule(it.Target[0]); !ok || !r.Ignored() {
+				t.Errorf("untranslatable %q is active on the target", line)
+			}
+		}
+	}
 }

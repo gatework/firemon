@@ -18,7 +18,7 @@ func baseline() cloud.Snapshot {
 	}
 }
 func web() cloud.Intent {
-	return cloud.Intent{Source: "192.0.2.7", Destination: "198.51.100.10", Service: "443", Action: "accept", Description: "INC 12: API \"edge\""}
+	return cloud.Intent{OverrideDeny: true, Source: "192.0.2.7", Destination: "198.51.100.10", Service: "443", Action: "accept", Description: "INC 12: API \"edge\""}
 }
 
 func TestVirtualWorkOrder(t *testing.T) {
@@ -263,4 +263,19 @@ func FuzzScript(f *testing.F) {
 			t.Fatal("script re-render changed", err)
 		}
 	})
+}
+
+func TestExplicitDropRequiresOverride(t *testing.T) {
+	s, i := baseline(), web()
+	approved, err := cloud.Design(s, i)
+	if err != nil {
+		t.Fatal(err)
+	}
+	i.OverrideDeny = false
+	if _, err := cloud.Design(s, i); err == nil || !strings.Contains(err.Error(), "baseline-deny") {
+		t.Fatalf("missing explicit deny conflict: %v", err)
+	}
+	if err := cloud.Verify(s, approved, i); err == nil {
+		t.Fatal("edited script bypassed deny without approval")
+	}
 }

@@ -96,6 +96,15 @@ func fixture(t *testing.T, w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unexpected", http.StatusBadRequest)
 	}
 }
+func baseline(t *testing.T, c *Client, boundary string) vendor.Snapshot {
+	t.Helper()
+	s, err := c.Collect(t.Context(), target(boundary))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
 func TestSignedBoundaryCollections(t *testing.T) {
 	for _, b := range []string{"internet", "vpc", "nat"} {
 		t.Run(b, func(t *testing.T) {
@@ -155,16 +164,17 @@ func TestWriteReceiptScopeAndSingleAttempt(t *testing.T) {
 			})
 			r := vendor.Rule{Action: "accept", Description: "approved", SourceType: "net", Source: "192.0.2.1/32", DestinationType: "net", Destination: "198.51.100.2/32", Proto: "TCP", Applications: []string{"ANY"}, Release: "true", DestPort: "443", DestPortType: "port"}
 			op := vendor.Operation{Kind: "policy", Verb: "create", Before: "acl-baseline", Rule: &r}
-			got, err := c.Execute(t.Context(), target(b), op)
+			before := baseline(t, c, b)
+			got, err := c.Execute(t.Context(), before, op)
 			if err != nil || got.RequestID == "" || got.UUID != "real-uuid" {
 				t.Fatalf("receipt %+v err %v", got, err)
 			}
 			op.Before = ""
-			if _, err := c.Execute(t.Context(), target(b), op); err == nil || attempts.Load() != 2 {
+			if _, err := c.Execute(t.Context(), before, op); err == nil || attempts.Load() != 2 {
 				t.Fatalf("mutation retried attempts=%d error=%v", attempts.Load(), err)
 			}
-			other := target(b)
-			other.AccountID = "654321"
+			other := before
+			other.Target.AccountID = "654321"
 			if _, err := c.Execute(t.Context(), other, op); err == nil || attempts.Load() != 2 {
 				t.Fatalf("identity mismatch allowed")
 			}
@@ -242,11 +252,12 @@ func TestMutationRouting(t *testing.T) {
 			if tc.verb == "update" {
 				op.Rule = &rule
 			}
-			if _, err := c.Execute(t.Context(), target(tc.boundary), op); err != nil {
+			before := baseline(t, c, tc.boundary)
+			if _, err := c.Execute(t.Context(), before, op); err != nil {
 				t.Fatal(err)
 			}
 			op.UUID = "invalid"
-			if _, err := c.Execute(t.Context(), target(tc.boundary), op); !errors.Is(err, ErrNotSent) || writes.Load() != 1 {
+			if _, err := c.Execute(t.Context(), before, op); !errors.Is(err, ErrNotSent) || writes.Load() != 1 {
 				t.Fatalf("invalid UUID submission %d, %v", writes.Load(), err)
 			}
 		})
@@ -258,7 +269,7 @@ func TestSharedBookMutation(t *testing.T) {
 	c := clientFor(t, func(w http.ResponseWriter, r *http.Request) {
 		switch r.Header.Get("x-acs-action") {
 		case "DescribeAddressBook":
-			answer(t, w, fields{"TotalCount": "1", "Acls": []fields{{"GroupType": "port", "GroupUuid": "group-1", "ReferenceCount": refs.Load()}}})
+			answer(t, w, fields{"TotalCount": "1", "Acls": []fields{{"GroupType": "port", "GroupName": "shared ports", "GroupUuid": "group-1", "ReferenceCount": refs.Load()}}})
 		case "AddAddressBook", "ModifyAddressBook", "DeleteAddressBook":
 			writes.Add(1)
 			if r.Header.Get("x-acs-action") != "DeleteAddressBook" && r.FormValue("AddressList") != "443,8000/8100" {
@@ -271,24 +282,25 @@ func TestSharedBookMutation(t *testing.T) {
 	})
 	b := vendor.Book{Name: "shared ports", Type: "port", Description: "approved", Members: []string{"443", "8000/8100"}}
 	op := vendor.Operation{Kind: "book", Verb: "create", Book: &b}
-	rec, err := c.Execute(t.Context(), target("internet"), op)
+	before := baseline(t, c, "internet")
+	rec, err := c.Execute(t.Context(), before, op)
 	if err != nil || rec.UUID != "group-1" {
 		t.Fatalf("create receipt %v / %v", rec, err)
 	}
 	op.Verb, op.UUID = "update", rec.UUID
-	if _, err := c.Execute(t.Context(), target("internet"), op); err != nil {
+	if _, err := c.Execute(t.Context(), before, op); err != nil {
 		t.Fatal(err)
 	}
 	refs.Store(1)
 	for _, verb := range []string{"update", "delete"} {
 		op.Verb = verb
-		if _, err := c.Execute(t.Context(), target("internet"), op); !errors.Is(err, ErrNotSent) {
+		if _, err := c.Execute(t.Context(), before, op); !errors.Is(err, ErrNotSent) {
 			t.Fatalf("shared book mutation sent: %v", err)
 		}
 	}
 	refs.Store(0)
 	op.Book = nil
-	if _, err := c.Execute(t.Context(), target("internet"), op); err != nil {
+	if _, err := c.Execute(t.Context(), before, op); err != nil {
 		t.Fatal(err)
 	}
 	if writes.Load() != 3 {

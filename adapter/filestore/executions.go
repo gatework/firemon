@@ -64,6 +64,11 @@ func (j *ReceiptHistory) Receipt(ctx context.Context, id apply.Identity) (deploy
 		return r, found, err
 	}
 	if found && r.MayHaveWritten() {
+		if r.Reconciliation != nil {
+			// The physical receipt is immutable. Only a separate, verified
+			// observation may release its write barrier.
+			return r, true, deploy.ErrReviewMismatch
+		}
 		key, err := resolutionPath(r)
 		if err != nil {
 			return r, false, err
@@ -71,6 +76,9 @@ func (j *ReceiptHistory) Receipt(ctx context.Context, id apply.Identity) (deploy
 		var v deploy.Reconciliation
 		switch err := j.files.ReadJSON(ctx, key, 4096, &v); {
 		case err == nil:
+			if err := j.checkReconciliation(ctx, r, v); err != nil {
+				return r, true, errors.Join(deploy.ErrUnconfirmedExecution, err)
+			}
 			r.Reconciliation = &v
 		case !errors.Is(err, store.ErrNotFound):
 			return r, false, err
@@ -90,6 +98,31 @@ func (j *ReceiptHistory) Receipt(ctx context.Context, id apply.Identity) (deploy
 
 // Reconcile attaches an independently journaled dry read to the exact previous receipt.
 func (j *Executions) Reconcile(ctx context.Context, r deploy.Receipt, v deploy.Reconciliation) error {
+	if err := j.checkReconciliation(ctx, r, v); err != nil {
+		return err
+	}
+	if err := j.confirmCheckpoint(ctx, r); err != nil {
+		return err
+	}
+	key, err := resolutionPath(r)
+	if err != nil {
+		return err
+	}
+	_, err = j.files.WriteJSON(ctx, key, v)
+	return err
+}
+
+// A reconciliation is only a pointer. Validate it on both publication and
+// reuse against the attempt binding and the independent read-only journal.
+func (j *ReceiptHistory) checkReconciliation(ctx context.Context, r deploy.Receipt, v deploy.Reconciliation) error {
+	check, err := j.Attempt(ctx, v.Attempt)
+	if err != nil {
+		return err
+	}
+	if r.Origin == "" || check.Operation != "verify" || check.Source != r.Origin || check.Previous ||
+		check.Record.Observed != v.Observed || !sameExecution(check.Record.Identity, r.Record.Identity) {
+		return deploy.ErrReviewMismatch
+	}
 	at, err := journal.OpenAttempt(ctx, j.files.Root(), v.Attempt)
 	if err != nil {
 		return err
@@ -102,16 +135,10 @@ func (j *Executions) Reconcile(ctx context.Context, r deploy.Receipt, v deploy.R
 	}
 	if !v.Observed.Valid() || rec.Observed != v.Observed || rec.Unconfirmed || rec.Mode != apply.ModeDryRun || rec.Sent() ||
 		(rec.Status != apply.StatusDryRun && rec.Status != apply.StatusSatisfied) ||
-		string(r.ReviewDigest) != at.Plan || rec.Identity.PlanDigest != id.PlanDigest || rec.Identity.Baseline != id.Baseline ||
-		rec.Identity.Device.Mgmt.Unmap() != id.Device.Mgmt.Unmap() || rec.Identity.Device.Platform != id.Device.Platform {
+		string(r.ReviewDigest) != at.Plan || !sameExecution(rec.Identity, id) {
 		return deploy.ErrReviewMismatch
 	}
-	key, err := resolutionPath(r)
-	if err != nil {
-		return err
-	}
-	_, err = j.files.WriteJSON(ctx, key, v)
-	return err
+	return nil
 }
 
 // SaveReceipt atomically replaces the current receipt.
@@ -119,6 +146,35 @@ func (j *Executions) SaveReceipt(ctx context.Context, r deploy.Receipt) error {
 	id := r.Record.Identity
 	_, err := j.files.WriteJSON(ctx, receiptPath(id.PlanID, id.Device.ID), r)
 	return err
+}
+
+// A crash between the per-attempt checkpoint and the shared receipt may
+// leave the latter one phase behind. Only the pending owner can repair that
+// window, using its durable receipt and a read bound to that exact attempt.
+func (j *Executions) confirmCheckpoint(ctx context.Context, r deploy.Receipt) error {
+	id := r.Record.Identity
+	current, found, err := j.physicalReceipt(ctx, id.PlanID, id.Device.ID)
+	if err != nil {
+		return err
+	}
+	if found && reflect.DeepEqual(current, r) {
+		return nil
+	}
+	pending, err := j.Pending(ctx, id.Device.Mgmt)
+	if err != nil {
+		return err
+	}
+	if pending != r.Origin || found && (current.Origin != r.Origin || !sameExecution(current.Record.Identity, id) || current.ReviewDigest != r.ReviewDigest) {
+		return deploy.ErrReviewMismatch
+	}
+	original, err := j.Attempt(ctx, pending)
+	if err != nil {
+		return err
+	}
+	if original.Operation != "apply" || original.Previous || !reflect.DeepEqual(original.Receipt, r) {
+		return deploy.ErrReviewMismatch
+	}
+	return j.SaveReceipt(ctx, r)
 }
 
 // Another attempt with the same wire commands has a distinct receipt and cannot
@@ -173,7 +229,7 @@ func deviceRecords[T any](ctx context.Context, files *store.Store, dir, planID, 
 		if name != exact && firemon.ManagementID(id.Device.Mgmt) != deviceID {
 			continue
 		}
-		if id.PlanID != planID || name != store.Name(id.Device.ID)+".json" {
+		if (planID != "" && id.PlanID != planID) || path.Base(dir) != store.Name(id.PlanID) || name != store.Name(id.Device.ID)+".json" {
 			return nil, fmt.Errorf("filestore: execution in %q disagrees with its identity", name)
 		}
 		matches = append(matches, r)

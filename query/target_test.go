@@ -2,6 +2,7 @@ package query_test
 
 import (
 	"net/netip"
+	"slices"
 	"testing"
 
 	"github.com/gatework/firemon"
@@ -18,11 +19,113 @@ func domainLab() *firemon.Config {
 	return cfg
 }
 
+func TestApplicationDefaultDoesNotDependOnDisabledRules(t *testing.T) {
+	t.Parallel()
+	first := permit("standard", "", "", "", "")
+	first.DefaultPorts = true
+	cfg := lab(firemon.AddressStageOriginal, first, deny("fallback", "", "", "", ""))
+	cfg.Applications = firemon.ServiceBook{"ssh": {firemon.PortEntry(6, portOf(22))}}
+	ignored := deny("disabled", "", "", "", "")
+	ignored.Disabled = true
+	ignored.Conditions = []firemon.Condition{firemon.ApplicationCondition("ssh")}
+	for _, tc := range []struct {
+		name   string
+		strict bool
+		want   query.Verdict
+	}{
+		{"standard ports with premise", false, query.VerdictAllowed},
+		{"unidentified in strict mode", true, query.VerdictIndeterminate},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			c := cfg.Clone()
+			r := req(t, "10.0.0.9", "172.16.0.10", "tcp/22")
+			r.Strict = tc.strict
+			for range 2 {
+				got := queryOne(t, c, r)
+				if got.Verdict != tc.want || got.Paths[0].AppDecisive == tc.strict {
+					t.Fatalf("with %d rules, got %v, want %s", len(c.Rules), got, tc.want)
+				}
+				c.Rules = append(c.Rules, ignored)
+			}
+		})
+	}
+}
+
 func TestDomainTarget_MatchesByName(t *testing.T) {
 	t.Parallel()
 	res := queryOne(t, domainLab(), query.Request{Src: addrs(t, "10.0.0.9"), DstDomains: []string{"a.example.com"}, Service: svc(t, "tcp/443")})
 	if res.Verdict != query.VerdictAllowed || res.Paths[0].Domain != "a.example.com" || res.Paths[0].To != "untrust" {
 		t.Fatalf("got %s %+v", res.Verdict, res.Paths)
+	}
+}
+
+func TestDomainTarget_NoDefaultRoute(t *testing.T) {
+	t.Parallel()
+	cfg := lab(firemon.AddressStageOriginal, permit("rest", "", "", "", ""))
+	cfg.Routes = cfg.Routes[1:]
+	q := query.Request{Src: addrs(t, "10.0.0.9"), DstDomains: []string{"other.test", "missing.test"}, Service: svc(t, "tcp/443"), Applications: []string{"app-a", "app-b"}}
+	for _, mixed := range []bool{false, true} {
+		if mixed {
+			q.Dst = addrs(t, "172.16.0.10")
+		}
+		for _, strict := range []bool{false, true} {
+			q.Strict = strict
+			got := queryOne(t, cfg, q)
+			if got.Verdict != query.VerdictIndeterminate || got.Incomplete || !got.Unrouted.IsEmpty() || !slices.Equal(got.UnlocatedDomains, q.DstDomains) {
+				t.Errorf("mixed=%v strict=%v: got %s, unplaced %v, unrouted %s", mixed, strict, got.Verdict, got.UnlocatedDomains, got.Unrouted)
+			}
+		}
+	}
+	q.Resolved = map[string][]netip.Addr{"other.test": {netip.MustParseAddr("172.16.0.10")}}
+	if got := queryOne(t, cfg, q); got.Verdict != query.VerdictIndeterminate || !slices.Equal(got.UnlocatedDomains, []string{"missing.test"}) {
+		t.Fatalf("partial DNS: got %s, unplaced %v", got.Verdict, got.UnlocatedDomains)
+	}
+	q.ToZone = "dmz"
+	if got := queryOne(t, cfg, q); got.Verdict != query.VerdictAllowed || len(got.UnlocatedDomains) != 0 {
+		t.Fatalf("explicit zone: got %s, unplaced %v", got.Verdict, got.UnlocatedDomains)
+	}
+}
+
+func TestRequiredDNSDoesNotFallBackToDefaultRoute(t *testing.T) {
+	t.Parallel()
+	q := query.Request{
+		Src: addrs(t, "10.0.0.9"), Service: svc(t, "tcp/443"),
+		DstDomains:             []string{"known.example.com", "missing.example.com", "*.example.com"},
+		Resolved:               map[string][]netip.Addr{"known.example.com": {netip.MustParseAddr("203.0.113.9")}},
+		RequireResolvedDomains: true,
+	}
+	got := queryOne(t, domainLab(), q)
+	if got.Verdict != query.VerdictIndeterminate || !slices.Equal(got.UnlocatedDomains, []string{"missing.example.com"}) || len(got.Paths) != 2 {
+		t.Fatalf("verdict %s, missing %v, paths %d", got.Verdict, got.UnlocatedDomains, len(got.Paths))
+	}
+}
+
+func TestDomainTarget_RejectsPartialAnswer(t *testing.T) {
+	t.Parallel()
+	const name = "known.example.com"
+	for _, tc := range []struct {
+		name     string
+		bad      netip.Addr
+		required bool
+	}{
+		{"invalid", netip.Addr{}, true},
+		{"supplied", netip.Addr{}, false},
+		{"interface scoped", netip.MustParseAddr("fe80::1%eth0"), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			q := query.Request{
+				Src: addrs(t, "10.0.0.9"), Service: svc(t, "tcp/443"), DstDomains: []string{name},
+				Resolved:               map[string][]netip.Addr{name: {netip.MustParseAddr("203.0.113.9"), tc.bad}},
+				RequireResolvedDomains: tc.required,
+			}
+			got := queryOne(t, domainLab(), q)
+			if got.Verdict != query.VerdictIndeterminate || !slices.Equal(got.UnlocatedDomains, q.DstDomains) ||
+				len(got.Paths) != 0 || !q.DomainAddresses(name).IsEmpty() {
+				t.Errorf("verdict %s, missing %v, paths %d", got.Verdict, got.UnlocatedDomains, len(got.Paths))
+			}
+		})
 	}
 }
 
@@ -53,7 +156,7 @@ func TestDomainTarget_RoutesAndTranslatesBeforePolicy(t *testing.T) {
 		{"all default destinations translated", "0.0.0.0/0", false, query.VerdictDenied, 1},
 		{"some default destinations translated", "198.51.100.9/32", false, query.VerdictIndeterminate, 1},
 		{"destination on a more specific route", "172.16.0.7/32", false, query.VerdictAllowed, 1},
-		{"two equal default exits", "", true, query.VerdictPartial, 2},
+		{"two equal default exits", "", true, query.VerdictIndeterminate, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -77,7 +180,7 @@ func TestDomainTarget_RoutesAndTranslatesBeforePolicy(t *testing.T) {
 					}
 				}
 				if p := res.Paths[0]; tc.want == query.VerdictDenied && (p.DestinationNAT == nil || p.To != "dmz") ||
-					tc.want == query.VerdictIndeterminate && len(p.NATUncertain) == 0 {
+					tc.want == query.VerdictIndeterminate && !tc.twoExits && len(p.NATUncertain) == 0 {
 					t.Fatalf("NAT evidence: %+v", p)
 				}
 			}

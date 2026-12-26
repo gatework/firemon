@@ -2,6 +2,7 @@ package access
 
 import (
 	"slices"
+	"strings"
 
 	"github.com/gatework/firemon"
 	"github.com/gatework/firemon/design"
@@ -72,7 +73,7 @@ func plannedRules(fw, after *firemon.Firewall, plan *design.Plan) []PlannedRule 
 }
 
 // preview binds the rule details and risk findings to one simulated configuration.
-func previewPlan(f *Firewall, fw *firemon.Firewall) {
+func previewPlan(f *ClusterAssessment, fw *firemon.Firewall) {
 	if f.Plan == nil || !f.Plan.Verified || len(f.Plan.Changes) == 0 {
 		return
 	}
@@ -193,4 +194,13 @@ func (pr *PlannedRule) recordExtension(field string) {
 		}
 		pr.AddedMembers[field] = append(pr.AddedMembers[field], member)
 	}
+}
+
+func (pr *PlannedRule) opensSlice(s policySlice) bool {
+	if !pr.matchesZones(s.from, s.to) || !pr.OpensTraffic(s.space) {
+		return false
+	}
+	return len(pr.Rule.Applications) == 0 || slices.ContainsFunc(pr.Rule.Applications, func(app string) bool {
+		return slices.ContainsFunc(s.applications, func(name string) bool { return strings.EqualFold(name, app) })
+	})
 }

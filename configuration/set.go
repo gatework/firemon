@@ -74,6 +74,7 @@ type Member struct {
 
 // SnapshotSet is an independently opened historical analysis baseline. Inventory
 // evaluates available primary members. Members also includes standbys and gaps.
+// Treat the members of an archived set and their ordering as read-only.
 type SnapshotSet struct {
 	Skipped      []netip.Addr
 	ID           string
@@ -85,13 +86,24 @@ type SnapshotSet struct {
 	Gaps         []Gap
 	Inventory    *inventory.Inventory
 	Topology     yamlfile.File
+	byHost       map[netip.Addr]int
 }
 
-// MemberByHost finds a member by its observed management address.
+// MemberByHost finds the first member with the observed management address.
+// Archive binds the index once, before the set is shared with readers.
 func (s *SnapshotSet) MemberByHost(host netip.Addr) (Member, bool) {
-	for _, m := range s.Members {
-		if m.Device.Mgmt == host.Unmap() {
-			return m, true
+	host = host.Unmap()
+	if s.byHost != nil {
+		i, ok := s.byHost[host]
+		if !ok || i >= len(s.Members) || s.Members[i].Device.Mgmt != host {
+			return Member{}, false
+		}
+		return s.Members[i], true
+	}
+	// A caller can construct a set directly without binding archive evidence.
+	for i := range s.Members {
+		if s.Members[i].Device.Mgmt == host {
+			return s.Members[i], true
 		}
 	}
 	return Member{}, false
@@ -122,7 +134,7 @@ func (a Archive) directory() string {
 	return filepath.Join(root, "snapshots")
 }
 
-// The version-1 NetOps manifest remains readable by shared evidence tools.
+// The embedded NetOps manifest uses the same schema as the shared evidence reader.
 // Firemon includes the interpretation and exact model digests in its identity.
 type manifest struct {
 	snapshot.Manifest

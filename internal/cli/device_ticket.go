@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/gatework/firemon/access"
@@ -8,11 +9,10 @@ import (
 
 // printDeviceWorkflow keeps the decision, native snapshot and executable change
 // together, with the same ordering in terminal output and Markdown tickets.
-func printDeviceWorkflow(p *printer, f access.Firewall, v reportView) {
-	if v.detail {
-		v.objects = newRuleObjectSet(f.Plan)
-	}
+func printDeviceWorkflow(p *printer, f access.ClusterAssessment, v reportView) {
+	v.objects = newRuleObjectSet(f.Plan)
 	deviceProse(p, v.markdown, func(out *printer) {
+		printDiscarded(out, f)
 		if v.detail {
 			printFirewallDetails(out, f, v)
 			return
@@ -24,9 +24,7 @@ func printDeviceWorkflow(p *printer, f access.Firewall, v reportView) {
 			out.f("  %s\n", zoneConflictText(conflict))
 		}
 	})
-	if !v.access || v.detail {
-		printExistingRules(p, f, v)
-	}
+	printExistingRules(p, f, v)
 	if f.Candidate != nil && !v.access {
 		v.nativeBlock(p, "  ", "候选放通配置（已在本设备配置上验证，实际路径待确认）", f.Candidate.Commands)
 		v.nativeBlock(p, "  ", "候选配置的回退命令", f.Candidate.Rollback)
@@ -38,6 +36,11 @@ func printDeviceWorkflow(p *printer, f access.Firewall, v reportView) {
 		p.f("\n")
 	}
 	deviceProse(p, v.markdown, func(out *printer) {
+		if len(f.Planned) > 0 && slices.ContainsFunc(f.Paths, func(path access.Path) bool {
+			return path.AppInferred && path.AppDecisive
+		}) {
+			out.f("  应用范围提醒：端口推断只用于核查现状。方案按完整申请验证，未指定应用的端口覆盖任意应用。若只需一种应用，请单独指定端口和 --application。\n")
+		}
 		if v.partial {
 			for _, scope := range f.ChangeScopes {
 				out.f("  已验证范围：%s\n", accessScopeText(scope))
@@ -58,8 +61,31 @@ func printDeviceWorkflow(p *printer, f access.Firewall, v reportView) {
 	}
 }
 
+func printDiscarded(out *printer, f access.ClusterAssessment) {
+	for _, d := range f.Discarded {
+		action := "丢弃"
+		if len(d.Conditions) > 0 {
+			action = "可能丢弃"
+		}
+		scope := access.Scope{Src: d.Original.Src.String(), Dst: d.Original.Dst.String(), Service: d.Original.Service.String(), Domain: d.Domain, VirtualRouter: d.VirtualRouter, IngressInterface: d.Ingress}
+		if d.Domain != "" && !d.DomainResolved {
+			scope.Dst = d.Domain
+		}
+		if d.Application != "" {
+			scope.Applications = []string{d.Application}
+		}
+		out.f("  策略路由 %s %s  %s\n", d.PolicyRoute, action, accessScopeText(scope))
+		if d.ApplicationMember != "" && d.ApplicationMember != d.Application {
+			out.f("    应用成员 %s\n", d.ApplicationMember)
+		}
+		for _, condition := range d.Conditions {
+			out.f("    前提：%s\n", conditionText(condition))
+		}
+	}
+}
+
 // printDeviceScripts nests each vendor script under its device and direction.
-func printDeviceScripts(p *printer, f access.Firewall, v reportView) {
+func printDeviceScripts(p *printer, f access.ClusterAssessment, v reportView) {
 	label := firewallLabel(f)
 	if len(f.Scripts) > 0 && len(f.ScriptTicketLines) > 0 {
 		rows := make([]string, len(f.ScriptTicketLines))
@@ -184,9 +210,7 @@ func printBridgeChecks(p *printer, checks []access.BridgePolicyCheck, v reportVi
 			}
 		})
 		if c.Policy != nil {
-			if v.detail {
-				v.objects = newRuleObjectSet(nil)
-			}
+			v.objects = newRuleObjectSet(nil)
 			printExistingRules(p, *c.Policy, v)
 		}
 	}

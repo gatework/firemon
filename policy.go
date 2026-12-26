@@ -17,13 +17,14 @@ import (
 type SecurityRule struct {
 	destinationDomains
 
-	ruleIndex int
-	spec      SecurityRuleSpec
-	match     traffic.Space
-	bound     traffic.Space
-	issues    []Issue  // every reason the match is inexact
-	apps      []string // normalized application names
-	appSet    []string // apps with the members of the groups they name, sorted
+	ruleIndex      int
+	spec           *SecurityRuleSpec // points into the firewall's private config
+	match          traffic.Space
+	bound          traffic.Space
+	issues         []Issue  // every reason the match is inexact
+	apps           []string // normalized application names
+	appSet         []string // apps with the members of the groups they name, sorted
+	appsIncomplete bool
 	// certain is set when Match is certainly matched even though the rule
 	// is undecidable: its unresolved parts can only add to the match.
 	certain  bool
@@ -35,24 +36,27 @@ type SecurityRule struct {
 func (r *SecurityRule) RuleNumber() int { return r.ruleIndex + 1 }
 
 // ID returns the device identifier of the rule.
-func (r *SecurityRule) ID() string { return r.spec.ID }
+func (r *SecurityRule) ID() string { return r.definition().ID }
 
 // Spec returns the declarative rule. Its slices are shared and read-only.
-func (r *SecurityRule) Spec() SecurityRuleSpec { return r.spec }
+func (r *SecurityRule) Spec() SecurityRuleSpec { return *r.definition() }
 
 // Action returns the rule action.
-func (r *SecurityRule) Action() Action { return r.spec.Action }
+func (r *SecurityRule) Action() Action { return r.definition().Action }
 
 // Zones returns the source and destination zones; empty means any. The
 // slices are shared and read-only.
-func (r *SecurityRule) Zones() (from, to []string) { return r.spec.From, r.spec.To }
+func (r *SecurityRule) Zones() (from, to []string) {
+	s := r.definition()
+	return s.From, s.To
+}
 
 // Scope returns the zone-pair scope (PAN-OS rule-type).
-func (r *SecurityRule) Scope() ZoneScope { return r.spec.Scope }
+func (r *SecurityRule) Scope() ZoneScope { return r.definition().Scope }
 
 // DefaultPorts reports whether the services are the applications'
 // standard ports.
-func (r *SecurityRule) DefaultPorts() bool { return r.spec.DefaultPorts }
+func (r *SecurityRule) DefaultPorts() bool { return r.definition().DefaultPorts }
 
 // Match returns the exact match space. When Issues is non-empty it is the
 // part of the match that could be resolved.
@@ -130,17 +134,22 @@ func (r *SecurityRule) MatchesApplication(app string) bool {
 }
 
 // Scheduled reports whether a schedule or validity window restricts the rule.
-func (r *SecurityRule) Scheduled() bool { return r.schedule != nil || r.spec.Window != (TimeWindow{}) }
+func (r *SecurityRule) Scheduled() bool {
+	return r.schedule != nil || r.definition().Window != (TimeWindow{})
+}
 
 // Applies reports whether the rule is written for traffic from zone from to
 // zone to. Empty zone lists match every zone.
 func (r *SecurityRule) Applies(from, to string) bool {
-	return zoneMatches(r.spec.From, from) && zoneMatches(r.spec.To, to) && r.spec.Scope.Allows(from, to)
+	s := r.definition()
+	return zoneMatches(s.From, from) && zoneMatches(s.To, to) && s.Scope.Allows(from, to)
 }
 
 // Ignored reports whether the rule never matches regardless of time: it is
 // disabled, or incomplete.
-func (r *SecurityRule) Ignored() bool { return r.spec.Disabled || r.spec.Incomplete != "" }
+func (r *SecurityRule) Ignored() bool {
+	return r.spec == nil || r.spec.Disabled || r.spec.Incomplete != ""
+}
 
 // ActiveAt reports whether the rule is enabled and its schedule and window
 // allow instant t.
@@ -148,8 +157,8 @@ func (r *SecurityRule) ActiveAt(t time.Time) bool {
 	if r.Ignored() {
 		return false
 	}
-	local := t.In(r.loc)
-	if !r.spec.ActiveAt(local) {
+	local := t.In(cmpLoc(r.loc))
+	if !r.definition().ActiveAt(local) {
 		return false
 	}
 	return r.schedule == nil || r.schedule.ActiveAt(local)
@@ -162,8 +171,8 @@ func (r *SecurityRule) InactiveAt(t time.Time) bool {
 	if r.Ignored() {
 		return true
 	}
-	local := t.In(r.loc)
-	if !r.spec.ActiveAt(local) {
+	local := t.In(cmpLoc(r.loc))
+	if !r.definition().ActiveAt(local) {
 		return true
 	}
 	return r.schedule != nil && r.schedule.Unsupported == "" && !r.schedule.ActiveAt(local)
@@ -173,11 +182,18 @@ func (r *SecurityRule) InactiveAt(t time.Time) bool {
 // instant t: its validity window has ended, or its schedule has only
 // absolute windows that all ended.
 func (r *SecurityRule) ExpiredAt(t time.Time) bool {
-	local := t.In(r.loc)
-	if end := r.spec.Window.End; !end.IsZero() && !local.Before(end) {
+	local := t.In(cmpLoc(r.loc))
+	if end := r.definition().Window.End; !end.IsZero() && !local.Before(end) {
 		return true
 	}
 	return r.schedule != nil && r.schedule.Unsupported == "" && r.schedule.ExpiredAt(local)
+}
+
+func (r *SecurityRule) definition() *SecurityRuleSpec {
+	if r.spec == nil {
+		return &SecurityRuleSpec{}
+	}
+	return r.spec
 }
 
 // NATRule is a compiled ordered translation or exemption.
@@ -213,6 +229,9 @@ func (n *NATRule) Translates(side NATKind) bool {
 // Exempts reports whether the rule matches without translating anything.
 func (n *NATRule) Exempts() bool {
 	src, dst := n.spec.TranslatedSource.Mode, n.spec.TranslatedDestination.Mode
+	if src == TranslationModeUnset && dst == TranslationModeUnset {
+		return false
+	}
 	return (src == TranslationModeNone || src == TranslationModeUnset) && (dst == TranslationModeNone || dst == TranslationModeUnset)
 }
 

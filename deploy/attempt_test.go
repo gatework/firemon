@@ -15,6 +15,7 @@ import (
 	netjournal "github.com/gatework/netops/store/journal"
 
 	"github.com/gatework/firemon"
+	"github.com/gatework/firemon/adapter/filestore"
 	"github.com/gatework/firemon/deploy"
 	"github.com/gatework/firemon/design"
 	"github.com/gatework/firemon/internal/bootstrap"
@@ -23,7 +24,12 @@ import (
 	"github.com/gatework/firemon/traffic"
 )
 
-func issueForTest(t *testing.T, root string, vendor firemon.Vendor, raw string, plan *design.Plan) (*workflow.StoredPlan, *firemon.Firewall) {
+func issueForTest(t *testing.T, root string, vendor firemon.Vendor, raw string, plan *design.Plan) (*filestore.StoredPlan, *firemon.Firewall) {
+	t.Helper()
+	return issueWithBinding(t, root, vendor, raw, plan, planfile.Binding{Target: labDevice, TimeZone: "UTC", SSHPort: 22})
+}
+
+func issueWithBinding(t *testing.T, root string, vendor firemon.Vendor, raw string, plan *design.Plan, b planfile.Binding) (*filestore.StoredPlan, *firemon.Firewall) {
 	t.Helper()
 	p, err := bootstrap.Lookup(vendor, time.UTC, nil)
 	if err != nil {
@@ -37,9 +43,7 @@ func issueForTest(t *testing.T, root string, vendor firemon.Vendor, raw string, 
 	if err != nil {
 		t.Fatal(err)
 	}
-	target := labDevice
-	target.Platform = vendor.PlatformKey()
-	b := planfile.Binding{Target: target, TimeZone: "UTC", SSHPort: 22}
+	b.Target.Platform = vendor.PlatformKey()
 	e, err := planfile.SealBoundContext(t.Context(), fw, p, plan, change.Meta{Created: now}, false, b)
 	if err != nil {
 		t.Fatal(err)
@@ -52,10 +56,10 @@ func issueForTest(t *testing.T, root string, vendor firemon.Vendor, raw string, 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := workflow.StorePlan(t.Context(), root, doc, b, cfg); err != nil {
+	if err := filestore.StorePlan(t.Context(), root, doc, b, cfg); err != nil {
 		t.Fatal(err)
 	}
-	stored, err := workflow.LoadPlan(t.Context(), root, string(doc.Digest()))
+	stored, err := filestore.LoadPlan(t.Context(), root, string(doc.Digest()))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -83,7 +87,7 @@ func TestPersistedAttemptsReconcileOnlyOriginalWrite(t *testing.T) {
 			return nil
 		}}, nil
 	}
-	run := func(source string) (workflow.AttemptResult, error) {
+	run := func(source string) (deploy.Attempt, error) {
 		return workflow.RunChange(t.Context(), root, p, source, p.Document.Digest(), connect, func() time.Time { return now })
 	}
 	failed, err := run("")
@@ -99,7 +103,7 @@ func TestPersistedAttemptsReconcileOnlyOriginalWrite(t *testing.T) {
 		t.Fatal("different attempt cleared the original", err)
 	}
 	check, err := run(failed.ID)
-	if !errors.Is(err, workflow.ErrPersistenceUnknown) || check.Record.Mode != apply.ModeDryRun || check.Observation != "expected" || check.ID == failed.ID || check.Source != failed.ID || check.Record.Sent() || len(d.writes) != writes || d.saves != saves {
+	if !errors.Is(err, deploy.ErrPersistenceUnknown) || check.Record.Mode != apply.ModeDryRun || check.Observation != "expected" || check.ID == failed.ID || check.Source != failed.ID || check.Record.Sent() || len(d.writes) != writes || d.saves != saves {
 		t.Fatal(check, err)
 	}
 	// An unrelated running model must keep the original write barrier.
@@ -166,11 +170,14 @@ func (s *candidateBatch) Write(context.Context, change.Command) error {
 	return errors.New("unexpected per-line candidate acknowledgement")
 }
 
-func (s *candidateBatch) LockCandidate(context.Context) (deploy.CandidateTransaction, error) {
+func (s *candidateBatch) LockCandidate(_ context.Context, body []change.Command) (deploy.CandidateTransaction, error) {
 	if s.lockErr != nil {
 		return nil, s.lockErr
 	}
 	s.locked, s.checked = true, false
+	for _, cmd := range body {
+		s.lines = append(s.lines, cmd.Text)
+	}
 	return s, nil
 }
 
@@ -188,18 +195,17 @@ func (s *candidateBatch) Close(ctx context.Context) error {
 	return errors.Join(ctx.Err(), s.closeErr)
 }
 
-func (s *candidateBatch) Commit(_ context.Context, lines []string) error {
+func (s *candidateBatch) Commit(context.Context) error {
 	if !s.locked || !s.checked {
 		return errors.New("unisolated or unchecked submission")
 	}
 	s.calls++
-	s.lines = slices.Clone(lines)
 	s.cfg = s.after.Clone()
 	return nil
 }
 func (s *candidateBatch) CommitState() (bool, bool, bool) { return true, s.calls != 0, s.calls != 0 }
 
-func nativeFixture(t *testing.T, root string) (*workflow.StoredPlan, *candidateBatch) {
+func nativeFixture(t *testing.T, root string) (*filestore.StoredPlan, *candidateBatch) {
 	t.Helper()
 	raw, err := os.ReadFile("../vendors/paloalto/testdata/basic.conf")
 	if err != nil {
@@ -240,10 +246,7 @@ func TestNativeCommitRequiresDeviceIsolation(t *testing.T) {
 	t.Parallel()
 	root := t.TempDir()
 	p, s := nativeFixture(t, root)
-	legacy := struct {
-		deploy.Session
-		deploy.CandidateSession
-	}{Session: s, CandidateSession: s}
+	legacy := struct{ deploy.Session }{Session: s}
 	guard := testGuard(t)
 	connect := func(bootstrap.Platform) (deploy.Opener, deploy.Guard, *deploy.Publication, error) {
 		return func(ctx context.Context, run func(context.Context, deploy.Session) error) (error, error) {
@@ -297,7 +300,7 @@ func TestNativeCommitReadbackRecovery(t *testing.T) {
 			return run(ctx, s), nil
 		}, guard, nil, nil
 	}
-	run := func(source string) (workflow.AttemptResult, error) {
+	run := func(source string) (deploy.Attempt, error) {
 		return workflow.RunChange(t.Context(), root, p, source, p.Document.Digest(), connect, func() time.Time { return now })
 	}
 	r, err := run("")

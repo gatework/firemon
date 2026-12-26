@@ -11,37 +11,59 @@ import (
 // discoverTargets expands a request into its targets, the plain
 // destination addresses and each destination domain, times each
 // application, and discovers the paths of every target.
-func (e *search) discoverTargets(ctx context.Context, req Request, table *firemon.RoutingTable) (paths []Path, unrouted traffic.AddressSet, incomplete bool) {
+func (e *search) discoverTargets(ctx context.Context, res *Result, table *firemon.RoutingTable) {
+	req := res.Request
+	missing := make(map[string]bool)
 	for _, t := range e.appTargets(req) {
-		if incomplete || ctx.Err() != nil {
-			return paths, unrouted, true
+		if res.Incomplete || ctx.Err() != nil {
+			return
+		}
+		if t.incomplete {
+			res.UnresolvedApplications = append(res.UnresolvedApplications, t.app)
+			continue
+		}
+		e.application, e.member, e.users = t.app, t.member(), req.Users
+		if t.inferred {
+			e.member = ""
 		}
 		base := req
 		base.Service = t.service
 		if !base.Dst.IsEmpty() {
 			e.domain, e.resolved = "", false
 			ps, lost, inc := e.discover(ctx, base, table)
-			paths, unrouted, incomplete = append(paths, t.tag(ps, "", false)...), unrouted.Union(lost), incomplete || inc
+			res.Paths = append(res.Paths, t.tag(ps, "", false)...)
+			res.Unrouted, res.Incomplete = res.Unrouted.Union(lost), inc || e.incomplete
 		}
 		for _, d := range req.DstDomains {
-			if incomplete || ctx.Err() != nil {
-				return paths, unrouted, true
+			if res.Incomplete || ctx.Err() != nil {
+				return
 			}
-			e.domain, e.resolved = d, len(req.Resolved[d]) > 0
 			ps, lost, inc := e.discoverDomain(ctx, base, table, d)
-			paths, unrouted, incomplete = append(paths, t.tag(ps, d, len(req.Resolved[d]) > 0)...), unrouted.Union(lost), incomplete || inc
+			res.Paths = append(res.Paths, t.tag(ps, d, e.resolved)...)
+			res.Unrouted, res.Incomplete = res.Unrouted.Union(lost), inc || e.incomplete
+			if !res.Incomplete && len(ps) == 0 && lost.IsEmpty() && !missing[d] {
+				missing[d] = true
+				res.UnlocatedDomains = append(res.UnlocatedDomains, d)
+			}
 		}
 	}
-	return paths, unrouted, incomplete || e.incomplete
 }
 
 // appTarget is the application a part of the request is evaluated as.
 type appTarget struct {
+	incomplete   bool // explicit group with no reliable enumeration
 	service      traffic.ServiceSet
 	app          string   // named or inferred application; empty when several or none
 	family       []string // applications matched against rules
 	inferred     bool
 	unidentified bool
+}
+
+func (t appTarget) member() string {
+	if !t.inferred && len(t.family) == 1 {
+		return t.family[0]
+	}
+	return t.app
 }
 
 func (t appTarget) tag(paths []Path, domain string, resolved bool) []Path {
@@ -60,11 +82,7 @@ func (t appTarget) tag(paths []Path, domain string, resolved bool) []Path {
 // together, so a wide service costs one path per distinct treatment.
 func (e *Engine) appTargets(req Request) []appTarget {
 	if len(req.Applications) > 0 {
-		out := make([]appTarget, len(req.Applications))
-		for i, app := range req.Applications {
-			out[i] = appTarget{service: e.applicationService(req.Service, app), app: app}
-		}
-		return out
+		return e.namedTargets(req)
 	}
 	if req.Strict || (len(e.appRules) == 0 && !e.urlRules) {
 		return []appTarget{{service: req.Service}}
@@ -92,6 +110,37 @@ func (e *Engine) appTargets(req Request) []appTarget {
 			t.app = g.Apps[0]
 		} else if len(t.family) != len(g.Apps) || t.unidentified {
 			t.app = ""
+		}
+	}
+	return out
+}
+
+// namedTargets expands a requested group by member. Even when two members
+// share a port, their identities remain distinct throughout evaluation.
+func (e *Engine) namedTargets(req Request) []appTarget {
+	var out []appTarget
+	for _, app := range req.Applications {
+		members, group := e.fw.ApplicationGroupMembers(app)
+		if !group {
+			out = append(out, appTarget{service: e.applicationService(req.Service, app), app: app})
+			continue
+		}
+		if _, ok := e.fw.ApplicationPorts(app); !ok {
+			out = append(out, appTarget{app: app, incomplete: true})
+			continue
+		}
+		for _, m := range members {
+			if _, nested := e.fw.ApplicationGroupMembers(m); nested {
+				continue
+			}
+			service := e.applicationService(req.Service, m)
+			if service.IsAny() {
+				// A predefined group may know aggregate ports without
+				// defining the standard service of each individual member.
+				out = append(out, appTarget{app: app, incomplete: true})
+				break
+			}
+			out = append(out, appTarget{service: service, app: app, family: []string{m}})
 		}
 	}
 	return out
@@ -125,9 +174,13 @@ func (e *Engine) applicationService(s traffic.ServiceSet, app string) traffic.Se
 // discoverDomain routes a domain target by its resolved addresses, or
 // through the default route when they are unknown.
 func (e *search) discoverDomain(ctx context.Context, req Request, table *firemon.RoutingTable, domain string) ([]Path, traffic.AddressSet, bool) {
-	dst := req.domainRoute
-	if dst.IsEmpty() {
-		dst = req.DomainAddresses(domain)
+	if req.MissingResolution(domain) {
+		return nil, traffic.AddressSet{}, false
+	}
+	dst := req.DomainAddresses(domain)
+	e.domain, e.resolved = domain, !dst.IsEmpty()
+	if !req.domainRoute.IsEmpty() {
+		dst = req.domainRoute
 	}
 	if dst.IsEmpty() {
 		// Discovery restricts unknown answers to the default route of each
@@ -168,8 +221,11 @@ type view struct {
 	// resolve to; its certain part decides, and the rest is taken not to
 	// match an address target (a premise).
 	domainPremise bool
-	// No domain premise settles an unresolved source identity.
-	userUncertain bool
+	// No domain premise settles an unresolved identity or URL category.
+	conditionUncertain bool
+	// appExcluded marks a rule skipped because of application identity,
+	// including URL category rules on identified non-web traffic.
+	appExcluded bool
 }
 
 // ruleView adapts a rule to the target of path p: an application target
@@ -198,8 +254,8 @@ func (e *Engine) ruleView(r *firemon.SecurityRule, p *Path) view {
 	unknownApp := false
 	if named {
 		if !r.MatchesAnyApplication(apps) {
-			if !p.AppUnidentified || !e.unknownApps[r] {
-				return view{skip: true}
+			if !e.possibleApplication(r, p) {
+				return view{skip: true, appExcluded: true, bound: v.bound}
 			}
 			// An application the book does not know may use any port the
 			// book leaves unclaimed.
@@ -211,7 +267,7 @@ func (e *Engine) ruleView(r *firemon.SecurityRule, p *Path) view {
 			return v
 		}
 	}
-	if v = e.conditionView(r, p, v, named); v.skip {
+	if v = e.conditionView(r, p, v, named && !unknownApp); v.skip {
 		return v
 	}
 	if unknownApp {
@@ -228,13 +284,17 @@ func (e *Engine) ruleView(r *firemon.SecurityRule, p *Path) view {
 			v.decidable, unknownApp = false, true
 		}
 	}
+	if !unknownApp {
+		v = addressView(v, r, named, p.Domain == "" && !p.strict)
+	}
 	if p.Domain == "" {
-		if !v.decidable && !p.strict && !unknownApp && !v.userUncertain && byDomain(r) && r.DecidableWithout(e.settledKinds(named)...) {
-			v.domainPremise = true
-		}
 		return v
 	}
 	return domainView(v, covered, possible, p.DomainResolved, p.Policy.Dst)
+}
+
+func (e *Engine) possibleApplication(r *firemon.SecurityRule, p *Path) bool {
+	return r.ApplicationsIncomplete() || p.AppUnidentified && e.unknownApps[r]
 }
 
 // matchApps are the applications a path is matched as: the family of an

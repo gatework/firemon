@@ -74,7 +74,9 @@ func (tr *translator) checkItems(ctx context.Context, res *Result, expected, out
 	src := tr.fw.Rules()
 	rule := 0
 	sameDefaults := defaultAction(tr.out.Semantics.IntrazoneAction) == defaultAction(back.Semantics.IntrazoneAction) &&
-		defaultAction(tr.out.Semantics.InterzoneAction) == defaultAction(back.Semantics.InterzoneAction)
+		defaultAction(tr.out.Semantics.InterzoneAction) == defaultAction(back.Semantics.InterzoneAction) &&
+		tr.out.Semantics.IntrazoneDenyResponse == back.Semantics.IntrazoneDenyResponse &&
+		tr.out.Semantics.InterzoneDenyResponse == back.Semantics.InterzoneDenyResponse
 	ordered := slices.EqualFunc(expected.Rules(), out.Rules(), func(a, b *firemon.SecurityRule) bool { return a.ID() == b.ID() })
 	natOrder := slices.EqualFunc(expected.NATRules(), out.NATRules(), func(a, b *firemon.NATRule) bool {
 		return a.Spec().ID == b.Spec().ID && a.Translates(firemon.NATKindDestination) == b.Translates(firemon.NATKindDestination)

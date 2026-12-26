@@ -216,9 +216,9 @@ func TestRun(t *testing.T) {
 		{"query allowed", []string{"search", "--vendor", "hillstone", fixtureDeviceConfig, hillstoneConf, "--timezone", "UTC",
 			"--src", "198.51.100.9", "--dst", "172.16.0.10", "--service", "tcp/443"}, cli.ExitOK, "结论：无需变更。当前配置已放通申请流量"},
 		{"query denied", []string{"search", "--vendor", "paloalto", fixtureDeviceConfig, paloaltoConf,
-			"--src", "192.0.2.7", "--dst", "10.0.0.9", "--service", "tcp/443", "--override-deny"}, cli.ExitNotAllowed, "置于策略 block-bad 之前"},
+			"--src", "192.0.2.7", "--dst", "10.0.0.9", "--service", "tcp/443", "--override-deny"}, cli.ExitFindings, "置于策略 block-bad 之前"},
 		{"vendor from the configuration", []string{"search", fixtureDeviceConfig, paloaltoConf,
-			"--src", "192.0.2.7", "--dst", "10.0.0.9", "--service", "tcp/443", "--override-deny"}, cli.ExitNotAllowed, "置于策略 block-bad 之前"},
+			"--src", "192.0.2.7", "--dst", "10.0.0.9", "--service", "tcp/443", "--override-deny"}, cli.ExitFindings, "置于策略 block-bad 之前"},
 		{"inconsistent return translation needs review", []string{"search", fixtureDeviceConfig, paloaltoConf,
 			"--src", "203.0.113.9", "--dst", "172.16.0.11", "--service", "tcp/443", "--nat", "static", "--nat-ip", "198.51.100.11"}, cli.ExitUndecided, "静态 NAT 映射的回程源地址转换与请求不符"},
 		{"same interface without zone evidence needs review", []string{"search", fixtureDeviceConfig, paloaltoConf,
@@ -226,7 +226,7 @@ func TestRun(t *testing.T) {
 		{"usage", []string{"usage", "--vendor", "paloalto", fixtureDeviceConfig, paloaltoConf, "--addr", "172.16.0.10"}, cli.ExitOK, "web-01"},
 		{"design", []string{"search", "-vv", "--vendor", "paloalto", fixtureDeviceConfig, paloaltoConf,
 			"--src", "10.0.7.0/24", "--dst", "172.16.0.40", "--service", "tcp/8443", "--from-zone", "trust", "--to-zone", "dmz", "--name", "req"},
-			cli.ExitNotAllowed, "set rulebase security rules req action allow"},
+			cli.ExitFindings, "set rulebase security rules req action allow"},
 		{"audit", []string{"audit", "--vendor", "hillstone", fixtureDeviceConfig, hillstoneConf}, cli.ExitOK, "未使用的地址对象"},
 		{"unknown vendor", []string{"parse", "--vendor", "acme", fixtureDeviceConfig, hillstoneConf}, cli.ExitUsage, ""},
 		{"vendor conflicts with backup", []string{"parse", "--vendor", "hillstone", fixtureDeviceConfig, paloaltoConf}, cli.ExitUsage, ""},
@@ -321,12 +321,12 @@ func TestRun_CollectThenQuerySnapshot(t *testing.T) {
 
 	code, out, errOut = runEnv(t, env, "", "search", "-vv", "--snapshot", id,
 		"--src", "10.0.0.5", "--dst", "203.0.113.208", "--service", "udp/53")
-	if code != cli.ExitNotAllowed || !strings.Contains(out, "路径 trust(ethernet1/2) → untrust") {
+	if code != cli.ExitFindings || !strings.Contains(out, "路径 trust(ethernet1/2) → untrust") {
 		t.Fatalf("query snapshot: %d\n%s%s", code, out, errOut)
 	}
 	code, out, errOut = runEnv(t, env, "", "search", "--json", "--snapshot", id,
 		"--src", "10.0.0.5", "--dst", "203.0.113.208", "--service", "udp/53")
-	if code != cli.ExitNotAllowed || !strings.Contains(out, `"snapshot_id": "`+id+`"`) || !strings.Contains(out, `"recorded_at":`) || !strings.Contains(out, `"fingerprint":`) {
+	if code != cli.ExitFindings || !strings.Contains(out, `"snapshot_id": "`+id+`"`) || !strings.Contains(out, `"recorded_at":`) || !strings.Contains(out, `"fingerprint":`) {
 		t.Fatalf("snapshot evidence: %d\n%s%s", code, out, errOut)
 	}
 	code, _, _ = runEnv(t, env, "", "change", "--apply", id, "--snapshot", id)
@@ -366,7 +366,7 @@ func TestRun_ServiceBook(t *testing.T) {
 	}
 	args := []string{"search", "--vendor", "hillstone", fixtureDeviceConfig, hillstoneConf, "--timezone", "UTC",
 		"--src", "198.51.100.9", "--dst", "172.16.0.10", "--service", "tcp/8443"}
-	if code, _, _ := run(t, "", args...); code != cli.ExitNotAllowed {
+	if code, _, _ := run(t, "", args...); code != cli.ExitFindings {
 		t.Fatalf("default book: %d", code)
 	}
 	if code, out, _ := run(t, "", append(args, "--predefined-service", book)...); code != cli.ExitOK {
@@ -452,7 +452,7 @@ func TestRun_ServiceBook(t *testing.T) {
 	}
 	base := []string{"--snapshot", updated}
 	code, out, diag = call(slices.Concat(search, base, []string{"--select", "id=edge", "--service", "service-https"})...)
-	if code != cli.ExitNotAllowed || !strings.Contains(out, `"result": "tcp/8443"`) {
+	if code != cli.ExitFindings || !strings.Contains(out, `"result": "tcp/8443"`) {
 		t.Fatalf("single member's unambiguous name: %d %s%s", code, out, diag)
 	}
 	for _, args := range [][]string{
@@ -510,7 +510,7 @@ func TestRun_Check(t *testing.T) {
 		qualified := strings.Index(brief, "已验证范围：10.0.5.0/24 → 203.0.113.208 udp/53")
 		commands := strings.Index(brief, "变更命令：pa1")
 		if code != cli.ExitUndecided || review < 0 || qualified <= review || commands <= qualified ||
-			!strings.Contains(brief[review:qualified], "归属待核实") || strings.Contains(brief, "访问判定") {
+			!strings.Contains(brief[review:qualified], "归属待核实") || !strings.Contains(brief, "访问判定") {
 			t.Fatalf("%s: review and executable scopes: %d %s%s", format, code, brief, diag)
 		}
 	}
@@ -550,13 +550,13 @@ func TestRun_CheckDefaults(t *testing.T) {
 	}
 	env["FIREMON_CONFIG"] = settings
 	code, out, errOut := runEnv(t, env, "", "search", "-v", "--src", "10.0.5.1", "--dst", "203.0.113.208", "--service", "udp 53")
-	if code != cli.ExitNotAllowed || !strings.Contains(out, "目标设备 pa1") {
+	if code != cli.ExitFindings || !strings.Contains(out, "目标设备 pa1") {
 		t.Fatalf("code %d\n%s%s", code, out, errOut)
 	}
 	code, out, errOut = runEnv(t, env, "", "search", "--offline", "--src", "10.0.5.1", "--dst", "203.0.113.208", "--service", "udp 53", "--no-design")
 	// udp/53 is identified as DNS (ADR 0017): the ssl/web-browsing rule
 	// does not match it, so the result is a definite need, not undecided.
-	if code != cli.ExitNotAllowed || strings.Contains(out, "命令") || !strings.Contains(out, "默认拒绝") {
+	if code != cli.ExitFindings || strings.Contains(out, "命令") || !strings.Contains(out, "默认拒绝") {
 		t.Fatalf("inventory store, no design: code %d\n%s%s", code, out, errOut)
 	}
 	code, out, _ = runEnv(t, env, "", "search", "--json", "--src", "10.0.5.1", "--dst", "203.0.113.208", "--service", "udp 53")
@@ -601,7 +601,7 @@ func TestRun_CheckBlockedDesignsBeforeTheDeny(t *testing.T) {
 			t.Fatalf("missing %q (code %d)\n%s%s", want, code, out, errOut)
 		}
 	}
-	if code != cli.ExitNotAllowed {
+	if code != cli.ExitFindings {
 		t.Fatalf("a verified change is ready: code %d", code)
 	}
 	// Paths and candidates are detail.
@@ -620,7 +620,7 @@ func TestRun_CheckFullMatch(t *testing.T) {
 	env, id := importFirewallFiles(t, "edge", hillstoneConf)
 	code, out, errOut := runEnv(t, env, "", "search", "-v", "--snapshot", id, "--host", "192.0.2.1", "--timezone", "UTC",
 		"--src", "198.51.100.9", "--dst", "172.16.0.10", "--service", "tcp/443")
-	want := "结论：无需变更。当前配置已放通申请流量\n\n■ lab-fw1(192.0.2.1)：完全命中\n  配置依据：快照 " + id + "\n    导入于 2026-11-17T10:00:00Z，指纹 <hash>\n" +
+	want := "结论：无需变更。当前配置已放通申请流量（核查时刻 2026-11-17T10:00:00Z）\n\n■ lab-fw1(192.0.2.1)：完全命中\n  配置依据：快照 " + id + "\n    导入于 2026-11-17T10:00:00Z，指纹 <hash>\n" +
 		`  ✓ 已放通  198.51.100.9 -> 172.16.0.10 tcp/443
       放通策略：策略 1 web-in（第 2 条）
 
@@ -641,6 +641,8 @@ func TestRun_CheckFullMatch(t *testing.T) {
       时间：永久  日志：会话结束
 
     配置原文 · 策略 1 web-in
+      目的地址命中：web-servers = 172.16.0.10
+      服务命中：web → HTTPS = tcp/443
       命中流量：198.51.100.9 → 172.16.0.10 tcp/443
 
       address "web-servers"
@@ -684,7 +686,7 @@ func TestRun_NAT(t *testing.T) {
 		{paloaltoConf, "198.51.100.80", []string{"入站目的转换：公网 198.51.100.80 tcp/80,tcp/8080 ⇒ 内部 172.16.0.10 tcp/8080"}},
 		{paloaltoConf, "172.16.0.11", []string{"[NAT 规则 static-web（第 3 条），区域 dmz → untrust，查询范围被前面的规则 snat-out 完全覆盖]", "被发布：公网 198.51.100.11 ⇒ 内部 172.16.0.11  [静态 NAT static-web（第 3 条），内部源区域 任意，映射可见区域 untrust，部分流量已命中，其余需确认]"}},
 		{hillstoneConf, "10.1.0.5", []string{"[NAT 规则 2（第 2 条），区域 任意 → 任意，已禁用]"}},
-		{hillstoneConf, "172.16.0.10", []string{"被发布：公网 198.51.100.80 tcp/80,tcp/8080 ⇒ 内部 172.16.0.10 tcp/8080  [NAT 规则 1（第 1 条），区域 任意 → 任意，已启用，未发现完整遮蔽]"}},
+		{hillstoneConf, "172.16.0.10", []string{"被发布：公网 198.51.100.80 tcp/80,tcp/8080 ⇒ 内部 172.16.0.10 tcp/8080  [NAT 规则 1（第 1 条），区域 任意 → 任意，查询范围被前面的规则 静态 NAT 1 部分覆盖，其余命中本规则]"}},
 	} {
 		code, out, errOut := run(t, "", "nat", fixtureDeviceConfig, tt.conf, "--ip", tt.ip, "-vv")
 		for _, w := range tt.want {
@@ -708,7 +710,7 @@ func TestRun_Block(t *testing.T) {
 	args := []string{"block", fixtureDeviceConfig, paloaltoConf, "--host", "192.0.2.88", "--dst", "172.16.0.10", "--service", "443"}
 	for _, flags := range [][]string{nil, {"-v"}, {"-vv"}} {
 		code, out, diag := run(t, "", slices.Concat(args, flags)...)
-		if code != cli.ExitNotAllowed {
+		if code != cli.ExitFindings {
 			t.Fatalf("block %v: code %d, %s", flags, code, diag)
 		}
 		for _, want := range []string{"目标设备 lab-pa1(192.0.2.88)", "新增策略 B-20261117-001（置于策略", "变更命令：", "move rulebase security rules B-20261117-001 before", "回退命令：", "delete rulebase security rules B-20261117-001"} {
@@ -770,7 +772,7 @@ func TestApplicationChangeReview(t *testing.T) {
 	t.Parallel()
 	for _, command := range []string{"search", "block"} {
 		code, out, errOut := run(t, "", command, "-vv", fixtureDeviceConfig, paloaltoConf, "--src", "10.0.7.1", "--dst", "172.16.0.40", "--service", "app:ping")
-		if code != cli.ExitNotAllowed || !strings.Contains(strings.ToLower(out), "ping") || !strings.Contains(out, "service application-default") ||
+		if code != cli.ExitFindings || !strings.Contains(strings.ToLower(out), "ping") || !strings.Contains(out, "service application-default") ||
 			strings.Contains(out, "放通全部服务") || strings.Contains(out, "任意服务") || strings.Contains(out, "，服务 任意") {
 			t.Errorf("%s scope: code %d\n%s%s", command, code, out, errOut)
 		}
@@ -872,8 +874,8 @@ func TestReviewedPlanCLI(t *testing.T) {
 		args []string
 		code int
 	}{
-		{"allow", []string{"search", "--src", "10.0.7.1", "--dst", "172.16.0.40", "--service", "app:ssh"}, cli.ExitNotAllowed},
-		{"block", []string{"block", "--dst", "172.16.0.40", "--service", "app:ssh"}, cli.ExitNotAllowed},
+		{"allow", []string{"search", "--src", "10.0.7.1", "--dst", "172.16.0.40", "--service", "app:ssh"}, cli.ExitFindings},
+		{"block", []string{"block", "--dst", "172.16.0.40", "--service", "app:ssh"}, cli.ExitFindings},
 		{"cleanup", []string{"converge", "plan"}, cli.ExitOK},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -928,7 +930,7 @@ func TestBatchExportsOriginalBaseline(t *testing.T) {
 	}
 	code, _, stderr := run(t, "", "search", "--file", tickets, fixtureDeviceConfig, paloaltoConf, "--host", "192.0.2.88", "--timezone", "UTC", "--plan-out", dir)
 	files, err := filepath.Glob(filepath.Join(dir, "*.json"))
-	if code != cli.ExitNotAllowed || err != nil || len(files) != 1 {
+	if code != cli.ExitFindings || err != nil || len(files) != 1 {
 		t.Fatalf("batch (%d, %d files): %s %v", code, len(files), stderr, err)
 	}
 	b, err := os.ReadFile(files[0])

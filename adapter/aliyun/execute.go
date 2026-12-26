@@ -3,6 +3,7 @@ package aliyun
 import (
 	"context"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -15,35 +16,42 @@ import (
 // ErrNotSent marks failures proven to occur before the mutation RPC.
 var ErrNotSent = errors.New("cloud operation was not sent")
 
+// ErrDrift identifies a changed policy package at the last pre-dispatch check.
+var ErrDrift = errors.New("cloud operation: policy, address books or protection differ from the verified prefix")
+
 // Receipt is the cloud's acknowledgement. A new UUID comes only from the provider.
 type Receipt struct {
 	RequestID string `json:"request_id"`
 	UUID      string `json:"uuid"`
 }
 
-// Execute sends at most one mutation after checking account and table ownership.
+// Execute sends at most one mutation after confirming the full expected
+// state. The provider does not offer a conditional write for these actions.
 // An ambiguous response is an error for the caller to reconcile by reading state.
-func (c *Client) Execute(ctx context.Context, t vendor.Target, op vendor.Operation) (Receipt, error) {
-	if err := c.verify(ctx, t); err != nil {
-		return Receipt{}, fmt.Errorf("%w: %w", ErrNotSent, err)
-	}
+func (c *Client) Execute(ctx context.Context, expected vendor.Snapshot, op vendor.Operation) (Receipt, error) {
 	if op.Verb == "create" && op.UUID != "" || op.Verb != "create" && (op.UUID == "" || strings.HasPrefix(op.UUID, "$")) || strings.HasPrefix(op.Before, "$") {
 		return Receipt{}, fmt.Errorf("%w: operation requires resolved resource identities", ErrNotSent)
 	}
+	live, err := c.preflight(ctx, expected, op)
+	if err != nil {
+		return Receipt{}, fmt.Errorf("%w: %w", ErrNotSent, err)
+	}
 	var action, key string
 	var args fields
-	var err error
 	switch op.Kind {
 	case "policy":
-		action, args, err = c.policyRequest(ctx, t, op)
+		action, args, err = policyRequest(live, op)
 		key = "AclUuid"
 	case "book":
-		action, args, err = c.bookRequest(ctx, op)
+		action, args, err = bookRequest(live.Books, op)
 		key = "GroupUuid"
 	default:
 		return Receipt{}, fmt.Errorf("%w: unsupported operation kind", ErrNotSent)
 	}
 	if err != nil {
+		return Receipt{}, fmt.Errorf("%w: %w", ErrNotSent, err)
+	}
+	if err := ctx.Err(); err != nil {
 		return Receipt{}, fmt.Errorf("%w: %w", ErrNotSent, err)
 	}
 	result, err := c.write(ctx, action, args)
@@ -88,19 +96,40 @@ func orderFor(rules []vendor.Rule, op vendor.Operation) (oldOrder, newOrder int,
 	return oldOrder, newOrder, nil
 }
 
-func (c *Client) policyRequest(ctx context.Context, t vendor.Target, op vendor.Operation) (string, fields, error) {
-	rules, err := c.rules(ctx, t)
-	if err != nil {
-		return "", nil, err
+func (c *Client) preflight(ctx context.Context, expected vendor.Snapshot, op vendor.Operation) (vendor.Snapshot, error) {
+	if !expected.Complete || !expected.Protected {
+		return vendor.Snapshot{}, errors.New("a verified complete and protected baseline is required")
 	}
-	_, newOrder, err := orderFor(rules, op)
-	if err != nil {
-		return "", nil, err
+	t := expected.Target
+	if err := c.verify(ctx, t); err != nil {
+		return vendor.Snapshot{}, err
 	}
-	if op.Verb == "move" && t.Boundary != "internet" {
-		if err := c.verifyMoveRange(ctx, t, newOrder, len(rules)); err != nil {
-			return "", nil, err
+	if op.Kind == "policy" && op.Verb == "move" && t.Boundary != "internet" {
+		_, position, err := orderFor(expected.Rules, op)
+		if err != nil {
+			return vendor.Snapshot{}, err
 		}
+		if err := c.verifyMoveRange(ctx, t, position, len(expected.Rules)); err != nil {
+			return vendor.Snapshot{}, err
+		}
+	}
+	live, err := c.collectVerified(ctx, t, op.Kind == "book")
+	if err != nil {
+		return vendor.Snapshot{}, err
+	}
+	ok, err := vendor.Matches(expected, live, nil)
+	if err != nil || !ok {
+		return vendor.Snapshot{}, errors.Join(ErrDrift, err)
+	}
+	return live, nil
+}
+
+// Request builders only use the verified observation and never perform I/O.
+func policyRequest(live vendor.Snapshot, op vendor.Operation) (string, fields, error) {
+	t := live.Target
+	_, newOrder, err := orderFor(live.Rules, op)
+	if err != nil {
+		return "", nil, err
 	}
 	args := fields{}
 	if op.Verb == "create" || op.Verb == "update" {
@@ -153,6 +182,7 @@ func (c *Client) policyRequest(ctx context.Context, t vendor.Target, op vendor.O
 		return mutation(op.Verb, "CreateNatFirewallControlPolicy", "ModifyNatFirewallControlPolicy", "DeleteNatFirewallControlPolicy", args)
 	}
 }
+
 func (c *Client) verifyMoveRange(ctx context.Context, t vendor.Target, order, tableSize int) error {
 	action, args := "DescribeVpcFirewallPolicyPriorUsed", fields{"VpcFirewallId": t.ResourceID}
 	if t.Boundary == "nat" {
@@ -221,20 +251,22 @@ func ruleParams(r vendor.Rule, t vendor.Target) (fields, error) {
 	return f, nil
 }
 
-func (c *Client) bookRequest(ctx context.Context, op vendor.Operation) (string, fields, error) {
+func bookRequest(books []vendor.Book, op vendor.Operation) (string, fields, error) {
 	args := fields{}
 	if op.Verb != "create" {
-		rows, err := (pageList{"DescribeAddressBook", "Acls", "GroupUuid", false}).all(ctx, c.read, fields{"GroupUuid": op.UUID})
-		if err != nil {
-			return "", nil, err
-		}
-		if len(rows) != 1 || value(rows[0], "GroupUuid") != op.UUID {
+		i := slices.IndexFunc(books, func(b vendor.Book) bool { return b.UUID == op.UUID })
+		if i < 0 {
 			return "", nil, errors.New("address book outside target account")
 		}
-		if value(rows[0], "ReferenceCount") != "0" {
+		// ReferenceCount is operational metadata and is not part of the
+		// policy fingerprint. Require explicit zero in this very observation.
+		var usage struct {
+			Count json.Number `json:"ReferenceCount"`
+		}
+		if err := json.Unmarshal(books[i].Raw, &usage); err != nil || usage.Count.String() != "0" {
 			return "", nil, errors.New("shared address book must have zero confirmed references")
 		}
-		if op.Book != nil && op.Book.Type != value(rows[0], "GroupType") {
+		if op.Book != nil && op.Book.Type != books[i].Type {
 			return "", nil, errors.New("address book type is immutable")
 		}
 		args["GroupUuid"] = op.UUID

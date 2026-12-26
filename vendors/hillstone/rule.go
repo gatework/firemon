@@ -15,7 +15,7 @@ const anyName = "Any"
 // rule parses a top-level policy rule:
 //
 //	rule id N
-//	  action permit|deny | disable | name "N" | description "D"
+//	  action permit|deny|reject | disable | name "N" | description "D"
 //	  src-zone "Z" | dst-zone "Z"
 //	  src-addr "A" | src-ip PREFIX | src-range A B | src-host "FQDN" (and dst-)
 //	  service "S" | application "APP" | schedule "S"
@@ -70,7 +70,8 @@ func (s *state) policy(b block, head *words) bool {
 // ruleIn parses one rule; from and to are the zones of an enclosing policy
 // block, used when the rule names none.
 func (s *state) ruleIn(b block, head *words, from, to []string) {
-	if head.next() != "id" {
+	if head.next() != "id" || head.peek() == "" {
+		s.diagnoseImpact(b.head, "invalid rule header", firemon.DiagnosticPolicy)
 		return
 	}
 	r := firemon.SecurityRuleSpec{ID: head.next()}
@@ -93,32 +94,7 @@ func (s *state) ruleIn(b block, head *words, from, to []string) {
 	} else if kw == "top" {
 		place = kw
 	}
-	header := false
-	for _, l := range b.body {
-		w := newWords(l.Text)
-		kw := w.next()
-		switch {
-		case kw == "no":
-			removeAttribute(&r, w)
-		case kw == "aggregate-type":
-			header = true
-		case kw == "aggregate-rule":
-			r.Group = w.next()
-		case strings.HasPrefix(kw, "src-") || strings.HasPrefix(kw, "dst-"):
-			if !s.ruleOperand(&r, kw, w) {
-				// An operand the model cannot read narrows the rule on the
-				// device; never let it widen the model.
-				s.diagnose(l, "invalid rule operand")
-				r.Conditions = append(r.Conditions, other("unparsed "+strings.TrimSpace(l.Text)))
-				continue
-			}
-		case !s.ruleAttribute(&r, kw, w):
-			r.Conditions = append(r.Conditions, other("unrecognized "+strings.TrimSpace(l.Text)))
-			continue
-		}
-		s.mark(l)
-	}
-	if header {
+	if s.ruleBody(b, &r) {
 		s.becomeGroup(r, merge)
 		return
 	}
@@ -139,14 +115,84 @@ func (s *state) ruleIn(b block, head *words, from, to []string) {
 	s.insertRule(r, place)
 }
 
+// ruleBody reports whether this block declares an aggregate header.
+func (s *state) ruleBody(b block, r *firemon.SecurityRuleSpec) bool {
+	header := false
+	for _, l := range b.body {
+		w := newWords(l.Text)
+		kw := w.next()
+		switch {
+		case trafficControl(kw) || kw == "no" && trafficControl(w.peek()):
+			// Keep the exact operands, including quoting and negations. A
+			// per-rule limit cannot safely be shared by merging two rules.
+			r.Handling = append(r.Handling, strings.TrimSpace(l.Text))
+		case malformedRuleAttribute(kw, w):
+			// A truncated selector cannot be resolved under a premise. A
+			// malformed disable can change whether a deny is in force.
+			s.diagnoseImpact(l, "invalid rule operand", firemon.DiagnosticPolicy)
+			r.Conditions = append(r.Conditions, other("unparsed "+strings.TrimSpace(l.Text)))
+			continue
+		case kw == "aggregate-type":
+			header = true
+		case kw == "aggregate-rule":
+			r.Group = w.next()
+		case kw == "service-rule":
+			e, ok := inlineService(w)
+			if !ok || !w.done() {
+				s.diagnose(l, "unresolved inline service")
+				r.InvalidServices = append(r.InvalidServices, strings.TrimSpace(l.Text))
+				continue
+			}
+			r.ServiceEntries = append(r.ServiceEntries, e)
+		case strings.HasPrefix(kw, "src-") || strings.HasPrefix(kw, "dst-"):
+			if !s.ruleOperand(r, kw, w) {
+				// A missing zone can change the applicable zone pairs. An
+				// unread address can add to a list of known alternatives.
+				if kw == "src-zone" || kw == "dst-zone" {
+					s.diagnoseImpact(l, "invalid rule operand", firemon.DiagnosticPolicy)
+				} else {
+					s.diagnose(l, "invalid rule operand")
+					addRuleAddress(r, strings.HasPrefix(kw, "src-"), firemon.AddressRef{})
+				}
+				r.Conditions = append(r.Conditions, other("unparsed "+strings.TrimSpace(l.Text)))
+				continue
+			}
+		case !s.ruleAttribute(r, kw, w):
+			if kw == "no" {
+				s.diagnoseImpact(l, "invalid rule operand", firemon.DiagnosticPolicy)
+			}
+			r.Conditions = append(r.Conditions, other("unrecognized "+strings.TrimSpace(l.Text)))
+			continue
+		}
+		s.mark(l)
+	}
+	return header
+}
+
+func malformedRuleAttribute(kw string, w *words) bool {
+	switch kw {
+	case "disable":
+		return !w.done()
+	case "service", "schedule", "application":
+		return w.peek() == "" || len(w.toks)-w.pos != 1
+	case "user", "role", "usergroup", "domain-book", "vlan-id":
+		return w.peek() == ""
+	default:
+		return false
+	}
+}
+
 // ruleAttribute handles non-operand rule lines and reports whether kw was
 // recognized.
 func (s *state) ruleAttribute(r *firemon.SecurityRuleSpec, kw string, w *words) bool {
 	switch kw {
+	case "no":
+		return removeAttribute(r, w)
 	case "action":
-		r.Action = ruleAction(w.next())
+		text := w.rest()
+		r.Action, r.DenyResponse = ruleAction(text)
 		if r.Action == firemon.ActionUnset {
-			r.Conditions = append(r.Conditions, other("action "+w.rest()))
+			r.Conditions = append(r.Conditions, other("action "+text))
 		}
 	case "disable":
 		r.Disabled = true
@@ -162,7 +208,7 @@ func (s *state) ruleAttribute(r *firemon.SecurityRuleSpec, kw string, w *words) 
 		r.Schedule = w.next()
 	case "start-time", "expire-time":
 		t, ok := s.dateTime(w)
-		if !ok {
+		if !ok || !w.done() {
 			r.Conditions = append(r.Conditions, other("invalid "+kw))
 			break
 		}
@@ -180,21 +226,12 @@ func (s *state) ruleAttribute(r *firemon.SecurityRuleSpec, kw string, w *words) 
 		default: // session-end, and a bare log
 			r.Log.End = true
 		}
-	case "service-rule":
-		e, ok := inlineService(w)
-		if !ok {
-			r.Conditions = append(r.Conditions, other(kw+" "+w.rest()))
-			break
-		}
-		r.ServiceEntries = append(r.ServiceEntries, e)
 	case "domain-book", "vlan-id", "user", "role", "usergroup":
 		raw := kw + " " + w.rest()
 		r.Conditions = append(r.Conditions, firemon.Criterion(criterionKind(kw), raw, strings.Trim(strings.TrimSpace(strings.TrimPrefix(raw, kw)), `"`)))
 	case "av", "ips", "url", "sandbox", "wbl", "spam", "ssl-proxy":
 		// Inspection of the permitted traffic; it does not change matching.
 		r.Inspection = append(r.Inspection, kw+" "+w.next())
-	case "assistant", "qos-tag", "session-limit":
-		// Traffic handling outside matching and inspection.
 	default:
 		return false
 	}
@@ -203,9 +240,15 @@ func (s *state) ruleAttribute(r *firemon.SecurityRuleSpec, kw string, w *words) 
 
 func (s *state) ruleOperand(r *firemon.SecurityRuleSpec, kw string, w *words) bool {
 	side, kind, _ := strings.Cut(kw, "-")
+	if w.peek() == "" {
+		return false
+	}
 	switch kind {
 	case "zone":
 		z := w.next()
+		if !w.done() {
+			return false
+		}
 		if side == "src" {
 			r.From = append(r.From, z)
 		} else {
@@ -226,22 +269,40 @@ func (s *state) ruleOperand(r *firemon.SecurityRuleSpec, kw string, w *words) bo
 		}
 		ref = firemon.InlineAddress(e)
 	}
-	if side == "src" {
+	if !w.done() {
+		return false
+	}
+	addRuleAddress(r, side == "src", ref)
+	return true
+}
+
+func addRuleAddress(r *firemon.SecurityRuleSpec, source bool, ref firemon.AddressRef) {
+	if source {
 		r.Source = append(r.Source, ref)
 	} else {
 		r.Destination = append(r.Destination, ref)
 	}
-	return true
 }
 
-func ruleAction(text string) firemon.Action {
+func trafficControl(keyword string) bool {
+	switch keyword {
+	case "assistant", "qos-tag", "session-limit":
+		return true
+	default:
+		return false
+	}
+}
+
+func ruleAction(text string) (firemon.Action, string) {
 	switch text {
 	case "permit":
-		return firemon.ActionPermit
-	case "deny", "reject":
-		return firemon.ActionDeny
+		return firemon.ActionPermit, ""
+	case "deny":
+		return firemon.ActionDeny, ""
+	case "reject":
+		return firemon.ActionDeny, text
 	default:
-		return firemon.ActionUnset
+		return firemon.ActionUnset, ""
 	}
 }
 
@@ -273,7 +334,7 @@ func incomplete(r firemon.SecurityRuleSpec) string {
 	if len(r.Destination) == 0 && !unread("dst-") {
 		missing = append(missing, "destination")
 	}
-	if len(r.Services) == 0 && len(r.ServiceEntries) == 0 && len(r.Applications()) == 0 {
+	if len(r.Services)+len(r.ServiceEntries)+len(r.InvalidServices)+len(r.Applications()) == 0 {
 		missing = append(missing, "service")
 	}
 	if len(missing) == 0 {
@@ -309,8 +370,11 @@ func (s *state) insertRule(r firemon.SecurityRuleSpec, place string) {
 }
 
 // removeAttribute applies a "no KEYWORD VALUE" line of a rule block.
-func removeAttribute(r *firemon.SecurityRuleSpec, w *words) {
+func removeAttribute(r *firemon.SecurityRuleSpec, w *words) bool {
 	kw, value := w.next(), w.next()
+	if !w.done() || value == "" && (kw == "src-addr" || kw == "dst-addr" || kw == "service" || kw == "application") {
+		return false
+	}
 	named := func(ref firemon.AddressRef) bool { return !ref.IsInline() && ref.Name == value }
 	switch kw {
 	case "src-addr":
@@ -324,6 +388,9 @@ func removeAttribute(r *firemon.SecurityRuleSpec, w *words) {
 	case "schedule":
 		r.Schedule = ""
 	case "disable":
+		if value != "" {
+			return false
+		}
 		r.Disabled = false
 	case "log":
 		switch value {
@@ -334,7 +401,10 @@ func removeAttribute(r *firemon.SecurityRuleSpec, w *words) {
 		default:
 			r.Log.End = false
 		}
+	default:
+		return false
 	}
+	return true
 }
 
 // becomeGroup records a rule-group header; a rule turned into one is no

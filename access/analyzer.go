@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"maps"
 	"net/netip"
 	"slices"
 	"strings"
@@ -32,6 +33,9 @@ type Options struct {
 	FlowPage int
 	// Resolved supplies observed DNS answers for plans or requests without their own answers.
 	Resolved map[string][]netip.Addr
+	// RequireResolvedDomains preserves failed DNS lookups as pending scopes
+	// for both current-policy queries and plans.
+	RequireResolvedDomains bool
 	// MissingConfigurations lists members expected in the evidence set but unavailable.
 	MissingConfigurations []string
 }
@@ -41,16 +45,32 @@ func NewAnalyzer(inv *inventory.Inventory) *Analyzer { return &Analyzer{inventor
 
 // WithOptions returns a copy of the analyzer configured for this request.
 func (a *Analyzer) WithOptions(options Options) *Analyzer {
+	options.Input.Targets = slices.Clone(options.Input.Targets)
+	options.Input.DstDomains = slices.Clone(options.Input.DstDomains)
+	options.Input.Applications = slices.Clone(options.Input.Applications)
+	options.Input.SrcItems = slices.Clone(options.Input.SrcItems)
+	options.Input.DstItems = slices.Clone(options.Input.DstItems)
+	options.Input.Notes = slices.Clone(options.Input.Notes)
+	options.Resolved = cloneAnswers(options.Resolved)
+	options.MissingConfigurations = slices.Clone(options.MissingConfigurations)
 	return &Analyzer{inventory: a.inventory, options: options}
+}
+
+func cloneAnswers(answers map[string][]netip.Addr) map[string][]netip.Addr {
+	out := maps.Clone(answers)
+	for name, ips := range out {
+		out[name] = slices.Clone(ips)
+	}
+	return out
 }
 
 // BridgePolicyCheck records policy evidence for a possible transparent-zone pair.
 type BridgePolicyCheck struct {
-	Device string    `json:"device"`
-	From   string    `json:"from_zone,omitempty"`
-	To     string    `json:"to_zone,omitempty"`
-	Scope  Scope     `json:"request"`
-	Policy *Firewall `json:"policy,omitempty"`
+	Device string             `json:"device"`
+	From   string             `json:"from_zone,omitempty"`
+	To     string             `json:"to_zone,omitempty"`
+	Scope  Scope              `json:"request"`
+	Policy *ClusterAssessment `json:"policy,omitempty"`
 }
 
 // Proposal is the current assessment together with the member proofs selected for delivery.
@@ -79,19 +99,37 @@ func (a *Analyzer) Plan(ctx context.Context, intent design.Intent) (Proposal, er
 	return a.analyze(ctx, intent.Request(time.Time{}), &intent)
 }
 
-func (a *Analyzer) analyze(ctx context.Context, request query.Request, intent *design.Intent) (Proposal, error) {
+func (a *Analyzer) at(ctx context.Context, at time.Time) (*Analyzer, time.Time, error) {
 	if err := ctx.Err(); err != nil {
-		return Proposal{}, err
+		return nil, time.Time{}, err
 	}
 	if a == nil || a.inventory == nil {
-		return Proposal{}, errors.New("access: inventory is required")
+		return nil, time.Time{}, errors.New("access: inventory is required")
 	}
+	inv, at, err := a.inventory.At(at)
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	return &Analyzer{inventory: inv, options: a.options}, at, nil
+}
+
+func (a *Analyzer) analyze(ctx context.Context, request query.Request, intent *design.Intent) (Proposal, error) {
+	fixed, at, err := a.at(ctx, request.At)
+	if err != nil {
+		return Proposal{}, err
+	}
+	request.At = at
+	return fixed.analyzeAt(ctx, request, intent)
+}
+
+func (a *Analyzer) analyzeAt(ctx context.Context, request query.Request, intent *design.Intent) (Proposal, error) {
 	if request.Src.IsEmpty() || request.Service.IsEmpty() || request.Dst.IsEmpty() && len(request.DstDomains) == 0 {
 		return Proposal{}, query.ErrEmptyRequest
 	}
 	if request.Resolved == nil {
-		request.Resolved = a.options.Resolved
+		request.Resolved = cloneAnswers(a.options.Resolved)
 	}
+	request.RequireResolvedDomains = request.RequireResolvedDomains || a.options.RequireResolvedDomains
 	ctx = query.WithWorkBudget(ctx, 0)
 	gaps := a.inventory.CoverageGaps()
 	designing := intent != nil && len(gaps) == 0 && len(a.options.MissingConfigurations) == 0
@@ -120,6 +158,8 @@ func (a *Analyzer) analyze(ctx context.Context, request query.Request, intent *d
 	}
 	result := Build(input.Notes, trace, firewalls, withPlanDiagnostics(coverage.plans, proposed))
 	result = result.WithFlowMatrix(trace, firewalls, input.SrcItems, input.DstItems, located.Service, a.options.FlowPage)
+	keepRequestedApplications(result.Flows, request.Applications)
+	keepRequestedApplications(result.FlowMatrix.Items, request.Applications)
 	result.Request, result.EvaluatedAt = request, located.At
 	result.Verdict = result.packetVerdict()
 	setDisposition(&result, designing)
@@ -225,7 +265,7 @@ func ownershipCandidates(result Assessment, trace inventory.Trace, proposed []in
 	}
 	var candidates []inventory.ClusterPlan
 	for _, plan := range proposed {
-		if plan.Plan.Ready() && VerifiedMemberPlan(plan.Plan) && plan.Plan.NAT == nil && slices.ContainsFunc(result.Firewalls, func(fw Firewall) bool {
+		if plan.Plan.Ready() && VerifiedMemberPlan(plan.Plan) && plan.Plan.NAT == nil && slices.ContainsFunc(result.Firewalls, func(fw ClusterAssessment) bool {
 			return fw.Cluster == plan.Cluster && !fw.Plan.Ready()
 		}) {
 			candidates = append(candidates, plan)

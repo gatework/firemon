@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/gatework/firemon"
 	"github.com/gatework/firemon/access"
@@ -140,5 +141,30 @@ func TestAnalyzerPreservesCoverageGapsAndVirtualSystem(t *testing.T) {
 	cancel()
 	if _, err := access.NewAnalyzer(inv).Evaluate(ctx, intent.Request(now)); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled evaluation: %v", err)
+	}
+}
+
+func TestIndependentServiceTargets(t *testing.T) {
+	fw := site(rule("allow-https", firemon.ActionPermit, "lan", "wan", "", "", "https"))
+	calls := 0
+	inv, err := inventory.New([]inventory.Member{{Name: "edge", Firewall: fw}}, inventory.Options{Now: func() time.Time { calls++; return now.Add(time.Duration(calls) * time.Hour) }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := access.NewAnalyzer(inv)
+	intent := analyzerIntent(t)
+	targets := []firemon.ServiceTarget{{Service: intent.Service}, {Service: traffic.PortService(traffic.ProtocolTCP, traffic.Port(22))}}
+	for _, order := range [][]firemon.ServiceTarget{targets, {targets[1], targets[0]}} {
+		before := calls
+		result, err := a.EvaluateTargets(t.Context(), intent.Request(time.Time{}), order)
+		if err != nil || result.Verdict != query.VerdictPartial || len(result.Trace.Crossings) != 1 || result.Trace.Crossings[0].Verdict != query.VerdictPartial || calls-before != 1 || result.EvaluatedAt.IsZero() {
+			t.Fatalf("inconsistent union: %v, %v, %d clock reads", result.Verdict, err, calls-before)
+		}
+	}
+	intent.Override = false
+	limited := query.WithWorkBudget(t.Context(), 1)
+	out, err := a.PlanTargets(limited, intent, targets)
+	if err != nil || !out.NeedsReview || len(out.Plans) != 0 {
+		t.Fatalf("partial proof escaped budget: %s, plans %d, %v", out.Disposition, len(out.Plans), err)
 	}
 }

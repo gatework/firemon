@@ -61,49 +61,89 @@ func (e *search) pathsFromIngress(ctx context.Context, req Request, in hop, tabl
 			return paths, unrouted, true
 		}
 		outs, lost := e.routedEgress(req, table, rt, unknownDst)
-		unrouted = unrouted.Union(lost)
-		for _, out := range outs {
-			if !TakeWork(ctx, 1) {
+		if !lost.IsEmpty() {
+			if !e.admit() || !TakeWork(ctx, 1) {
 				return paths, unrouted, true
 			}
-			path := e.routedPath(ctx, in, out, rt)
-			if unknownDst && rt.piece.dstHit == nil {
-				path.checkDomainSourceNAT()
-			}
-			for part := range path.sourceParts(e.fw.Semantics().PolicyDestination) {
-				if !e.admit() || !TakeWork(ctx, 1) {
-					return paths, unrouted, true
-				}
-				paths = append(paths, part)
-			}
+			unrouted = unrouted.Union(e.recordDrop(in, rt, lost))
 		}
+		paths, incomplete = e.appendExits(ctx, paths, in, rt, outs, unknownDst)
+		if incomplete {
+			return paths, unrouted, true
+		}
+
 	}
 	return paths, unrouted, false
+}
+
+func (e *search) appendExits(ctx context.Context, paths []Path, in hop, rt routed, outs []hop, unknownDst bool) ([]Path, bool) {
+	for _, out := range outs {
+		if !TakeWork(ctx, 1) {
+			return paths, true
+		}
+		path := e.routedPath(ctx, in, out, rt)
+		if unknownDst && rt.piece.dstHit == nil {
+			path.checkDomainSourceNAT()
+		}
+		for part := range path.sourceParts(e.fw.Semantics().PolicyDestination) {
+			if !e.admit() || !TakeWork(ctx, 1) {
+				return paths, true
+			}
+			paths = append(paths, part)
+		}
+	}
+	return paths, false
+}
+
+func (e *search) recordDrop(in hop, rt routed, lost traffic.AddressSet) traffic.AddressSet {
+	d := Discard{
+		PolicyRoute: rt.policy, Original: rt.piece.original, Translated: rt.piece.translated,
+		Domain: e.domain, DomainResolved: e.resolved, Application: e.application, ApplicationMember: e.member,
+		Ingress: in.iface, VirtualRouter: in.vr, Conditions: rt.conditions,
+	}
+	d.Translated.Dst = lost
+	d.Original.Dst = rt.piece.originalDst(lost)
+	if rt.action == firemon.PolicyRouteDiscard {
+		e.discarded = append(e.discarded, d)
+	}
+	e.lost = append(e.lost, d)
+	return d.Original.Dst
 }
 
 // A single NAT table uses the forwarding decision for the original packet.
 // DNAT can then require a second route lookup for the translated destination.
 // Separate NAT tables route the destination-translated packet before SNAT.
 func (e *search) forwardNAT(ctx context.Context, base traffic.Space, in hop, table *firemon.RoutingTable, req Request, unknownDst bool) iter.Seq[routed] {
+	if e.fw.Semantics().NATOrder == firemon.NATOrderSingle {
+		return e.routeBeforeNAT(ctx, base, in, table, req, unknownDst)
+	}
 	return func(yield func(routed) bool) {
-		if e.fw.Semantics().NATOrder == firemon.NATOrderSingle {
-			for _, route := range e.policyRoute(ctx, natPiece{original: base, translated: base}, in) {
-				req.natExit = route.out
-				for _, piece := range e.translate(ctx, route.piece.original, in, table, req, unknownDst) {
-					rt := route
-					rt.piece, rt.natExit = piece, route.out
-					if piece.dstHit != nil && !piece.original.Dst.Equal(piece.translated.Dst) && (route.out == nil || route.out.iface != "") {
-						rt.out = nil
-					}
-					if !yield(rt) {
-						return
-					}
-				}
-			}
-			return
-		}
 		for _, piece := range e.translate(ctx, base, in, table, req, unknownDst) {
 			for _, rt := range e.policyRoute(ctx, piece, in) {
+				if !yield(rt) {
+					return
+				}
+			}
+		}
+	}
+}
+
+func (e *search) routeBeforeNAT(ctx context.Context, base traffic.Space, in hop, table *firemon.RoutingTable, req Request, unknownDst bool) iter.Seq[routed] {
+	return func(yield func(routed) bool) {
+		for _, route := range e.policyRoute(ctx, natPiece{original: base, translated: base}, in) {
+			if route.action == firemon.PolicyRouteDiscard {
+				if !yield(route) {
+					return
+				}
+				continue
+			}
+			req.natExit = route.out
+			for _, piece := range e.translate(ctx, route.piece.original, in, table, req, unknownDst) {
+				rt := route
+				rt.piece, rt.natExit = piece, route.out
+				if piece.dstHit != nil && !piece.original.Dst.Equal(piece.translated.Dst) && (route.out == nil || route.out.iface != "") {
+					rt.out = nil
+				}
 				if !yield(rt) {
 					return
 				}
@@ -163,7 +203,8 @@ func (e *Engine) path(ctx context.Context, in, out hop, pc natPiece) Path {
 		hit.Space = traffic.NewRegion(original)
 		e.recordSourceNAT(&p, hit, original.Src, out.iface)
 	}
-	if pc.srcHit == nil && e.fw.Semantics().NATOrder != firemon.NATOrderSingle {
+	staticHit := e.fw.Semantics().StaticNATFirst && pc.dstHit != nil && pc.dstHit.Static != nil
+	if pc.srcHit == nil && !staticHit && e.fw.Semantics().NATOrder != firemon.NATOrderSingle {
 		e.sourceNAT(ctx, &p, translated, in, out)
 	}
 	return p
@@ -172,6 +213,9 @@ func (e *Engine) path(ctx context.Context, in, out hop, pc natPiece) Path {
 // routedEgress is the egress of a routed part: the policy route's, or the
 // routing table's.
 func (e *Engine) routedEgress(req Request, table *firemon.RoutingTable, rt routed, unknownDst bool) ([]hop, traffic.AddressSet) {
+	if rt.action == firemon.PolicyRouteDiscard {
+		return nil, rt.piece.translated.Dst
+	}
 	if rt.out == nil {
 		if unknownDst && req.ToZone != "" && rt.piece.dstHit == nil {
 			table = nil // no DNS answer selects an interface of the declared zone
@@ -198,7 +242,11 @@ func (e *Engine) routedPath(ctx context.Context, in, out hop, rt routed) Path {
 	p := e.path(ctx, in, out, rt.piece)
 	p.Conditions = rt.conditions
 	p.natExit = rt.natExit
-	p.PolicyRoute = rt.policy
+	if rt.action == firemon.PolicyRouteBypass {
+		p.BypassPolicyRoute = rt.policy
+	} else {
+		p.PolicyRoute = rt.policy
+	}
 	if rt.out != nil {
 		p.RoutedEgress = true
 		p.PolicyNextHop = rt.out.nextHop

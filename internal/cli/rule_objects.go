@@ -13,11 +13,12 @@ import (
 // ruleObjectSet keeps object definitions local to the evaluated device and ticket.
 type ruleObjectSet struct {
 	shown   map[string]bool
+	native  map[string]bool
 	created map[string]bool
 }
 
 func newRuleObjectSet(plan *design.Plan) *ruleObjectSet {
-	s := &ruleObjectSet{shown: make(map[string]bool), created: make(map[string]bool)}
+	s := &ruleObjectSet{native: make(map[string]bool), shown: make(map[string]bool), created: make(map[string]bool)}
 	if plan == nil {
 		return s
 	}
@@ -43,7 +44,7 @@ func (s *ruleObjectSet) printBefore(p *printer, indent string, r access.RuleDeta
 	started := false
 	var visit func(kind, label string, obj access.Object)
 	visit = func(kind, label string, obj access.Object) {
-		if obj.Name == "" || obj.Reference != "" || wildcardObject(obj) {
+		if obj.Name == "" || obj.Reference != "" || wildcardObject(obj) || kind == firemon.SourceApplicationGroup && !obj.Group {
 			return
 		}
 		for _, member := range obj.Members {
@@ -78,6 +79,11 @@ func (s *ruleObjectSet) printBefore(p *printer, indent string, r access.RuleDeta
 	}
 	for _, obj := range r.Services {
 		visit(firemon.SourceService, "服务", obj)
+	}
+	for _, obj := range r.ApplicationObjects {
+		if obj.Group {
+			visit(firemon.SourceApplicationGroup, "应用", obj)
+		}
 	}
 	if r.Schedule != nil {
 		visit(firemon.SourceSchedule, "时间计划", *r.Schedule)
@@ -140,4 +146,63 @@ func wildcardObject(o access.Object) bool {
 	default:
 		return false
 	}
+}
+
+// nativeLines deduplicates by object identity, never by individual lines.
+// Several blocks can legitimately contain identical members and terminators.
+func (s *ruleObjectSet) nativeLines(r access.RuleDetail) []string {
+	if s == nil || len(r.NativeObjects) == 0 {
+		return r.ObjectLines
+	}
+	var lines []string
+	for _, block := range r.NativeObjects {
+		if !s.native[block.Key] {
+			lines = append(lines, block.Lines...)
+			s.native[block.Key] = true
+		}
+	}
+	return lines
+}
+
+// Keep matching paths local to each rule and operand. A shared address object
+// can account for different values in the source and destination dimensions.
+func printMatchedObjects(p *printer, indent string, r access.RuleDetail) {
+	for _, field := range []struct {
+		label   string
+		objects []access.Object
+	}{
+		{"源地址", r.Source}, {"目的地址", r.Destination}, {"服务", r.Services}, {"应用", r.ApplicationObjects},
+	} {
+		var matches []string
+		for _, obj := range field.objects {
+			matches = appendObjectMatches(matches, nil, obj)
+		}
+		if len(matches) > 0 {
+			p.f("%s%s命中：%s\n", indent, field.label, strings.Join(matches, "；"))
+		}
+	}
+}
+
+func appendObjectMatches(matches, path []string, obj access.Object) []string {
+	if !obj.Matched || obj.Reference != "" || wildcardObject(obj) {
+		return matches
+	}
+	if obj.Name != "" {
+		path = append(path, obj.Name)
+	}
+	if len(obj.MatchedValues) > 0 {
+		values := strings.Join(obj.MatchedValues, "、")
+		switch {
+		case len(path) == 0:
+			matches = append(matches, values)
+		case values == obj.Name:
+			matches = append(matches, strings.Join(path, " → "))
+		default:
+			matches = append(matches, strings.Join(path, " → ")+" = "+values)
+		}
+	}
+	for _, m := range obj.Members {
+		matches = appendObjectMatches(matches, path, m)
+	}
+	return matches
 }

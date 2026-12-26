@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/gatework/firemon"
 	"github.com/gatework/firemon/traffic"
@@ -36,6 +37,8 @@ func (e *InputError) Unwrap() error { return e.cause }
 // Options tells Parse how to read names. The zero value reads only
 // addresses, ports and protocols.
 type Options struct {
+	// Application narrows the port expression. It cannot be combined with inline app: targets.
+	Application string
 	// Services resolves service names such as "https" or "ssh".
 	Services firemon.ServiceBook
 	// ServiceBooks holds additional devices' predefined services. A named
@@ -48,6 +51,8 @@ type Options struct {
 
 // Request is the parsed operator input.
 type Request struct {
+	// Targets is the normalized union. Service and Applications summarize the input fields.
+	Targets    []firemon.ServiceTarget
 	Src        traffic.AddressSet
 	Dst        traffic.AddressSet
 	DstDomains []string
@@ -61,9 +66,36 @@ type Request struct {
 	Notes              []Note
 }
 
-// Scope carries the parsed address, service and named targets into query or design.
-func (r Request) Scope() firemon.Scope {
-	return firemon.Scope{Src: r.Src, Dst: r.Dst, Service: r.Service, DstDomains: r.DstDomains, Applications: r.Applications}
+// BaseScope holds the shared endpoints of the request. Select one target
+// with WithTarget or pass the targets to access.Analyzer together.
+func (r Request) BaseScope() firemon.Scope {
+	return firemon.Scope{Src: r.Src, Dst: r.Dst, DstDomains: r.DstDomains}
+}
+
+// SingleScope rejects a union that cannot be represented by one intent.
+func (r Request) SingleScope() (firemon.Scope, error) {
+	if len(r.Targets) != 1 {
+		return firemon.Scope{}, fmt.Errorf("%w: expected one service target, got %d", ErrInvalidItem, len(r.Targets))
+	}
+	return r.BaseScope().WithTarget(r.Targets[0]), nil
+}
+
+func normalizeTargets(r *Request, constrained bool) {
+	if !r.Service.IsEmpty() && !constrained {
+		r.Targets = append(r.Targets, firemon.ServiceTarget{Service: r.Service})
+	}
+	if len(r.Applications) == 0 {
+		return
+	}
+	ports := traffic.AnyService()
+	if constrained {
+		ports = r.Service
+	} else if r.Service.IsEmpty() {
+		r.Service = ports
+	}
+	for _, app := range r.Applications {
+		r.Targets = append(r.Targets, firemon.ServiceTarget{Service: ports, Application: app})
+	}
 }
 
 // Parse reads the source, destination and service fields. An invalid,
@@ -82,15 +114,21 @@ func Parse(src, dst, service string, opts Options) (Request, error) {
 	s := parseAddresses(src, FieldSource)
 	d := parseAddresses(dst, FieldDestination)
 	v := parseServices(service, opts)
+	if opts.Application != "" {
+		name := strings.TrimSpace(opts.Application)
+		if len(v.apps) != 0 || v.set.IsEmpty() || strings.ContainsFunc(name, listSeparator) || strings.Contains(name, ":") {
+			v.notes = append(v.notes, Note{Field: FieldService, Code: CodeInvalid, Input: opts.Application})
+		} else {
+			v.application(opts.Application, name)
+		}
+	}
 	req := Request{
 		Src: s.set, Dst: d.set, DstDomains: slices.Compact(slices.Sorted(slices.Values(d.domains))),
 		Service: v.set, Applications: slices.Compact(slices.Sorted(slices.Values(v.apps))),
 		SrcItems: s.items, DstItems: d.items,
 		Notes: slices.Concat(folded, s.notes, d.notes, v.notes),
 	}
-	if req.Service.IsEmpty() && len(req.Applications) > 0 {
-		req.Service = traffic.AnyService()
-	}
+	normalizeTargets(&req, opts.Application != "")
 	var errs []error
 	var rejected []Note
 	for _, n := range req.Notes {

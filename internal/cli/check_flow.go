@@ -272,7 +272,7 @@ func wide(rep access.Assessment) bool {
 
 func flowNumber(rep access.Assessment, index int) int {
 	if m := rep.FlowMatrix; m != nil && m.First > 0 {
-		return m.First + index
+		return (m.First-1)*max(1, len(rep.Targets)) + index + 1
 	}
 	return index + 1
 }
@@ -333,7 +333,7 @@ func deviceLabels(rep access.Assessment) map[string]string {
 }
 
 // firewallLabel is the evaluated member as "NAME(IP)".
-func firewallLabel(f access.Firewall) string {
+func firewallLabel(f access.ClusterAssessment) string {
 	return access.Device(f).Label()
 }
 
@@ -370,7 +370,7 @@ func runningSaveWarning(e inventory.Evidence) string {
 }
 
 // haLine lists the peers registered with the member identified in the device heading.
-func haLine(f access.Firewall) string {
+func haLine(f access.ClusterAssessment) string {
 	if len(f.Devices) < 2 {
 		return ""
 	}
@@ -384,53 +384,6 @@ func haLine(f access.Firewall) string {
 			cmp.Or(string(d.DeclaredRole), "未声明"), d.Evidence.HA.Role, d.Evidence.HA.ObservedAt.Format(time.RFC3339))
 	}
 	return line
-}
-
-// printPlannedRule puts new objects before their first use, then shows the change.
-func (v reportView) printPlannedRule(p *printer, n int, pr access.PlannedRule) {
-	r := pr.Rule
-	if v.detail {
-		v.objects.printBefore(p, "    ", r, true)
-	}
-	indent := "      "
-	if pr.Kind == "add" {
-		anchor := "置于策略末尾"
-		if pr.Before != "" {
-			anchor = "置于策略 " + pr.Before + " 之前"
-		}
-		p.f("\n    %d. 新增策略 %s（%s）", n, cmp.Or(r.Name, r.RuleID), anchor)
-		if !v.detail {
-			if r.RuleID != "" && r.Name != "" && r.RuleID != r.Name {
-				p.f("  ID %s", r.RuleID)
-			}
-			p.f("  %s\n", actionName(r.Action))
-			if r.Description != "" {
-				p.f("      描述：%s\n", r.Description)
-			}
-			return
-		}
-		p.f("\n")
-	} else {
-		p.f("\n    %d. 修改%s\n", n, hitLabel(r.RuleID, r.Name))
-		if before := pr.Original; before != nil {
-			for _, field := range pr.Fields {
-				label := map[string]string{"source": "源地址", "destination": "目的地址", "service": "服务"}[field]
-				if v.detail {
-					p.f("      修改前%s：%s\n", label, ruleReferences(before.Members(field), false))
-				}
-				if added := pr.AddedMembers[field]; len(added) > 0 {
-					p.f("      新增%s成员：%s\n", label, ruleReferences(added, false))
-				}
-			}
-		}
-		if !v.detail {
-			return
-		}
-		p.f("\n      修改后策略定义\n")
-		indent += "  "
-	}
-	p.f("%sID：%s  顺序：第 %d 条\n", indent, r.RuleID, r.RuleNumber)
-	printRuleFields(p, indent, r)
 }
 
 // warningNotes are the input notes shown without -v: readings that may
@@ -459,7 +412,7 @@ func anyTraffic(part string) string {
 }
 
 // flowVerdict is a firewall's verdict in flows, matching the flow table.
-func flowVerdict(f access.Firewall) string {
+func flowVerdict(f access.ClusterAssessment) string {
 	c := f.FlowCounts
 	unit := " 条流"
 	if c.Aggregated {
@@ -487,7 +440,7 @@ const maxRejected = 2
 // printRejected says, when a plan adds rules and modifies none, which
 // existing rules came closest and why they were not modified: the
 // operator asked for the best rule to be modified when one partly fits.
-func printRejected(p *printer, f access.Firewall, planned []access.PlannedRule) {
+func printRejected(p *printer, f access.ClusterAssessment, planned []access.PlannedRule) {
 	if slices.ContainsFunc(planned, func(pr access.PlannedRule) bool { return pr.Kind != "add" }) || len(planned) == 0 {
 		return
 	}
@@ -509,36 +462,5 @@ func printRejected(p *printer, f access.Firewall, planned []access.PlannedRule) 
 	}
 	if n == 0 {
 		p.f("    未选择修改已有策略：没有只差一个维度、且扩展后不放通需求外流量的策略\n")
-	}
-}
-
-var riskLevelText = map[design.RiskLevel]string{design.RiskLow: "低", design.RiskMedium: "中", design.RiskHigh: "高"}
-
-// printRisks grades what the plan opens, most severe first.
-func printRisks(p *printer, risks []design.Risk) {
-	for _, r := range risks {
-		p.f("    风险：%s｜%s\n", text(riskLevelText, r.Level, r.Level.String()), cut(riskText(r), false))
-	}
-}
-
-// riskText says what a risk is about.
-func riskText(r design.Risk) string {
-	switch r.Code {
-	case design.RiskAnyAddress:
-		return "策略 " + r.Rule + " 的源或目的为任意"
-	case design.RiskWideNetwork:
-		return "策略 " + r.Rule + " 放通的网段宽于 /16：" + r.Detail
-	case design.RiskAnyService:
-		return "策略 " + r.Rule + " 放通全部服务"
-	case design.RiskManyPorts:
-		return "策略 " + r.Rule + " 放通的端口超过 100 个：" + r.Detail
-	case design.RiskSensitiveService:
-		return "策略 " + r.Rule + " 跨区放通高危服务 " + r.Detail
-	case design.RiskBypassIsolation:
-		return "新策略排在拒绝策略 " + r.Rule + " 之前，将对网段隔离范围内的本次流量优先放通（" + trafficText(r.Detail) + "）"
-	case design.RiskBypassDeny:
-		return "新策略排在拒绝策略 " + r.Rule + " 之前，将对本次流量优先放通（" + trafficText(r.Detail) + "）"
-	default:
-		return string(r.Code) + " " + r.Rule
 	}
 }

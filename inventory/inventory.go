@@ -8,11 +8,10 @@ import (
 	"slices"
 	"time"
 
-	"github.com/gatework/firemon/traffic"
-
 	"github.com/gatework/firemon"
 	"github.com/gatework/firemon/design"
 	"github.com/gatework/firemon/query"
+	"github.com/gatework/firemon/traffic"
 )
 
 // ErrDuplicate reports two members with the same name.
@@ -20,7 +19,9 @@ var ErrDuplicate = errors.New("inventory: duplicate firewall name")
 
 // Member is one firewall of the inventory.
 type Member struct {
-	Name string
+	// DeviceDNS is this member’s observed cache. Client DNS answers belong on query.Request.
+	DeviceDNS []query.DeviceDNSRecord
+	Name      string
 	// ID identifies the physical device in the source inventory.
 	ID string
 	// Cluster groups HA members that share configuration; empty means the
@@ -118,6 +119,26 @@ type Options struct {
 	Zones []ZoneBinding
 }
 
+// The inventory can be replayed long after the caller reuses its topology
+// buffers. Own both the declarations and every nested prefix list.
+func (o Options) clone() Options {
+	o.CoverageGaps = slices.Clone(o.CoverageGaps)
+	o.ExpectedMembers = slices.Clone(o.ExpectedMembers)
+	o.IgnoreOwnershipRoutes = slices.Clone(o.IgnoreOwnershipRoutes)
+	o.ExcludeRouteOwnership = slices.Clone(o.ExcludeRouteOwnership)
+	o.Protections = slices.Clone(o.Protections)
+	for i := range o.Protections {
+		p := &o.Protections[i]
+		p.Networks, p.Exclude, p.ExcludePeers = slices.Clone(p.Networks), slices.Clone(p.Exclude), slices.Clone(p.ExcludePeers)
+	}
+	o.Zones = slices.Clone(o.Zones)
+	for i := range o.Zones {
+		z := &o.Zones[i]
+		z.Networks, z.Exclude, z.ExcludePeers = slices.Clone(z.Networks), slices.Clone(z.Exclude), slices.Clone(z.ExcludePeers)
+	}
+	return o
+}
+
 // Inventory is an immutable set of firewalls, safe for concurrent use.
 type Inventory struct {
 	roster            *Roster
@@ -160,15 +181,13 @@ type member struct {
 	declaredOwnershipOnly bool
 	fw                    *firemon.Firewall
 	engine                *query.Engine
-	planner               *design.Planner
 	naming                design.Naming
 }
 
 // New returns an inventory of members. Members are ordered by name;
 // protections must name known members.
 func New(members []Member, opts Options) (*Inventory, error) {
-	opts.CoverageGaps = slices.Clone(opts.CoverageGaps)
-	opts.ExpectedMembers = slices.Clone(opts.ExpectedMembers)
+	opts = opts.clone()
 	now := opts.Now
 	if now == nil {
 		now = time.Now
@@ -205,7 +224,12 @@ func New(members []Member, opts Options) (*Inventory, error) {
 		return nil, err
 	}
 	inv := &Inventory{roster: roster, byName: make(map[string]*member, len(members)), now: now, byAddress: map[netip.Addr][]gateway{}, opts: opts, given: slices.Clone(members)}
-	for _, m := range members {
+	for i, m := range members {
+		records := slices.Clone(m.DeviceDNS)
+		for j := range records {
+			records[j].Addresses = slices.Clone(records[j].Addresses)
+		}
+		inv.given[i].DeviceDNS = records
 		ev, err := m.evidence()
 		if err != nil {
 			return nil, err
@@ -213,9 +237,8 @@ func New(members []Member, opts Options) (*Inventory, error) {
 		inv.byName[m.Name] = &member{
 			name: m.Name, cluster: cmp.Or(m.Cluster, m.Name), clusterID: m.Cluster, fw: m.Firewall, host: m.Host, caps: m.Capabilities,
 			evidence: ev, ha: m.DeclaredRole != RoleUnspecified || m.HA || m.Cluster != "" || m.Firewall.HAEnabled(), declaredOwnershipOnly: m.DeclaredOwnershipOnly,
-			engine:  query.New(m.Firewall, query.Options{Now: now}),
-			planner: design.New(m.Firewall, design.Options{Now: now, Naming: m.Naming, Capabilities: m.Capabilities}),
-			naming:  m.Naming,
+			engine: query.New(m.Firewall, query.Options{Now: now, DeviceDNS: m.DeviceDNS}),
+			naming: m.Naming,
 		}
 	}
 	inv.selectPolicyMembers()
@@ -224,6 +247,23 @@ func New(members []Member, opts Options) (*Inventory, error) {
 		return nil, err
 	}
 	return inv, nil
+}
+
+// At returns an inventory whose policy, DNS and planning clocks are fixed
+// to one instant. Zero selects the current time from this inventory's clock.
+func (inv *Inventory) At(at time.Time) (*Inventory, time.Time, error) {
+	if at.IsZero() {
+		at = inv.now()
+	}
+	if at.IsZero() {
+		return nil, time.Time{}, errors.New("inventory: missing observation time")
+	}
+	// All indexes are immutable. Bind time at the query and planner
+	// boundaries without rebuilding the fleet for each ticket.
+	fixed := *inv
+	fixed.now = func() time.Time { return at }
+	fixed.opts.Now = fixed.now
+	return &fixed, at, nil
 }
 
 // CoverageGaps returns unavailable member and cluster evidence.

@@ -112,3 +112,72 @@ func TestExecutions_ReadsPriorJSONBatch(t *testing.T) {
 		t.Fatalf("prior JSON batch ignored: found %t, err %v", found, err)
 	}
 }
+
+func TestHistoryChecksJSONBeforeAnotherApproval(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name                 string
+		batch, sqlite, other bool
+	}{
+		{name: "root alongside SQLite", sqlite: true},
+		{name: "timestamped batch", batch: true},
+		{name: "batch alongside SQLite", batch: true, sqlite: true},
+		{name: "another device", batch: true, other: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx, dir := t.Context(), t.TempDir()
+			files, err := store.Open(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.batch {
+				files, err = store.NewBatch(dir, time.Unix(0, 0))
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.sqlite {
+				db, err := journal.Open(files.Root(), nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := db.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			host := netip.MustParseAddr("192.0.2.5")
+			legacy := device.Device{ID: "previous-name", Mgmt: host, Platform: "hillstone"}
+			if tc.other {
+				legacy.Mgmt = netip.MustParseAddr("192.0.2.6")
+			}
+			id := apply.Identity{PlanID: "firemon-old", PlanDigest: evidence.DigestString("old command"), Baseline: evidence.DigestString("old baseline"), Device: legacy}
+			rec := apply.Record{Identity: id, Status: apply.StatusUncertain, Acked: 1}
+			key := "executions/" + store.Name(id.PlanID) + "/" + store.Name(legacy.ID) + ".json"
+			if _, err := files.WriteJSON(ctx, key, rec); err != nil {
+				t.Fatal(err)
+			}
+			j, err := filestore.OpenExecutions(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer j.Close()
+			at, err := j.Begin(ctx, deploy.Attempt{Plan: string(evidence.DigestString("new approval")), Operation: "apply"}, host)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer at.Close()
+			_, unlock, err := at.Lock(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer unlock()
+			for range 2 {
+				err := at.CheckHistory(ctx)
+				if tc.other && err != nil || !tc.other && !errors.Is(err, deploy.ErrUnconfirmedExecution) {
+					t.Fatalf("history before new approval: %v", err)
+				}
+			}
+		})
+	}
+}

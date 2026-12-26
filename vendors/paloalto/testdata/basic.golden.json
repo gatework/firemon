@@ -10,6 +10,7 @@
     "nat_order": "single",
     "port_services_only": true,
     "ipv4_in_ipv6_selectors": true,
+    "device_resolved_fqdn": true,
     "known_user": "known-user",
     "unknown_user": "unknown"
   },
@@ -360,6 +361,7 @@
         }
       ],
       "action": "deny",
+      "deny_response": "drop",
       "logging": {
         "end": true
       }

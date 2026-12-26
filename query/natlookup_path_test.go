@@ -70,6 +70,28 @@ func TestNATLookupUsesTheForwardingDecision(t *testing.T) {
 	}
 }
 
+func TestNATLookupWithIncompleteForwarding(t *testing.T) {
+	t.Parallel()
+	cfg := lab(firemon.AddressStageOriginal)
+	cfg.Diagnostics = []firemon.Diagnostic{{Impact: firemon.DiagnosticForwarding, Reason: "unknown forwarding rule"}}
+	for i, id := range []string{"first", "next"} {
+		cfg.NATRules = append(cfg.NATRules, firemon.NATRuleSpec{
+			ID: id, Precedence: i + 1, From: []string{"trust"}, To: []string{"untrust"},
+			TranslatedSource: firemon.Translation{Mode: firemon.TranslationModeInterface},
+		})
+	}
+	r := req(t, "10.0.0.26", "192.0.2.9", "tcp/443")
+	uses := engine(t, cfg).NATLookupIn(r.Src, r.Service, query.NATLookupOptions{Destination: r.Dst})
+	if len(uses) != 2 {
+		t.Fatalf("got %d uses, want both configured rules", len(uses))
+	}
+	for _, u := range uses {
+		if u.State != query.NATStatePossible || u.ConfirmedMatch || len(u.Review) == 0 || u.ShadowedBy != "" {
+			t.Errorf("rule %s: state=%s, shadowed by %q, review=%v", u.RuleID, u.State, u.ShadowedBy, u.Review)
+		}
+	}
+}
+
 func TestNATLookupTwiceNATReportsBothTranslatedEndpoints(t *testing.T) {
 	t.Parallel()
 	cfg := lab(firemon.AddressStageOriginal)

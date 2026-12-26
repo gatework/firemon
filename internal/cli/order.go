@@ -25,7 +25,6 @@ import (
 	"github.com/gatework/firemon/adapter/filestore"
 	"github.com/gatework/firemon/adapter/netconnector"
 	"github.com/gatework/firemon/deploy"
-	"github.com/gatework/firemon/internal/workflow"
 )
 
 func newOrderCmd(o *options) *cobra.Command {
@@ -266,7 +265,7 @@ func (o *options) checkOrder(ctx context.Context, order workOrder, dir, journal 
 		}
 		if history != nil {
 			ip, _ := netip.ParseAddr(member.Device.Host)
-			id, err := workflow.PendingAttempt(ctx, journal, ip)
+			id, err := history.Pending(ctx, ip)
 			if err != nil {
 				return r, err
 			}
