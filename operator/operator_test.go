@@ -15,6 +15,7 @@ import (
 
 	"github.com/gatework/firemon/internal/cli"
 	"github.com/gatework/firemon/operator"
+	"github.com/gatework/netops/bootstrap"
 	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/inventory"
 	netop "github.com/gatework/netops/operator"
@@ -69,7 +70,7 @@ func TestSnapshotsInSharedEnvironment(t *testing.T) {
 		if report.Accepted != len(members) {
 			t.Fatal(report.Rejected)
 		}
-		_, set, err := snapshot.ImportSet(t.Context(), filepath.Join(data, "environments", "lab", "cache"), "lab", inv, dir, false)
+		_, set, err := snapshot.ImportSet(t.Context(), filepath.Join(bootstrap.VersionedDir(data), "environments", "lab", "cache"), "lab", inv, dir, false)
 		if err != nil {
 			t.Fatal(err)
 		}

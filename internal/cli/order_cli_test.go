@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gatework/netops/bootstrap"
 	"github.com/gatework/netops/cache"
 	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/store"
@@ -76,7 +77,7 @@ func TestOrderVerifyUsesOnlyLocalMemberEvidence(t *testing.T) {
 		t.Fatal(err)
 	}
 	env["FIREMON_TIMEZONE"] = "UTC" // Replay uses the reviewed parser settings.
-	journal := filepath.Join(env["GATEWORK_DATA_HOME"], "environments", "lab", "tools", "firemon", "deploy")
+	journal := filepath.Join(bootstrap.VersionedDir(env["GATEWORK_DATA_HOME"]), "environments", "lab", "tools", "firemon", "deploy")
 	verify := func(want int, detail string, extra ...string) {
 		t.Helper()
 		args := append([]string{"order", "verify", result.WorkOrder, "--json", "--env-file", filepath.Join(dir, "absent.env")}, extra...)
@@ -105,16 +106,17 @@ func TestOrderVerifyUsesOnlyLocalMemberEvidence(t *testing.T) {
 		t.Fatal(err)
 	}
 	verify(0, "policy_verdict", "--snapshot", after, "--predefined-service", book, "--timezone", "Asia/Tokyo")
-	pending, err := store.Open(t.TempDir())
+	private := t.TempDir()
+	pending, err := store.Open(bootstrap.VersionedDir(private))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := pending.WriteJSON(t.Context(), "pending/"+store.Name(d.Mgmt.String()), "original-physical-attempt"); err != nil {
 		t.Fatal(err)
 	}
-	verify(4, "original-physical-attempt", "--snapshot", after, "--journal", pending.Root())
+	verify(4, "original-physical-attempt", "--snapshot", after, "--journal", private)
 	verify(4, "采集回执") // An import alone did not collect from the active device.
-	arc, err := archive.Open(filepath.Join(env["GATEWORK_DATA_HOME"], "environments", "lab", "cache", "configurations"))
+	arc, err := archive.Open(filepath.Join(bootstrap.VersionedDir(env["GATEWORK_DATA_HOME"]), "environments", "lab", "cache", "configurations"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -159,7 +161,7 @@ func TestOrderVerifyUsesOnlyLocalMemberEvidence(t *testing.T) {
 	if code, _, _ := runEnv(t, env2, "", "hits", "show", "--name", "edge"); code != 1 {
 		t.Fatalf("other environment hit evidence: %d", code)
 	}
-	if _, err := os.Stat(filepath.Join(env["GATEWORK_DATA_HOME"], "environments", "other", "tools")); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Stat(filepath.Join(bootstrap.VersionedDir(env["GATEWORK_DATA_HOME"]), "environments", "other", "tools")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("read created tool directory: %v", err)
 	}
 

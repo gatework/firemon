@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"slices"
 
-	ncboot "github.com/gatework/net-connector/bootstrap"
 	nboot "github.com/gatework/netops/bootstrap"
 	"github.com/gatework/netops/cache"
 	"github.com/gatework/netops/capture"
@@ -21,6 +20,9 @@ import (
 // ReadCounterOutput selects the requested observation from the environment's
 // runtime evidence. Credentials are read only when collection is required.
 func ReadCounterOutput(ctx context.Context, env nboot.Env, profile nboot.Environment, inv *device.Inventory, d device.Device, mode cache.Mode, command string) (capture.Output, cache.Freshness, error) {
+	if _, ok := FirewallVendor(d.Platform); !ok {
+		return capture.Output{}, cache.Freshness{}, ErrUnsupportedVendor
+	}
 	const dim evidence.Dimension = "policy_hits"
 	fleet := snapshot.NewFleet(profile.CacheDir, inv)
 	req := ops.RefreshRequest{
@@ -31,7 +33,7 @@ func ReadCounterOutput(ctx context.Context, env nboot.Env, profile nboot.Environ
 	if mode != cache.ModeOffline {
 		// A complete answer may precede a failed session close. Preserve the
 		// answer in the receipt but never replace a confirmed cached observation.
-		run := &counterCollection{Fleet: fleet, Dialer: ncboot.EnvironmentPort(env, profile)}
+		run := &counterCollection{Fleet: fleet, Dialer: environmentPort(env, profile)}
 		req.Dialer, req.Snapshots = run, run
 	}
 	out, err := ops.Refresh(ctx, req)

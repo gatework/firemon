@@ -240,7 +240,11 @@ func seal(ctx context.Context, fw *firemon.Firewall, platform platform.Platform,
 		return change.Envelope{}, err
 	}
 	m.replayed = platform.DeploymentScript(reproduced)
-	sealed, err := change.NewPlan(meta, target, m, r, fingerprint)
+	codec, err := change.NewCodec(fingerprint, change.DecodeAs[model, *recipe](kind))
+	if err != nil {
+		return change.Envelope{}, err
+	}
+	sealed, err := codec.NewPlan(meta, target, m, r)
 	if err != nil {
 		return change.Envelope{}, err
 	}

@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -16,7 +15,6 @@ import (
 
 	nbootstrap "github.com/gatework/netops/bootstrap"
 	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/config"
 	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/evidence"
 	netinv "github.com/gatework/netops/inventory"
@@ -57,8 +55,7 @@ func (o *options) verifyOrder(cmd *cobra.Command, path string) error {
 	if order.Environment != "" && order.Environment != o.orderEnvironment() {
 		return &usageError{errors.New("所选环境与工单来源不一致")}
 	}
-	journal, _ := cmd.Flags().GetString("journal")
-	r, err := o.checkOrder(cmd.Context(), order, filepath.Dir(path), cmp.Or(journal, filepath.Join(o.toolDir, "deploy")))
+	r, err := o.checkOrder(cmd.Context(), order, filepath.Dir(path), o.changeJournal(cmd))
 	if err != nil {
 		return err
 	}
@@ -400,7 +397,14 @@ func (s orderEvidence) environmentObservation(ctx context.Context, o *options, e
 	}
 	// An import can become the archive head after a physical observation. The
 	// marker pins the exact observed bytes, including when a newer file differs.
-	raw, err := a.Get(ctx, config.Version{Digest: marker.Digest})
+	version, err := a.At(ctx, env.key, marker.At)
+	if err != nil {
+		return snapshot, err
+	}
+	if version.Digest != marker.Digest {
+		return snapshot, env.pending()
+	}
+	raw, err := a.Get(ctx, version)
 	if err != nil {
 		return snapshot, err
 	}

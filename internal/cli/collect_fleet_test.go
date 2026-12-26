@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/gatework/firemon/internal/cli"
+	"github.com/gatework/netops/bootstrap"
 	"github.com/gatework/netops/cache"
 	"github.com/gatework/netops/config"
 	"github.com/gatework/netops/device"
@@ -44,7 +45,7 @@ func TestCollectTopologyForcesLiveReadForEachMember(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(profiles, "lab.yml"), []byte("inventory: ../devices.yml\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	cacheDir := filepath.Join(home, ".local", "share", "gatework", "environments", "default", "cache", "configurations")
+	cacheDir := filepath.Join(bootstrap.VersionedDir(filepath.Join(home, ".local", "share", "gatework")), "environments", "default", "cache", "configurations")
 	body, err := os.ReadFile(hillstoneConf)
 	if err != nil {
 		t.Fatal(err)

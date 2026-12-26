@@ -304,7 +304,7 @@ func (o *options) showChange(cmd *cobra.Command, root, ref string, verbosity int
 		if err != nil {
 			return err
 		}
-		return o.printAttempt(cmd, root, r, p.Document)
+		return o.printAttempt(cmd, r, p.Document)
 	default:
 		doc, err := o.readReviewFile(cmd, ref, true)
 		if err != nil {
@@ -579,7 +579,7 @@ func (o *options) runChange(cmd *cobra.Command, p *workflow.StoredPlan, root, so
 	if r.ReportUnconfirmed || errors.Is(err, deploy.ErrUnconfirmedExecution) || errors.Is(err, deploy.ErrNotApplied) || (err != nil && r.MayHaveWritten() && r.Persistence != deploy.Confirmed) {
 		err = failure.Wrap(failure.CodeUnconfirmed, "change", err)
 	}
-	return errors.Join(err, o.printAttempt(cmd, root, r, p.Document))
+	return errors.Join(err, o.printAttempt(cmd, r, p.Document))
 }
 
 func (o *options) printPlan(cmd *cobra.Command, d *planfile.Document, b planfile.Binding, verbosity int) error {
@@ -600,7 +600,7 @@ func (o *options) printPlan(cmd *cobra.Command, d *planfile.Document, b planfile
 	return previewReview(cmd, false, verbosity, d)
 }
 
-func (o *options) printAttempt(cmd *cobra.Command, root string, r workflow.AttemptResult, doc *planfile.Document) error {
+func (o *options) printAttempt(cmd *cobra.Command, r workflow.AttemptResult, doc *planfile.Document) error {
 	if o.json {
 		script := doc.Script()
 		if r.Previous && r.ReviewDigest != doc.Digest() {
@@ -649,7 +649,7 @@ func (o *options) printAttempt(cmd *cobra.Command, root string, r workflow.Attem
 	if r.Failure != "" {
 		out.f("失败原因 %s\n", r.Failure)
 	}
-	printAttemptRecovery(out, root, r)
+	printAttemptRecovery(out, stringFlag(cmd, "journal"), r)
 	return out.err
 }
 
@@ -675,7 +675,11 @@ func printAttemptRecovery(out *printer, root string, r workflow.AttemptResult) {
 		original = r.ID
 	}
 	if isAttemptID(original) && root == term.SingleLine(root) {
-		out.f("按原下发记录回读复核：firemon change --verify %s --journal %s\n", original, quoteArgument(root))
+		out.f("按原下发记录回读复核：firemon change --verify %s", original)
+		if root != "" {
+			out.f(" --journal %s", quoteArgument(root))
+		}
+		out.f("\n")
 	}
 }
 

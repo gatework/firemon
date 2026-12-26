@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/gatework/netops/apply"
+	"github.com/gatework/netops/bootstrap"
 	"github.com/gatework/netops/change"
 	ndevice "github.com/gatework/netops/device"
 	"github.com/gatework/netops/evidence"
@@ -111,7 +112,7 @@ func TestLegacyBatchPreventsRepeatWrite(t *testing.T) {
 	plan, commands := planFor(t, text)
 	path, review := sealedAccess(t, text, plan, labDevice, false)
 	dir := t.TempDir()
-	batch, err := store.NewBatch(dir, now)
+	batch, err := store.NewBatch(bootstrap.VersionedDir(dir), now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -119,6 +120,7 @@ func TestLegacyBatchPreventsRepeatWrite(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = old.Close() })
 	sum := evidence.DigestString(strings.Join(commands, "\n"))
 	id := "firemon-" + string(sum)[:16]
 	pending := 1
@@ -127,10 +129,11 @@ func TestLegacyBatchPreventsRepeatWrite(t *testing.T) {
 	if err := old.Execution(id, labDevice.ID).Write(t.Context(), rec); err != nil {
 		t.Fatal(err)
 	}
-	history, err := filestore.OpenExecutions(dir)
+	history, err := filestore.OpenExecutions(bootstrap.VersionedDir(dir))
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = history.Close() })
 	// An unsuccessful invocation under another inventory ID left a newer
 	// receipt without physical writes. It cannot clear the older batch.
 	unsent := &device{text: text, role: firemon.HARoleStandby}
@@ -170,6 +173,7 @@ func TestPhysicalReceiptAcrossInventoryAliases(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = journal.Close() })
 	guard := testGuard(t)
 	guard.Authorize = func(target ndevice.Device) error {
 		if target.ID != first.ID && target.ID != other.ID {
@@ -203,10 +207,11 @@ func TestReviewedIPv6Deployment(t *testing.T) {
 			target := ndevice.Device{ID: host, Mgmt: netip.MustParseAddr(host), Platform: labDevice.Platform}
 			path, review := sealedAccess(t, text, plan, target, false)
 			dir := t.TempDir()
-			journal, err := filestore.OpenExecutions(dir)
+			journal, err := filestore.OpenExecutions(bootstrap.VersionedDir(dir))
 			if err != nil {
 				t.Fatal(err)
 			}
+			t.Cleanup(func() { _ = journal.Close() })
 			dev := &device{text: text, identity: target}
 			d := deploy.New(dev.open, deploy.Options{Guard: testGuard(t), Writer: fixed(cmds), Journal: journal})
 			r, err := d.Deploy(t.Context(), deploy.Request{Plan: plan, Device: target, Review: review, Confirm: review.Digest()})
@@ -231,10 +236,11 @@ func TestReviewedHistoryWithOlderInventoryID(t *testing.T) {
 		t.Fatal(err)
 	}
 	dir := t.TempDir()
-	history, err := filestore.OpenExecutions(dir)
+	history, err := filestore.OpenExecutions(bootstrap.VersionedDir(dir))
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = history.Close() })
 	r.Record.Identity.Device.ID = "earlier-inventory-id"
 	if err := history.SaveReceipt(t.Context(), r); err != nil {
 		t.Fatal(err)
@@ -278,10 +284,11 @@ func TestPreviousReviewNeedsCompleteEvidence(t *testing.T) {
 	// A durable CLI receipt with a valid but different digest must report
 	// its previous physical write even when no SSH credentials are available.
 	dir := t.TempDir()
-	diskHistory, err := filestore.OpenExecutions(dir)
+	diskHistory, err := filestore.OpenExecutions(bootstrap.VersionedDir(dir))
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = diskHistory.Close() })
 	different := r
 	different.Record.Observed = review.Baseline()
 	if err := diskHistory.SaveReceipt(t.Context(), different); err != nil {

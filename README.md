@@ -8,6 +8,13 @@ For operators and product owners, the Chinese [capability inventory and roadmap]
 
 Alibaba Cloud Firewall internet, VPC and NAT ACL tables can be searched, reviewed as editable Firemon scripts, applied and verified through the official SDK. The operator guide includes a complete offline example and the distinction between ACLs and gateway NAT mappings. [Alibaba Cloud Firewall operations](docs/aliyun-cloudfw.md)
 
+## Upgrading from v0.25
+
+Keep the previous binary and its private data together. Resolve outstanding writes against their original receipts. This release uses the [netops v1 data layout](https://github.com/gatework/netops/blob/v1.1.0/docs/v1.md) and a new snapshot format. It does not migrate existing journals. Collect fresh evidence and review a new plan before resuming changes. A missing receipt in the new directory cannot establish whether a previous write succeeded.
+
+- Pass the original private root to the CLI with `--journal` or `EXPECT_RECORD_DIR`. The CLI adds the version directory. In Go, pass the resolved journal path to `filestore.OpenExecutions` and close the returned handle.
+- `netconnector.OpenConfigurations` returns `*collection.Configurations`. For HA roles use `OpenRoleConfigurations` and call `Inventory()`. Use `terminal.Recorder` for `SSHConfig.Recorder`. The explicit `--dump` output may include sensitive configuration text. Ordinary diagnostic summaries omit raw lines.
+
 ## Install
 
 ```sh

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io/fs"
 
+	"github.com/gatework/netops/bootstrap"
 	"github.com/gatework/netops/store/environment"
 
 	"os"
@@ -47,7 +48,7 @@ func TestInjectedHomeOwnsChangeIndex(t *testing.T) {
 				t.Fatal(err)
 			}
 			for _, home := range []string{ambient, injected, fromGetenv} {
-				path := filepath.Join(home, ".local", "share", "gatework", "lab.sqlite")
+				path := filepath.Join(bootstrap.VersionedDir(filepath.Join(home, ".local", "share", "gatework")), "lab.sqlite")
 				err := environment.Read(t.Context(), path, func(db *sql.DB) error {
 					var plan string
 					return db.QueryRowContext(t.Context(), "SELECT plan_id FROM v1_plans WHERE plan_id=?", tc.name).Scan(&plan)
@@ -79,7 +80,7 @@ func TestLayout(t *testing.T) {
 	if got := (&Deps{Getenv: getenv}).layout().Discover(); got != filepath.Join(dir, "firemon.yml") {
 		t.Errorf("settings discovered at %q", got)
 	}
-	data := filepath.Join(home, ".local", "share", "gatework", "environments", "default", "tools", "firemon")
+	data := filepath.Join(bootstrap.VersionedDir(filepath.Join(home, ".local", "share", "gatework")), "environments", "default", "tools", "firemon")
 	o := &options{deps: &Deps{Getenv: getenv}}
 	cmd := &cobra.Command{}
 	cmd.SetContext(t.Context())

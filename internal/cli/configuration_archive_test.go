@@ -16,6 +16,7 @@ import (
 	"github.com/gatework/firemon/configuration"
 	"github.com/gatework/firemon/internal/cli"
 	"github.com/gatework/firemon/inventory"
+	"github.com/gatework/netops/bootstrap"
 	"github.com/gatework/netops/cache"
 	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/store/archive"
@@ -35,7 +36,7 @@ func TestFleetCommandsReportUnconfirmedHA(t *testing.T) {
 	at := time.Date(2026, time.November, 17, 9, 0, 0, 0, time.UTC)
 	backup := device.Device{ID: "backup", Name: "backup", Platform: "hillstone", Mgmt: netip.MustParseAddr("192.0.2.1")}
 	active := device.Device{ID: "active", Name: "active", Platform: "hillstone", Mgmt: netip.MustParseAddr("192.0.2.2")}
-	a := configuration.Archive{Environment: "lab", CacheDir: filepath.Join(env["GATEWORK_DATA_HOME"], "environments", "lab", "cache"), Now: func() time.Time { return at }}
+	a := configuration.Archive{Environment: "lab", CacheDir: filepath.Join(bootstrap.VersionedDir(env["GATEWORK_DATA_HOME"]), "environments", "lab", "cache"), Now: func() time.Time { return at }}
 	scope := configuration.Scope{Targets: []configuration.Target{
 		{Device: active, Topology: yamlfile.Firewall{Name: "active", Cluster: "site", Role: "active"}},
 		{Device: backup, Topology: yamlfile.Firewall{Name: "backup", Cluster: "site", Role: "backup"},
@@ -86,7 +87,7 @@ func TestLegacySnapshotReportsContextGapAndRetainsMemberDecisions(t *testing.T) 
 	env := firewallEnvironment(t, src)
 	env["GATEWORK_DATA_HOME"] = t.TempDir()
 	roster, _ := device.New([]device.Device{{ID: "edge", Name: "edge", Mgmt: netip.MustParseAddr("192.0.2.1"), Platform: "hillstone"}})
-	cacheDir := filepath.Join(env["GATEWORK_DATA_HOME"], "environments", "lab", "cache")
+	cacheDir := filepath.Join(bootstrap.VersionedDir(env["GATEWORK_DATA_HOME"]), "environments", "lab", "cache")
 	_, set, err := snapshot.ImportSet(t.Context(), cacheDir, "lab", roster, src, false)
 	if err != nil {
 		t.Fatal(err)

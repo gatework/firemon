@@ -167,35 +167,34 @@ func (d *Deployer) execute(ctx context.Context, req Request, p *checkedPlan) (Re
 		r.SnapshotName, r.Environment, r.Archive = pub.Name, pub.Environment, Skipped
 	}
 	journal := d.journal.Execution(p.meta.ID, p.target.ID)
-	opErr, closeErr := d.open(ctx, func(ctx context.Context, s Session) error {
-		step := &progress{store: d.journal, journal: journal, receipt: &r, session: s, plan: p, publication: req.Publication}
-		return d.runSession(ctx, req, step)
-	})
-	if r.Record.Status == "" {
-		if opErr == nil {
-			opErr = errors.New("deploy: opener supplied no session")
-		}
-		r.Record.Status, r.Record.Stage, r.Record.Failure = apply.StatusFailed, apply.StagePrecheck, failure.Primary(opErr)
+	p.nativeCommit = p.target.Platform == firemon.VendorPaloAlto.PlatformKey()
+	step := &progress{store: d.journal, journal: journal, receipt: &r, plan: p, publication: req.Publication}
+	attempt, err := apply.Begin(ctx, apply.Request[*firemon.Firewall]{Mode: apply.ModeExecute, Plan: p, Journal: step, Now: d.now})
+	if err != nil {
+		return r, err
 	}
-	// A separate save can fail after apply.Run has journaled verified readback.
-	if r.Record.Stage == "save" {
-		r.Record.Unconfirmed = true
+	opErr := ctx.Err()
+	var closeErr error
+	if opErr == nil {
+		opErr, closeErr = d.open(ctx, func(ctx context.Context, s Session) error {
+			step.session = s
+			return d.runSession(ctx, req, step, attempt)
+		})
 	}
+	stage := apply.StageOpen
+	if step.session != nil {
+		stage = apply.StagePrecheck
+	}
+	step.session = nil
 	r.ReportUnconfirmed = r.ReportUnconfirmed || closeErr != nil
-	r.Record, closeErr = apply.Finalize(ctx, journal, r.Record, closeErr)
-	r.ReportUnconfirmed = r.ReportUnconfirmed || r.Record.Unconfirmed
 	r.Interrupted = failure.Cancelled(opErr)
 	r.Settled = true
-	pctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), apply.DefaultPersistTimeout)
-	defer cancel()
-	if err := d.journal.SaveReceipt(pctx, r); err != nil {
-		r.ReportUnconfirmed = true
-		closeErr = errors.Join(closeErr, err)
-	}
-	return r, errors.Join(opErr, closeErr)
+	r.Record, err = attempt.Finalize(ctx, stage, opErr, closeErr)
+	r.ReportUnconfirmed = r.ReportUnconfirmed || r.Record.Unconfirmed
+	return r, err
 }
 
-func (d *Deployer) runSession(ctx context.Context, req Request, step *progress) (runErr error) {
+func (d *Deployer) runSession(ctx context.Context, req Request, step *progress, attempt *apply.Attempt[*firemon.Firewall]) (runErr error) {
 	p, r := step.plan, step.receipt
 	p.checkTarget = func(fw *firemon.Firewall, haEnabled bool) error {
 		if err := p.plan.VerifyBeforeContext(ctx, fw, p.now()); err != nil {
@@ -221,11 +220,29 @@ func (d *Deployer) runSession(ctx context.Context, req Request, step *progress) 
 			return err
 		}
 	}
-	rec, err := apply.Run(ctx, apply.Request[*firemon.Firewall]{
-		Mode: apply.ModeExecute, Plan: p, Session: transport, Journal: step, Now: d.now,
-	})
-	if rec.Status != "" {
-		r.Record = rec
+	rec, err := attempt.Execute(ctx, transport)
+	r.Record = rec
+	if !rec.Sent() {
+		r.Writes = Skipped
+		if r.CandidateBatch {
+			r.Persistence = Skipped
+		}
+	} else if rec.Pending != nil {
+		r.Writes = Unconfirmed
+		if r.CandidateBatch {
+			_, attempted, committed := step.session.CommitState()
+			switch {
+			case !attempted:
+				r.Writes, r.Persistence = Skipped, Skipped
+			case committed:
+				r.Writes, r.Persistence = Confirmed, Confirmed
+			default:
+				r.Persistence = Unconfirmed
+			}
+		}
+	}
+	if rec.Stage == apply.StageVerify {
+		r.Readback = Unconfirmed
 	}
 	if p.verified == transport.normalized {
 		p.observed = transport.raw
@@ -242,8 +259,8 @@ func (d *Deployer) runSession(ctx context.Context, req Request, step *progress) 
 		}
 		return err
 	}
-	if err == nil {
-		err = step.save(ctx, req.Device, p.requireActive)
+	if err == nil && r.Persistence != Confirmed {
+		err = attempt.Save(ctx, func(ctx context.Context) error { return step.save(ctx, req.Device, p.requireActive) })
 	}
 	// The verified running state is observed independently of a startup
 	// save or the local journal checkpoint. Publish it even if either failed.

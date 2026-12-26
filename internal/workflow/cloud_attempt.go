@@ -22,6 +22,7 @@ func recordCloudAttempt(ctx context.Context, files *store.Store, order CloudOrde
 	if err != nil {
 		return CloudResult{}, err
 	}
+	defer at.Close()
 	operation := "apply"
 	if source != "" {
 		operation = "verify"
@@ -60,6 +61,7 @@ func ShowCloudAttempt(ctx context.Context, root, id string) (CloudResult, bool, 
 	if err != nil {
 		return r, true, err
 	}
+	defer at.Close()
 	files, err := store.OpenExisting(root)
 	if err != nil {
 		return r, true, err

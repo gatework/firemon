@@ -30,27 +30,31 @@ func Verify(ctx context.Context, open Opener, guard Guard, journal apply.Journal
 	}
 	r = Receipt{ReviewDigest: p.reviewDigest, Writes: Skipped, Readback: Skipped, Persistence: previous.Persistence, Snapshot: Skipped, LiveVersion: previous.LiveVersion}
 	err = guard.withDevice(ctx, req.Device, string(r.ReviewDigest), func(ctx context.Context) error {
-		opErr, closeErr := open(ctx, func(ctx context.Context, s Session) error {
-			return observe(ctx, s, journal, req, p, &r, now)
-		})
-		if r.Record.Status == "" {
-			if opErr == nil {
-				opErr = errors.New("deploy: opener supplied no session")
-			}
-			return errors.Join(opErr, closeErr)
+		v := &observationPlan{checkedPlan: p}
+		attempt, err := apply.Begin(ctx, apply.Request[*firemon.Firewall]{Mode: apply.ModeDryRun, Plan: v, Journal: observationJournal{journal, v}, Now: now})
+		if err != nil {
+			return err
 		}
-		r.Record, closeErr = apply.Finalize(ctx, journal, r.Record, closeErr)
+		opErr := ctx.Err()
+		var closeErr error
+		if opErr == nil {
+			opErr, closeErr = open(ctx, func(ctx context.Context, s Session) error {
+				return observe(ctx, s, attempt, req, v, &r, now)
+			})
+		}
+		r.Record, closeErr = attempt.Finalize(ctx, apply.StageVerify, opErr, closeErr)
+		r.Record.Observed = v.observed
 		r.Settled = true
 		r.ReportUnconfirmed = r.Record.Unconfirmed || closeErr != nil
-		return errors.Join(opErr, closeErr)
+		return closeErr
 	})
 	r.Interrupted = failure.Cancelled(err)
 	return r, err
 }
 
 // observe records the fresh fingerprint even for an unexpected result.
-func observe(ctx context.Context, s Session, j apply.Journal, req Request, p *checkedPlan, r *Receipt, now func() time.Time) error {
-	v := observationPlan{checkedPlan: p}
+func observe(ctx context.Context, s Session, attempt *apply.Attempt[*firemon.Firewall], req Request, v *observationPlan, r *Receipt, now func() time.Time) error {
+	p := v.checkedPlan
 	v.check = func(fw *firemon.Firewall) (change.Readiness, error) {
 		if err := (&progress{session: s, receipt: r}).active(ctx, req.Device, p.requireActive || fw.HAEnabled()); err != nil {
 			return 0, err
@@ -67,11 +71,7 @@ func observe(ctx context.Context, s Session, j apply.Journal, req Request, p *ch
 	}
 	var err error
 	transport := &readSession{Session: s, unversioned: req.UnversionedPAN, version: &r.LiveVersion}
-	r.Record, err = apply.Run(ctx, apply.Request[*firemon.Firewall]{Mode: apply.ModeDryRun, Plan: &v, Session: transport, Journal: j, Now: now})
-	if v.observed != "" {
-		r.Record.Observed = v.observed
-		r.Record.Unconfirmed = true
-	}
+	r.Record, err = attempt.Execute(ctx, transport)
 	r.Readback = Confirmed
 	if err != nil {
 		r.Readback = Unconfirmed
@@ -99,6 +99,16 @@ func observe(ctx context.Context, s Session, j apply.Journal, req Request, p *ch
 		return errors.Join(err, step.publish(pctx, persistence))
 	}
 	return err
+}
+
+type observationJournal struct {
+	apply.Journal
+	plan *observationPlan
+}
+
+func (j observationJournal) Write(ctx context.Context, rec apply.Record) error {
+	rec.Observed = j.plan.observed
+	return j.Journal.Write(ctx, rec)
 }
 
 type observationPlan struct {

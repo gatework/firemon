@@ -20,7 +20,7 @@ func TestConfigureLiveSSH(t *testing.T) {
 		if want == "" {
 			want = "platform"
 		}
-		if s.Username != want || s.Password != "legacy" || s.EnablePassword != "enable" || s.Recorder.Enabled() {
+		if s.Username != want || s.Password != "legacy" || s.EnablePassword != "enable" || s.Recorder != nil {
 			t.Fatal("incorrect live SSH options")
 		}
 	}

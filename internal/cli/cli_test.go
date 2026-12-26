@@ -15,6 +15,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 
 	"github.com/gatework/firemon/internal/cli"
+	"github.com/gatework/netops/bootstrap"
 )
 
 const (
@@ -40,6 +41,36 @@ func TestMain(m *testing.M) {
 func run(t *testing.T, stdin string, args ...string) (code int, stdout, stderr string) {
 	t.Helper()
 	return runEnv(t, nil, stdin, args...)
+}
+
+func TestInspectRedactsRawDiagnostics(t *testing.T) {
+	t.Parallel()
+	const marker = "FAKE_SENSITIVE_MARKER"
+	cfg := filepath.Join(t.TempDir(), "edge.conf")
+	if err := os.WriteFile(cfg, []byte("set deviceconfig system hostname lab\nstray "+marker+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name  string
+		flags []string
+		raw   bool
+	}{
+		{"summary", []string{"--json"}, false},
+		{"verbose", []string{"-v"}, false},
+		{"explicit dump", []string{"--dump"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			args := []string{"config", "--inspect", fixtureDeviceConfig, cfg, "--vendor", "paloalto"}
+			code, out, diag := run(t, "", append(args, tc.flags...)...)
+			if code != cli.ExitOK || strings.Contains(out, marker) != tc.raw || strings.Contains(diag, marker) {
+				t.Fatalf("exit %d, expected raw text only on explicit dump", code)
+			}
+			if tc.name == "summary" && !strings.Contains(out, `"line": 2`) {
+				t.Fatal("redacted diagnostics lost their line number")
+			}
+		})
+	}
 }
 
 func TestSearchNativeRuleNamedDefault(t *testing.T) {
@@ -163,7 +194,7 @@ func TestOfflineParseLeavesDataRootUntouched(t *testing.T) {
 	if _, err := os.Stat(data); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("offline parse created a data directory: %v", err)
 	}
-	dir := filepath.Join(data, "environments", "default", "tools", "firemon", ".parsed")
+	dir := filepath.Join(bootstrap.VersionedDir(data), "environments", "default", "tools", "firemon", ".parsed")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}

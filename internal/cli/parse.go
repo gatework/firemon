@@ -17,7 +17,7 @@ func newParseCmd(o *options) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:     "parse",
 		Short:   "核对配置指纹、对象数量及影响离线分析的问题",
-		Long:    "检查配置备份、快照或设备运行配置是否可用于策略分析。报告标识配置基线，汇总安全区域、接口、路由、对象、策略、NAT 和诊断。用 -v 定位原始行或受影响的策略。",
+		Long:    "检查配置备份、快照或设备运行配置是否可用于策略分析。报告标识配置基线，汇总安全区域、接口、路由、对象、策略、NAT 和诊断。用 -v 查看行号或受影响的策略。",
 		Example: "  firemon config --inspect --device-config edge.conf -v\n  firemon config --inspect --environment lab --snapshot ID --select id=edge-a --format json",
 		Args:    usageArgs(cobra.NoArgs),
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -53,7 +53,7 @@ func newParseCmd(o *options) *cobra.Command {
 				return p.err
 			}
 			for _, d := range s.Diagnostics {
-				p.f("第 %d 行未能解析（%s）：%s\n", d.Line, zhReason(d.Reason), d.Text)
+				p.f("第 %d 行未能解析（%s）\n", d.Line, zhReason(d.Reason))
 			}
 			for _, i := range s.Issues {
 				label := "无法离线判定"
@@ -69,7 +69,7 @@ func newParseCmd(o *options) *cobra.Command {
 		},
 	}
 	cmd.Flags().BoolVarP(&verbose, "verbose", "v", false, "逐项列出未解析行、配置问题及策略匹配条件")
-	cmd.Flags().BoolVar(&full, "dump", false, "以 JSON 输出完整的解析结果")
+	cmd.Flags().BoolVar(&full, "dump", false, "以 JSON 输出完整的解析结果，可能包含敏感的配置原文")
 	return cmd
 }
 
@@ -108,8 +108,17 @@ func summarize(loaded workflow.Loaded) summary {
 	issues := []firemon.Issue{}
 	for _, is := range fw.Issues() {
 		if is.Kind == firemon.IssueKindConfig || !idle[is.Object] {
+			if is.Kind == firemon.IssueKindUnsupported {
+				// Unsupported criteria can carry an entire unparsed device line.
+				is.Reason = "unsupported rule condition"
+			}
 			issues = append(issues, is)
 		}
+	}
+	// Keep source text in the explicit config dump only.
+	diagnostics := make([]firemon.Diagnostic, len(cfg.Diagnostics))
+	for i, d := range cfg.Diagnostics {
+		diagnostics[i] = firemon.Diagnostic{Line: d.Line, Reason: d.Reason, Impact: d.Impact}
 	}
 	return summary{
 		Evidence: loaded.Evidence, Host: loaded.Host,
@@ -120,7 +129,7 @@ func summarize(loaded workflow.Loaded) summary {
 			"service_groups": len(cfg.ServiceGroups), "schedules": len(cfg.Schedules), "rules": len(cfg.Rules),
 			"conditional_rules": conditional, "undecidable_rules": undecidable, "static_nats": len(cfg.StaticMappings), "dynamic_nats": len(cfg.NATRules),
 		},
-		Diagnostics: append([]firemon.Diagnostic{}, cfg.Diagnostics...),
+		Diagnostics: diagnostics,
 		Issues:      issues,
 	}
 }
