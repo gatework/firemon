@@ -81,14 +81,16 @@ func (o *options) collectBatch(cmd *cobra.Command, configs configurationReader, 
 		report.ID, err = environment.PublishBackup(persist, root, layout.EnvironmentName(o.fleetProfile()), "firemon", st.Root(), started, o.deps.Now())
 	}
 	if ctx.Err() == nil {
-		roles := make(map[string]inventory.HAObservation, len(scope.Targets))
+		observations := make(map[string]readEvidence, len(scope.Targets))
 		for _, r := range rep.Results {
 			if r.State == batch.StateSucceeded {
-				roles[r.Device.ID] = r.Value.observation.HA
+				observations[r.Device.ID] = r.Value.observation
 			}
 		}
 		for i := range scope.Targets {
-			scope.Targets[i].HA = roles[scope.Targets[i].Device.ID]
+			target := &scope.Targets[i]
+			row := observations[target.Device.ID]
+			target.HA, target.DeviceDNS = row.HA, row.DeviceDNS
 		}
 		profile := o.fleetProfile()
 		fixed, pinErr := (configuration.Archive{CacheDir: profile.CacheDir, Environment: profile.Name, Now: o.deps.Now}).SealCollection(ctx, configuration.ImportRequest{Directory: st.Root(), Scope: scope})

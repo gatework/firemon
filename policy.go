@@ -16,6 +16,7 @@ import (
 // not be modified.
 type SecurityRule struct {
 	destinationDomains
+	sourceDNS, destinationDNS []string
 
 	ruleIndex      int
 	spec           *SecurityRuleSpec // points into the firewall's private config
@@ -30,6 +31,12 @@ type SecurityRule struct {
 	certain  bool
 	schedule *Schedule
 	loc      *time.Location
+}
+
+// DeviceDNSNames returns the read-only names of observed FQDNs used
+// to resolve each selector, including those inherited through groups.
+func (r *SecurityRule) DeviceDNSNames() (source, destination []string) {
+	return r.sourceDNS, r.destinationDNS
 }
 
 // RuleNumber returns the one-based ordinal in the native rule table.
@@ -101,16 +108,20 @@ func (r *SecurityRule) DecidableFor(domains, apps bool) bool {
 	return true
 }
 
-// ConditionKinds are the issue kinds of criteria a query settles under
-// premises or from its input (ADR 0017): applications, users, URL
-// categories and domain names.
-var ConditionKinds = []IssueKind{IssueKindApplication, IssueKindUser, IssueKindURLCategory, IssueKindDomain, IssueKindDestinationDomain}
+// ConditionKinds returns an independent list of issues that can be settled
+// by query inputs or explicit premises (ADR 0017).
+func ConditionKinds() []IssueKind {
+	return []IssueKind{IssueKindApplication, IssueKindUser, IssueKindURLCategory, IssueKindDomain, IssueKindDestinationDomain}
+}
+
+// Conditional reports whether a query can settle this kind of issue.
+func (k IssueKind) Conditional() bool { return slices.Contains(ConditionKinds(), k) }
 
 // Conditional reports a rule whose only unresolved parts are criteria a
 // query settles (ConditionKinds): it is not exact, but neither is it
 // undecidable.
 func (r *SecurityRule) Conditional() bool {
-	return !r.Decidable() && r.DecidableWithout(ConditionKinds...)
+	return !r.Decidable() && r.DecidableWithout(ConditionKinds()...)
 }
 
 // DecidableWithout reports whether every issue of the rule is of one of

@@ -18,6 +18,7 @@ import (
 // estimate when the upstream NAT cannot establish the arriving packet.
 type Upstream struct {
 	query.Translation
+	target  applicationTarget
 	Cluster string
 	Domain  string // requested name, empty for plain address targets
 }
@@ -32,6 +33,7 @@ const (
 type arrivalKey struct {
 	gateway
 	domain, packets string
+	target          applicationTarget
 }
 
 type transferKey struct {
@@ -76,7 +78,7 @@ func (inv *Inventory) followPaths(ctx context.Context, t *Trace, work clusterAss
 	}
 	for _, i := range append(sources, destinations...) {
 		c := t.Crossings[i]
-		if err := w.walk(ctx, c, gateway{}, "", traffic.Space{}, nil); err != nil {
+		if err := w.walk(ctx, c, gateway{}, Upstream{}, nil); err != nil {
 			return err
 		}
 		if w.issue != "" {
@@ -96,14 +98,14 @@ func (inv *Inventory) followPaths(ctx context.Context, t *Trace, work clusterAss
 	return nil
 }
 
-func (w *pathWalk) walk(ctx context.Context, c Crossing, at gateway, domain string, packets traffic.Space, chain []query.Translation) error {
+func (w *pathWalk) walk(ctx context.Context, c Crossing, at gateway, arrival Upstream, chain []query.Translation) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := w.withdrawEstimates(ctx, c, at, domain, packets, chain); err != nil {
+	if err := w.withdrawEstimates(ctx, c, at, arrival.Domain, arrival.Translated, chain); err != nil {
 		return err
 	}
-	for transfer := range w.inv.transfers(c, at, domain, packets) {
+	for transfer := range w.inv.transfers(c, at, arrival) {
 		next, up := transfer.next, transfer.up
 		w.visits++
 		if len(chain) >= maxChainHops || w.visits > maxChainTransfers || !query.TakeWork(ctx, 1) {
@@ -114,7 +116,7 @@ func (w *pathWalk) walk(ctx context.Context, c Crossing, at gateway, domain stri
 			w.issue = "multiple receiving interfaces own the next hop from " + c.Cluster
 			break
 		}
-		key := arrivalKey{next, up.Domain, up.Translated.String()}
+		key := arrivalKey{next, up.Domain, up.Translated.String(), up.target}
 		if w.active[key] {
 			w.issue = "forwarding loop at " + next.cluster + "/" + next.iface
 			break
@@ -136,7 +138,7 @@ func (w *pathWalk) walk(ctx context.Context, c Crossing, at gateway, domain stri
 			continue
 		}
 		w.active[key] = true
-		if err := w.walk(ctx, w.trace.Crossings[i], next, up.Domain, up.Translated, append(chain, up.Translation)); err != nil {
+		if err := w.walk(ctx, w.trace.Crossings[i], next, up, append(chain, up.Translation)); err != nil {
 			return err
 		}
 		delete(w.active, key)
@@ -267,11 +269,11 @@ type transfer struct {
 // transfers partitions every path by translated and unchanged packets,
 // then by its actual data-plane gateway. Endpoints connected to the
 // egress are not gateways unless the route names them as the next hop.
-func (inv *Inventory) transfers(c Crossing, at gateway, domain string, packets traffic.Space) iter.Seq[transfer] {
+func (inv *Inventory) transfers(c Crossing, at gateway, arrival Upstream) iter.Seq[transfer] {
 	return func(yield func(transfer) bool) {
 		m := inv.primary(c.Cluster)
 		for _, path := range c.Paths {
-			if at.iface != "" && (path.Ingress != at.iface || path.VirtualRouter != at.vr || path.Domain != domain || !packets.Overlaps(path.Original)) {
+			if at.iface != "" && (path.Ingress != at.iface || path.VirtualRouter != at.vr || path.Domain != arrival.Domain || pathTarget(&path) != arrival.target || !arrival.Translated.Overlaps(path.Original)) {
 				continue
 			}
 			for _, change := range outgoing(&path) {
@@ -281,13 +283,13 @@ func (inv *Inventory) transfers(c Crossing, at gateway, domain string, packets t
 					part.Translated.Dst = peers[next]
 					part.Original = change.Before(part.Translated)
 					if at.iface != "" {
-						before := part.Original.Intersect(packets)
+						before := part.Original.Intersect(arrival.Translated)
 						if before.IsEmpty() {
 							continue
 						}
 						part.Translated, part.Original = part.Forward(before), before
 					}
-					if !yield(transfer{next, Upstream{Cluster: c.Cluster, Domain: path.Domain, Translation: part}, ambiguous}) {
+					if !yield(transfer{next, Upstream{Cluster: c.Cluster, Domain: path.Domain, Translation: part, target: pathTarget(&path)}, ambiguous}) {
 						return
 					}
 				}
@@ -361,6 +363,7 @@ func (inv *Inventory) handOff(ctx context.Context, t *Trace, work clusterAssignm
 	for _, zs := range inv.zonesOf(next.routingContext, up.Translated.Src) {
 		for _, zd := range inv.zonesOf(next.routingContext, up.Translated.Dst) {
 			p := Part{Src: zs.set, Dst: zd.set, Service: up.Translated.Service, FromZone: cmp.Or(zs.zone, next.zone), ToZone: zd.zone, VirtualRouter: next.vr, IngressInterface: next.iface}
+			up.target.pin(&p)
 			if up.Domain != "" {
 				p.DstDomains = []string{up.Domain}
 			}

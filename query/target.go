@@ -13,6 +13,7 @@ import (
 // application, and discovers the paths of every target.
 func (e *search) discoverTargets(ctx context.Context, res *Result, table *firemon.RoutingTable) {
 	req := res.Request
+	answers := req.clientAnswers()
 	missing := make(map[string]bool)
 	for _, t := range e.appTargets(req) {
 		if res.Incomplete || ctx.Err() != nil {
@@ -38,7 +39,8 @@ func (e *search) discoverTargets(ctx context.Context, res *Result, table *firemo
 			if res.Incomplete || ctx.Err() != nil {
 				return
 			}
-			ps, lost, inc := e.discoverDomain(ctx, base, table, d)
+			answer := answers[traffic.NormalizeDomain(d)]
+			ps, lost, inc := e.discoverDomain(ctx, base, table, d, answer)
 			res.Paths = append(res.Paths, t.tag(ps, d, e.resolved)...)
 			res.Unrouted, res.Incomplete = res.Unrouted.Union(lost), inc || e.incomplete
 			if !res.Incomplete && len(ps) == 0 && lost.IsEmpty() && !missing[d] {
@@ -173,11 +175,11 @@ func (e *Engine) applicationService(s traffic.ServiceSet, app string) traffic.Se
 
 // discoverDomain routes a domain target by its resolved addresses, or
 // through the default route when they are unknown.
-func (e *search) discoverDomain(ctx context.Context, req Request, table *firemon.RoutingTable, domain string) ([]Path, traffic.AddressSet, bool) {
-	if req.MissingResolution(domain) {
+func (e *search) discoverDomain(ctx context.Context, req Request, table *firemon.RoutingTable, domain string, answer clientAnswer) ([]Path, traffic.AddressSet, bool) {
+	if answer.missing(domain, req.RequireResolvedDomains) {
 		return nil, traffic.AddressSet{}, false
 	}
-	dst := req.DomainAddresses(domain)
+	dst := answer.addresses
 	e.domain, e.resolved = domain, !dst.IsEmpty()
 	if !req.domainRoute.IsEmpty() {
 		dst = req.domainRoute
@@ -225,7 +227,8 @@ type view struct {
 	conditionUncertain bool
 	// appExcluded marks a rule skipped because of application identity,
 	// including URL category rules on identified non-web traffic.
-	appExcluded bool
+	appExcluded    bool
+	domainExcluded bool // target IP outside the destination selector
 }
 
 // ruleView adapts a rule to the target of path p: an application target
@@ -244,7 +247,7 @@ func (e *Engine) ruleView(r *firemon.SecurityRule, p *Path) view {
 		// Literal IPs and unresolved object members remain candidates.
 		v.bound.Dst = v.match.Dst.Union(possible)
 		if !v.bound.Dst.Overlaps(p.Policy.Dst) {
-			return view{skip: true}
+			return view{skip: true, domainExcluded: true, bound: v.bound}
 		}
 		if !p.DomainResolved {
 			// A premise applies to the name as a whole until DNS fixes its IP.

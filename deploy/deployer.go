@@ -116,8 +116,10 @@ type Request struct {
 	Device device.Device
 	Review Review
 	// Confirm is the digest explicitly authorized by the caller for this write.
-	Confirm     evidence.Digest
-	Publication *Publication
+	Confirm evidence.Digest
+	// ConfirmScope independently acknowledges the verified subset of an incomplete order.
+	ConfirmScope evidence.Digest
+	Publication  *Publication
 	// Unversioned permits a set-format baseline without system metadata.
 	Unversioned bool
 	// LiveVersion pins a software version observed while loading a portable baseline.

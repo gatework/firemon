@@ -12,6 +12,7 @@ import (
 	"github.com/gatework/netops/store"
 
 	"github.com/gatework/firemon/adapter/aliyun"
+	"github.com/gatework/firemon/adapter/filestore"
 	v "github.com/gatework/firemon/vendors/aliyuncloudfw"
 )
 
@@ -104,20 +105,6 @@ func CloudHistory(ctx context.Context, root, digest, action string) (CloudResult
 	return r, nil
 }
 
-func linkedCloudRollback(ctx context.Context, files *store.Store, digest string) (CloudResult, error) {
-	var reverse string
-	if err := files.ReadJSON(ctx, reversePath(digest), 4096, &reverse); errors.Is(err, store.ErrNotFound) {
-		return CloudResult{}, nil
-	} else if err != nil {
-		return CloudResult{}, err
-	}
-	undo, err := readCloudOrder(ctx, files.Root(), reverse)
-	if err != nil || undo.Original != digest {
-		return CloudResult{}, errors.New("cloud receipt: rollback binding mismatch")
-	}
-	return readCloudResult(ctx, files, undo, "rollback")
-}
-
 func cloudPendingPath(account string) string {
 	return "cloud/pending/" + string(evidence.DigestString(account))
 }
@@ -145,6 +132,12 @@ func readCloudResult(ctx context.Context, files *store.Store, p CloudOrder, acti
 	}
 	if r.Digest != p.Digest || r.Action != cloudAction(p) || (action != "" && action != "verify" && action != r.Action) {
 		return CloudResult{}, errors.New("cloud receipt: approval or action mismatch")
+	}
+	if p.Original != "" && len(r.Steps) > 0 {
+		var reverse string
+		if err := files.ReadJSON(ctx, reversePath(p.Original), 4096, &reverse); err != nil || reverse != p.Digest {
+			return CloudResult{}, errors.Join(errors.New("cloud receipt: rollback detached from original order"), err)
+		}
 	}
 	if r.ControlPlane == "confirmed" {
 		if err := checkCloudReceipt(ctx, files, p, r); err != nil {
@@ -194,21 +187,20 @@ type cloudRun struct {
 	origin string
 }
 
-// RunCloud dispatches explicitly confirmed writes and records each invocation.
-func RunCloud(ctx context.Context, root, ref, action, confirm string, api CloudAPI) (CloudResult, error) {
-	return RunCloudWithClient(ctx, root, ref, action, confirm, func() (CloudAPI, error) { return api, nil })
-}
-
-// RunCloudWithClient binds the invocation before opening a provider client.
-// A repeated write returns the original provider evidence without opening one.
-func RunCloudWithClient(ctx context.Context, root, ref, action, confirm string, open func() (CloudAPI, error)) (CloudResult, error) {
+// RunJournalCloud serializes writes and historical verification on the
+// environment's current account lock, regardless of the receipt's location.
+func RunJournalCloud(ctx context.Context, journals filestore.Journals, ref, action, confirm string, open func() (CloudAPI, error)) (CloudResult, error) {
+	root := journals.Root()
+	if root == "" || journals.Active() == "" || (!journals.Writable() && action != "verify") {
+		return CloudResult{}, filestore.ErrHistoricalJournal
+	}
 	digest, source := ref, ""
 	if action == "verify" {
 		r, found, err := CloudVerificationSource(ctx, root, ref)
 		if err != nil {
 			return CloudResult{}, err
 		}
-		if !found {
+		if !found || (root != journals.Active() && (r.Previous || (r.ID != "" && r.ID != r.Origin))) {
 			return CloudResult{}, ErrCloudVerificationSource
 		}
 		digest, source = r.Digest, ref
@@ -224,15 +216,18 @@ func RunCloudWithClient(ctx context.Context, root, ref, action, confirm string, 
 	if err != nil {
 		return CloudResult{}, err
 	}
+	if err := journals.Recheck(ctx); err != nil {
+		return CloudResult{}, err
+	}
 	return recordCloudAttempt(ctx, files, p, source, func(id string) (CloudResult, error) {
-		return runCloudAction(ctx, files, p, id, action, open)
+		return runCloudAction(ctx, journals, files, p, id, action, open)
 	})
 }
 
-func runCloudAction(ctx context.Context, files *store.Store, p CloudOrder, id, action string, open func() (CloudAPI, error)) (result CloudResult, err error) {
+func runCloudAction(ctx context.Context, journals filestore.Journals, files *store.Store, p CloudOrder, id, action string, open func() (CloudAPI, error)) (result CloudResult, err error) {
 	// Address books can be shared by multiple rule groups or local aliases.
 	marker := cloudPendingPath(p.Baseline.Target.AccountID)
-	lock, err := files.Lock(ctx, marker, 30*time.Second)
+	lock, err := lockCloudJournals(ctx, journals, files, p)
 	if err != nil {
 		return CloudResult{}, err
 	}
@@ -341,10 +336,8 @@ func (r *cloudRun) apply(ctx context.Context) error {
 	if _, err := r.files.WriteJSON(ctx, "cloud/plans/"+p.Digest+"/dispatch.json", r.origin); err != nil {
 		return err
 	}
-	if p.Original != "" {
-		if _, err := r.files.WriteJSON(ctx, reversePath(p.Original), p.Digest); err != nil {
-			return err
-		}
+	if err := recordRollbackLink(ctx, r.files, p); err != nil {
+		return err
 	}
 	if _, err := r.files.WriteJSON(ctx, r.marker, p.Digest); err != nil {
 		return err
@@ -381,8 +374,8 @@ func (r *cloudRun) collect(ctx context.Context, check func(v.Snapshot) error) (v
 	}
 	proofErr := check(s)
 	partial := len(r.result.Steps) > 0 && len(r.result.Steps) < len(r.script.Operations)
-	if proofErr == nil && !partial && len(r.result.Steps) > 0 {
-		if err := r.advanceRevision(ctx, s.ObservedAt, false); err != nil {
+	if proofErr != nil || (!partial && len(r.result.Steps) > 0) {
+		if err := r.advanceRevision(ctx, s.ObservedAt, proofErr != nil); err != nil {
 			return v.Snapshot{}, err
 		}
 	}

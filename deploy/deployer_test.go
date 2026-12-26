@@ -455,7 +455,7 @@ func TestDeployer_ReceiptsAcrossInvocations(t *testing.T) {
 			dir := t.TempDir()
 			guard := testGuard(t)
 			run := func() (deploy.Attempt, error) {
-				j, err := filestore.OpenExecutions(nboot.VersionedDir(dir))
+				j, err := testJournals(t, nboot.VersionedDir(dir)).OpenExecutions()
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -705,11 +705,11 @@ func TestDeployer_RechecksBeforeCandidateSubmission(t *testing.T) {
 				return run(ctx, s), nil
 			}, guard, nil, nil
 		}
-		r, err := workflow.RunChange(t.Context(), root, p, "", p.Document.Digest(), connect, func() time.Time { return now })
+		r, err := workflow.RunChange(t.Context(), testJournals(t, root), p, "", p.Document.Digest(), "", connect, func() time.Time { return now })
 		if !r.CandidateBatch || err == nil || errors.Is(err, deploy.ErrDrift) != drift || s.reads != 2 || s.calls != 0 || s.closed != 1 || r.MayHaveWritten() || r.Record.Acked != 0 {
 			t.Fatalf("drift %t, reads %d, commits %d, receipt %+v, error %v", drift, s.reads, s.calls, r, err)
 		}
-		history, err := filestore.OpenExecutions(root)
+		history, err := testJournals(t, root).OpenExecutions()
 		if err != nil {
 			t.Fatal(err)
 		}

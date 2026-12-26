@@ -211,6 +211,26 @@ func VerifyPartsContext(ctx context.Context, fw *firemon.Firewall, plan *Plan, p
 }
 
 func (p *Plan) verifyParts(ctx context.Context, fw *firemon.Firewall, parts []Intent, at time.Time) error {
+	if err := p.checkInputs(parts); err != nil {
+		return err
+	}
+	return p.VerifyBeforeContext(ctx, fw, at)
+}
+
+// ValidateInputs checks that the access plan still carries the original
+// operations and exactly these ordered intents. Use VerifyBeforeContext to
+// replay the result against the current firewall before deployment.
+func (p *Plan) ValidateInputs(parts []Intent) error {
+	if p == nil || p.Kind != PlanKindAccess || !p.Verified {
+		return ErrPlanChanged
+	}
+	if err := p.checkInputs(parts); err != nil {
+		return err
+	}
+	return p.validateScope()
+}
+
+func (p *Plan) checkInputs(parts []Intent) error {
 	if len(parts) != len(p.parts) {
 		return fmt.Errorf("%w: different number of request parts", ErrPlanChanged)
 	}
@@ -219,7 +239,7 @@ func (p *Plan) verifyParts(ctx context.Context, fw *firemon.Firewall, parts []In
 			return fmt.Errorf("%w: request part %d", ErrPlanChanged, i+1)
 		}
 	}
-	return p.VerifyBeforeContext(ctx, fw, at)
+	return nil
 }
 
 // VerifyBefore checks the immutable scopes and planned result against a fresh

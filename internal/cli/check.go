@@ -65,11 +65,16 @@ func newCheckCmd(o *options) *cobra.Command {
 			if len(args) > 0 {
 				return &usageError{fmt.Errorf("不接受位置参数 %q：请用 --src 源地址 --dst 目的地址 --service 服务", args)}
 			}
+			if err := o.validateDeviceDNS(cmd); err != nil {
+				return err
+			}
 			return f.validateSearch(cmd)
 		},
 		RunE: func(cmd *cobra.Command, _ []string) error { return o.runSearch(cmd, f) },
 	}
 	fl := cmd.Flags()
+	fl.BoolVar(&o.deviceDNS, "device-dns", false, "配合 --live 在同一会话只读采集设备 FQDN 缓存")
+	fl.StringVar(&o.deviceDNSFile, "device-dns-file", "", "读取与物理设备、虚拟系统和配置指纹绑定的 DNS 证据 JSON")
 	bindFlowFlags(cmd, &f.src, &f.dst, &f.service)
 	fl.StringVar(&f.application, "application", "", "限制端口上的具体应用，如 --service 443 --application ssh。独立申请用 --service 443,app:ssh")
 	fl.StringVar(&f.fromZone, "from-zone", "", "报文进入防火墙的安全区域")
@@ -186,10 +191,17 @@ func (o *options) runSearch(cmd *cobra.Command, f checkFlags) error {
 }
 
 func (o *options) check(cmd *cobra.Command, f checkFlags) error {
+	o.searchStoredDNS = !o.deviceDNS
 	f.format = o.format
 	inv, platforms, fws, err := o.checkFleet(cmd)
 	if err != nil {
 		return err
+	}
+	if o.deviceDNSFile != "" {
+		inv, err = importDeviceDNS(cmd.Context(), inv, o.deviceDNSFile)
+		if err != nil {
+			return &usageError{err}
+		}
 	}
 	inputs := intakeOptions(platforms, fws)
 	if f.file != "" {
@@ -200,18 +212,8 @@ func (o *options) check(cmd *cobra.Command, f checkFlags) error {
 		return err
 	}
 	if f.planOut != "" {
-		for i := range a.rep.Firewalls {
-			r := &a.rep.Firewalls[i]
-			if len(r.Scripts) == 0 {
-				continue
-			}
-			r.Artifact, err = o.exportPlan(cmd, f.planOut, reviewTarget(inv, platforms, r.Cluster), r.Plan)
-			if err != nil {
-				return err
-			}
-		}
 		row := ticket{Line: 1, ID: f.name, Src: f.src, Dst: f.dst, Service: f.service, Application: f.application, FromZone: f.fromZone, ToZone: f.toZone, Until: f.until, Description: f.description}
-		if err := o.exportOrder(cmd, f.planOut, inv, platforms, []ticketResult{{Ticket: row, Report: &a.rep}}); err != nil {
+		if err := o.prepareBatch(cmd, f.planOut, inv, platforms, []ticketResult{{Ticket: row, Report: &a.rep}}); err != nil {
 			return err
 		}
 	}

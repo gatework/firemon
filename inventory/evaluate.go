@@ -61,13 +61,21 @@ func (p Part) zoneGap(cluster string, service traffic.ServiceSet) ZoneGap {
 	if domain != "" && space.Dst.IsEmpty() {
 		space.Dst = traffic.AnyAddress()
 	}
-	return ZoneGap{Domain: domain, Cluster: cluster, Traffic: space, FromZone: p.FromZone, ToZone: p.ToZone, VirtualRouter: p.VirtualRouter, IngressInterface: p.IngressInterface, Applications: p.Applications}
+	return ZoneGap{
+		Domain: domain, Cluster: cluster, Traffic: space, FromZone: p.FromZone, ToZone: p.ToZone,
+		VirtualRouter: p.VirtualRouter, IngressInterface: p.IngressInterface,
+		Applications: p.Applications, ApplicationMember: p.ApplicationMember,
+	}
 }
 
 func (c *Crossing) evaluatePart(ctx context.Context, m *member, p Part, req query.Request) error {
 	if gaps := m.fw.EvaluationGaps(); len(gaps) > 0 {
 		c.CoverageGap = &CoverageGap{ClusterID: c.ClusterID, Member: c.Firewall, VirtualSystem: m.fw.VirtualSystem(),
 			Reason: IncompleteConfiguration, Detail: gaps[0].Reason, Evidence: m.evidence}
+		return nil
+	}
+	if p.memberConflict(m.fw) {
+		c.Incomplete = true
 		return nil
 	}
 	r := p.request(req)
@@ -87,6 +95,7 @@ func (c *Crossing) evaluatePart(ctx context.Context, m *member, p Part, req quer
 	if err != nil {
 		return err
 	}
+	p.labelResult(res)
 	c.Discarded = append(c.Discarded, res.Discarded...)
 	// A directly located owner with no egress is just as decisive as a
 	// downstream arrival without a route. Dropping that owner can leave
@@ -104,6 +113,11 @@ func (c *Crossing) evaluatePart(ctx context.Context, m *member, p Part, req quer
 	if needsZone {
 		c.ZoneGaps = append(c.ZoneGaps, p.zoneGap(c.Cluster, r.Service))
 	}
+	c.recordCrossings(m, p, req, r, res, needsZone)
+	return nil
+}
+
+func (c *Crossing) recordCrossings(m *member, p Part, req, r query.Request, res *query.Result, needsZone bool) {
 	var crossed []traffic.Space
 	for _, path := range res.Paths {
 		if crossesFirewall(path, req, r) {
@@ -125,20 +139,19 @@ func (c *Crossing) evaluatePart(ctx context.Context, m *member, p Part, req quer
 		}
 		c.Unrouted = c.Unrouted.Union(res.Unrouted)
 	}
-	return nil
 }
 
 // recordDrops excludes packets which another possible forwarding branch
 // can still carry. Keep them in Discarded as evidence, not as proven drops.
 func (c *Crossing) recordDrops(p Part, req query.Request, res *query.Result) {
-	if len(res.Paths) == 0 {
+	if len(res.Paths) == 0 && len(res.Discarded) == 0 {
 		c.Dropped = append(c.Dropped, p.withSpace(p.zoneGap(c.Cluster, req.Service).Traffic))
 		return
 	}
 	for _, d := range res.Discarded {
 		left := traffic.NewRegion(d.Original)
 		for _, path := range res.Paths {
-			if path.Domain == d.Domain && path.Application == d.Application {
+			if path.Domain == d.Domain && pathTarget(&path) == discardTarget(d) {
 				s := path.Original
 				if d.Domain != "" && !d.DomainResolved {
 					s.Dst = d.Original.Dst
@@ -148,7 +161,7 @@ func (c *Crossing) recordDrops(p Part, req query.Request, res *query.Result) {
 		}
 		drop := p
 		if len(req.Applications) > 0 {
-			drop.Applications = []string{d.Application}
+			discardTarget(d).pin(&drop)
 		}
 		for _, s := range left.Spaces() {
 			c.Dropped = append(c.Dropped, drop.withSpace(s))

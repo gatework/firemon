@@ -332,7 +332,11 @@ func (inv *Inventory) BridgePolicyChecksContext(call context.Context, g ZoneGap,
 		if !ok || z.Mode != firemon.ZoneModeLayer2 || exit.zone == g.FromZone {
 			continue
 		}
-		part := Part{Src: g.Traffic.Src, DstDomains: []string{g.Domain}, Service: g.Traffic.Service, Applications: g.Applications, VirtualRouter: ctx.vr, IngressInterface: g.IngressInterface, FromZone: g.FromZone, ToZone: exit.zone}
+		part := Part{
+			Src: g.Traffic.Src, DstDomains: []string{g.Domain}, Service: g.Traffic.Service,
+			Applications: g.Applications, ApplicationMember: g.ApplicationMember, VirtualRouter: ctx.vr,
+			IngressInterface: g.IngressInterface, FromZone: g.FromZone, ToZone: exit.zone,
+		}
 		c := Crossing{Cluster: g.Cluster, ClusterID: m.clusterID, Firewall: m.name, Devices: inv.Devices(g.Cluster), Members: inv.clusterMembers(g.Cluster), Parts: []Part{part}}
 		if err := c.evaluatePart(call, m, part, req); err != nil {
 			return nil, err

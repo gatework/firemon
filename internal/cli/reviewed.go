@@ -28,6 +28,10 @@ import (
 )
 
 func (o *options) exportPlan(cmd *cobra.Command, dir string, t fleetCluster, plan *design.Plan) (string, error) {
+	return o.exportMember(cmd, dir, t, plan, nil)
+}
+
+func (o *options) exportMember(cmd *cobra.Command, dir string, t fleetCluster, plan *design.Plan, segment *planfile.PartialOrder) (string, error) {
 	if err := cmd.Context().Err(); err != nil {
 		return "", err
 	}
@@ -43,7 +47,7 @@ func (o *options) exportPlan(cmd *cobra.Command, dir string, t fleetCluster, pla
 		return "", &usageError{fmt.Errorf("%s 缺少有效管理地址，请在设备清单中填写，或为本地配置指定 --host：%w", member.Name, err)}
 	}
 	target.Name = member.Name
-	e, err := o.sealReview(cmd, t, plan, target)
+	e, err := o.sealReview(cmd, t, plan, target, segment)
 	if err != nil {
 		return "", fmt.Errorf("%s 方案导出：%w", member.Name, err)
 	}
@@ -90,12 +94,12 @@ func (o *options) printReviewCommand(cmd *cobra.Command, command, action, path s
 
 // sealReview records the inventory identity and acquisition settings of the evaluated
 // physical member. A standalone configuration can only bind the management endpoint.
-func (o *options) sealReview(cmd *cobra.Command, t fleetCluster, plan *design.Plan, target device.Device) (change.Envelope, error) {
+func (o *options) sealReview(cmd *cobra.Command, t fleetCluster, plan *design.Plan, target device.Device, segment *planfile.PartialOrder) (change.Envelope, error) {
 	member := t.Devices[0]
 	meta := change.Meta{Created: o.deps.Now().UTC(), Ticket: plan.Intent.Name}
 	active := member.HA || len(t.Devices) > 1
 	if o.fixedSet == nil && o.profile == nil {
-		return planfile.SealWithSource(cmd.Context(), t.Firewall, t.Platform, plan, target, meta, active, planfile.Source{Snapshot: member.Evidence.Snapshot})
+		return planfile.SealSelection(cmd.Context(), t.Firewall, t.Platform, plan, target, meta, active, planfile.Selection{Source: planfile.Source{Snapshot: member.Evidence.Snapshot}, Segment: segment})
 	}
 	b, err := o.reviewBinding(cmd, target)
 	if err != nil {
@@ -104,7 +108,7 @@ func (o *options) sealReview(cmd *cobra.Command, t fleetCluster, plan *design.Pl
 	if err := o.bindSource(cmd, &b, t.Firewall, t.Platform); err != nil {
 		return change.Envelope{}, err
 	}
-	return planfile.SealBoundContext(cmd.Context(), t.Firewall, t.Platform, plan, meta, active, b)
+	return planfile.SealSelection(cmd.Context(), t.Firewall, t.Platform, plan, target, meta, active, planfile.Selection{Binding: &b, Segment: segment})
 }
 
 func (o *options) reviewBinding(cmd *cobra.Command, target device.Device) (planfile.Binding, error) {
@@ -196,6 +200,10 @@ func previewReview(cmd *cobra.Command, asJSON bool, verbosity int, d *planfile.D
 			"target": d.Target(), "vendor": d.Vendor(), "baseline": d.Baseline(), "digest": d.Digest(), "require_active": d.RequireActive(), "expected": d.Expected(), "script": script,
 			"model_version": d.ModelVersion(), "requires_new_approval": d.CheckModel() != nil,
 		}
+		if scope := d.ScopeDigest(); scope != "" {
+			result["scope_digest"] = scope
+			result["segment"] = d.Segment()
+		}
 		if src := d.ObservationSource(); src != (planfile.Source{}) {
 			result["source"] = src
 		}
@@ -211,6 +219,10 @@ func previewReview(cmd *cobra.Command, asJSON bool, verbosity int, d *planfile.D
 	}
 	if ids := d.BypassedDenies(); len(ids) > 0 {
 		p.f("涉及拒绝规则 %s\n", strings.Join(ids, "、"))
+	}
+	if segment := d.Segment(); segment != nil {
+		printSegment(p, segment)
+		p.f("单独确认范围 --confirm-scope %s\n", d.ScopeDigest())
 	}
 	if d.RequireActive() {
 		p.f("下发前须确认目标为 HA 活动成员。\n")
@@ -267,4 +279,24 @@ func printCommands(p *printer, label string, commands []change.Command) {
 var deploymentPhaseText = map[deploy.Phase]string{
 	deploy.Skipped: "未执行", deploy.Pending: "待确认", deploy.Partial: "已部分写入",
 	deploy.Confirmed: "已确认", deploy.Unconfirmed: "结果未确认", deploy.Failed: "失败",
+}
+
+func printSegment(p *printer, s *planfile.Segment) {
+	p.f("分段方案，整单仍待复核。当前集群 %s\n", term.SingleLine(s.Cluster))
+	for _, r := range s.Rows {
+		p.f("第 %d 行  %s", r.Line, term.SingleLine(r.Ticket))
+		if len(r.Dependencies) > 0 {
+			p.f("  依赖行 %v", r.Dependencies)
+		}
+		p.f("\n")
+		for _, scope := range r.Verified {
+			p.f("  已验证  %s\n", term.SingleLine(accessScopeText(scope)))
+		}
+		for _, scope := range r.Pending {
+			p.f("  待复核  %s  %s\n", term.SingleLine(accessScopeText(scope)), term.SingleLine(issueText(scope.ReviewIssue)))
+		}
+		if r.Issue.Code != "" && len(r.Pending) == 0 {
+			p.f("  待复核  %s\n", term.SingleLine(issueText(r.Issue)))
+		}
+	}
 }

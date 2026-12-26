@@ -16,10 +16,6 @@ var ErrScheduleProof = errors.New("firemon: schedule cannot be proved")
 // maxPolicyInstants bounds the candidate instants PolicyTimes examines.
 const maxPolicyInstants = 1 << 17
 
-// recurrencePeriod is how long weekly recurrences take to produce every
-// combination: one week, plus a day for intervals that wrap past midnight.
-const recurrencePeriod = 8 * 24 * time.Hour
-
 // PolicyTimes returns instants, from at on, that together take every
 // combination of activity the timed rules will have from at on: evaluating
 // the policy at each of them covers every future instant. With schedule
@@ -28,8 +24,8 @@ const recurrencePeriod = 8 * 24 * time.Hour
 //
 // The rules may belong to other firewalls (a proof compares two
 // configurations): each is read through its own schedule, validity window
-// and time zone. Rules whose schedule the compiler could not model are
-// undecidable at every instant and do not split time.
+// and time zone. An unmodelled schedule is a possible match throughout
+// the validity window, so the window still splits time.
 func (fw *Firewall) PolicyTimes(at time.Time, schedule string, timed []*SecurityRule) ([]time.Time, error) {
 	loc := cmpLoc(fw.loc)
 	var want *Schedule
@@ -56,7 +52,7 @@ func (fw *Firewall) PolicyTimes(at time.Time, schedule string, timed []*Security
 		}
 		sig.Reset()
 		for _, r := range timed {
-			if r.ActiveAt(t) {
+			if !r.InactiveAt(t) {
 				sig.WriteByte('1')
 			} else {
 				sig.WriteByte('0')
@@ -86,7 +82,7 @@ type timeSource struct {
 func timeSources(loc *time.Location, want *Schedule, timed []*SecurityRule) []timeSource {
 	var out []timeSource
 	if want != nil {
-		out = append(out, timeSource{loc: loc, schedule: want})
+		out = append(out, timeSource{loc: loc, windows: want.Windows, schedule: want})
 	}
 	for _, r := range timed {
 		src := timeSource{loc: cmpLoc(r.loc), schedule: r.schedule}
@@ -109,6 +105,7 @@ func timeSources(loc *time.Location, want *Schedule, timed []*SecurityRule) []ti
 type instants struct {
 	after time.Time
 	out   []time.Time
+	days  int
 }
 
 func (in *instants) add(t time.Time) error {
@@ -122,63 +119,44 @@ func (in *instants) add(t time.Time) error {
 	return nil
 }
 
-// policyBoundaries returns at and every later instant at which a schedule
-// or window involved may change state, sorted and without duplicates.
-// Activity is constant between consecutive boundaries, so they are the
-// only instants worth evaluating.
+// policyBoundaries splits time at absolute window edges. Inside each
+// interval only wall-clock recurrences can change activity.
 func policyBoundaries(at time.Time, loc *time.Location, want *Schedule, timed []*SecurityRule) ([]time.Time, error) {
 	sources := timeSources(loc, want, timed)
 	in := &instants{after: at, out: []time.Time{at}}
-	// Absolute window edges split time into segments in which only the
-	// weekly recurrences change; one period after the start of each
-	// segment repeats every combination the segment can hold.
-	anchors := []time.Time{at}
 	for _, src := range sources {
 		for _, w := range src.windows {
 			for _, t := range []time.Time{w.Start, w.End} {
-				if t.IsZero() || !t.After(at) {
-					continue
-				}
-				if err := in.add(t); err != nil {
-					return nil, err
-				}
-				anchors = append(anchors, t)
-			}
-		}
-	}
-	for _, src := range sources {
-		if src.schedule == nil || len(src.schedule.Recurrences) == 0 {
-			continue
-		}
-		for _, anchor := range anchors {
-			if err := in.recurrences(src, anchor); err != nil {
-				return nil, err
-			}
-		}
-	}
-	slices.SortFunc(in.out, func(a, b time.Time) int { return a.Compare(b) })
-	return slices.CompactFunc(in.out, func(a, b time.Time) bool { return a.Equal(b) }), nil
-}
-
-// recurrences adds the midnights and recurrence edges of src for one
-// period from anchor, starting the day before: an interval that wraps past
-// midnight may have begun yesterday.
-func (in *instants) recurrences(src timeSource, anchor time.Time) error {
-	local := anchor.In(src.loc)
-	end := anchor.Add(recurrencePeriod)
-	for day := time.Date(local.Year(), local.Month(), local.Day()-1, 0, 0, 0, 0, src.loc); !day.After(end); day = time.Date(day.Year(), day.Month(), day.Day()+1, 0, 0, 0, 0, src.loc) {
-		if err := in.add(day); err != nil {
-			return err
-		}
-		for _, rec := range src.schedule.Recurrences {
-			for _, off := range []time.Duration{rec.Start, rec.End} {
-				if err := in.add(wallClock(day, off)); err != nil {
-					return err
+				if !t.IsZero() {
+					if err := in.add(t); err != nil {
+						return nil, err
+					}
 				}
 			}
 		}
 	}
-	return nil
+	slices.SortFunc(in.out, time.Time.Compare)
+	in.out = slices.CompactFunc(in.out, time.Time.Equal)
+	cal, err := newPolicyCalendar(at, sources)
+	if err != nil {
+		return nil, err
+	}
+	if len(cal.edges) == 0 {
+		return in.out, nil
+	}
+	needed := cal.dayCount()
+	anchors := in.out
+	for i, start := range anchors {
+		var until time.Time
+		if i+1 < len(anchors) {
+			until = anchors[i+1]
+		}
+		if err := cal.collect(in, start, until, needed); err != nil {
+			return nil, err
+		}
+	}
+	slices.SortFunc(in.out, time.Time.Compare)
+	return slices.CompactFunc(in.out, time.Time.Equal), nil
 }
 
 // cmpLoc is loc, or UTC when nil.
@@ -187,13 +165,4 @@ func cmpLoc(loc *time.Location) *time.Location {
 		return time.UTC
 	}
 	return loc
-}
-
-// wallClock returns the instant at offset past midnight of day by the wall
-// clock of day's zone, so that daylight saving days keep the time of day.
-func wallClock(day time.Time, offset time.Duration) time.Time {
-	h := int(offset / time.Hour)
-	m := int(offset % time.Hour / time.Minute)
-	s := int(offset % time.Minute / time.Second)
-	return time.Date(day.Year(), day.Month(), day.Day(), h, m, s, 0, day.Location())
 }

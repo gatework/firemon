@@ -22,7 +22,7 @@ type Engine struct {
 	schedules ScheduleMode
 	activity  func(*firemon.SecurityRule) Activity
 	deviceDNS []dnsObservation
-	activeDNS []dnsObservation
+	activeDNS map[string]dnsObservation
 	bridges   bool // some zone forwards at layer 2
 	pre       []natEntry
 	gaps      []firemon.Diagnostic
@@ -199,8 +199,17 @@ func (e *Engine) QueryContext(ctx context.Context, req Request) (*Result, error)
 func (res *Result) finish(workExhausted bool) {
 	outcomes := map[Outcome]bool{}
 	for i := range res.Paths {
-		res.Incomplete = res.Incomplete || res.Paths[i].Incomplete
-		for _, d := range res.Paths[i].Decisions {
+		p := &res.Paths[i]
+		if workExhausted {
+			// A shared limit can stop any worker or interrupt reconciliation.
+			// Keep the discovered path but publish no race-dependent decisions.
+			p.Incomplete, p.Verdict = true, VerdictIndeterminate
+			p.AppPorts, p.AppDecisive = nil, false
+			p.DeviceDNS, p.DNSExclusions = nil, nil
+			p.Decisions = []Decision{{Outcome: OutcomeUnknown, Space: traffic.NewRegion(p.Policy)}}
+		}
+		res.Incomplete = res.Incomplete || p.Incomplete
+		for _, d := range p.Decisions {
 			outcomes[d.Outcome] = true
 		}
 	}

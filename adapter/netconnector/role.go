@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/gatework/firemon"
+	"github.com/gatework/firemon/platform"
 	"github.com/gatework/net-connector/connector"
 	"github.com/gatework/net-connector/driver"
 	"github.com/gatework/netops/device"
@@ -22,9 +23,38 @@ type roleSource interface {
 
 var _ roleSource = (*connector.Session)(nil)
 
+// DNSCapture is optional, session-local evidence. Its text is never mixed
+// into the running configuration, logs or the configuration fingerprint.
+type DNSCapture struct {
+	Text     string
+	Started  time.Time
+	Received time.Time
+	Err      error
+}
+
+func (d *DNSCapture) read(ctx context.Context, s commandSource, v firemon.Vendor) {
+	if d == nil {
+		return
+	}
+	*d = DNSCapture{}
+	p, err := platform.For(v, platform.Options{})
+	if err != nil || p.DeviceDNS == nil || p.DeviceDNS.Command == "" {
+		d.Err = ErrUnsupportedVendor
+		return
+	}
+	d.Started = time.Now().UTC()
+	d.Text, d.Err = s.Show(ctx, p.DeviceDNS.Command)
+	d.Received = time.Now().UTC()
+}
+
 // ReadWithRole reads a configuration and its HA role on one managed device
 // session. An unsuccessful role probe leaves the role unknown.
 func (c *RoleConfigurations) ReadWithRole(ctx context.Context, d device.Device, command string, interpret func(string, string) firemon.HARole) (archive.Observation, firemon.HARole, time.Time, error) {
+	return c.ReadWithEvidence(ctx, d, command, interpret, nil)
+}
+
+// ReadWithEvidence also captures the device's read-only FQDN table if dns is non-nil.
+func (c *RoleConfigurations) ReadWithEvidence(ctx context.Context, d device.Device, command string, interpret func(string, string) firemon.HARole, dns *DNSCapture) (archive.Observation, firemon.HARole, time.Time, error) {
 	v, supported := FirewallVendor(d.Platform)
 	if !supported {
 		return archive.Observation{}, firemon.HARoleUnknown, time.Time{}, ErrUnsupportedVendor
@@ -38,6 +68,7 @@ func (c *RoleConfigurations) ReadWithRole(ctx context.Context, d device.Device, 
 		text, err := annotateVersion(ctx, s, v, text)
 		if err == nil {
 			role = observeRole(ctx, s, command, interpret)
+			dns.read(ctx, s, v)
 		}
 		return text, err
 	})

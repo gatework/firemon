@@ -81,6 +81,7 @@ func PlanContext(ctx context.Context, fw *firemon.Firewall, rep Report, sel Sele
 		}
 	}
 	b := newBuilder(fw, opts.Naming)
+	at := now()
 	for _, f := range chosen {
 		for _, o := range f.Objects {
 			if f.Category == CategoryUnusedObject {
@@ -92,7 +93,7 @@ func PlanContext(ctx context.Context, fw *firemon.Firewall, rep Report, sel Sele
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if err := b.add(f); err != nil {
+		if err := b.add(f, at); err != nil {
 			return nil, err
 		}
 	}
@@ -101,7 +102,7 @@ func PlanContext(ctx context.Context, fw *firemon.Firewall, rep Report, sel Sele
 		ids[i] = f.ID
 	}
 	affected, merged, workers := b.affected, b.merged, opts.Workers
-	return design.NewCleanupPlanContext(ctx, fw, b.changes(), now(), func(ctx context.Context, before, after *firemon.Firewall, at time.Time) error {
+	return design.NewCleanupPlanContext(ctx, fw, b.changes(), at, func(ctx context.Context, before, after *firemon.Firewall, at time.Time) error {
 		return verify(ctx, before, after, affected, merged, at, workers)
 	}, ids...)
 }
@@ -152,7 +153,7 @@ func newBuilder(fw *firemon.Firewall, naming design.Naming) *builder {
 	return &builder{fw: fw, cfg: fw.Config(), cat: design.NewCatalog(fw, naming), deleteRules: map[string]bool{}}
 }
 
-func (b *builder) add(f Finding) error {
+func (b *builder) add(f Finding, at time.Time) error {
 	switch f.Category {
 	case CategoryRedundant, CategoryNeverMatches, CategoryIncomplete, CategoryDisabled, CategoryExpired:
 		for _, id := range f.Rules {
@@ -164,7 +165,7 @@ func (b *builder) add(f Finding) error {
 			b.deleteRules[id] = true
 		}
 	case CategoryMergeable:
-		return b.merge(f.Merge)
+		return b.merge(f.Merge, at)
 	case CategoryUnusedObject:
 		for _, o := range f.Objects {
 			if err := b.deleteObject(o); err != nil {
@@ -178,7 +179,7 @@ func (b *builder) add(f Finding) error {
 }
 
 // merge extends the kept rule with the removed rules' sets and deletes them.
-func (b *builder) merge(m *Merge) error {
+func (b *builder) merge(m *Merge, at time.Time) error {
 	if m == nil || m.Keep == "" || len(m.Remove) == 0 {
 		return fmt.Errorf("%w: incomplete merge", ErrNotSafe)
 	}
@@ -186,6 +187,12 @@ func (b *builder) merge(m *Merge) error {
 	if !ok {
 		return fmt.Errorf("%w %q", ErrUnknownRule, m.Keep)
 	}
+	// A Report may have been assembled by the caller. Re-establish the
+	// merge class before adding a disabled or conditional selector to a rule.
+	if !mergeEligible(keep, nil, at) {
+		return fmt.Errorf("%w: cannot extend rule %q", ErrNotSafe, m.Keep)
+	}
+	class := mergeKey(keep)
 	var addr traffic.AddressSet
 	var svc traffic.ServiceSet
 	want := traffic.NewRegion(keep.Match())
@@ -193,6 +200,11 @@ func (b *builder) merge(m *Merge) error {
 		r, ok := b.fw.Rule(id)
 		if !ok {
 			return fmt.Errorf("%w %q", ErrUnknownRule, id)
+		}
+		field, differs := differing(keep.Match(), r.Match())
+		if !mergeEligible(r, nil, at) || r.RuleNumber() <= keep.RuleNumber() ||
+			mergeKey(r) != class || !differs || field != m.Field {
+			return fmt.Errorf("%w: rules %q and %q cannot be merged", ErrNotSafe, m.Keep, id)
 		}
 		b.affect(r)
 		want = want.Add(r.Match())

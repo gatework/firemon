@@ -31,7 +31,7 @@ func (inv *Inventory) AppliedContext(ctx context.Context, plans []ClusterPlan) (
 	for _, cp := range plans {
 		unchanged := cp.Plan != nil && cp.Plan.Status == design.StatusNoChange && cp.Plan.Verified &&
 			len(cp.Plan.Changes)+len(cp.Plan.Unknown)+len(cp.Plan.Conflicts) == 0
-		if !unchanged && !cp.Plan.Ready() {
+		if !cp.boundTo(inv) || !unchanged && !cp.Plan.Ready() {
 			return nil, fmt.Errorf("inventory: %s: incomplete change: %w", cp.Cluster, design.ErrPlanChanged)
 		}
 		name := cmp.Or(cp.Firewall, inv.Primary(cp.Cluster))
@@ -47,6 +47,7 @@ func (inv *Inventory) AppliedContext(ctx context.Context, plans []ClusterPlan) (
 			continue // retain physical evidence for the unchanged member
 		}
 		members[i].Firewall = fw
+		members[i].DeviceDNS = nil // The observation belongs to the physical baseline only.
 		members[i].Evidence = Evidence{Source: "planned", Fingerprint: fw.Fingerprint(), HA: members[i].Evidence.HA}
 	}
 	return New(members, inv.opts)

@@ -17,11 +17,15 @@ import (
 // verify compares each affected rule's possible traffic across all relevant
 // time states. Merged rules must also preserve the union of their matches.
 func verify(ctx context.Context, fw, after *firemon.Firewall, affected []*firemon.SecurityRule, merged []mergeCheck, at time.Time, workers int) error {
+	// Also prove the full post-change bound in the kept rule's own zones.
+	// The original definitions alone need not cover its new matches there.
+	affected = slices.Grow(slices.Clip(affected), len(merged))
 	for _, m := range merged {
 		r, ok := after.Rule(m.keep)
 		if !ok || !(withinRegion(traffic.NewRegion(r.Match()), m.want) && withinRegion(m.want, traffic.NewRegion(r.Match()))) {
 			return fmt.Errorf("%w: merged rule %s does not match exactly what it replaces", ErrPolicyChanged, m.keep)
 		}
+		affected = append(affected, r)
 	}
 	zones := zoneNames(fw.Config())
 	beforeEngine, afterEngine := query.New(fw, query.Options{}), query.New(after, query.Options{})

@@ -26,6 +26,13 @@ import (
 // ErrVendor reports a vendor Firemon does not support.
 var ErrVendor = errors.New("platform: unsupported vendor")
 
+// DNSProbe describes a read-only query for device-resolved FQDN objects.
+// Parse requires a complete scoped answer with a known remaining lifetime.
+type DNSProbe struct {
+	Command string
+	Parse   func(raw, virtualSystem string, observedAt time.Time) ([]firemon.DeviceDNSRecord, error)
+}
+
 // Platform is one vendor's syntax and device behaviour.
 type Platform struct {
 	Vendor firemon.Vendor
@@ -46,6 +53,8 @@ type Platform struct {
 	parseScopedHits func(virtualSystem, text, firewall string, taken time.Time) (hits.Snapshot, error)
 	HitCountCommand string
 	ParseHits       func(text, firewall string, taken time.Time) (hits.Snapshot, error)
+	// DeviceDNS is nil when the platform cannot collect a scoped FQDN cache.
+	DeviceDNS *DNSProbe
 	// HAStateCommand is the read-only command whose output tells the HA
 	// role when the prompt does not; empty when the prompt always does.
 	HAStateCommand string
@@ -215,6 +224,7 @@ func panOS(opts Options) Platform {
 	return Platform{
 		Services: paloalto.DefaultServices().With(opts.Services), Applications: paloalto.DefaultApplications(), Naming: paloalto.Naming(),
 		Parse: p.Parse, ParseContext: p.ParseContext, parseViews: p.ParseViewsContext, Render: paloalto.Renderer{}.Render, DeployCommands: paloalto.DeployCommands,
+		DeviceDNS:       &DNSProbe{Command: paloalto.DeviceDNSCommand, Parse: paloalto.ParseDeviceDNS},
 		HitCountCommand: paloalto.HitCountCommand, hitCommandFor: paloalto.SecurityHitCommand,
 		parseScopedHits: func(virtualSystem, text, firewall string, taken time.Time) (hits.Snapshot, error) {
 			return paloalto.ParseScopedHits(virtualSystem, text, firewall, taken, loc)

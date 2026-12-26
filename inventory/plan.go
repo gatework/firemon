@@ -3,7 +3,6 @@ package inventory
 import (
 	"cmp"
 	"context"
-	"fmt"
 	"time"
 
 	"github.com/gatework/firemon/design"
@@ -37,74 +36,69 @@ func (inv *Inventory) PlanTrace(t Trace, intent design.Intent) ([]ClusterPlan, e
 	return inv.PlanTraceContext(context.Background(), t, intent)
 }
 
-// PlanTraceContext designs the located parts with cancellation between candidate proofs.
+// PlanTraceContext designs only parts captured by Locate on this inventory.
+// A changed request, observation, member or crossing returns ErrTraceChanged.
 func (inv *Inventory) PlanTraceContext(ctx context.Context, t Trace, intent design.Intent) ([]ClusterPlan, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	ctx = query.WithWorkBudget(ctx, 0)
-	fixed, _, err := inv.At(t.At)
-	if err != nil {
-		return nil, err
+	if !t.placement.matches(inv, t, intent) {
+		return nil, ErrTraceChanged
 	}
-	var out []ClusterPlan
-	for _, c := range t.Crossings {
-		if len(c.Crossed) == 0 {
+	var inputs []planInput
+	for _, hop := range t.placement.hops {
+		if len(hop.parts) == 0 {
 			continue
 		}
-		m := inv.primary(c.Cluster)
-		if m == nil {
-			return nil, fmt.Errorf("inventory: no evaluated member for cluster %q", c.Cluster)
+		input := planInput{cluster: hop.cluster, firewall: hop.firewall, parts: hop.parts}
+		for _, p := range hop.parts {
+			input.intents = append(input.intents, p.intent(intent))
 		}
-		plan, err := fixed.planCluster(ctx, m, c.Crossed, intent)
-		if err != nil {
-			return nil, fmt.Errorf("inventory: %s: %w", c.Cluster, err)
-		}
-		out = append(out, ClusterPlan{Cluster: c.Cluster, Firewall: m.name, Part: c.Crossed[0], Parts: c.Crossed, Plan: plan})
+		inputs = append(inputs, input)
 	}
-	if query.WorkExhausted(ctx) {
-		for i := range out {
-			out[i].Plan.Verified = false
-			out[i].Plan.VerifyError = errEvaluationLimit.Error()
-		}
+	return inv.planInputs(ctx, t.At, inputs)
+}
+
+func (p Part) intent(intent design.Intent) design.Intent {
+	part := intent
+	if p.ApplicationMember != "" {
+		part.Applications = []string{p.ApplicationMember}
+	} else if len(p.Applications) > 0 {
+		part.Applications = p.Applications
 	}
-	return out, nil
+	part.Src, part.Dst, part.DstDomains = p.Src, p.Dst, p.DstDomains
+	if len(part.DstDomains) > 0 {
+		// The DNS answer used for routing does not authorize an IP rule.
+		part.Dst = traffic.AddressSet{}
+	}
+	if !p.Service.IsEmpty() {
+		part.Service = p.Service
+	}
+	part.FromZone, part.ToZone = cmp.Or(p.FromZone, intent.FromZone), cmp.Or(p.ToZone, intent.ToZone)
+	part.VirtualRouter, part.IngressInterface = cmp.Or(p.VirtualRouter, intent.VirtualRouter), cmp.Or(p.IngressInterface, intent.IngressInterface)
+	return part
 }
 
 // planCluster designs every part crossing one cluster as one change: each
 // part is designed on the configuration the parts before it leave, so the
 // rules number on, objects are created once, and the firewall gets one set
 // of commands.
-func (inv *Inventory) planCluster(ctx context.Context, m *member, parts []Part, intent design.Intent) (*design.Plan, error) {
+func (inv *Inventory) planCluster(ctx context.Context, m *member, intents []design.Intent) (*design.Plan, error) {
 	fw := m.fw
 	opts := design.Options{Now: inv.now, Naming: m.naming, Capabilities: m.caps}
 	planner := design.New(fw, opts)
 	var plans []*design.Plan
-	var intents []design.Intent
-	for i, p := range parts {
+	for i, part := range intents {
 		if !query.TakeWork(ctx, 1) {
-			return &design.Plan{Intent: intent, Status: design.StatusIndeterminate, VerifyError: errEvaluationLimit.Error()}, nil
+			return &design.Plan{Intent: part, Status: design.StatusIndeterminate, VerifyError: errEvaluationLimit.Error()}, nil
 		}
-		part := intent
-		if len(p.Applications) > 0 {
-			part.Applications = p.Applications
-		}
-		part.Src, part.Dst, part.DstDomains = p.Src, p.Dst, p.DstDomains
-		if len(part.DstDomains) > 0 {
-			// The DNS answer used for routing does not authorize an IP rule.
-			part.Dst = traffic.AddressSet{}
-		}
-		if !p.Service.IsEmpty() {
-			part.Service = p.Service
-		}
-		part.FromZone, part.ToZone = cmp.Or(p.FromZone, intent.FromZone), cmp.Or(p.ToZone, intent.ToZone)
-		part.VirtualRouter, part.IngressInterface = cmp.Or(p.VirtualRouter, intent.VirtualRouter), cmp.Or(p.IngressInterface, intent.IngressInterface)
 		plan, err := planner.PlanContext(ctx, part)
 		if err != nil {
 			return nil, err
 		}
-		plans, intents = append(plans, plan), append(intents, part)
-		if i == len(parts)-1 || len(plan.Changes) == 0 {
+		plans = append(plans, plan)
+		if i == len(intents)-1 || len(plan.Changes) == 0 {
 			continue
 		}
 		if fw, err = plan.ApplyTo(fw); err != nil {
@@ -112,10 +106,10 @@ func (inv *Inventory) planCluster(ctx context.Context, m *member, parts []Part, 
 		}
 		planner = design.New(fw, opts)
 	}
-	merged := design.Merge(plans...)
-	if len(plans) < 2 {
-		return merged, nil
+	if len(plans) == 1 {
+		return plans[0], nil
 	}
+	merged := design.Merge(plans...)
 	// Merge leaves a plan of several parts unverified: the parts were each
 	// proved on the configuration the parts before them leave, so the
 	// combined changes are replayed from the firewall as it is now.
@@ -135,6 +129,7 @@ func (inv *Inventory) planCluster(ctx context.Context, m *member, parts []Part, 
 // ClusterPlan is the change on one cluster for every part of the request
 // crossing it.
 type ClusterPlan struct {
+	bound    *boundPlan
 	Cluster  string
 	Firewall string
 	// Part is the first part; Parts are all of them.

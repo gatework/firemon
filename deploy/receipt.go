@@ -20,6 +20,7 @@ import (
 // Review is an immutable, digest-checked artifact, such as a planfile.Document.
 // Script includes device transaction boundaries for deployment and rollback.
 type Review interface {
+	ScopeDigest() evidence.Digest
 	CheckModel() error
 	CheckTarget(target device.Device) error
 	RequiredPublication() (snapshot, environment string)
@@ -86,12 +87,45 @@ type Receipt struct {
 	ObservedAt        time.Time       `json:"observed_at,omitzero"`
 	ReportUnconfirmed bool            `json:"report_unconfirmed,omitempty"`
 	Interrupted       bool            `json:"interrupted,omitempty"`
+	// WindowExpired records a historical execution proof without claiming current access.
+	WindowExpired bool `json:"window_expired,omitempty"`
 }
 
 // Reconciliation is a later read against the same approved policy and physical device.
 type Reconciliation struct {
 	Attempt  string          `json:"attempt"`
 	Observed evidence.Digest `json:"observed"`
+	// Recovery is derived from the independent read-only invocation on lookup.
+	Recovery *Recovery `json:"recovery,omitempty"`
+}
+
+// Recovery records the local destinations successfully refreshed by a readback.
+type Recovery struct {
+	ObservedAt    time.Time `json:"observed_at,omitzero"`
+	Snapshot      Phase     `json:"snapshot,omitempty"`
+	Archive       Phase     `json:"archive,omitempty"`
+	ObjectIndex   Phase     `json:"object_index,omitempty"`
+	WindowExpired bool      `json:"window_expired,omitempty"`
+}
+
+func applyRecovery(r *Receipt, proof *Recovery) {
+	if proof == nil {
+		return
+	}
+	r.WindowExpired = proof.WindowExpired
+	if proof.ObservedAt.IsZero() || proof.ObservedAt.Before(r.ObservedAt) || proof.ObservedAt.Before(r.Record.Finished) {
+		return
+	}
+	if proof.Snapshot == Confirmed {
+		r.Snapshot = Confirmed
+	}
+	if proof.Archive == Confirmed {
+		r.Archive = Confirmed
+	}
+	if proof.ObjectIndex == Confirmed {
+		r.ObjectIndex = Confirmed
+	}
+	r.ObservedAt = proof.ObservedAt
 }
 
 // MayHaveWritten reports evidence that a command could have reached the
@@ -189,6 +223,7 @@ func previous(ctx context.Context, j ReceiptReader, id apply.Identity, review ev
 	var outcome error
 	if rec := r.Reconciliation; rec != nil && rec.Attempt != "" && rec.Observed == expected && r.Persistence == Confirmed {
 		r.Readback, r.ReportUnconfirmed = Confirmed, false
+		applyRecovery(&r, rec.Recovery)
 	} else if !r.persisted(commands, expected, profile) {
 		outcome = ErrUnconfirmedExecution
 	}

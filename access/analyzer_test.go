@@ -168,3 +168,92 @@ func TestIndependentServiceTargets(t *testing.T) {
 		t.Fatalf("partial proof escaped budget: %s, plans %d, %v", out.Disposition, len(out.Plans), err)
 	}
 }
+
+func TestMixedTargetPartialProof(t *testing.T) {
+	t.Parallel()
+	// One exact HTTPS exception is blocked on the active firewall. Another
+	// port remains independently eligible for a verified change.
+	guard := rule("blocked", firemon.ActionDeny, "lan", "wan", "10.1.0.4/32", "198.51.100.8/32", "https")
+	inv, err := inventory.New([]inventory.Member{{Name: "edge", Firewall: site(guard)}}, inventory.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := analyzerIntent(t)
+	in.Override = false
+	ssh := traffic.PortService(traffic.ProtocolTCP, traffic.Port(22))
+	targets := []firemon.ServiceTarget{{Service: in.Service}, {Service: ssh}}
+	for _, order := range [][]firemon.ServiceTarget{targets, {targets[1], targets[0]}} {
+		result, err := access.NewAnalyzer(inv).PlanTargets(t.Context(), in, order)
+		if err != nil || !result.NeedsReview || result.Disposition != access.ReviewRequired || len(result.Plans) != 1 || !result.Plans[0].Plan.Ready() {
+			t.Fatalf("partial proposal not isolated: reason %v, plans %d, err %v", result.ReviewReason, len(result.Plans), err)
+		}
+		if scopes := result.Firewalls[0].ChangeScopes; len(scopes) != 1 || scopes[0].Service != "tcp/22" || len(result.PendingScopes) != 1 || result.PendingScopes[0].Service != "tcp/443" {
+			t.Fatalf("change scopes %v pending %v", scopes, result.PendingScopes)
+		}
+		member := result.Firewalls[0]
+		member.ChangeScopes[0].Service = "tcp/443"
+		scopes := member.VerifiedScopes()
+		if len(scopes) != 1 || scopes[0].Service != "tcp/22" {
+			t.Fatal("display label changed the verified approval")
+		}
+		scopes[0].Service = "tcp/443"
+		if member.VerifiedScopes()[0].Service != "tcp/22" {
+			t.Fatal("mutable approval scope")
+		}
+		member.Cluster = "other"
+		if member.VerifiedScopes() != nil {
+			t.Fatal("reused across clusters")
+		}
+		if len(result.Resolutions) != 2 {
+			t.Fatalf("resolution details %v", result.Resolutions)
+		}
+		after, err := inv.Applied(result.Plans)
+		if err != nil {
+			t.Fatal(err)
+		}
+		observed, err := access.NewAnalyzer(after).EvaluateTargets(t.Context(), in.Request(time.Time{}), targets)
+		if err != nil || observed.Verdict != query.VerdictPartial || observed.Flows[0].Status != access.FlowNeedChange || observed.Flows[1].Status != access.FlowAllowed {
+			t.Fatalf("wrong post-change coverage: %s, %v", observed.Verdict, err)
+		}
+	}
+}
+
+func TestMixedTargetsWithholdPendingApplicationAlias(t *testing.T) {
+	t.Parallel()
+	inv, err := inventory.New([]inventory.Member{{Name: "edge", Firewall: site()}}, inventory.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := analyzerIntent(t)
+	out, err := access.NewAnalyzer(inv).PlanTargets(t.Context(), in, []firemon.ServiceTarget{{Service: in.Service}, {Service: in.Service, Application: "unverified-app"}})
+	if err != nil || !out.NeedsReview || len(out.Plans) != 0 || len(out.Firewalls[0].ChangeScopes) != 0 {
+		t.Fatalf("port-only change covered a pending application: %v, %v", out.ReviewReason, err)
+	}
+}
+
+func TestMixedTargetDefaultPortsDoNotAliasPendingHTTPS(t *testing.T) {
+	t.Parallel()
+	guard := rule("blocked", firemon.ActionDeny, "lan", "wan", "10.1.0.4/32", "198.51.100.8/32", "https")
+	cfg := site(guard).Config()
+	cfg.Semantics.PortServicesOnly = true
+	ping, err := traffic.ParseServiceSet("icmp/8")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Applications = firemon.ServiceBook{"ping": firemon.ServiceEntries(ping)}
+	fw, err := firemon.Compile(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inv, err := inventory.New([]inventory.Member{{Name: "edge", Firewall: fw}}, inventory.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := analyzerIntent(t)
+	in.Override = false
+	targets := []firemon.ServiceTarget{{Service: in.Service}, {Service: ping, Application: "ping"}}
+	out, err := access.NewAnalyzer(inv).PlanTargets(t.Context(), in, targets)
+	if err != nil || !out.NeedsReview || len(out.PendingScopes) != 1 || out.PendingScopes[0].Service != "tcp/443" || len(out.Plans) != 1 || !out.Plans[0].Plan.Ready() {
+		t.Fatalf("pending %v, plans %d, err %v", out.PendingScopes, len(out.Plans), err)
+	}
+}

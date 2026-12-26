@@ -142,9 +142,21 @@ func addedRule(fw, after *firemon.Firewall, x design.AddRule, created []string) 
 		}
 	}
 	if r, ok := after.Rule(x.Rule.ID); ok {
-		pr.opens = []traffic.Space{r.Match()}
+		pr.opens = []traffic.Space{plannedMatch(after, r)}
 	}
 	return pr, true
+}
+
+// A rule with application-default has a broad static match. Use the
+// application's actual service only when the device can resolve it fully.
+func plannedMatch(fw *firemon.Firewall, r *firemon.SecurityRule) traffic.Space {
+	m := r.Match()
+	if r.DefaultPorts() {
+		if services, exact := fw.RuleServices(r, r.Applications()); exact {
+			m.Service = services
+		}
+	}
+	return m
 }
 
 // extendedRule describes a rule the plan extends, before and after.
@@ -158,7 +170,7 @@ func extendedRule(fw, after *firemon.Firewall, x design.ExtendRule, created []st
 	a, ok1 := after.Rule(x.RuleID)
 	b, ok2 := fw.Rule(x.RuleID)
 	if ok1 && ok2 {
-		pr.opens = a.Match().Subtract(b.Match())
+		pr.opens = plannedMatch(after, a).Subtract(plannedMatch(fw, b))
 	}
 	return pr, true
 }

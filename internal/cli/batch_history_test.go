@@ -11,13 +11,13 @@ import (
 
 func TestBatchNATDependenciesUsePhysicalTable(t *testing.T) {
 	t.Parallel()
-	h := batchHistory{nat: map[batchNAT]ticket{}}
+	h := newBatchHistory()
 	dnat := func(vr string) design.AddNAT {
 		return design.AddNAT{Rule: firemon.NATRuleSpec{ID: "1", VirtualRouter: vr, TranslatedDestination: firemon.Translation{Mode: firemon.TranslationModeAddress}}}
 	}
 	record := func(line int, c design.Change) {
 		p := &design.Plan{Kind: design.PlanKindAccess, Status: design.StatusChange, Verified: true, Changes: []design.Change{c}}
-		h.record(access.Assessment{Firewalls: []access.ClusterAssessment{{Cluster: "edge", Plan: p}}}, ticket{Line: line})
+		h.record(access.Assessment{Firewalls: []access.ClusterAssessment{{Cluster: "edge", Plan: p}}}, ticket{Line: line}, nil)
 	}
 	record(5, dnat("blue"))
 	record(6, dnat("red"))

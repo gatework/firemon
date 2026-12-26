@@ -3,6 +3,7 @@ package migrate
 import (
 	"cmp"
 	"encoding/json"
+	"fmt"
 	"slices"
 
 	"github.com/gatework/firemon"
@@ -15,9 +16,39 @@ type recordKey struct {
 	name string
 }
 
-type records map[recordKey][]string
+type records struct {
+	entries map[recordKey][]string
+	err     error
+}
 
-func (r records) same(other records, key recordKey) bool {
+// difference includes records with no corresponding source item. In particular
+// an extra route may forward a prefix that no source route ever mentioned.
+func (r *records) difference(other *records) string {
+	if err := cmp.Or(r.err, other.err); err != nil {
+		return err.Error()
+	}
+	var diff []string
+	for k, expected := range r.entries {
+		actual, found := other.entries[k]
+		switch {
+		case !found:
+			diff = append(diff, fmt.Sprintf("missing %s %q", k.kind, k.name))
+		case !slices.Equal(expected, actual):
+			diff = append(diff, fmt.Sprintf("changed %s %q", k.kind, k.name))
+		}
+	}
+	for k := range other.entries {
+		if _, ok := r.entries[k]; !ok {
+			diff = append(diff, fmt.Sprintf("unexpected %s %q", k.kind, k.name))
+		}
+	}
+	if len(diff) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("target command readback differs in %d records, first difference: %s", len(diff), slices.Min(diff))
+}
+
+func (r *records) same(other *records, key recordKey) bool {
 	switch key.kind {
 	case ItemKindAddressGroup:
 		key.kind = ItemKindAddress
@@ -30,21 +61,23 @@ func (r records) same(other records, key recordKey) bool {
 	case ItemKindVirtualRouter, ItemKindZone, ItemKindInterface, ItemKindRoute, ItemKindSchedule, ItemKindAddress,
 		ItemKindService, ItemKindRule, ItemKindNAT, ItemKindPolicyRoute, ItemKindPolicyBinding:
 	}
-	return len(r[key]) != 0 && slices.Equal(r[key], other[key])
+	return len(r.entries[key]) != 0 && slices.Equal(r.entries[key], other.entries[key])
 }
 
-func (r records) add(kind ItemKind, name string, value any) {
+func (r *records) add(kind ItemKind, name string, value any) {
 	key := recordKey{kind, name}
 	if raw, err := json.Marshal(value); err == nil {
-		r[key] = append(r[key], string(raw))
+		r.entries[key] = append(r.entries[key], string(raw))
+	} else if r.err == nil {
+		r.err = fmt.Errorf("cannot compare %s %q: %w", kind, name, err)
 	}
 }
 
 // targetRecords compares normalized, compiled matches so equivalent target
 // syntax (an inline address and an address object) has the same meaning.
 // Unresolved definitions retain their declarative representation.
-func targetRecords(cfg *firemon.Config, fw *firemon.Firewall) records {
-	r := make(records)
+func targetRecords(cfg *firemon.Config, fw *firemon.Firewall) *records {
+	r := &records{entries: make(map[recordKey][]string)}
 	for _, name := range fw.VirtualRouters() {
 		r.add(ItemKindVirtualRouter, name, name)
 	}
@@ -66,7 +99,10 @@ func targetRecords(cfg *firemon.Config, fw *firemon.Firewall) records {
 		r.add(ItemKindAddress, name, raw)
 	}
 	for _, a := range cfg.Addresses {
-		address(a.Name, a)
+		// The parser may supply built-in addresses even without a command.
+		if !a.Predefined {
+			address(a.Name, a)
+		}
 	}
 	for _, g := range cfg.AddressGroups {
 		address(g.Name, g)
@@ -112,7 +148,7 @@ func targetRecords(cfg *firemon.Config, fw *firemon.Firewall) records {
 	return r
 }
 
-func (r records) nat(cfg *firemon.Config, fw *firemon.Firewall) {
+func (r *records) nat(cfg *firemon.Config, fw *firemon.Firewall) {
 	for _, n := range fw.NATRules() {
 		s := n.Spec()
 		s.Name = "" // the target may use its numeric ID as name

@@ -2,9 +2,9 @@
 
 页面后端可以直接导入 Go 模块。支持离线输入的命令沿用相同的查询与设计代码。运行示例会创建临时 StoneOS 备份，核查拒绝规则、出站 PAT，生成设备审批包并回放变更和回退脚本。见[可执行示例](../configuration/example_test.go)。
 
-## search v3 和模型 18
+## 从 v0.27.0 迁移到模型 19 和 v4 输出
 
-查询、批量、在线查询及 operator 的搜索入口使用 `firemon.search.v3`。其他命令保留各自的 v2 契约。先读信封的 `schema`，再按 `result.target_kind` 区分物理设备、云表和混合拓扑。批量返回工单列表。下方的 v1 到 v2 对照表保留历史迁移信息。
+查询及批量使用 `firemon.search.v4`，规划、查看、执行、复核分别使用 `firemon.change.plan.v4`、`firemon.change.show.v4`、`firemon.change.apply.v4`、`firemon.change.verify.v4`，整单复核使用 `firemon.order.verify.v4`。CLI 和 operator 共用版本判断，失败响应也带有对应的 `schema`。其他命令继续使用各自的 v2 契约。先读信封，再按 `result.target_kind` 区分物理设备、云表和混合拓扑。批量返回工单列表。
 
 | 读取位置 | 用法 |
 | --- | --- |
@@ -30,7 +30,52 @@ Go 输入从 `intake.Parse` 取得 `input.BaseScope()` 和 `input.Targets`。用
 
 批量模拟用 `Inventory.AppliedContext` 取得下一份库存，失败时保留原库存。单设备模拟可用 `Plan.ApplyVerifiedContext` 重放并取得验证后的配置。无变更的方案也可以通过回放，执行前仍要检查 `Plan.Ready()` 并通过下发流程核对授权和现场基线。
 
-升级前停止旧写入端，在旧版本核对未决执行并保留原始日志。NetOps v1 私有数据根新增 `v1` 目录。旧库保留给原版本查询，禁止新旧写入端共用存储。新版本重新采集或导入备份，在模型 18 下重新生成并审批待执行方案。详见 [NetOps v1 切换手册](https://github.com/gatework/netops/blob/v1.1.0/docs/v1.md)。
+升级前停止旧写入端，在旧版本核对未决执行并保留原始日志。NetOps v1 私有数据根新增 `v1` 目录。旧库保留给原版本查询，禁止新旧写入端共用存储。新版本重新采集或导入备份，在模型 19 下重新生成并审批待执行方案。详见 [NetOps v1 切换手册](https://github.com/gatework/netops/blob/v1.1.0/docs/v1.md)。
+
+## 设备 DNS 与应用条件
+
+常规查询输入源 IP、目的 IP 和服务。裸端口默认 TCP。`--dst api.example.test --resolve` 只解析客户端要连接的地址。用 `--service 443 --application ssl` 限定该端口上的应用，用 `--service 443,app:ssh` 分开核对两个目标。应用组的原始名称和 `application_member` 分别表示申请条件与本次逐跳核对的成员。
+
+```sh
+firemon collect --environment lab --select id=edge --device-dns
+firemon search --environment lab --snapshot "$ID" --src 10.0.0.10 --dst 172.16.0.10 --service 443 --strict --no-design --json
+firemon search --environment lab --live --device-dns --src 10.0.0.10 --dst 172.16.0.10 --service 443 --strict --no-design
+```
+
+`ID` 取本次采集的 `snapshot_id`。仅显式启用时，在读取配置的会话内额外执行 `show dns-proxy fqdn all`。现有设备回执可能缺少剩余 TTL，`freshness[].device_dns_issue` 表示该次采集无法提供证据。普通查询仅复用匹配的历史观测。运行配置变化、成员切换、时间超出有效期或证据冲突都会阻止复用。按 `--at` 做历史核查时，应选择相应快照。
+
+离线证据使用 `search --device-dns-file cache.json`。配合 `--device-config` 时必须给出对应的 `--host`。用查询结果 `firewalls[].evaluated_member.evidence.fingerprint` 核对同一份配置的模型指纹。示例中需替换指纹、地址与实际取证时间。默认虚拟系统在模型中使用空字符串。
+
+```json
+{
+  "members": [{
+    "management_ip": "192.0.2.2",
+    "virtual_system": "",
+    "fingerprint": "<同一模型的配置指纹>",
+    "records": [{
+      "name": "api.example.test",
+      "addresses": ["172.16.0.10", "172.16.0.11"],
+      "observed_at": "2026-12-26T10:00:00Z",
+      "expires_at": "2026-12-26T10:01:00Z"
+    }]
+  }]
+}
+```
+
+一个记录应包含该名称当时的全部地址。有效期为左闭右开，取最早到期时间。缺失设备驱动时可导入已支持设备解析语义的完整证据。禁止把客户端解析结果填入设备记录。`firewalls[].paths[].device_dns` 列出相关的正向与排除证据。`dns_exclusions` 用规则 ID、序号、方向和域名说明哪条在先策略的地址条件被排除。不能把所有设备缓存都当成命中对象。
+
+`query.DeviceDNSRecord` 迁移为 `firemon.DeviceDNSRecord`。可通过库存方法 `inv.WithDeviceDNS(observations)` 核对成员后取得新库存，或在 `configuration.Target.DeviceDNS` 上绑定 `*firemon.DeviceDNS`。`firemon.ConditionKinds` 由共享切片改为函数，调用 `firemon.ConditionKinds()` 或用 `kind.Conditional()`。
+
+## 分段交付
+
+1. `search --plan-out DIR --json` 仍以 `needs_review` 和 `disposition` 表达整单状态。`depends_on_lines` 使用原 CSV 行号，包含复用规则、对象和 NAT 引出的传递依赖。检查 `change_scopes` 与 `pending_scopes`。
+2. 在 `change --show FILE --json` 的 `result.segment.tickets[]` 核对 `line`、`request_digest`、`depends_on_lines`、`verified`、`pending` 和 `review_issue`。一个成员的 `verified` 只表示本次在该设备改动的范围。`scope_digest` 与方案摘要不同，绑定同一成员、基线、全部重放步骤及未决信息。未出现 `segment` 的整单方案不接受第二份摘要。
+3. 单独确认该范围后，执行参数为 `firemon change --apply "$DIGEST" --confirm "$DIGEST" --confirm-scope "$SCOPE_DIGEST" --plan-file "$FILE"`。确认值来自人工审阅，不能脚本自动回填。整单继续待复核，补齐条件后重新查询。分段不产生完整 `.order`。
+4. Go 调用方保留 `Locate` 返回的原始轨迹，使用同一库存的 `PlanTraceContext` 和 `CombinePlansContext`。修改轨迹、换用其他库存或自行拼装计划会得到 `inventory.ErrTraceChanged` 等错误，须重新定位。组合前后都要检查计划验证状态。分段用 `planfile.SealSelection`，将 `*planfile.PartialOrder` 放入 `planfile.Selection.Segment`。`PartialOrder.Rows` 按顺序包含所有 `planfile.OrderRow`，每行附带原始 `Report`、输入摘要和行依赖。`first_step` 从 1 开始，`step_count` 对应审批文件中的连续重放步骤。申请范围取自分析器保留的 `VerifiedScopes()`，不能手填或从编辑过的展示字段取得。自定义 `deploy.Review` 必须实现 `ScopeDigest() evidence.Digest`，完整审批返回空值。
+
+批量 SDK 在每行模拟后，把仍保留原始证据的 `[]*access.Assessment` 传给 `access.ReviewBatchContext`。返回值按行对应。对非空原因使用 `row.Withheld(issue)` 撤回本行交付材料，从原库存重算后续行并再次比对。禁止把序列化后再读入的报告当成规划依据。若模拟基线变化，只有未变化成员的设备 DNS 可以沿用。
+
+旧版 `firemon.yml` 如果有顶层 `inventory`，把设备清单路径移至环境配置，或用 `topology` 声明防火墙拓扑。`--no-settings` 可用于隔离旧文件的临时离线核查。
 
 ## 从配置到方案
 
@@ -42,28 +87,28 @@ Go 输入从 `intake.Parse` 取得 `input.BaseScope()` 和 `input.Targets`。用
 | 核查当前通断 | `access.NewAnalyzer(set.Inventory).Evaluate` | `firemon search --src IP --dst IP --service PORT --no-design` |
 | 核查并设计放通 | `Analyzer.Plan` 返回 `access.Proposal` | `firemon search --src IP --dst IP --service PORT --plan-out DIR` |
 | 查询 NAT | `set.Inventory.LookupNAT` 接收 `inventory.NATQuery` | `firemon nat --ip IP` |
-| 审阅、保存基线 | `planfile.Document`、`filestore.StorePlan`、`filestore.LoadPlan` | `firemon change --show FILE`、`firemon change --plan` |
+| 审阅、保存基线 | `planfile.Document`、`filestore.Journals.StorePlan`、`filestore.LoadPlan` | `firemon change --show FILE`、`firemon change --plan` |
 | 下发和只读复核 | `deploy.Deployer.Deploy`、`deploy.Deployer.Verify` 返回 `deploy.Attempt` | `firemon change --apply DIGEST --confirm DIGEST`、`firemon change --verify ID` |
 | 策略收敛、配置翻译 | `converge`、`hits`、`migrate.TranslateContext` | `firemon audit --candidates`、`firemon migrate --to VENDOR` |
 
 快照固定成员、HA 声明与观测、区域网段、原文、解析模型、时区和服务表。设备采集时间和文件导入时间分别记录。旧快照缺少的上下文会列入证据缺口。PAN-OS 多虚拟系统导出的对象按虚拟系统分别索引。PAN-OS 提交能力和转人工条件见[执行说明](operations-lifecycle.md)。
 
-查询每个包时，设备按原生表序取首条命中的规则。不同端口可以命中不同规则，同一前缀也可以由内网与出口设备分别保护。变更只面向需要调整且通过重放验证的成员。单一服务目标仍有待核实流量时，`pending_scopes` 记录其范围，独立验证通过的成员可有自己的 `artifact`。混合服务申请须全部目标通过合并复验才能导出。
+查询每个包时，设备按原生表序取首条命中的规则。不同端口可以命中不同规则，同一前缀也可以由内网与出口设备分别保护。变更只面向需要调整且通过重放验证的成员。单一服务目标仍有待核实流量时，`pending_scopes` 记录其范围，独立验证通过的成员可有自己的 `artifact`。混合目标可导出独立通过合并复验的部分。涉及未决范围或无法证明独立性时，保留待复核状态。
 
 当 `flows[].explicit_applications` 缺失或为假时，`applications` 中的推断值只解释当前判定。端口申请未限定应用，设计须覆盖端口上的任意应用。已有规则仅允许推断应用时，该流量可同时出现在 `devices[].allowed` 和 `devices[].added`，后者用于补足申请范围。用 `--service 443 --application ssl` 可将申请限定为该端口上的 SSL。
 
 ## SDK 升级与共用执行记录
 
-1. 从审批文件解码 `*planfile.Document`。需要由 CLI 接手查询或复核时，用 `filestore.StorePlan(ctx, root, doc, binding, cfg)` 存下审批与原始基线。两端共用 `filestore.OpenExecutions(root)` 和物理设备租约。保留目录的私有权限，里面含有配置原文。
+1. 用 `filestore.JournalEnvironment{Layout: layout, Name: env}` 创建环境入口。通过 `envJournal.Bind(ctx, "")` 绑定默认写入目录，首次选用自定义根时传 `bootstrap.VersionedDir(dir)`。用返回的 `journals.StorePlan(ctx, doc, binding, cfg)` 和 `journals.OpenExecutions()` 取代直接接受路径的包级函数。关闭返回的执行日志句柄。历史记录用 `envJournal.Resolve(ctx, versionedDir, ref)` 定位，只允许查看和按原执行 ID 复核。CLI 与 SDK 须使用相同的环境、私有目录与物理设备租约。
 2. 用 `doc.ReplayContext` 重建计划。调用 `deploy.New` 时提供会话、渲染器、日志与 `deploy.Guard`。需要等历史检查后再取凭据时可用 `deploy.NewDeferred`。两者共用审批、物理身份、历史、基线、HA、命令、回读与持久化检查。环境绑定的审批须提供对应的 `Publication`，在写入前标记旧观测待核实，回读后刷新快照和环境归档。
-3. 仅在操作者明确同意后，将已批准的完整摘要放入 `req.Confirm`，调用 `d.Deploy(ctx, req)`。返回的 `deploy.Attempt` 嵌入 `deploy.Receipt`。错误和回执可能同时存在。保存原下发的 `ID`，重复请求可从 `Origin` 找回它。
+3. 仅在操作者明确同意后，将已批准的完整摘要放入 `req.Confirm`。分段审批须由操作者另行确认范围并设置 `req.ConfirmScope`，然后调用 `d.Deploy(ctx, req)`。返回的 `deploy.Attempt` 嵌入 `deploy.Receipt`。错误和回执可能同时存在。保存原下发的 `ID`，重复请求可从 `Origin` 找回它。
 4. 用 `d.Verify(ctx, req, originalID)` 代替传入旧回执的独立复核函数。该方法从日志读取原审批对应的下发证据，禁止复用其他审批或复核 ID。复核不会重发命令。设备状态和本地归档结果分开判断。历史模型须先在原版本完成未决执行的核实，再升级写入端。
 
 Go 接口中，`access.ClusterAssessment` 取代 `access.Firewall`，JSON 仍用 `firewalls`。命令行退出码 3 在代码中使用 `ExitFindings`。原 `deploy.Request.UnversionedPAN` 改为 `Unversioned`，是否允许无版本基线由已审阅平台决定。自定义 `deploy.Review` 与 `deploy.Executions` 实现须遵守当前接口，通常直接使用解码的文档和文件日志即可。
 
-## v1 到 v2
+## 历史迁移记录 · v1 到 v2
 
-新调用方读取输出信封的 `schema` 和 `result`。原有命令和业务参数可继续使用。审批包、工单和执行回执有独立的持久化格式。旧模型的审批可用 `change --show` 查看，执行前须用模型 18 重新生成并审批。
+下表供解读历史响应。当前查询、变更和整单复核按本文开头的 v4 契约读取 `schema` 和 `result`。审批包、工单和执行回执有独立的持久化格式。旧模型的审批可用 `change --show` 查看，执行前须用模型 19 重新生成并审批。
 
 | 用途 | v1 | v2 |
 | --- | --- | --- |

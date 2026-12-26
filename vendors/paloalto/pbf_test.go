@@ -119,3 +119,23 @@ set rulebase pbf rules first action discard
 	req.Applications = []string{"ssl"}
 	queryLab(t, e, req, query.VerdictAllowed)
 }
+
+func TestUnusablePBFExitCannotConfirmAccess(t *testing.T) {
+	t.Parallel()
+	for _, action := range []string{"egress-interface ghost", "egress-interface ethernet1/1 extra", "monitor profile test", "nexthop none", "egress-interface ethernet1/3"} {
+		t.Run(action, func(t *testing.T) {
+			t.Parallel()
+			_, fw := compileSet(t, forwardingLab+`set zone elsewhere network layer3 ethernet1/3
+set network virtual-router other interface ethernet1/3
+set rulebase pbf rules steer from zone trust
+set rulebase security rules allow action allow
+set rulebase pbf rules steer action forward `+action+"\n")
+			q := labRequest()
+			q.Strict = true
+			got := queryLab(t, query.New(fw, query.Options{}), q, query.VerdictIndeterminate)
+			if len(got.ConfigurationGaps) == 0 {
+				t.Fatal("missing PBF exit diagnostic")
+			}
+		})
+	}
+}

@@ -230,6 +230,12 @@ func (c *Client) RunningConfig(ctx context.Context) (string, error) {
 // role on one connection. A role error leaves a successful configuration read
 // available, with an unknown role and no role observation time.
 func (c *Client) RunningConfigWithRole(ctx context.Context) (string, firemon.HARole, time.Time, error) {
+	return c.RunningConfigWithEvidence(ctx, nil)
+}
+
+// RunningConfigWithEvidence opts into a cache read on the same connection
+// when dns is non-nil. An unavailable cache leaves the config usable.
+func (c *Client) RunningConfigWithEvidence(ctx context.Context, dns *DNSCapture) (string, firemon.HARole, time.Time, error) {
 	var text string
 	var observation roleObservation
 	err := c.with(ctx, func(ctx context.Context, s *connector.Session) error {
@@ -237,6 +243,7 @@ func (c *Client) RunningConfigWithRole(ctx context.Context) (string, firemon.HAR
 		text, err = readConfig(ctx, s, c.vendor)
 		if err == nil {
 			observation = observeRole(ctx, s, c.roleCommand, c.readRole)
+			dns.read(ctx, s, c.vendor)
 		}
 		return err
 	})

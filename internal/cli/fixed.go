@@ -44,7 +44,7 @@ func readFixedMember(ctx context.Context, host netip.Addr, m *configuration.Memb
 	if m.Config == nil {
 		return workflow.Loaded{}, bootstrap.Platform{}, fmt.Errorf("快照缺少 %s 可解析的配置", host)
 	}
-	return workflow.Loaded{Raw: m.Raw, Host: m.Device.Mgmt.String(), Config: m.Config, Firewall: m.Firewall, Evidence: m.Evidence}, m.Platform, nil
+	return workflow.Loaded{Raw: m.Raw, Host: m.Device.Mgmt.String(), Config: m.Config, Firewall: m.Firewall, Evidence: m.Evidence, DeviceDNS: m.DeviceDNS}, m.Platform, nil
 }
 
 func (o *options) loadFixed(ctx context.Context) (workflow.Loaded, bootstrap.Platform, device.Device, error) {

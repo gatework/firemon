@@ -22,7 +22,7 @@ import (
 	netjournal "github.com/gatework/netops/store/journal"
 
 	"github.com/gatework/firemon"
-	"github.com/gatework/firemon/adapter/filestore"
+
 	"github.com/gatework/firemon/deploy"
 	"github.com/gatework/firemon/design"
 	"github.com/gatework/firemon/internal/cli"
@@ -224,7 +224,7 @@ func TestPhysicalReceiptAcrossInventoryAliases(t *testing.T) {
 	other.ID = "standalone-edge"
 	dev := &device{text: text, identity: first, failOn: commands[2]}
 	root := t.TempDir()
-	journal, err := filestore.OpenExecutions(root)
+	journal, err := testJournals(t, root).OpenExecutions()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -393,6 +393,7 @@ func (s scriptApproval) CheckModel() error                                   { r
 func (s scriptApproval) CheckTarget(ndevice.Device) error                    { return nil }
 func (s scriptApproval) ReviewedAt() time.Time                               { return now }
 func (s scriptApproval) RequiredPublication() (snapshot, environment string) { return "", "" }
+func (s scriptApproval) ScopeDigest() evidence.Digest                        { return "" }
 func (s scriptApproval) DeploymentProfile() firemon.DeploymentProfile {
 	for _, v := range platform.Vendors() {
 		if v.PlatformKey() == s.Physical.Platform {

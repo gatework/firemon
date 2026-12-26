@@ -27,9 +27,18 @@ type priorRule struct {
 	change access.PlannedRule
 }
 
+type objectKey struct{ cluster, kind, name string }
+
 type batchHistory struct {
-	rules map[batchRule][]priorRule
-	nat   map[batchNAT]ticket
+	objects   map[objectKey]ticket
+	tickets   map[int]ticket
+	ancestors map[int][]int
+	rules     map[batchRule][]priorRule
+	nat       map[batchNAT]ticket
+}
+
+func newBatchHistory() batchHistory {
+	return batchHistory{objects: make(map[objectKey]ticket), tickets: make(map[int]ticket), ancestors: make(map[int][]int), rules: make(map[batchRule][]priorRule), nat: make(map[batchNAT]ticket)}
 }
 
 // dependencies identifies simulated changes a ticket reads or extends.
@@ -40,6 +49,9 @@ func (h batchHistory) dependencies(a answer) ([]string, []int) {
 		h.permitOrigins(crossing, needed)
 	}
 	for _, fw := range a.rep.Firewalls {
+		if fw.Plan.Ready() {
+			h.objectOrigins(fw.Cluster, fw.Plan.Changes, needed)
+		}
 		for _, change := range fw.Planned {
 			for _, prev := range h.rules[batchRule{fw.Cluster, change.Rule.RuleID}] {
 				needed[prev.ticket.Line] = prev.ticket
@@ -51,6 +63,12 @@ func (h batchHistory) dependencies(a answer) ([]string, []int) {
 					needed[prev.Line] = prev
 				}
 			}
+		}
+	}
+	// Each recorded ancestor list is already transitively closed.
+	for _, line := range slices.Collect(maps.Keys(needed)) {
+		for _, prev := range h.ancestors[line] {
+			needed[prev] = h.tickets[prev]
 		}
 	}
 	var labels []string
@@ -76,7 +94,9 @@ func (h batchHistory) permitOrigins(c inventory.Crossing, needed map[int]ticket)
 	}
 }
 
-func (h batchHistory) record(rep access.Assessment, t ticket) {
+func (h batchHistory) record(rep access.Assessment, t ticket, deps []int) {
+	h.tickets[t.Line] = t
+	h.ancestors[t.Line] = deps
 	for _, fw := range rep.Firewalls {
 		if !fw.Plan.Ready() {
 			continue
@@ -87,6 +107,16 @@ func (h batchHistory) record(rep access.Assessment, t ticket) {
 		}
 		for _, c := range fw.Plan.Changes {
 			switch n := c.(type) {
+			case design.AddAddress:
+				h.objects[objectKey{fw.Cluster, addressObject, n.Address.Name}] = t
+			case design.AddService:
+				h.objects[objectKey{fw.Cluster, serviceObject, n.Service.Name}] = t
+			case design.AddSchedule:
+				h.objects[objectKey{fw.Cluster, scheduleObject, n.Schedule.Name}] = t
+			case design.AddAddressGroup:
+				h.objects[objectKey{fw.Cluster, addressObject, n.Group.Name}] = t
+			case design.AddServiceGroup:
+				h.objects[objectKey{fw.Cluster, serviceObject, n.Group.Name}] = t
 			case design.AddStaticNAT:
 				key := batchRule{fw.Cluster, n.Mapping.ID}
 				h.nat[batchNAT{key, n.Mapping.VirtualRouter, firemon.NATKindSource, true}] = t
@@ -103,6 +133,61 @@ func (h batchHistory) record(rep access.Assessment, t ticket) {
 					h.nat[batchNAT{key, n.Rule.VirtualRouter, firemon.NATKindDestination, false}] = t
 				}
 			}
+		}
+	}
+}
+
+const (
+	addressObject  = "address"
+	serviceObject  = "service"
+	scheduleObject = "schedule"
+)
+
+// objectOrigins follows references in the rendered changes, including groups
+// created this row which themselves use an earlier row's objects.
+func (h batchHistory) objectOrigins(cluster string, changes []design.Change, needed map[int]ticket) {
+	use := func(kind string, names ...string) {
+		for _, name := range names {
+			if t, ok := h.objects[objectKey{cluster, kind, name}]; name != "" && ok {
+				needed[t.Line] = t
+			}
+		}
+	}
+	addresses := func(refs []firemon.AddressRef) {
+		for _, ref := range refs {
+			use(addressObject, ref.Name)
+		}
+	}
+	for _, c := range changes {
+		switch x := c.(type) {
+		case design.AddRule:
+			addresses(x.Rule.Source)
+			addresses(x.Rule.Destination)
+			use(serviceObject, x.Rule.Services...)
+			use(scheduleObject, x.Rule.Schedule)
+			for _, prev := range h.rules[batchRule{cluster, x.Before}] {
+				needed[prev.ticket.Line] = prev.ticket
+			}
+		case design.ExtendRule:
+			if x.Field == design.FieldService {
+				use(serviceObject, x.Names...)
+			} else {
+				use(addressObject, x.Names...)
+			}
+		case design.AddAddressGroup:
+			use(addressObject, x.Group.Members...)
+		case design.AddServiceGroup:
+			use(serviceObject, x.Group.Members...)
+		case design.AddNAT:
+			addresses(x.Rule.Source)
+			addresses(x.Rule.Destination)
+			use(serviceObject, x.Rule.Services...)
+			for _, tr := range []firemon.Translation{x.Rule.TranslatedSource, x.Rule.TranslatedDestination} {
+				addresses(tr.Addresses)
+				use(addressObject, tr.InterfaceAddressObject)
+			}
+		case design.AddStaticNAT:
+			use(addressObject, x.Mapping.Real.Name, x.Mapping.Mapped.Name)
 		}
 	}
 }

@@ -77,7 +77,10 @@ func (o *options) firewallSelection() (device.Selector, netconnector.FirewallFil
 
 type readEvidence struct {
 	archive.Observation
-	identity device.Device
+
+	DeviceDNS *firemon.DeviceDNS `json:"device_dns,omitempty"`
+	DNSIssue  string             `json:"device_dns_issue,omitempty"`
+	identity  device.Device
 
 	Device           string                  `json:"device"`
 	Environment      string                  `json:"environment,omitempty"`
@@ -141,7 +144,10 @@ func (o *options) loadConfiguration(ctx context.Context, configs configurationRe
 	defer func() { _ = publication.close() }()
 	var obs archive.Observation
 	var role inventory.HAObservation
-	if reader, ok := configs.(roleConfigurationReader); mode == cache.ModeLive && ok {
+	var dns netconnector.DNSCapture
+	if reader, ok := configs.(evidenceConfigurationReader); mode == cache.ModeLive && o.deviceDNS && ok {
+		obs, role.Role, role.ObservedAt, err = reader.ReadWithEvidence(ctx, found, p.HAStateCommand, p.HARole, &dns)
+	} else if reader, ok := configs.(roleConfigurationReader); mode == cache.ModeLive && ok {
 		obs, role.Role, role.ObservedAt, err = reader.ReadWithRole(ctx, found, p.HAStateCommand, p.HARole)
 	} else {
 		obs, err = configs.Read(ctx, found, mode)
@@ -168,10 +174,19 @@ func (o *options) loadConfiguration(ctx context.Context, configs configurationRe
 		loaded = workflow.Loaded{Raw: obs.Text, Host: found.Mgmt.String()}
 	}
 	loaded.Evidence.HA = role
+	if o.deviceDNS {
+		o.attachDeviceDNS(&loaded, p, dns, row)
+		publication.dns = row.DeviceDNS
+	}
 	persistence, checkErr := publication.checkRead(ctx, obs, err)
 	if checkErr != nil {
 		row.Failure = failure.CodeUnconfirmed
 		return empty, p, &evidenceReadError{checkErr, row}
+	}
+	if o.searchStoredDNS && obs.Cached && loaded.Firewall != nil {
+		if err := publication.restoreDeviceDNS(ctx, row, &loaded); err != nil {
+			return empty, p, &evidenceReadError{err, row}
+		}
 	}
 	if persistence != "" && persistence != deploy.Confirmed && persistence != deploy.Skipped {
 		row.Persistence = string(persistence)

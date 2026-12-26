@@ -135,7 +135,7 @@ func (o *options) inventory(cmd *cobra.Command) (*inventory.Inventory, map[strin
 		platforms[m.name] = m.platform
 		invMembers = append(invMembers, inventory.Member{
 			Name: m.name, ID: m.id, Cluster: clusters[m.name], Host: m.host, DeclaredRole: fw.Membership().DeclaredRole,
-			Firewall: m.loaded.Firewall, Evidence: m.loaded.Evidence, DeclaredOwnershipOnly: fw.DeclaredOwnershipOnly,
+			Firewall: m.loaded.Firewall, DeviceDNS: m.loaded.DeviceDNS, Evidence: m.loaded.Evidence, DeclaredOwnershipOnly: fw.DeclaredOwnershipOnly,
 			Naming: m.platform.Naming, Capabilities: m.platform.Capabilities,
 		})
 	}

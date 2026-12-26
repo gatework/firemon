@@ -21,10 +21,10 @@ func Apply(cfg *firemon.Config, changes []Change) error {
 		return errors.New("design: configuration required")
 	}
 	if len(changes) == 1 {
-		return apply(cfg, changes[0])
+		return apply(cfg, cloneChange(changes[0]))
 	}
 	next := cfg.Clone()
-	if err := applyChanges(next, changes); err != nil {
+	if err := applyChanges(next, cloneChanges(changes)); err != nil {
 		return err
 	}
 	*cfg = *next

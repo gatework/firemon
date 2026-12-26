@@ -28,10 +28,12 @@ const (
 // A part can have several entries when it requires changes on several firewalls.
 type Resolution struct {
 	Scope
-	Strategy    Strategy          `json:"strategy"`
-	Device      *inventory.Device `json:"device,omitempty"`
-	RuleID      string            `json:"rule_id,omitempty"`
-	Conditional bool              `json:"conditional,omitempty"`
+	// ApplicationMember identifies a concrete application within the requested group.
+	ApplicationMember string            `json:"application_member,omitempty"`
+	Strategy          Strategy          `json:"strategy"`
+	Device            *inventory.Device `json:"device,omitempty"`
+	RuleID            string            `json:"rule_id,omitempty"`
+	Conditional       bool              `json:"conditional,omitempty"`
 }
 
 type resolutionKey struct {
@@ -136,7 +138,18 @@ func (s requestPart) regionOf(scopes []requestPart) traffic.Region {
 
 func resolveTarget(ctx context.Context, part requestPart, tr inventory.Trace, report Assessment, coverage planCoverage) ([]Resolution, error) {
 	domain := part.display().Domain
-	r := resolvedTarget{index: make(map[resolutionKey]int), pending: part.regionOf(coverage.pendingParts)}
+	// A permit for one group member and a denial for another may cover
+	// identical packets. Intersect evidence across hops within a member.
+	members := make(map[string]*resolvedTarget)
+	var order []string
+	pending := part.regionOf(coverage.pendingParts)
+	resolve := func(member string) *resolvedTarget {
+		if members[member] == nil {
+			members[member] = &resolvedTarget{index: make(map[resolutionKey]int), pending: pending}
+			order = append(order, member)
+		}
+		return members[member]
+	}
 	arrivals := tr.ArrivalsFor(part.space, domain)
 	for _, crossing := range tr.Crossings {
 		if err := ctx.Err(); err != nil {
@@ -153,20 +166,38 @@ func resolveTarget(ctx context.Context, part requestPart, tr inventory.Trace, re
 			if p.Domain != domain || len(part.request.Applications) == 1 && p.Application != part.request.Applications[0] {
 				continue
 			}
-			r.addPath(crossing, p, arrivals[crossing.Cluster], fw.Planned, qualified)
+			var member string
+			if !p.AppInferred && len(p.AppFamily) == 1 {
+				member = p.AppFamily[0]
+			}
+			resolve(member).addPath(crossing, p, arrivals[crossing.Cluster], fw.Planned, qualified)
 		}
 		if fw.Plan.Ready() && fw.Plan.NAT != nil && fw.Plan.NAT.Status == design.NATStatusAdded {
 			d := crossing.EvaluatedMember()
-			r.add(resolutionKey{strategy: NATChange, member: d.Name, ruleID: fw.Plan.NAT.Rule}, d, qualified)
+			resolve("").add(resolutionKey{strategy: NATChange, member: d.Name, ruleID: fw.Plan.NAT.Rule}, d, qualified)
 		}
 	}
-	return r.finish(part, tr.Inside, domain), ctx.Err()
+	if len(order) == 0 {
+		resolve("")
+	}
+	var out []Resolution
+	for _, member := range order {
+		entries := members[member].finish(part, tr.Inside, domain)
+		for i := range entries {
+			entries[i].ApplicationMember = member
+		}
+		out = append(out, entries...)
+	}
+	return out, ctx.Err()
 }
 
 func (r *resolvedTarget) addPath(c inventory.Crossing, p *query.Path, arrivals []inventory.Arrival, changes []PlannedRule, qualified traffic.Region) {
 	device := c.EvaluatedMember()
 	key := resolutionKey{member: device.Name, from: p.From, to: p.To, vr: p.VirtualRouter, in: p.Ingress}
 	for _, a := range arrivals {
+		if !a.MatchesPath(p) {
+			continue
+		}
 		present := a.Client(p.Original)
 		if present.IsEmpty() {
 			continue

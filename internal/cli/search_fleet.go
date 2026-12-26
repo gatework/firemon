@@ -58,7 +58,7 @@ func (o *options) checkFleet(cmd *cobra.Command) (*inventory.Inventory, map[stri
 		if cmd.Name() != "nat" {
 			opts.Protections = []inventory.Protection{{Firewall: member.Name, Networks: []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0"), netip.MustParsePrefix("::/0")}}}
 		}
-		inv, err := inventory.New([]inventory.Member{{Name: member.Name, Cluster: member.Cluster, DeclaredRole: member.DeclaredRole, Host: host, Evidence: loaded.Evidence, Firewall: loaded.Firewall, Naming: p.Naming, Capabilities: p.Capabilities}},
+		inv, err := inventory.New([]inventory.Member{{Name: member.Name, Cluster: member.Cluster, DeclaredRole: member.DeclaredRole, Host: host, DeviceDNS: loaded.DeviceDNS, Evidence: loaded.Evidence, Firewall: loaded.Firewall, Naming: p.Naming, Capabilities: p.Capabilities}},
 			opts)
 		fws[member.ClusterName()] = loaded.Firewall
 		return inv, map[string]bootstrap.Platform{member.Name: p}, fws, err

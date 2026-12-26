@@ -1,8 +1,6 @@
 package design
 
 import (
-	"slices"
-
 	"github.com/gatework/firemon"
 	"github.com/gatework/firemon/traffic"
 )
@@ -39,4 +37,4 @@ func (c *Catalog) Avoid(name string) {
 }
 
 // Created returns the object creations so far, in dependency order.
-func (c *Catalog) Created() []Change { return slices.Clone(c.c.created) }
+func (c *Catalog) Created() []Change { return cloneChanges(c.c.created) }

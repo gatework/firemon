@@ -50,12 +50,36 @@ func Compile(cfg *Config) (*Firewall, error) {
 	if cfg == nil || !cfg.Vendor.Valid() {
 		return nil, fmt.Errorf("%w: unsupported vendor", ErrInvalidConfig)
 	}
+	for _, r := range cfg.Rules {
+		if invalidApplications(r.Conditions) {
+			return nil, fmt.Errorf("%w: empty application selector on rule %q", ErrInvalidConfig, r.ID)
+		}
+	}
+	for _, r := range cfg.PolicyRoutes {
+		if invalidApplications(r.Conditions) {
+			return nil, fmt.Errorf("%w: empty application selector on policy route %q", ErrInvalidConfig, r.ID)
+		}
+	}
 	cfg = cfg.Clone()
 	digest, err := fingerprint(cfg)
 	if err != nil {
 		return nil, fmt.Errorf("%w: fingerprint: %w", ErrInvalidConfig, err)
 	}
 	return compile(cfg, digest, nil), nil
+}
+
+// An absent selector means any application. An explicitly empty selector
+// is malformed and cannot be widened to the same meaning.
+func invalidApplications(conditions []Condition) bool {
+	for _, c := range conditions {
+		if c.Kind != ConditionApplication {
+			continue
+		}
+		if len(c.Values) == 0 || slices.ContainsFunc(c.Values, func(s string) bool { return strings.TrimSpace(s) == "" }) {
+			return true
+		}
+	}
+	return false
 }
 
 // WithDeviceDNS returns a view that resolves FQDN objects with the device's
@@ -335,7 +359,7 @@ func (fw *Firewall) compileRules(res *resolver) {
 			fw.ruleByID[spec.ID] = r
 		}
 		var certain bool
-		r.match, r.bound, r.issues, r.destinationDomains, certain = ruleSpace(res, spec)
+		r.match, r.bound, r.issues, r.destinationDomains, certain = r.ruleSpace(res, spec)
 		apps := appIssues(spec)
 		semantic := fw.ruleSemanticIssues(spec)
 		r.issues = slices.Concat(r.issues, apps, semantic)
@@ -386,8 +410,9 @@ func (fw *Firewall) compileRules(res *resolver) {
 
 // ruleSpace resolves a rule's operands into its exact match space, an
 // upper bound of what it can match, and the reasons the match is inexact.
-func ruleSpace(res *resolver, spec SecurityRuleSpec) (match, bound traffic.Space, issues []Issue, domains destinationDomains, certain bool) {
+func (r *SecurityRule) ruleSpace(res *resolver, spec SecurityRuleSpec) (match, bound traffic.Space, issues []Issue, domains destinationDomains, certain bool) {
 	src, dst := res.selector(spec.Source), res.selector(spec.Destination)
+	r.sourceDNS, r.destinationDNS = src.observed, dst.observed
 	svc := res.serviceList(spec.Services)
 	if len(spec.ServiceEntries) > 0 || len(spec.InvalidServices) > 0 {
 		if len(spec.Services) == 0 {

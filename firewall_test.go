@@ -1,6 +1,7 @@
 package firemon_test
 
 import (
+	"errors"
 	"net/netip"
 	"slices"
 	"testing"
@@ -237,5 +238,29 @@ func TestNATNativeTablePositions(t *testing.T) {
 		if got != test.positions {
 			t.Errorf("%s physical positions %v, want %v", test.order, got, test.positions)
 		}
+	}
+}
+
+func TestCompileRejectsEmptyApplicationCondition(t *testing.T) {
+	t.Parallel()
+	for _, malformed := range []firemon.Condition{firemon.ApplicationCondition(), firemon.ApplicationCondition("ssh", " "), firemon.Criterion(firemon.ConditionApplication, "unknown")} {
+		cfg := sampleConfig()
+		cfg.Rules = []firemon.SecurityRuleSpec{{ID: "allow", Action: firemon.ActionPermit, Conditions: []firemon.Condition{malformed}}}
+		if _, err := firemon.Compile(cfg); !errors.Is(err, firemon.ErrInvalidConfig) {
+			t.Errorf("missing application accepted as unconstrained: %+v, %v", malformed, err)
+		}
+		cfg.Rules[0].Conditions = firemon.WithApplications(cfg.Rules[0].Conditions, nil)
+		if _, err := firemon.Compile(cfg); err != nil {
+			t.Fatalf("deliberate removal of an application condition: %v", err)
+		}
+	}
+}
+
+func TestConditionKindsImmutable(t *testing.T) {
+	t.Parallel()
+	kinds := firemon.ConditionKinds()
+	kinds[0] = firemon.IssueKindObject
+	if firemon.IssueKindObject.Conditional() || !firemon.IssueKindApplication.Conditional() {
+		t.Fatal("caller mutated global query criteria")
 	}
 }

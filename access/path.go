@@ -25,15 +25,16 @@ type Path struct {
 	// Applications are those matched against rules; AppInferred that they
 	// were inferred from the ports, AppUnidentified that the ports belong
 	// to no standard application.
-	Applications      []string                `json:"applications,omitempty"`
-	AppInferred       bool                    `json:"app_inferred,omitempty"`
-	AppDecisive       bool                    `json:"app_decisive,omitempty"`
-	DeviceDNS         []query.DeviceDNSRecord `json:"device_dns,omitempty"`
-	AppUnidentified   bool                    `json:"app_unidentified,omitempty"`
-	BypassPolicyRoute string                  `json:"bypass_policy_route,omitempty"`
-	PolicyRoute       string                  `json:"policy_route,omitempty"`
-	Conditions        []query.Condition       `json:"conditions,omitempty"`
-	DomainMatches     []DomainMatch           `json:"domain_matches,omitempty"`
+	Applications      []string                  `json:"applications,omitempty"`
+	AppInferred       bool                      `json:"app_inferred,omitempty"`
+	AppDecisive       bool                      `json:"app_decisive,omitempty"`
+	DeviceDNS         []firemon.DeviceDNSRecord `json:"device_dns,omitempty"`
+	DNSExclusions     []query.DNSExclusion      `json:"dns_exclusions,omitempty"`
+	AppUnidentified   bool                      `json:"app_unidentified,omitempty"`
+	BypassPolicyRoute string                    `json:"bypass_policy_route,omitempty"`
+	PolicyRoute       string                    `json:"policy_route,omitempty"`
+	Conditions        []query.Condition         `json:"conditions,omitempty"`
+	DomainMatches     []DomainMatch             `json:"domain_matches,omitempty"`
 	// ConditionalHits identify the first matching rules for the portions of
 	// traffic decided on this policy-routing branch.
 	ConditionalHits []PathHit      `json:"conditional_hits,omitempty"`
@@ -90,7 +91,7 @@ func pathSummary(p query.Path) Path {
 	out := Path{
 		Original: p.Original, Policy: p.Policy, Translated: p.Translated,
 		From: p.From, To: p.To, Ingress: p.Ingress, Egress: p.Egress, Domain: p.Domain, Application: p.Application,
-		Applications: p.AppFamily, AppInferred: p.AppInferred, AppDecisive: p.AppDecisive, AppUnidentified: p.AppUnidentified, DeviceDNS: p.DeviceDNS,
+		Applications: p.AppFamily, AppInferred: p.AppInferred, AppDecisive: p.AppDecisive, AppUnidentified: p.AppUnidentified, DeviceDNS: p.DeviceDNS, DNSExclusions: p.DNSExclusions,
 		VirtualRouter: p.VirtualRouter, EgressVirtualRouter: p.EgressVirtualRouter,
 		BypassPolicyRoute: p.BypassPolicyRoute, PolicyRoute: p.PolicyRoute, Conditions: p.Conditions, NATSkipped: p.NATSkipped, Verdict: p.Verdict,
 	}

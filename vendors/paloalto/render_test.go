@@ -1,6 +1,7 @@
 package paloalto_test
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -175,14 +176,14 @@ func TestRenderer_CleanupDenyResponses(t *testing.T) {
 				Rules: []string{"first", "last"}, Merge: &converge.Merge{Keep: "first", Remove: []string{"last"}, Field: design.FieldSource}}}
 		}
 		plan, err := converge.Plan(fw, rep, converge.Selection{}, converge.PlanOptions{})
-		if err != nil {
-			t.Fatal(err)
-		}
 		if response != "reset-client" {
-			if plan.Verified {
-				t.Error("cleanup proof ignored different denial responses")
+			if !errors.Is(err, converge.ErrNotSafe) || plan != nil {
+				t.Errorf("incompatible denial responses passed eligibility: %v", err)
 			}
 			continue
+		}
+		if err != nil {
+			t.Fatal(err)
 		}
 		s, err := paloalto.Renderer{}.Render(plan)
 		if err != nil || !plan.Verified || !strings.Contains(strings.Join(s.Rollback, "\n"), "last action reset-client\n") {

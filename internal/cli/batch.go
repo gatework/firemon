@@ -3,6 +3,7 @@ package cli
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -13,6 +14,7 @@ import (
 	"github.com/gatework/firemon/intake"
 	"github.com/gatework/firemon/internal/bootstrap"
 	"github.com/gatework/firemon/inventory"
+	"github.com/gatework/firemon/planfile"
 )
 
 // batch answers every ticket of --file in order. On a firewall several
@@ -24,12 +26,76 @@ func (o *options) batch(cmd *cobra.Command, f checkFlags, format string, inv *in
 	if err != nil {
 		return err
 	}
-	baseline := inv
-	results := make([]ticketResult, 0, len(tickets))
-	history := batchHistory{rules: make(map[batchRule][]priorRule), nat: make(map[batchNAT]ticket)}
-	for _, t := range tickets {
-		if err := cmd.Context().Err(); err != nil {
+	fixed, _, err := inv.At(f.evaluatedAt)
+	if err != nil {
+		return err
+	}
+	results, err := o.reviewTickets(cmd, f, fixed, platforms, inputs, tickets)
+	if err != nil {
+		return err
+	}
+	exit := batchExit(results)
+	if f.plan {
+		dir := f.planOut
+		if _, invalid := errors.AsType[*usageError](exit); invalid {
+			dir = ""
+		}
+		if err := o.prepareBatch(cmd, dir, fixed, platforms, results); err != nil {
 			return err
+		}
+	}
+	if err := o.writeBatch(cmd, format, results, f.view(o.single())); err != nil {
+		return err
+	}
+	return exit
+}
+
+// Recompute every dependent decision on the original inventory after a
+// withdrawal. No ticket may rely on an object or rule that will not be sent.
+func (o *options) reviewTickets(cmd *cobra.Command, f checkFlags, inv *inventory.Inventory, platforms map[string]bootstrap.Platform, inputs intake.Options, tickets []ticket) ([]ticketResult, error) {
+	held := make([]access.ReviewIssue, len(tickets))
+	for pass := 0; ; pass++ {
+		results, err := o.evaluateTickets(cmd, f, inv, platforms, inputs, tickets, held)
+		if err != nil || !f.plan || !errors.Is(batchExit(results), errUndecided) {
+			return results, err
+		}
+		reports := make([]*access.Assessment, len(results))
+		for i, r := range results {
+			reports[i] = &r.Report.Assessment
+		}
+		issues, err := access.ReviewBatchContext(cmd.Context(), reports)
+		if err != nil {
+			return nil, err
+		}
+		changed := false
+		for i, issue := range issues {
+			if issue.Code != "" && held[i].Code == "" {
+				held[i] = issue
+				changed = true
+			}
+		}
+		if !changed {
+			return results, nil
+		}
+		// A new interaction after a second replay means isolation could not
+		// be proved. Return the original policy observations without scripts.
+		if pass >= 2 {
+			for i := range held {
+				if held[i].Code == "" {
+					held[i] = access.ReviewIssue{Code: access.MergedPlanCoverage}
+				}
+			}
+			return o.evaluateTickets(cmd, f, inv, platforms, inputs, tickets, held)
+		}
+	}
+}
+
+func (o *options) evaluateTickets(cmd *cobra.Command, f checkFlags, inv *inventory.Inventory, platforms map[string]bootstrap.Platform, inputs intake.Options, tickets []ticket, held []access.ReviewIssue) ([]ticketResult, error) {
+	results := make([]ticketResult, 0, len(tickets))
+	history := newBatchHistory()
+	for i, t := range tickets {
+		if err := cmd.Context().Err(); err != nil {
+			return nil, err
 		}
 		tf := f
 		tf.src, tf.dst, tf.service = t.Src, t.Dst, t.Service
@@ -41,45 +107,45 @@ func (o *options) batch(cmd *cobra.Command, f checkFlags, format string, inv *in
 		res := ticketResult{Ticket: t}
 		if err != nil {
 			if _, usage := errors.AsType[*usageError](err); !usage {
-				return fmt.Errorf("工单 %s（第 %d 行）：%w", t.ID, t.Line, err)
+				return nil, fmt.Errorf("工单 %s（第 %d 行）：%w", t.ID, t.Line, err)
 			}
 			res.Error = err.Error()
 		} else {
 			res.Report = &a.rep
-			res.DependsOn, res.dependencyLines = history.dependencies(a)
-			if len(a.plans) > 0 {
-				history.record(a.rep.Assessment, t)
+			res.DependsOn, res.DependencyLines = history.dependencies(a)
+			if issue := held[i]; issue.Code != "" {
+				a.rep.Assessment = a.rep.Withheld(issue)
+				a.rep.ReviewReason = issueText(a.rep.Assessment.ReviewReason)
+			} else if len(a.plans) > 0 {
+				history.record(a.rep.Assessment, t, res.DependencyLines)
 				inv, err = inv.AppliedContext(cmd.Context(), a.plans)
 				if err != nil {
-					return err
+					return nil, err
 				}
 			}
 		}
 		results = append(results, res)
 	}
 	if err := cmd.Context().Err(); err != nil {
-		return err
+		return nil, err
 	}
-	exit := batchExit(results)
-	if f.plan {
-		dir := f.planOut
-		if _, invalid := errors.AsType[*usageError](exit); invalid {
-			dir = ""
-		}
-		if err := o.prepareBatch(cmd, dir, baseline, platforms, results); err != nil {
-			return err
-		}
-	}
-	if err := o.writeBatch(cmd, format, results, f.view(o.single())); err != nil {
-		return err
-	}
-	return exit
+	return results, nil
 }
 
 // prepareBatch replays the verified rows against the original member baseline.
 // The same combined script serves the terminal, JSON and the portable approval.
 func (o *options) prepareBatch(cmd *cobra.Command, dir string, inv *inventory.Inventory, platforms map[string]bootstrap.Platform, results []ticketResult) error {
+	if dir == "" {
+		return o.stageBatch(cmd, "", inv, platforms, results)
+	}
+	return o.publishSearch(cmd, dir, results, func(quiet *options, stage string) error {
+		return quiet.stageBatch(cmd, stage, inv, platforms, results)
+	})
+}
+
+func (o *options) stageBatch(cmd *cobra.Command, dir string, inv *inventory.Inventory, platforms map[string]bootstrap.Platform, results []ticketResult) error {
 	members := batchMembers(results)
+	partial := dir != "" && slices.ContainsFunc(results, func(row ticketResult) bool { return row.Report != nil && row.Report.NeedsReview })
 	for _, cluster := range inv.Clusters() {
 		if err := cmd.Context().Err(); err != nil {
 			return err
@@ -97,7 +163,14 @@ func (o *options) prepareBatch(cmd *cobra.Command, dir string, inv *inventory.In
 		if err != nil {
 			return fmt.Errorf("%s 生成批量变更命令：%w", cluster, err)
 		}
-		path, err := o.exportPlan(cmd, dir, target, combined)
+		var segment *planfile.PartialOrder
+		if partial {
+			segment, err = orderSegment(cluster, results)
+			if err != nil {
+				return err
+			}
+		}
+		path, err := o.exportMember(cmd, dir, target, combined, segment)
 		if err != nil {
 			return err
 		}
@@ -105,7 +178,9 @@ func (o *options) prepareBatch(cmd *cobra.Command, dir string, inv *inventory.In
 			r.Artifact = path
 		}
 		m.changed[0].Scripts = []design.Script{script}
-		m.changed[0].ScriptTicketLines = m.lines
+		if len(results) > 1 {
+			m.changed[0].ScriptTicketLines = m.lines
+		}
 	}
 	if dir == "" {
 		return nil

@@ -635,3 +635,50 @@ set rulebase security rules allow action allow
 		queryLab(t, query.New(fw, query.Options{}), labRequest(), query.VerdictIndeterminate)
 	}
 }
+
+func TestMalformedListsCannotNarrowEarlierDeny(t *testing.T) {
+	t.Parallel()
+	parser := paloalto.New(paloalto.Options{})
+	for _, value := range []string{"[ 10.0.0.1", "10.0.0.1 ]", "[ 10.0.0.1 [ 10.0.0.2 ] ]"} {
+		_, err := parser.Parse(forwardingLab + "set rulebase security rules deny source " + value + `
+set rulebase security rules deny action deny
+set rulebase security rules pass action allow
+`)
+		if err == nil {
+			t.Errorf("accepted malformed operand %q", value)
+		}
+	}
+	cfg, _ := compileSet(t, forwardingLab+`set rulebase security rules allow description "["
+set rulebase security rules allow action allow
+`)
+	if cfg.Rules[0].Description != "[" {
+		t.Fatalf("quoted bracket treated as list syntax: %+v", cfg.Rules[0])
+	}
+}
+
+func TestUncertainNATStillChecksOriginalEgress(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		selector string
+		want     query.Verdict
+	}{
+		{"to trust", query.VerdictAllowed},
+		{"to-interface ethernet1/2", query.VerdictAllowed},
+		{"to dmz", query.VerdictIndeterminate},
+		{"to-interface ethernet1/1", query.VerdictIndeterminate},
+	} {
+		t.Run(tc.selector, func(t *testing.T) {
+			t.Parallel()
+			_, fw := compileSet(t, forwardingLab+"set rulebase nat rules earlier "+tc.selector+`
+set rulebase nat rules earlier from trust
+set rulebase nat rules earlier service missing
+set rulebase nat rules earlier destination-translation translated-address 172.16.0.11
+set rulebase security rules pass action allow
+`)
+			res := queryLab(t, query.New(fw, query.Options{}), labRequest(), tc.want)
+			if (len(res.Paths[0].NATUncertain) > 0) != (tc.want == query.VerdictIndeterminate) {
+				t.Fatal("incorrect NAT evidence")
+			}
+		})
+	}
+}

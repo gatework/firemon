@@ -68,7 +68,7 @@ func TestExecutions_ReadsSentCommandJournals(t *testing.T) {
 			if err := log.Execution(old.PlanID, old.Device.ID).Write(t.Context(), r); err != nil {
 				t.Fatal(err)
 			}
-			j, err := filestore.OpenExecutions(dir)
+			j, err := openTestExecutions(t, dir)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -102,7 +102,7 @@ func TestExecutions_ReadsPriorJSONBatch(t *testing.T) {
 	if _, err := batch.WriteJSON(ctx, key, r); err != nil {
 		t.Fatal(err)
 	}
-	j, err := filestore.OpenExecutions(dir)
+	j, err := openTestExecutions(t, dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -157,7 +157,7 @@ func TestHistoryChecksJSONBeforeAnotherApproval(t *testing.T) {
 			if _, err := files.WriteJSON(ctx, key, rec); err != nil {
 				t.Fatal(err)
 			}
-			j, err := filestore.OpenExecutions(dir)
+			j, err := openTestExecutions(t, dir)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -180,4 +180,13 @@ func TestHistoryChecksJSONBeforeAnotherApproval(t *testing.T) {
 			}
 		})
 	}
+}
+
+func openTestExecutions(t *testing.T, root string) (*filestore.Executions, error) {
+	t.Helper()
+	j, err := testJournalEnvironment(t).Bind(t.Context(), root)
+	if err != nil {
+		return nil, err
+	}
+	return j.OpenExecutions()
 }

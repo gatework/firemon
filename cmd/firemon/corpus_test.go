@@ -116,8 +116,8 @@ func (p binaryProbe) json(t *testing.T, result any, report string, args ...strin
 		Result    json.RawMessage
 	}
 	schema := "firemon." + report + ".v2"
-	if report == "search" {
-		schema = "firemon.search.v3"
+	if report == "search" || report == "order.verify" || strings.HasPrefix(report, "change.") {
+		schema = "firemon." + report + ".v4"
 	}
 	if json.Unmarshal(out, &doc) != nil || doc.Schema != schema || doc.Generated == "" || json.Unmarshal(doc.Result, result) != nil {
 		return -1

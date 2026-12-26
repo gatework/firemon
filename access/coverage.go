@@ -132,6 +132,9 @@ func verifySlices(ctx context.Context, inv *inventory.Inventory, req query.Reque
 }
 
 type planCoverage struct {
+	// parts retains both settled and withheld proof inputs until independent
+	// service targets have been checked together on their original baseline.
+	parts        []requestPart
 	plans        []inventory.ClusterPlan
 	changed      map[string][]requestPart
 	pending      []Scope
@@ -140,9 +143,9 @@ type planCoverage struct {
 }
 
 // Collect exactly the locally observed inputs for independently settled
-// end-to-end requests. PlanTraceContext designs and replays their union on
+// end-to-end requests. CombinePlansContext designs and replays their union on
 // each original device, retaining ingress, zones, routing and NAT handoffs.
-func scopePlans(ctx context.Context, inv *inventory.Inventory, parts []requestPart, intent design.Intent, designed bool) (planCoverage, error) {
+func scopePlans(ctx context.Context, inv *inventory.Inventory, parts []requestPart, designed bool) (planCoverage, error) {
 	for {
 		if err := ctx.Err(); err != nil {
 			return planCoverage{}, err
@@ -154,10 +157,10 @@ func scopePlans(ctx context.Context, inv *inventory.Inventory, parts []requestPa
 			excludeSharedArrivals(inv, parts)
 		}
 		d, selected := collectScopes(parts)
-		if !designed || len(selected.Crossings) == 0 {
+		if !designed || len(selected) == 0 {
 			return d, nil
 		}
-		plans, err := inv.PlanTraceContext(ctx, selected, intent)
+		plans, err := inv.CombinePlansContext(ctx, selected)
 		if err != nil {
 			return d, err
 		}
@@ -168,9 +171,9 @@ func scopePlans(ctx context.Context, inv *inventory.Inventory, parts []requestPa
 	}
 }
 
-func collectScopes(parts []requestPart) (planCoverage, inventory.Trace) {
-	d := planCoverage{changed: map[string][]requestPart{}}
-	var selected inventory.Trace
+func collectScopes(parts []requestPart) (planCoverage, []inventory.ClusterPlan) {
+	d := planCoverage{parts: parts, changed: map[string][]requestPart{}}
+	var selected []inventory.ClusterPlan
 	for _, part := range parts {
 		if part.issue.Code != "" {
 			d.pending = append(d.pending, part.display())
@@ -183,26 +186,7 @@ func collectScopes(parts []requestPart) (planCoverage, inventory.Trace) {
 			}
 		}
 		// Preserve no-change proofs for the effective batch baseline as well.
-		if len(part.plans) == 0 {
-			continue
-		}
-		for _, c := range part.trace.Crossings {
-			// The locator omits an unchanged service on a part. Its default
-			// here is the narrowed request, not the original ticket.
-			c.Crossed = slices.Clone(c.Crossed)
-			for j := range c.Crossed {
-				if c.Crossed[j].Service.IsEmpty() {
-					c.Crossed[j].Service = part.request.Service
-				}
-				c.Crossed[j].Applications = part.request.Applications
-			}
-			i := slices.IndexFunc(selected.Crossings, func(v inventory.Crossing) bool { return v.Cluster == c.Cluster })
-			if i < 0 {
-				selected.Crossings = append(selected.Crossings, c)
-			} else {
-				selected.Crossings[i].Crossed = append(slices.Clip(selected.Crossings[i].Crossed), c.Crossed...)
-			}
-		}
+		selected = append(selected, part.plans...)
 	}
 	return d, selected
 }
@@ -272,6 +256,10 @@ func touchesPending(inv *inventory.Inventory, plans []inventory.ClusterPlan, pen
 }
 
 func opensCrossing(rules []PlannedRule, c inventory.Crossing) bool {
+	// No complete local selector exists that could prove disjointness.
+	if len(rules) == 0 || c.Incomplete || c.ForwardingIssue != "" || c.CoverageGap != nil {
+		return true
+	}
 	// When routing and inventory disagree there may be no evaluated policy
 	// path. Its observed device input can still alias an independently traced
 	// client. Neither zone can certify that the proposed rule is disjoint.
@@ -319,25 +307,35 @@ func withPlanDiagnostics(plans, proposed []inventory.ClusterPlan) []inventory.Cl
 
 func (coverage *planCoverage) apply(assessment *Assessment) {
 	assessment.PendingScopes = coverage.pending
+	assessment.pending = pendingOf(coverage.pendingParts)
 	for _, part := range coverage.pendingParts {
 		if part.currentUnknown {
 			MarkPendingFlows(assessment, part.display().Domain, part.space)
 			assessment.Verdict = query.VerdictIndeterminate
 		}
 	}
-	for i := range assessment.Firewalls {
-		member := &assessment.Firewalls[i]
-		if member.Plan.Ready() {
-			for _, part := range coverage.changed[member.Cluster] {
-				member.ChangeScopes = append(member.ChangeScopes, part.display())
-			}
-		}
-	}
+	coverage.recordChanges(assessment)
 	if len(coverage.pending) != 0 {
 		assessment.NeedsReview = true
 		assessment.Disposition = ReviewRequired
 		if assessment.ReviewReason.Code == "" {
 			assessment.ReviewReason = coverage.pending[0].ReviewIssue
+		}
+	}
+}
+
+func (coverage *planCoverage) recordChanges(assessment *Assessment) {
+	for i := range assessment.Firewalls {
+		member := &assessment.Firewalls[i]
+		if member.Plan.Ready() {
+			for _, part := range coverage.changed[member.Cluster] {
+				scope := part.display()
+				member.ChangeScopes = append(member.ChangeScopes, scope)
+				if member.origin == nil {
+					member.origin = &scopeOrigin{cluster: member.Cluster, host: Device(*member).Host, plan: member.Plan, expected: member.Plan.ExpectedFingerprint(), baseline: member.Plan.Baseline}
+				}
+				member.origin.scopes = append(member.origin.scopes, copyScope(scope))
+			}
 		}
 	}
 }
@@ -419,7 +417,7 @@ func assessCoverage(ctx context.Context, inv *inventory.Inventory, req query.Req
 	if err != nil {
 		return planCoverage{}, err
 	}
-	return scopePlans(ctx, inv, parts, intent, designed)
+	return scopePlans(ctx, inv, parts, designed)
 }
 
 func limitedCoverage(req query.Request, tr inventory.Trace) planCoverage {
@@ -442,6 +440,36 @@ func applicationRequests(req query.Request) []query.Request {
 		r := req
 		r.Applications = []string{app}
 		out = append(out, r)
+	}
+	return out
+}
+
+// scopeOrigin keeps the analyzer's client coordinates separate from the public
+// report. NAT and groups can make them differ from the device-local steps.
+type scopeOrigin struct {
+	cluster, host, baseline, expected string
+	plan                              *design.Plan
+	scopes                            []Scope
+}
+
+func copyScope(s Scope) Scope {
+	s.Applications = slices.Clone(s.Applications)
+	s.Users = slices.Clone(s.Users)
+	s.URLCategories = slices.Clone(s.URLCategories)
+	return s
+}
+
+// VerifiedScopes returns only the client ranges established by the analyzer
+// for this exact member plan. Edited display labels are never approval inputs.
+func (f ClusterAssessment) VerifiedScopes() []Scope {
+	p := f.origin
+	if p == nil || !f.Plan.Ready() || p.plan != f.Plan || p.cluster != f.Cluster || p.host != Device(f).Host ||
+		p.baseline != f.Plan.Baseline || p.expected != f.Plan.ExpectedFingerprint() {
+		return nil
+	}
+	out := make([]Scope, len(p.scopes))
+	for i, s := range p.scopes {
+		out[i] = copyScope(s)
 	}
 	return out
 }

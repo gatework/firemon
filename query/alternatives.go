@@ -38,9 +38,11 @@ func (e *search) reconcile(ctx context.Context, paths []Path) {
 	}
 	type key struct{ domain, app, member string }
 	byTarget := make(map[key]*targetOutcomes)
+	var order []*targetOutcomes
 	get := func(k key) *targetOutcomes {
 		if byTarget[k] == nil {
 			byTarget[k] = new(targetOutcomes)
+			order = append(order, byTarget[k])
 		}
 		return byTarget[k]
 	}
@@ -64,14 +66,15 @@ func (e *search) reconcile(ctx context.Context, paths []Path) {
 		}
 	}
 	conflicts := make(map[*Path]traffic.Region)
-	for _, t := range byTarget {
+	for _, t := range order {
 		if !t.compare(ctx, conflicts) {
 			return
 		}
-
 	}
-	for p, region := range conflicts {
-		p.markConflicts(ctx, region)
+	for i := range paths {
+		if region, ok := conflicts[&paths[i]]; ok {
+			paths[i].markConflicts(ctx, region)
+		}
 	}
 }
 

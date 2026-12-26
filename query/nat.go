@@ -229,12 +229,10 @@ func (e *Engine) classify(en natEntry, s traffic.Space, in hop, table *firemon.R
 		if c.IsEmpty() {
 			return nil, nil, miss
 		}
-		if en.static != nil {
-			// A known disjoint egress still excludes the outbound mapping.
-			h, m, x := e.toZoneCheck(en, c, table, req)
-			return nil, append(h, m...), append(miss, x...)
-		}
-		return nil, []traffic.Space{c}, miss
+		// A definite egress mismatch excludes even an unresolved rule.
+		// An egress match cannot settle the other unknown selectors.
+		h, m, x := e.toZoneCheck(en, c, table, req)
+		return nil, append(h, m...), append(miss, x...)
 	}
 	miss = append(miss, s.Intersect(bound).Subtract(match)...)
 	cand := s.Intersect(match)

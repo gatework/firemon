@@ -71,12 +71,45 @@ func (s *state) buildPBF() {
 				r.Conditions = append(r.Conditions, firemon.Criterion(firemon.ConditionOther, strings.Join(attr, " ")))
 			}
 		}
+		r.VirtualRouter = s.ifaceVR[r.Interface]
+		if action == "forward" && !s.validPBFExit(&r, s.cfg.PolicyBindings[before:]) {
+			malformed = true
+		}
 		if !r.Disabled && (malformed || action == "" || len(s.cfg.PolicyBindings) == before) {
 			s.cfg.Diagnostics = append(s.cfg.Diagnostics, firemon.Diagnostic{Line: d.line, Text: d.name, Reason: "invalid policy forwarding rule", Impact: firemon.DiagnosticForwarding})
 		}
-		r.VirtualRouter = s.ifaceVR[r.Interface]
 		s.cfg.PolicyRoutes = append(s.cfg.PolicyRoutes, r)
 	}
+}
+
+// validPBFExit checks that the selected port is a data-plane interface
+// reachable in the ingress routing context. An unknown exit cannot simply
+// skip this policy and let a later rule decide the packet.
+func (s *state) validPBFExit(r *firemon.PolicyRoute, bindings []firemon.PolicyBinding) bool {
+	if r.Interface == "" {
+		return r.NextHop.IsValid()
+	}
+	idx, ok := s.ifaces[r.Interface]
+	if !ok {
+		return false
+	}
+	out := s.cfg.Interfaces[idx]
+	z, ok := s.zones[out.Zone]
+	if !ok || out.Management || s.cfg.Zones[z].Mode == firemon.ZoneModeTap {
+		return false
+	}
+	for _, b := range bindings {
+		var vr string
+		if i, ok := s.zones[b.Zone]; ok {
+			vr = s.cfg.Zones[i].VirtualRouter
+		} else if i, ok := s.ifaces[b.Interface]; ok {
+			vr = s.cfg.Interfaces[i].VirtualRouter
+		}
+		if vr != "" && r.VirtualRouter != "" && vr != r.VirtualRouter {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *state) pbfSchedule(r *firemon.PolicyRoute, values []string) {
@@ -149,11 +182,13 @@ func validPBFAction(v []string) bool {
 			return false
 		}
 		switch v[1] {
-		case "egress-interface", "monitor":
+		case "egress-interface":
+			return len(v) == 3
+		case "monitor":
 			return true
 		case "nexthop":
 			if v[2] == "none" {
-				return true
+				return len(v) == 3
 			}
 			if len(v) == 4 && v[2] == "ip-address" {
 				ip, err := netip.ParseAddr(v[3])

@@ -20,7 +20,7 @@ var ErrDuplicate = errors.New("inventory: duplicate firewall name")
 // Member is one firewall of the inventory.
 type Member struct {
 	// DeviceDNS is this member’s observed cache. Client DNS answers belong on query.Request.
-	DeviceDNS []query.DeviceDNSRecord
+	DeviceDNS []firemon.DeviceDNSRecord
 	Name      string
 	// ID identifies the physical device in the source inventory.
 	ID string
@@ -153,6 +153,7 @@ type Inventory struct {
 	bindings  map[routingContext][]binding
 	byAddress map[netip.Addr][]gateway // data-plane address -> receiving interfaces
 	now       func() time.Time
+	fixedAt   time.Time
 	// opts and given are what New was called with, for Applied.
 	opts  Options
 	given []Member
@@ -261,6 +262,7 @@ func (inv *Inventory) At(at time.Time) (*Inventory, time.Time, error) {
 	// All indexes are immutable. Bind time at the query and planner
 	// boundaries without rebuilding the fleet for each ticket.
 	fixed := *inv
+	fixed.fixedAt = at
 	fixed.now = func() time.Time { return at }
 	fixed.opts.Now = fixed.now
 	return &fixed, at, nil

@@ -24,7 +24,7 @@ func publicationCoverage(ctx context.Context, inv *inventory.Inventory, tr inven
 		return planCoverage{}, err
 	}
 	public.Strict = true
-	part := requestPart{request: public, space: public.Space(), issue: scopeIssue(tr, plans, true)}
+	part := requestPart{request: public, space: public.Space(), issue: scopeIssue(tr, plans, true), trace: tr}
 	var after inventory.Trace
 	switch {
 	case part.issue.Code != "":

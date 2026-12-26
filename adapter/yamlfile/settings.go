@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/gatework/netops/batch"
@@ -48,6 +49,9 @@ func LoadSettings(path string) (Settings, error) {
 func ParseSettings(raw []byte) (Settings, error) {
 	var s Settings
 	if err := bootstrap.DecodeYAML(raw, &s); err != nil {
+		if strings.Contains(err.Error(), "field inventory not found") {
+			return Settings{}, fmt.Errorf("yamlfile: 旧版 inventory 请迁移到环境设备清单或 topology，临时忽略旧配置可用 --no-settings: %w", err)
+		}
 		return Settings{}, fmt.Errorf("yamlfile: settings: %w", err)
 	}
 	if s.HasTopology() {

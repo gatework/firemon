@@ -26,7 +26,7 @@ func TestCloudOperatorLifecycle(t *testing.T) {
 	}
 	const data = "../../testdata/cloudfw/"
 	topology := []string{"--cloud-target", "lab-internet-in", "--topology", data + "topology.yaml"}
-	run(0, append([]string{"cache", "import", data + "internet-in.json"}, topology...)...)
+	run(0, append([]string{"cache", "import", data + "internet-in.json", "--journal", t.TempDir()}, topology...)...)
 	list := run(0, append([]string{"snapshot", "list", "--json"}, topology...)...)
 	var refs struct{ Result []struct{ ID string } }
 	if err := json.Unmarshal([]byte(list), &refs); err != nil || len(refs.Result) != 1 {
@@ -81,7 +81,8 @@ func TestCloudOperatorLifecycle(t *testing.T) {
 	if err = os.WriteFile(revised, []byte(strings.Replace(string(edit), "Firemon ACL", "OPS-183 HTTPS", 1)), 0600); err != nil {
 		t.Fatal(err)
 	}
-	edited := run(0, "change", "--plan", "--journal", t.TempDir(), "--plan-file", files[0], "--script", revised, "--offline", "--json")
+	run(2, "change", "--plan", "--journal", t.TempDir(), "--plan-file", files[0], "--script", revised, "--offline", "--json")
+	edited := run(0, "change", "--plan", "--plan-file", files[0], "--script", revised, "--offline", "--json")
 	var plan struct{ Result struct{ Digest string } }
 	if err = json.Unmarshal([]byte(edited), &plan); err != nil || plan.Result.Digest == "" || plan.Result.Digest == filepath.Base(base) {
 		t.Fatalf("edited digest %v: %s", err, edited)

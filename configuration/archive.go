@@ -261,6 +261,15 @@ func (b *importBatch) add(ctx context.Context, verify *backup.Verification, t Ta
 		if err != nil {
 			return err
 		}
+		if t.DeviceDNS != nil {
+			m.DeviceDNS, err = t.DeviceDNS.Bind(t.Device.Mgmt, m.Firewall)
+			if err != nil {
+				return err
+			}
+			cache := *t.DeviceDNS
+			cache.Records = m.DeviceDNS
+			ref.DeviceDNS = &cache
+		}
 		if b.set.Origin == "collect" && t.HA.Valid() && !t.HA.ObservedAt.Before(row.ObservedAt) {
 			ref.HA, m.Evidence.HA = t.HA, t.HA
 		}

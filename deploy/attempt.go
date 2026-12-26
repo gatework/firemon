@@ -51,7 +51,8 @@ func (d *Deployer) Deploy(ctx context.Context, req Request) (Attempt, error) {
 			return Attempt{}, err
 		}
 	}
-	if req.Review == nil || !req.Confirm.Valid() || req.Confirm != req.Review.Digest() {
+	if req.Review == nil || !req.Confirm.Valid() || req.Confirm != req.Review.Digest() ||
+		req.ConfirmScope != req.Review.ScopeDigest() || req.ConfirmScope != "" && (!req.ConfirmScope.Valid() || req.ConfirmScope == req.Confirm) {
 		return Attempt{}, ErrReviewMismatch
 	}
 	return d.run(ctx, req, "")

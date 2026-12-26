@@ -19,12 +19,12 @@ var ErrCloudVerificationSource = errors.New("cloud verification requires the ori
 
 func cloudAttemptPath(id string) string { return "cloud/attempts/" + id + "/result.json" }
 
-func recordCloudAttempt(ctx context.Context, files *store.Store, order CloudOrder, source string, run func(string) (CloudResult, error)) (CloudResult, error) {
+func recordCloudAttempt(ctx context.Context, files *store.Store, order CloudOrder, source string, run func(string) (CloudResult, error)) (result CloudResult, err error) {
 	at, err := journal.StartAttempt(ctx, filepath.Join(files.Root(), "cloud"), order.Digest)
 	if err != nil {
 		return CloudResult{}, err
 	}
-	defer at.Close()
+	defer func() { err = errors.Join(err, at.Close()) }()
 	operation := "apply"
 	if source != "" {
 		operation = "verify"
@@ -80,7 +80,7 @@ func ShowCloudAttempt(ctx context.Context, root, id string) (CloudResult, bool, 
 
 // readCloudAttempt loads only the invocation journal. A proof comparing it
 // with the plan-wide history must not recover one from the other.
-func readCloudAttempt(ctx context.Context, root, id string) (CloudResult, bool, error) {
+func readCloudAttempt(ctx context.Context, root, id string) (result CloudResult, found bool, err error) {
 	var r CloudResult
 	at, err := journal.OpenAttempt(ctx, filepath.Join(root, "cloud"), id)
 	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, journal.ErrNotFound) {
@@ -89,7 +89,7 @@ func readCloudAttempt(ctx context.Context, root, id string) (CloudResult, bool, 
 	if err != nil {
 		return r, true, err
 	}
-	defer at.Close()
+	defer func() { err = errors.Join(err, at.Close()) }()
 	files, err := store.OpenExisting(root)
 	if err != nil {
 		return r, true, err

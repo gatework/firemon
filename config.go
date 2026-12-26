@@ -36,7 +36,7 @@ func (d Diagnostic) BlocksEvaluation() bool {
 // ModelVersion numbers the shape of Config and what its fingerprint
 // covers. It changes whenever either does: a configuration stored by an
 // older version is parsed again from its text rather than trusted.
-const ModelVersion = 18
+const ModelVersion = 19
 
 // Config is the declarative configuration of one firewall as produced by a
 // vendor parser. Order is significant for Rules, NATRules and
@@ -97,57 +97,18 @@ func (c *Config) Clone() *Config {
 	out := *c
 	out.VirtualRouters = slices.Clone(c.VirtualRouters)
 	out.Zones = slices.Clone(c.Zones)
-	out.Interfaces = cloneEach(c.Interfaces, cloneInterface)
-	out.Routes = cloneEach(c.Routes, func(r Route) Route {
-		r.Objects = slices.Clone(r.Objects)
-		return r
-	})
-	out.Addresses = cloneEach(c.Addresses, func(a Address) Address {
-		a.Entries, a.Invalid = slices.Clone(a.Entries), slices.Clone(a.Invalid)
-		return a
-	})
-	out.AddressGroups = cloneEach(c.AddressGroups, func(g AddressGroup) AddressGroup {
-		g.Members, g.Entries, g.Invalid = slices.Clone(g.Members), slices.Clone(g.Entries), slices.Clone(g.Invalid)
-		return g
-	})
-	out.Services = cloneEach(c.Services, func(s Service) Service {
-		s.Entries, s.Invalid = slices.Clone(s.Entries), slices.Clone(s.Invalid)
-		return s
-	})
-	out.ServiceGroups = cloneEach(c.ServiceGroups, func(g ServiceGroup) ServiceGroup {
-		g.Members = slices.Clone(g.Members)
-		return g
-	})
-	out.Schedules = cloneEach(c.Schedules, func(s Schedule) Schedule {
-		s.Windows = slices.Clone(s.Windows)
-		s.Recurrences = cloneEach(s.Recurrences, func(r Recurrence) Recurrence {
-			r.Days = slices.Clone(r.Days)
-			r.MonthDays = slices.Clone(r.MonthDays)
-			return r
-		})
-		return s
-	})
-	out.Rules = cloneEach(c.Rules, cloneRule)
+	out.Interfaces = cloneEach(c.Interfaces, Interface.Clone)
+	out.Routes = cloneEach(c.Routes, Route.Clone)
+	out.Addresses = cloneEach(c.Addresses, Address.Clone)
+	out.AddressGroups = cloneEach(c.AddressGroups, AddressGroup.Clone)
+	out.Services = cloneEach(c.Services, Service.Clone)
+	out.ServiceGroups = cloneEach(c.ServiceGroups, ServiceGroup.Clone)
+	out.Schedules = cloneEach(c.Schedules, Schedule.Clone)
+	out.Rules = cloneEach(c.Rules, SecurityRuleSpec.Clone)
 	out.RuleGroups = slices.Clone(c.RuleGroups)
-	out.StaticMappings = cloneEach(c.StaticMappings, func(n StaticMappingSpec) StaticMappingSpec {
-		n.Zones, n.From = slices.Clone(n.Zones), slices.Clone(n.From)
-		return n
-	})
-	out.NATRules = cloneEach(c.NATRules, func(n NATRuleSpec) NATRuleSpec {
-		n.From, n.To = slices.Clone(n.From), slices.Clone(n.To)
-		n.Source, n.Destination = slices.Clone(n.Source), slices.Clone(n.Destination)
-		n.Services = slices.Clone(n.Services)
-		n.TranslatedSource.Addresses = slices.Clone(n.TranslatedSource.Addresses)
-		n.TranslatedDestination.Addresses = slices.Clone(n.TranslatedDestination.Addresses)
-		n.Conditions = cloneConditions(n.Conditions)
-		return n
-	})
-	out.PolicyRoutes = cloneEach(c.PolicyRoutes, func(p PolicyRoute) PolicyRoute {
-		p.Source, p.Destination = slices.Clone(p.Source), slices.Clone(p.Destination)
-		p.Services, p.Conditions = slices.Clone(p.Services), cloneConditions(p.Conditions)
-		p.ReturnNextHops = slices.Clone(p.ReturnNextHops)
-		return p
-	})
+	out.StaticMappings = cloneEach(c.StaticMappings, StaticMappingSpec.Clone)
+	out.NATRules = cloneEach(c.NATRules, NATRuleSpec.Clone)
+	out.PolicyRoutes = cloneEach(c.PolicyRoutes, PolicyRoute.Clone)
 	out.PolicyBindings = slices.Clone(c.PolicyBindings)
 	out.ExternalUses = slices.Clone(c.ExternalUses)
 	out.ExternalConstructs = slices.Clone(c.ExternalConstructs)
@@ -167,29 +128,7 @@ func cloneStringLists(in map[string][]string) map[string][]string {
 	return out
 }
 
-func cloneInterface(i Interface) Interface {
-	i.Addresses, i.AddressObjects = slices.Clone(i.Addresses), slices.Clone(i.AddressObjects)
-	return i
-}
-
-func cloneRule(r SecurityRuleSpec) SecurityRuleSpec {
-	r.From, r.To = slices.Clone(r.From), slices.Clone(r.To)
-	r.Source, r.Destination = slices.Clone(r.Source), slices.Clone(r.Destination)
-	r.Services = slices.Clone(r.Services)
-	r.ServiceEntries = slices.Clone(r.ServiceEntries)
-	r.InvalidServices = slices.Clone(r.InvalidServices)
-	r.Conditions = cloneConditions(r.Conditions)
-	r.Inspection = slices.Clone(r.Inspection)
-	r.Handling = slices.Clone(r.Handling)
-	return r
-}
-
-func cloneConditions(conds []Condition) []Condition {
-	return cloneEach(conds, func(c Condition) Condition {
-		c.Values = slices.Clone(c.Values)
-		return c
-	})
-}
+func cloneInterface(i Interface) Interface { return i.Clone() }
 
 func cloneEach[T any](in []T, clone func(T) T) []T {
 	if in == nil {

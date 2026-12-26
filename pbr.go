@@ -132,7 +132,11 @@ func (fw *Firewall) compilePolicyRoutes(res *resolver) {
 			p.egresses = fw.policyEgresses(spec)
 		}
 		if spec.Action == PolicyRouteForward && len(p.egresses) == 0 {
-			p.issues = append(p.issues, Issue{Kind: IssueKindConfig, Reason: "next hop " + spec.NextHop.String() + " unreachable"})
+			reason := "next hop " + spec.NextHop.String() + " unreachable"
+			if spec.Interface != "" {
+				reason = "unusable egress interface " + quote(spec.Interface)
+			}
+			p.issues = append(p.issues, Issue{Kind: IssueKindConfig, Reason: reason})
 		}
 		for _, is := range p.issues {
 			fw.issues = append(fw.issues, Issue{Kind: is.Kind, Object: "policy route " + spec.Policy + "/" + spec.ID, Reason: is.Reason})
@@ -183,7 +187,14 @@ func (p *PBRRule) compileMatch(res *resolver) {
 func (fw *Firewall) policyEgresses(spec PolicyRoute) []Egress {
 	switch {
 	case spec.Interface != "":
-		ifc := fw.interfaces[spec.Interface]
+		ifc, ok := fw.interfaces[spec.Interface]
+		zone, declared := fw.zones[ifc.Zone]
+		if !ok || ifc.Management || !declared || zone.Mode == ZoneModeTap {
+			return nil
+		}
+		if spec.VirtualRouter != "" && cmp.Or(ifc.VirtualRouter, fw.Semantics().DefaultVirtualRouter) != spec.VirtualRouter {
+			return nil
+		}
 		return []Egress{{Interface: spec.Interface, Zone: ifc.Zone, NextHop: spec.NextHop, Route: Route{VirtualRouter: spec.VirtualRouter}}}
 	case spec.NextHop.IsValid():
 		vr := cmp.Or(spec.VirtualRouter, fw.Semantics().DefaultVirtualRouter)

@@ -16,6 +16,7 @@ import (
 	"github.com/gatework/firemon/internal/workflow"
 	"github.com/gatework/firemon/planfile"
 	"github.com/gatework/netops/apply"
+	nboot "github.com/gatework/netops/bootstrap"
 	"github.com/gatework/netops/change"
 	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/evidence"
@@ -124,7 +125,12 @@ func TestOrderRequiresPersistenceDespiteMatchingRunningPolicy(t *testing.T) {
 			}
 			member := orderMember{Cluster: "edge", File: filepath.Base(path), Device: inventory.Device{Host: target.Mgmt.String(), Evaluated: true, Evidence: before.Evidence}, Vendor: vendor, Expected: doc.Expected(), Digest: doc.Digest()}
 			root := t.TempDir()
-			journal, err := filestore.OpenExecutions(root)
+			env := filestore.JournalEnvironment{Layout: nboot.Env{App: "firemon", Home: t.TempDir()}, Name: "lab"}
+			selected, err := env.Bind(ctx, root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			journal, err := selected.OpenExecutions()
 			if err != nil {
 				t.Fatal(err)
 			}

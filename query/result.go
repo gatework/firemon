@@ -159,10 +159,11 @@ type Path struct {
 	// domain's addresses were known.
 	Domain         string
 	DomainResolved bool
-	// DeviceDNS contains valid device observations overlapping this path.
-	// Their presence alone does not establish which object a rule used.
-	DeviceDNS   []DeviceDNSRecord
-	Application string
+	// DeviceDNS records the relevant observed answers, including those
+	// ruling out an earlier security rule. Presence alone is not a match.
+	DeviceDNS     []firemon.DeviceDNSRecord
+	DNSExclusions []DNSExclusion
+	Application   string
 	// AppFamily are the applications matched against rules: those sharing
 	// the standard ports of an inferred target, or the individual group
 	// member when Application names a requested group.
