@@ -9,19 +9,23 @@ import (
 	"github.com/gatework/firemon"
 	ncboot "github.com/gatework/net-connector/bootstrap"
 	nboot "github.com/gatework/netops/bootstrap"
+	"github.com/gatework/netops/cache"
+	"github.com/gatework/netops/collection"
 	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/ops"
+	"github.com/gatework/netops/store/archive"
+	"github.com/gatework/netops/store/recording"
 )
 
 // RoleConfigurations reads managed firewall configurations and live HA evidence.
+// Use OpenRoleConfigurations to select an inventory before reading.
 type RoleConfigurations struct {
-	*ncboot.Configurations
-	env     nboot.Env
-	profile nboot.Environment
+	source *collection.Configurations
 }
 
 // OpenConfigurations opens the shared configuration source for firewall reads.
-func OpenConfigurations(ctx context.Context, env nboot.Env, profile nboot.Environment) (*ncboot.Configurations, error) {
-	return ncboot.OpenConfigurations(ctx, env, profile)
+func OpenConfigurations(ctx context.Context, env nboot.Env, profile nboot.Environment) (*collection.Configurations, error) {
+	return collection.OpenConfigurations(ctx, env, profile, environmentPort(env, profile))
 }
 
 // OpenRoleConfigurations also supports the collection of same-session HA roles.
@@ -30,7 +34,15 @@ func OpenRoleConfigurations(ctx context.Context, env nboot.Env, profile nboot.En
 	if err != nil {
 		return nil, err
 	}
-	return &RoleConfigurations{Configurations: source, env: env, profile: profile}, nil
+	return &RoleConfigurations{source: source}, nil
+}
+
+// Inventory returns the inventory used for all configuration and HA reads.
+func (c *RoleConfigurations) Inventory() *device.Inventory { return c.source.Inventory() }
+
+// Read resolves the configuration without probing the HA role.
+func (c *RoleConfigurations) Read(ctx context.Context, d device.Device, mode cache.Mode) (archive.Observation, error) {
+	return c.source.Read(ctx, d, mode)
 }
 
 // SelectFirewall resolves one supported inventory member before any connection.
@@ -81,4 +93,9 @@ func FirewallVendor(platform string) (firemon.Vendor, bool) {
 		var zero firemon.Vendor
 		return zero, false
 	}
+}
+
+func environmentPort(env nboot.Env, profile nboot.Environment) ops.Dialer {
+	target := recording.Target{Root: env.DataRoot(), Home: env.Home, Module: "firemon", Environment: profile.Name}
+	return ncboot.EnvironmentPort(env, profile, ncboot.WithRecorderProvider(target.Recorder))
 }

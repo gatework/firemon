@@ -15,6 +15,7 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 
+	nboot "github.com/gatework/netops/bootstrap"
 	"github.com/gatework/netops/store/disk"
 
 	"github.com/gatework/firemon/adapter/aliyun"
@@ -35,7 +36,8 @@ func cloudArtifactCommand(cmd *cobra.Command) bool {
 }
 
 func (o *options) changeJournal(cmd *cobra.Command) string {
-	return cmp.Or(stringFlag(cmd, "journal"), o.indexedJournal, filepath.Join(o.toolDir, "deploy"))
+	// Indexed paths and the default tool directory are already versioned.
+	return cmp.Or(nboot.VersionedDir(stringFlag(cmd, "journal")), o.indexedJournal, filepath.Join(o.toolDir, "deploy"))
 }
 
 func (o *options) bindCloudCommands(root *cobra.Command) {

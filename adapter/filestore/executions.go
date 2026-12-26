@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path"
+	"path/filepath"
 	"reflect"
 	"regexp"
 	"slices"
@@ -93,6 +94,7 @@ func (j *Executions) Reconcile(ctx context.Context, r deploy.Receipt, v deploy.R
 	if err != nil {
 		return err
 	}
+	defer at.Close()
 	id := r.Record.Identity
 	rec, err := at.Record(ctx, at.Plan, firemon.ManagementID(id.Device.Mgmt))
 	if err != nil {
@@ -215,16 +217,41 @@ func (j *ReceiptHistory) priorCommands(ctx context.Context, id apply.Identity) (
 // NewBatch uses UTC+8 seconds with an optional two-digit collision suffix.
 var batchDirectory = regexp.MustCompile(`^[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}-[0-9]{2}(_[0-9]{2})?$`)
 
-func (j *ReceiptHistory) commandRecord(ctx context.Context, id apply.Identity, batch, key string) (apply.Record, bool, error) {
+// commandRecords checks both the previous JSON layout and the SQLite
+// journal. A batch without a SQLite database can still contain a sent write.
+func (j *ReceiptHistory) commandRecords(ctx context.Context, batch, key, deviceID string) ([]apply.Record, error) {
 	dir := path.Join(batch, "executions", store.Name(key))
-	records, err := deviceRecords(ctx, j.files, dir, key, id.Device.ID, func(r apply.Record) apply.Identity { return r.Identity })
+	prior, err := deviceRecords(ctx, j.files, dir, key, deviceID, func(r apply.Record) apply.Identity { return r.Identity })
+	if err != nil {
+		return nil, err
+	}
+	log, err := journal.OpenExisting(ctx, filepath.Join(j.files.Root(), batch))
+	if errors.Is(err, os.ErrNotExist) {
+		return prior, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer log.Close()
+	records, err := log.Records(ctx, key)
+	if err != nil {
+		return nil, err
+	}
+	return append(prior, records...), nil
+}
+
+func (j *ReceiptHistory) commandRecord(ctx context.Context, id apply.Identity, batch, key string) (apply.Record, bool, error) {
+	records, err := j.commandRecords(ctx, batch, key, id.Device.ID)
 	if err != nil {
 		return apply.Record{}, false, err
 	}
 	for _, r := range records {
 		old := r.Identity
+		if old.Device.ID != id.Device.ID && firemon.ManagementID(old.Device.Mgmt) != id.Device.ID {
+			continue
+		}
 		device := old.Device.Normalize()
-		if device.Mgmt != id.Device.Mgmt || device.Platform != id.Device.Platform || !old.PlanDigest.Valid() || !old.Baseline.Valid() {
+		if old.PlanID != key || device.Mgmt != id.Device.Mgmt || device.Platform != id.Device.Platform || !old.PlanDigest.Valid() || !old.Baseline.Valid() {
 			return apply.Record{}, false, fmt.Errorf("filestore: cannot establish the identity of execution %q", key)
 		}
 		if old.PlanDigest != id.PlanDigest || old.Baseline != id.Baseline {

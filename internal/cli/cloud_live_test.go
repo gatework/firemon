@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gatework/netops/bootstrap"
 	"github.com/gatework/netops/store/environment"
 
 	"github.com/gatework/firemon/adapter/aliyun"
@@ -154,7 +155,7 @@ func TestCloudLiveChangeRefreshesOfflineCLI(t *testing.T) {
 	if allowed.Default || allowed.Verdict != "allowed" || !slices.Equal(allowed.Matches, []string{liveCloudRuleID}) {
 		t.Fatalf("post-apply query: %+v", allowed)
 	}
-	dbPath, err := environment.Path(env["GATEWORK_DATA_HOME"], "default")
+	dbPath, err := environment.Path(bootstrap.VersionedDir(env["GATEWORK_DATA_HOME"]), "default")
 	if err != nil {
 		t.Fatal(err)
 	}

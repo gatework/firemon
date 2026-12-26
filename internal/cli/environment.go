@@ -104,7 +104,7 @@ func (o *options) loadEnvironment(ctx context.Context) (workflow.Loaded, bootstr
 	if err != nil {
 		return empty, p, err
 	}
-	found, _, err := filter.Select(configs.Inventory, sel)
+	found, _, err := filter.Select(configs.Inventory(), sel)
 	if err != nil {
 		return empty, p, &usageError{err}
 	}

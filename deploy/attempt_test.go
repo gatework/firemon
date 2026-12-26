@@ -135,6 +135,7 @@ func TestPersistedAttemptsReconcileOnlyOriginalWrite(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = a.Close() })
 	rec, err := a.Record(t.Context(), a.Plan, p.Document.Target().ID)
 	if err != nil || rec.Mode != apply.ModeDryRun || rec.Observed != p.Document.Expected() || rec.Sent() {
 		t.Fatal(rec, err)

@@ -27,7 +27,7 @@ func (o *options) openFirewallFleet(ctx context.Context, useTopology, primaryOnl
 	if err != nil {
 		return nil, nil, err
 	}
-	devices := configs.Inventory.All()
+	devices := configs.Inventory().All()
 	entries, err := o.fleetTopology(devices, useTopology, primaryOnly)
 	if err != nil {
 		return nil, nil, err

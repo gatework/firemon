@@ -6,14 +6,15 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
 	"github.com/gatework/netops/apply"
+	nboot "github.com/gatework/netops/bootstrap"
 	"github.com/gatework/netops/change"
 	ndevice "github.com/gatework/netops/device"
 	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/failure"
 	"github.com/gatework/netops/lease"
 	"github.com/gatework/netops/secret"
 	filelease "github.com/gatework/netops/store/lease"
@@ -336,11 +337,14 @@ func TestDeployer_RefreshAfterDeviceAcknowledgement(t *testing.T) {
 		return nil
 	}}
 	first, err := d.Deploy(t.Context(), req)
-	if err == nil || first.Persistence != deploy.Confirmed || first.Snapshot != deploy.Confirmed {
+	if !errors.Is(err, deploy.ErrUnconfirmedExecution) && failure.Primary(err) != failure.CodeStorage ||
+		first.Record.Status != apply.StatusUncertain || first.Record.Stage != apply.StageJournal ||
+		len(first.Record.Steps) != 1 || !first.Record.Steps[0].Acked ||
+		first.Persistence != deploy.Confirmed || first.Snapshot != deploy.Confirmed {
 		t.Fatalf("unreported checkpoint error or lost snapshot: %+v, %v", first, err)
 	}
 	next, err := d.Deploy(t.Context(), req)
-	if err != nil || !next.Previous || next.Snapshot != deploy.Confirmed || refreshed != 1 || dev.saves != 1 {
+	if !errors.Is(err, deploy.ErrUnconfirmedExecution) || !next.Previous || next.Snapshot != deploy.Confirmed || refreshed != 1 || dev.saves != 1 {
 		t.Fatalf("repeated data or missing snapshot: %+v, %v, %d refreshes, %d saves", next, err, refreshed, dev.saves)
 	}
 }
@@ -442,10 +446,11 @@ func TestDeployer_ReceiptsAcrossInvocations(t *testing.T) {
 			dir := t.TempDir()
 			guard := testGuard(t)
 			run := func() (deploy.Receipt, error) {
-				j, err := filestore.OpenExecutions(dir)
+				j, err := filestore.OpenExecutions(nboot.VersionedDir(dir))
 				if err != nil {
 					t.Fatal(err)
 				}
+				t.Cleanup(func() { _ = j.Close() })
 				d := deploy.New(dev.open, deploy.Options{Guard: guard, Writer: fixed(commands), Journal: j, Now: func() time.Time { return now }})
 				return d.Deploy(t.Context(), deploy.Request{Plan: plan, Device: labDevice, Review: review, Confirm: review.Digest(),
 					Publication: &deploy.Publication{Name: "edge", Snapshot: func(_ context.Context, fw *firemon.Firewall, raw string, at time.Time, persistence deploy.Phase) error {
@@ -692,6 +697,7 @@ func TestDeployer_RechecksBeforeCandidateSubmission(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(func() { _ = history.Close() })
 		if _, found, err := deploy.PreviousReview(t.Context(), history, p.Document); found || err != nil {
 			t.Fatalf("unsent candidate reported as a write: %t %v", found, err)
 		}
@@ -726,7 +732,7 @@ func TestDeployerChecksPolicyNamespace(t *testing.T) {
 	writer := fixed([]string{"set address web ip-netmask 192.0.2.20", "commit"})
 	d := deploy.New(open, deploy.Options{Writer: writer, Journal: &journal{}, Guard: testGuard(t)})
 	r, err := d.Deploy(t.Context(), approved(t, bp.Plan, target, writer))
-	if err == nil || !strings.Contains(err.Error(), "default virtual system") || r.Record.Sent() || len(s.writes) != 0 || s.saves != 0 {
+	if failure.Primary(err) != failure.CodeInvalid || r.Record.Stage != apply.StagePrecheck || r.Record.Sent() || len(s.writes) != 0 || s.saves != 0 {
 		t.Fatalf("non-default scope reached device changes: writes %d, saves %d, error %v", len(s.writes), s.saves, err)
 	}
 }

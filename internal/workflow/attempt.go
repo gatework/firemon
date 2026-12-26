@@ -58,6 +58,7 @@ func ShowAttempt(ctx context.Context, root, id string) (r AttemptResult, err err
 	if err != nil {
 		return r, err
 	}
+	defer at.Close()
 	files, err := store.OpenExisting(root)
 	if err != nil {
 		return r, err
@@ -123,6 +124,7 @@ func RunChange(ctx context.Context, root string, p *StoredPlan, source string, c
 	if err != nil {
 		return r, err
 	}
+	defer at.Close()
 	r.ID, r.Status = at.ID, "running"
 	files, err := store.OpenExisting(root)
 	if err != nil {
@@ -146,6 +148,7 @@ func RunChange(ctx context.Context, root string, p *StoredPlan, source string, c
 	if err != nil {
 		return r, err
 	}
+	defer global.Close()
 	h := &attemptHistory{Executions: global, at: at, files: files, result: &r, marker: pendingPath(p.Target.Mgmt)}
 	resultErr = h.run(ctx, p, confirm, connect, now)
 	return r, resultErr

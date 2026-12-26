@@ -8,12 +8,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gatework/expect/record"
 	"github.com/gatework/net-connector/connector"
-	"github.com/gatework/net-connector/driver"
+	"github.com/gatework/net-connector/terminal"
 	"github.com/gatework/net-connector/transport"
 	"github.com/gatework/net-connector/transport/ssh"
 	"github.com/gatework/net-connector/vendors"
+	"github.com/gatework/netops/store/recording"
 
 	nboot "github.com/gatework/netops/bootstrap"
 	"github.com/gatework/netops/change"
@@ -76,7 +76,7 @@ type Client struct {
 // SSHConfig contains the SSH settings accepted by the operator interface.
 type SSHConfig struct {
 	SSH                                      nboot.SSHSettings
-	Recorder                                 *record.Recorder
+	Recorder                                 terminal.Recorder
 	Host, Username, Password, EnablePassword string
 	IdentityFile, KeyPassphrase              string
 	Port                                     int
@@ -92,9 +92,10 @@ func (s *SSHConfig) SetRecorderFromEnv(environ map[string]string) error {
 	if s.Recorder != nil {
 		return nil
 	}
-	r, err := connector.RecorderFromEnv(environ)
+	root := (nboot.Env{Home: environ["HOME"], Environ: environ}).DataRoot()
+	r, err := (recording.Target{Root: root}).Recorder(environ)
 	if err == nil {
-		s.Recorder = r
+		s.Recorder = terminal.RecordWith(r)
 	}
 	return err
 }
@@ -132,7 +133,7 @@ func NewWithParser(vendor firemon.Vendor, host string, t transport.Dialer, creds
 	return newClient(vendor, host, t, creds, port, timeout, parse, nil)
 }
 
-func newClient(vendor firemon.Vendor, host string, t transport.Dialer, creds credential.Provider, port int, timeout time.Duration, parse ContextParser, recorder *record.Recorder) (*Client, error) {
+func newClient(vendor firemon.Vendor, host string, t transport.Dialer, creds credential.Provider, port int, timeout time.Duration, parse ContextParser, recorder terminal.Recorder) (*Client, error) {
 	dev, err := Target(vendor, host)
 	if err != nil {
 		return nil, err
@@ -244,9 +245,13 @@ func (c *Client) RunningConfigWithRole(ctx context.Context) (string, firemon.HAR
 	return text, observation.role, observation.at, errors.Join(err, observation.err)
 }
 
-type configSource interface {
-	Config(ctx context.Context) (string, error)
+type commandSource interface {
 	Show(ctx context.Context, command string) (string, error)
+}
+
+type configSource interface {
+	commandSource
+	Config(ctx context.Context) (string, error)
 }
 
 // readConfig supplies the same version-bearing configuration during collection,
@@ -256,6 +261,10 @@ func readConfig(ctx context.Context, s configSource, vendor firemon.Vendor) (str
 	if err != nil {
 		return "", err
 	}
+	return annotateVersion(ctx, s, vendor, text)
+}
+
+func annotateVersion(ctx context.Context, s commandSource, vendor firemon.Vendor, text string) (string, error) {
 	if vendor == firemon.VendorPaloAlto {
 		if info, err := s.Show(ctx, "show system info"); err == nil {
 			text = WithVersion(text, info)
@@ -371,16 +380,13 @@ func (s *session) Device() device.Device { return s.s.Device() }
 
 // Role observes the HA state on the same session that will write.
 func (s *session) Role(ctx context.Context) (firemon.HARole, error) {
-	state, err := latestLoginState(s.s)
-	if err != nil {
-		return firemon.HARoleUnknown, err
-	}
+	state := s.s.State()
 	if !state.Writable {
 		role := firemon.HARoleUnknown
-		if s.readRole != nil {
-			role = s.readRole(s.s.Prompt(), "")
+		if s.readRole != nil && s.readRole(s.s.Prompt(), "") == firemon.HARoleStandby {
+			role = firemon.HARoleStandby
 		}
-		return role, failure.New(failure.CodeUnsupported, "netconnector: deploy").Because("ha_" + state.Role)
+		return role, failure.New(failure.CodeUnsupported, "netconnector: deploy").Because("ha_not_writable")
 	}
 	observation := observeRole(ctx, s.s, s.roleCommand, s.readRole)
 	return observation.role, observation.err
@@ -399,14 +405,4 @@ func (s *session) CommitState() (bool, bool, bool) {
 // Readback returns the last configuration read on this connection.
 func (s *session) Readback() (*firemon.Firewall, string, time.Time) {
 	return s.firewall, s.raw, s.observedAt
-}
-
-func latestLoginState(s *connector.Session) (driver.LoginState, error) {
-	state := s.State()
-	// Keep the driver's login guard, and check the latest read's prompt for
-	// a member that subsequently lost its writable role.
-	if inspector, ok := driver.As[driver.LoginInspector](s.Driver()); state.Writable && ok {
-		return inspector.AfterLogin("", s.Prompt())
-	}
-	return state, nil
 }

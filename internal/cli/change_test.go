@@ -16,8 +16,10 @@ import (
 	"github.com/gatework/firemon/internal/workflow"
 	"github.com/gatework/firemon/planfile"
 	"github.com/gatework/netops/apply"
+	"github.com/gatework/netops/bootstrap"
 	"github.com/gatework/netops/change"
 	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/store"
 	"github.com/gatework/netops/store/journal"
 )
 
@@ -62,7 +64,10 @@ func TestChangeCLIRequiresReviewedPlanAndOriginalAttempt(t *testing.T) {
 	}
 	// A portable copy of a bound approval must not enter another environment's
 	// journal, even when the selection came from the process rather than a flag.
-	stored, err := workflow.LoadPlan(t.Context(), root, ref)
+	if _, err := workflow.LoadPlan(t.Context(), root, ref); err == nil {
+		t.Fatal("explicit journal wrote a plan into the legacy root")
+	}
+	stored, err := workflow.LoadPlan(t.Context(), bootstrap.VersionedDir(root), ref)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -169,7 +174,7 @@ func TestChangeImportsExactPortableApproval(t *testing.T) {
 	if code, _, diag = run("--apply", ref, "--plan-file", file, "--confirm", ref); code != 2 {
 		t.Fatal(code, diag)
 	}
-	entries, err := os.ReadDir(filepath.Join(root, "attempts"))
+	entries, err := os.ReadDir(filepath.Join(bootstrap.VersionedDir(root), "attempts"))
 	if !errors.Is(err, os.ErrNotExist) || len(entries) != 0 {
 		t.Fatal("unapproved input created an attempt", entries, err)
 	}
@@ -231,16 +236,17 @@ func TestChangeShowPhysicalRecovery(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			at, err := journal.StartAttempt(t.Context(), root, plan.Digest)
+			st, err := store.Open(bootstrap.VersionedDir(root))
 			if err != nil {
 				t.Fatal(err)
 			}
+			at, err := journal.StartAttempt(t.Context(), st.Root(), plan.Digest)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = at.Close() })
 			r := workflow.AttemptResult{Receipt: tc.receipt, ID: at.ID, Plan: plan.Digest, Operation: "apply", Status: "incomplete"}
-			data, err := json.Marshal(r)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(filepath.Join(root, "attempts", at.ID, "result.json"), data, 0600); err != nil {
+			if _, err := st.WriteJSON(t.Context(), filepath.Join("attempts", at.ID, "result.json"), r); err != nil {
 				t.Fatal(err)
 			}
 			code, out, diag := runEnv(t, env, "", "change", "--show", at.ID, "--journal", root)

@@ -77,7 +77,7 @@ func (a Archive) importDirectory(ctx context.Context, req ImportRequest, origin 
 	}
 	b := importBatch{
 		set: SnapshotSet{Environment: a.Environment, Origin: origin, ModelVersion: firemon.ModelVersion, Topology: yamlfile.File{IgnoreOwnershipRoutes: scope.IgnoreOwnershipRoutes, ExcludeRouteOwnership: scope.ExcludeRouteOwnership}},
-		manifest: manifest{Manifest: snapshot.Manifest{Schema: 1, Environment: a.Environment, Kind: "configuration"}, Interpretation: &interpretation{
+		manifest: manifest{Manifest: snapshot.Manifest{Schema: snapshot.Schema, Environment: a.Environment, Kind: "configuration"}, Interpretation: &interpretation{
 			Version: 1, ModelVersion: firemon.ModelVersion, Origin: origin, IgnoreOwnershipRoutes: scope.IgnoreOwnershipRoutes, ExcludeRouteOwnership: scope.ExcludeRouteOwnership}},
 	}
 	if origin == "import" {

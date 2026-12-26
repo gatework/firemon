@@ -54,6 +54,7 @@ func TestExecutions_ReadsSentCommandJournals(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			t.Cleanup(func() { _ = log.Close() })
 			old := id
 			old.PlanID = tc.key
 			if tc.alias {
@@ -71,10 +72,43 @@ func TestExecutions_ReadsSentCommandJournals(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			t.Cleanup(func() { _ = j.Close() })
 			got, found, err := j.Receipt(t.Context(), id)
 			if found == tc.other || !found && err != nil || found && (!errors.Is(err, deploy.ErrUnconfirmedExecution) || !got.Previous || !got.Record.Sent() || got.Record.Status != apply.StatusUncertain || got.Record.Identity.PlanID != tc.key) {
 				t.Fatalf("historical record %+v, found %t, %v", got, found, err)
 			}
 		})
+	}
+}
+
+// A previous CLI may have used JSON for a batch even when the current
+// deployment history is SQLite. A missing database is not proof of no write.
+func TestExecutions_ReadsPriorJSONBatch(t *testing.T) {
+	t.Parallel()
+	ctx, dir := t.Context(), t.TempDir()
+	id := apply.Identity{
+		PlanID: "firemon-current", PlanDigest: evidence.DigestString("command"), Baseline: evidence.DigestString("baseline"),
+		Device: device.Device{ID: "192.0.2.5", Mgmt: netip.MustParseAddr("192.0.2.5"), Platform: "hillstone"},
+	}
+	batch, err := store.NewBatch(dir, time.Unix(0, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy := id
+	legacy.PlanID = "firemon-" + string(id.PlanDigest)[:16]
+	legacy.Device.ID = "old-inventory-name"
+	r := apply.Record{Identity: legacy, Status: apply.StatusUncertain, Acked: 1}
+	key := "executions/" + store.Name(legacy.PlanID) + "/" + store.Name(legacy.Device.ID) + ".json"
+	if _, err := batch.WriteJSON(ctx, key, r); err != nil {
+		t.Fatal(err)
+	}
+	j, err := filestore.OpenExecutions(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.Close()
+	got, found, err := j.Receipt(ctx, id)
+	if !found || !errors.Is(err, deploy.ErrUnconfirmedExecution) || !got.Previous || !got.Record.Sent() {
+		t.Fatalf("prior JSON batch ignored: found %t, err %v", found, err)
 	}
 }

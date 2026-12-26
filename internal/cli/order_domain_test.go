@@ -128,6 +128,7 @@ func TestOrderRequiresPersistenceDespiteMatchingRunningPolicy(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			t.Cleanup(func() { _ = journal.Close() })
 			store, err := bootstrap.OpenSnapshots(filepath.Join(root, "observations"))
 			if err != nil {
 				t.Fatal(err)

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/gatework/netops/bootstrap"
 	"github.com/gatework/netops/store/environment"
 )
 
@@ -85,7 +86,7 @@ func TestCloudOperatorLifecycle(t *testing.T) {
 	if !strings.Contains(shown, plan.Result.Digest) {
 		t.Fatalf("external journal reference: %s", shown)
 	}
-	dbPath, err := environment.Path(env["GATEWORK_DATA_HOME"], "branch-lab")
+	dbPath, err := environment.Path(bootstrap.VersionedDir(env["GATEWORK_DATA_HOME"]), "branch-lab")
 	if err != nil {
 		t.Fatal(err)
 	}

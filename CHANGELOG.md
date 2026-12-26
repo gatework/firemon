@@ -4,6 +4,12 @@ All notable changes are documented here, following [Keep a Changelog](https://ke
 
 ## [Unreleased]
 
+## v0.26.0（2026-12-26）
+
+- 对接新版连接器的会话和身份校验，使用 netops v1 的计划、快照与执行回执。升级前用旧版本处理在途执行，保留原数据及读取工具，重新采集并审批新计划。
+- 配置普通诊断只保留行号和原因。显式请求完整解析结果可能包含敏感的设备配置。
+- 显式 --journal 和 EXPECT_RECORD_DIR 传原始私有根，CLI 自动追加 v1。Go 端使用 Inventory()、terminal.Recorder，并关闭 OpenExecutions 返回的句柄。
+
 ## v0.25.0（2026-12-25）
 
 - 使用 `github.com/gatework/netops/set` 处理端口和网络地址。`AddressSet.Ranges`、`traffic.FormatRange` 与 `design.Naming.Address` 改用 `ipset.Range`。端口集合请用 `Equal` 比较。

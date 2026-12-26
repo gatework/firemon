@@ -91,6 +91,11 @@ type Reconciliation struct {
 // physical device. Candidate commands buffered locally are counted as
 // skipped until the driver is about to submit the batch.
 func (r Receipt) MayHaveWritten() bool {
+	// A verification carries the original persistence phase for reporting.
+	// Its observation is evidence of a read, even after an earlier save.
+	if r.Record.Mode == apply.ModeDryRun && r.Writes == Skipped && !r.Record.Sent() {
+		return false
+	}
 	if r.Record.Status == apply.StatusVerified || r.Record.Observed != "" ||
 		r.Persistence == Pending || r.Persistence == Confirmed || r.Persistence == Unconfirmed {
 		return true
@@ -227,6 +232,16 @@ type progress struct {
 func (p *progress) Write(ctx context.Context, record apply.Record) error {
 	r := p.receipt
 	r.Record = record
+	if p.session == nil {
+		// Planning and settlement surround the session lifetime. Neither can
+		// query session state, and both must retain the native attempt ID.
+		// Publish the settled receipt only once its command journal is
+		// durable. Finalize handles either failure as a journal failure.
+		if err := p.journal.Write(ctx, record); err != nil {
+			return err
+		}
+		return p.store.SaveReceipt(ctx, *r)
+	}
 	candidate, attempted, committed := p.session.CommitState()
 	r.CandidateBatch = candidate
 	switch {
@@ -256,6 +271,14 @@ func (p *progress) Write(ctx context.Context, record apply.Record) error {
 	case record.Stage == apply.StageVerify:
 		r.Readback = Unconfirmed
 	}
+	// The device will only receive this command after Write returns nil.
+	// Persist both journals before invalidating a previously observed snapshot.
+	if err := p.store.SaveReceipt(ctx, *r); err != nil {
+		return err
+	}
+	if err := p.journal.Write(ctx, record); err != nil {
+		return err
+	}
 	if !p.begun && p.publication != nil && r.Writes == Pending && record.Pending != nil && record.Status == apply.StatusExecuting {
 		p.begun = true
 		if p.publication.Snapshot != nil {
@@ -274,12 +297,7 @@ func (p *progress) Write(ctx context.Context, record apply.Record) error {
 			}
 		}
 	}
-	// Persist the replay guard before acknowledging an intent or an
-	// acknowledgement to the executor. Either journal failure stops writes.
-	if err := p.store.SaveReceipt(ctx, *r); err != nil {
-		return err
-	}
-	return p.journal.Write(ctx, record)
+	return nil
 }
 
 // Before journaling the intent to submit the local batch, recheck the running
@@ -330,32 +348,30 @@ func (p *progress) save(ctx context.Context, target device.Device, requireActive
 		return nil // The driver already confirmed the candidate commit.
 	}
 	if err := ctx.Err(); err != nil {
-		r.Record.Status, r.Record.Stage, r.Record.Failure = apply.StatusUncertain, "save", failure.CodeUnconfirmed
 		return err
 	}
 	// A member can lose its active role while commands run. A verified
 	// readback still describes the running state, but does not authorize save.
 	if err := p.active(ctx, target, requireActive); err != nil {
-		r.Record.Status, r.Record.Stage, r.Record.Failure = apply.StatusUncertain, "save", failure.CodeUnconfirmed
-		return fmt.Errorf("deploy: checking the target before save: %w", err)
+		return failure.Wrap(failure.CodeUnconfirmed, "deploy: checking the target before save", err)
 	}
 	r.Persistence = Pending
 	if err := p.store.SaveReceipt(ctx, *r); err != nil {
 		r.Persistence = Failed
-		r.Record.Status, r.Record.Stage, r.Record.Failure = apply.StatusUncertain, "save", failure.CodeStorage
+		return failure.Wrap(failure.CodeStorage, "deploy: persisting save intent", err)
+	}
+	if err := ctx.Err(); err != nil {
+		r.Persistence = Skipped
 		return err
 	}
 	if err := p.session.Save(ctx); err != nil {
 		r.Persistence = Unconfirmed
-		r.Record.Status, r.Record.Stage, r.Record.Failure = apply.StatusUncertain, "save", failure.CodeUnconfirmed
-		return fmt.Errorf("deploy: persisting the running configuration: %w", err)
+		return failure.Wrap(failure.CodeUnconfirmed, "deploy: persisting the running configuration", err)
 	}
 	r.Persistence = Confirmed
-	// The device has acknowledged saving. Record that distinct fact even if
-	// cancellation or loss of the connection precedes final settlement.
-	pctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), apply.DefaultPersistTimeout)
-	defer cancel()
-	return p.store.SaveReceipt(pctx, *r)
+	// Attempt.Save now journals this receipt and the acknowledgement
+	// together, before final settlement and independently of cancellation.
+	return nil
 }
 
 func (p *progress) publish(ctx context.Context, persistence Phase) error {
