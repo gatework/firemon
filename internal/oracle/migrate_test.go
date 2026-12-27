@@ -22,7 +22,7 @@ import (
 // could take part in it translated exactly, the target must decide the
 // same action: the migrated policy behaves as the source, first match
 // included.
-func migrateLoop(d device) (compared, explained int, failures []string) {
+func migrateLoop(d device, counts corpusCounts) (compared, explained int, failures []string) {
 	src := d.fw.Config()
 	to := firemon.VendorPaloAlto
 	if src.Vendor == firemon.VendorPaloAlto {
@@ -40,13 +40,13 @@ func migrateLoop(d device) (compared, explained int, failures []string) {
 	if err != nil {
 		return compared, explained, append(failures, err.Error())
 	}
-	script, err := p.Render(res.Plan)
-	if err != nil {
-		return compared, explained, append(failures, err.Error())
-	}
+	script := res.Script
 	text := strings.Join(script.Commands, "\n") + "\n"
 	if to == firemon.VendorPaloAlto {
-		text = panApply("", script.Commands)
+		text, err = panApply("", script.Commands)
+		if err != nil {
+			return compared, explained, append(failures, err.Error())
+		}
 	}
 	backCfg, err := p.Parse(text)
 	if err != nil {
@@ -56,16 +56,12 @@ func migrateLoop(d device) (compared, explained int, failures []string) {
 	if err != nil {
 		return compared, explained, append(failures, err.Error())
 	}
-	exact := map[string]bool{}    // source rule IDs translated exactly
-	origin := map[string]string{} // target rule ID -> source rule ID
-	for _, it := range res.Items {
-		if it.Kind != migrate.ItemKindRule && it.Kind != migrate.ItemKindDefault {
-			continue
-		}
-		exact[it.Source] = it.Fidelity == migrate.FidelityExact
-		for _, id := range it.Target {
-			origin[id] = it.Source
-		}
+	if res.ReadbackFingerprint != back.Fingerprint() {
+		return 0, 0, []string{"migration command replay changed the readback fingerprint"}
+	}
+	trace, err := ruleTrace(d.fw.Rules(), res.Items)
+	if err != nil {
+		return 0, 0, []string{err.Error()}
 	}
 	zones := zoneNames(d.fw)
 	for _, r := range d.fw.Rules() {
@@ -73,8 +69,10 @@ func migrateLoop(d device) (compared, explained int, failures []string) {
 			continue
 		}
 		for _, pkt := range boundaryPackets(r, zones) {
+			counts["candidates"]++
 			vs := oracle.Decide(d.fw, pkt, at)
 			if !vs.Settled() {
+				counts["source_indeterminate"]++
 				continue
 			}
 			vt := oracle.Decide(back, pkt, at)
@@ -85,25 +83,34 @@ func migrateLoop(d device) (compared, explained int, failures []string) {
 			// A deny is never weakened: what a source deny rule blocks the
 			// target does not permit, whatever the fidelity of the rules.
 			if denied := vs.Rule != nil && vs.Action() == firemon.ActionDeny; denied && vt.Action() == firemon.ActionPermit &&
-				!slices.Contains(res.DisabledDenies, ruleID(vs.Rule)) {
+				!(trace.byRule[vs.Rule].Fidelity == migrate.FidelityUntranslatable && slices.Contains(res.DisabledDenies, ruleID(vs.Rule))) {
 				failures = append(failures, fmt.Sprintf("packet %v: denied by source rule %s, permitted on the target by %s (from %s)",
-					pkt, name(vs.Rule), name(vt.Rule), origin[ruleID(vt.Rule)]))
+					pkt, name(vs.Rule), name(vt.Rule), trace.origin[ruleID(vt.Rule)].Source))
 				continue
 			}
-			if why := explain(d.fw, pkt, vs, vt, exact, origin); why != "" {
+			if vs.Action() == firemon.ActionDeny && vt.Settled() && vt.Action() == firemon.ActionPermit {
+				counts["denied_to_permit_review"]++
+				if !res.NeedsReview() {
+					failures = append(failures, "changed denial without review")
+					continue
+				}
+			}
+			if why := trace.explain(d.fw, pkt, vs, vt); why != "" {
+				counts[why]++
 				explained++
 				continue
 			}
 			if len(failures) < 10 {
 				failures = append(failures, fmt.Sprintf("packet %v: source %s %s, target %s (from %s) %s settled %v",
-					pkt, name(vs.Rule), vs.Action(), name(vt.Rule), origin[ruleID(vt.Rule)], vt.Action(), vt.Settled()))
+					pkt, name(vs.Rule), vs.Action(), name(vt.Rule), trace.origin[ruleID(vt.Rule)].Source, vt.Action(), vt.Settled()))
 			}
 		}
 	}
 	natExact := map[string]bool{}
 	for _, it := range res.Items {
 		if it.Kind == migrate.ItemKindNAT {
-			natExact[it.Source] = it.Fidelity == migrate.FidelityExact
+			prior, seen := natExact[it.Source]
+			natExact[it.Source] = (!seen || prior) && it.Fidelity == migrate.FidelityExact
 		}
 	}
 	failures = append(failures, natAgrees(d.fw, back, natExact)...)
@@ -148,40 +155,87 @@ func natAgrees(src, dst *firemon.Firewall, exact map[string]bool) []string {
 	}
 	for _, m := range src.StaticMappings() {
 		if m.Enabled() {
-			check(m.Spec().ID, m.Real())
+			id := m.Spec().ID
+			if !m.Spec().InboundOnly {
+				id = "static " + id
+			}
+			check(id, m.Real())
 		}
 	}
 	return failures
 }
 
-// explain returns why a differing decision is expected: a rule that takes
-// part in either decision, or one above that may match the packet, was
-// not translated exactly.
-func explain(src *firemon.Firewall, p oracle.Packet, vs, vt oracle.Verdict, exact map[string]bool, origin map[string]string) string {
-	if vs.Rule != nil && !exact[vs.Rule.ID()] {
-		return "source rule not exact"
+// Source identifiers can repeat. Bind each decision by its actual position
+// and map the emitted target IDs back to that particular source item.
+type translationTrace struct {
+	byRule   map[*firemon.SecurityRule]migrate.Item
+	origin   map[string]migrate.Item
+	defaults map[string]migrate.Item
+}
+
+func ruleTrace(rules []*firemon.SecurityRule, items []migrate.Item) (translationTrace, error) {
+	tr := translationTrace{byRule: make(map[*firemon.SecurityRule]migrate.Item), origin: make(map[string]migrate.Item), defaults: make(map[string]migrate.Item)}
+	n := 0
+	for _, it := range items {
+		if it.Kind != migrate.ItemKindRule && it.Kind != migrate.ItemKindDefault {
+			continue
+		}
+		if it.Kind == migrate.ItemKindRule {
+			if n >= len(rules) || rules[n].ID() != it.Source {
+				return tr, fmt.Errorf("source order diverged at %d", n)
+			}
+			tr.byRule[rules[n]] = it
+			n++
+		} else {
+			tr.defaults[it.Source] = it
+		}
+		for _, id := range it.Target {
+			if _, present := tr.origin[id]; present {
+				return tr, fmt.Errorf("target has multiple origins at %d", n)
+			}
+			tr.origin[id] = it
+		}
+	}
+	if n != len(rules) {
+		return tr, fmt.Errorf("accounted for %d of %d source rules", n, len(rules))
+	}
+	return tr, nil
+}
+
+func (tr translationTrace) explain(src *firemon.Firewall, p oracle.Packet, vs, vt oracle.Verdict) string {
+	if vs.Rule != nil && tr.byRule[vs.Rule].Fidelity != migrate.FidelityExact {
+		return "source_not_exact"
+	}
+	if vs.Rule == nil {
+		scope := firemon.ZoneScopeInter
+		if p.From == p.To {
+			scope = firemon.ZoneScopeIntra
+		}
+		if it, ok := tr.defaults[scope.String()]; ok && it.Fidelity != migrate.FidelityExact {
+			return "default_not_exact"
+		}
 	}
 	if vt.Rule != nil {
-		o, ok := origin[vt.Rule.ID()]
-		if !ok || !exact[o] {
-			return "target rule from a rule not exact"
+		if it, ok := tr.origin[vt.Rule.ID()]; ok && it.Fidelity != migrate.FidelityExact {
+			return "target_not_exact"
 		}
 	}
 	for _, r := range vt.Possible {
-		if o, ok := origin[r.ID()]; !ok || !exact[o] {
-			return "possible target rule not exact"
+		if it, ok := tr.origin[r.ID()]; ok && it.Fidelity != migrate.FidelityExact {
+			return "possible_not_exact"
 		}
 	}
 	svc := p.Service()
 	for _, r := range src.Rules() {
-		if vs.Rule != nil && r.RuleNumber() >= vs.Rule.RuleNumber() {
+		if r == vs.Rule {
 			break
 		}
-		if !exact[r.ID()] && !r.Ignored() {
-			b := r.Bound()
-			if b.Src.Contains(p.Src) && b.Dst.Contains(p.Dst) && b.Service.ContainsSet(svc) {
-				return "a rule above, not exact, may match"
-			}
+		if tr.byRule[r].Fidelity == migrate.FidelityExact || r.Ignored() || !r.Applies(p.From, p.To) || r.InactiveAt(at) {
+			continue
+		}
+		b := r.Bound()
+		if b.Src.Contains(p.Src) && b.Dst.Contains(p.Dst) && b.Service.ContainsSet(svc) {
+			return "earlier_not_exact"
 		}
 	}
 	return ""
@@ -199,7 +253,15 @@ func ruleID(r *firemon.SecurityRule) string {
 func TestMigrateLoop_Corpus(t *testing.T) {
 	t.Parallel()
 	checkCorpus(t, func(d device, c corpusCounts) bool {
-		same, explained, failures := migrateLoop(d)
+		if d.scoped {
+			c["unsupported_scope"]++
+			return true
+		}
+		same, explained, failures := migrateLoop(d, c)
+		if same+explained == 0 {
+			c["uncovered"]++
+		}
+		c["mismatches"] += len(failures)
 		c["same"] += same
 		c["explained"] += explained
 		return len(failures) == 0
@@ -215,7 +277,7 @@ func TestMigrateLoop_Fixtures(t *testing.T) {
 		if !ok {
 			t.Fatal("fixture not recognised")
 		}
-		compared, explained, failures := migrateLoop(d)
+		compared, explained, failures := migrateLoop(d, corpusCounts{})
 		t.Logf("same=%d explained=%d", compared, explained)
 		for _, f := range failures {
 			t.Error(f)
@@ -223,5 +285,23 @@ func TestMigrateLoop_Fixtures(t *testing.T) {
 		if compared == 0 {
 			t.Error("nothing compared")
 		}
+	}
+}
+
+func TestRuleTraceDuplicateIDs(t *testing.T) {
+	t.Parallel()
+	a, b := &firemon.SecurityRule{}, &firemon.SecurityRule{}
+	items := []migrate.Item{
+		{Kind: migrate.ItemKindRule, Fidelity: migrate.FidelityApproximate, Target: []string{"first"}},
+		{Kind: migrate.ItemKindRule, Fidelity: migrate.FidelityExact, Target: []string{"second"}},
+	}
+	rules := []*firemon.SecurityRule{a, b}
+	tr, err := ruleTrace(rules, items)
+	if err != nil || tr.byRule[a].Fidelity != migrate.FidelityApproximate || tr.byRule[b].Fidelity != migrate.FidelityExact {
+		t.Fatal("duplicate source IDs collapsed")
+	}
+	items[1].Target = items[0].Target
+	if _, err := ruleTrace(rules, items); err == nil {
+		t.Fatal("ambiguous target accepted")
 	}
 }

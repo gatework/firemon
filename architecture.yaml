@@ -31,10 +31,20 @@ declared:
   - ./internal/bootstrap
   - ./internal/workflow
   - ./internal/oracle
+  - ./internal/corpus
+  - ./tools/corpus
   - ./internal/cli
   - ./cmd/firemon
 
 rules:
+  - name: private corpus discovery stays independent of the production parser
+    packages: [./internal/corpus]
+    deny: [./...]
+
+  - name: offline corpus replay consumes test inputs and read-only models
+    packages: [./tools/corpus]
+    only_local: [., ./internal/corpus, ./platform]
+
   - name: domain packages stay free of I/O
     packages: [., ./traffic, ./query, ./design, ./deploy, ./audit, ./hits, ./converge, ./health, ./migrate, ./inventory, ./intake, ./access, ./catalog, ./vendors/..., ./platform, ./planfile]
     deny: [os, os/exec, io/fs, net, net/http, database/sql, path/filepath, syscall,

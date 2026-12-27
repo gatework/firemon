@@ -137,10 +137,12 @@ func (tr *translator) networkInterface(i firemon.Interface) {
 	if i.VirtualRouter != "" {
 		out.VirtualRouter = tr.vr(i.VirtualRouter)
 	}
-	tr.out.Interfaces = append(tr.out.Interfaces, out)
-	if len(out.Addresses) > 0 || out.VirtualRouter != "" || out.Zone != "" || out.Description != "" {
-		tr.changes.network = append(tr.changes.network, design.AddInterface{Interface: out})
+	if len(out.Addresses) == 0 && out.VirtualRouter == "" && out.Zone == "" && out.Description == "" {
+		tr.item(ItemKindInterface, i.Name, FidelityUntranslatable, "no translatable interface attributes; verify the physical port separately")
+		return
 	}
+	tr.out.Interfaces = append(tr.out.Interfaces, out)
+	tr.changes.network = append(tr.changes.network, design.AddInterface{Interface: out})
 	f, reason := FidelityExact, ""
 	if _, ok := tr.m.Interfaces[i.Name]; !ok {
 		f, reason = FidelityApproximate, "name kept: map it to the target port"

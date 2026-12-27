@@ -104,3 +104,32 @@ func TestReadbackChecksPolicyNamespaceAndObjectMetadata(t *testing.T) {
 		})
 	}
 }
+
+func TestReadbackListsEachDifference(t *testing.T) {
+	t.Parallel()
+	source, err := platform(t, firemon.VendorHillstone).Parse("address \"server\"\n  ip 192.0.2.10/32\nexit\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	target, err := platform(t, firemon.VendorPaloAlto).MigrationTarget()
+	if err != nil {
+		t.Fatal(err)
+	}
+	parse := target.Parse
+	target.Parse = func(text string) (*firemon.Config, error) {
+		cfg, err := parse(text)
+		if err != nil {
+			return nil, err
+		}
+		cfg.Addresses[0].Description = "altered"
+		cfg.Addresses = append(cfg.Addresses, firemon.Address{Name: "spurious", Entries: []firemon.AddressEntry{firemon.HostEntry(netip.MustParseAddr("192.0.2.77"))}})
+		return cfg, nil
+	}
+	result, err := migrate.Translate(source, migrate.Mapping{}, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.NeedsReview() || !containsReview(result, migrate.ReviewReadback, "server") || !containsReview(result, migrate.ReviewReadback, "spurious") || !strings.Contains(result.ReadbackIssue, "2 records") {
+		t.Fatalf("expected both details plus summary, got %+v / %s", result.ReviewIssues, result.ReadbackIssue)
+	}
+}

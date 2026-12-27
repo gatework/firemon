@@ -1,8 +1,8 @@
 // Package oracle decides single packets the way a firewall does, by
 // reading the security rules from the top and stopping at the first that
-// matches. It shares no code with the query engine, which evaluates whole
-// regions of traffic by splitting them: tests compare the two on boundary
-// packets of every rule to prove the engine's first-match decisions.
+// matches. This walk is independent of the query engine's region splitting.
+// Both use the same compiled rules, schedule data and traffic sets. Agreement
+// checks first-match evaluation on the sampled packets only.
 //
 // Application-default rules may match a packet on their standard ports.
 // An application rule with an unrestricted service may match on any port.

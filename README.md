@@ -301,12 +301,15 @@ The first active match in device order decides, including denies. An unresolved 
 make build                                  # build the local bin/firemon executable
 make check                                  # the full gate (STANDARD.md MOD-5)
 make fuzz                                   # fuzz the algebra and both parsers
-FIREMON_CORPUS=/path/to/backups make corpus # parse and prove on private configurations, aggregate output only
+FIREMON_CORPUS=/path/to/backups make corpus # offline checks, aggregate output only
+FIREMON_CORPUS_LIST=/path/to/batches.json make corpus-json >report.json
 ```
 
 Set `FIREMON_BIN` on `make build` to choose the build destination. With `FIREMON_CORPUS` set, `make corpus FIREMON_BIN=bin/firemon-candidate` tests that exact executable and checks its digest after replay. Omitting `FIREMON_BIN` builds a temporary CLI for the run.
 
-Test layers: unit and golden tests use synthetic fixtures under `testdata/`; the corpus tests run only when `FIREMON_CORPUS` is set; nothing in the test suite connects to a device. `internal/oracle` decides single packets by reading the rules top down, independently of the query engine, and `make corpus` proves the core algorithms on every configuration with it: the engine's first-match decisions on the boundary packets of every rule, designs that permit exactly the request and read back as predicted, cleanups that keep every decision and roll back exactly, and migrations that decide like the source.
+Keep backups outside the repository. Use either one directory or a JSON array of absolute backup directory paths, in chronological order. The [offline validation guide](docs/corpus.md) explains sampling, per-stage coverage, failure and review counts, JSON output and interpretation limits.
+
+The packet oracle reads compiled rules in order independently of the query engine. The parser and compiled model are shared. Synthetic cases supply independent expected tuples and actions. Replay checks the approved forward and rollback scripts on supported configurations. A passing check can include a rejected change or a migration requiring human review. Only site evidence can establish actual forwarding and device commit behavior.
 
 ## 工具运行设置
 

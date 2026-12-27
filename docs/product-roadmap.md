@@ -38,6 +38,17 @@ FireMon Policy Planner 的访问申请工作流贯穿规则设计、实施和验
 
 AlgoSec Firewall Analyzer 的多设备模拟先追踪路由和 NAT，再在各设备上检查实际到达的流量。FireFlow 在实施后按原访问申请复核。对应到本项目，产品验收应贯穿公网映射、逐跳 ACL、变更后重查三个环节，且能将三者还原到同一条申请。[AlgoSec 流量模拟](https://techdocs.algosec.com/en/asms/a32.60/asms-help/content/afa-ug/running-traffic-simulation.htm) · [FireFlow 变更验证](https://techdocs.algosec.com/en/asms/a33.10/asms-help/content/ff-ug/working-with-traffic-change.htm)
 
+### 模型 21 后续验收与分期差距
+
+第一阶段使用[离线交叉验证](corpus.md)核对静态语义、迁移差异、独立首条命中和审批工件。现有回放按声明的配置建模。以下以厂商公开能力作为产品设计参照，尚无同一批配置在不同产品上的实测精度对比。
+
+| 阶段 | 可复用基础与需要补齐的能力 | 依赖与验收标准 |
+|---|---|---|
+| 二，拓扑与业务变化 | 已有多跳查询和逐设备 NAT，可参考 [AlgoSec 的路径模拟](https://www.algosec.com/products/firewall-analyzer) 和 [Tufin 的变更复核](https://www.tufin.com/tufin-orchestration-suite/securechange)。补齐跨批次意图对照和候选路径的运行证据 | 从同一申请、入口、设备身份及时间关联路由、HA 和规则快照。改变一条上游路由或映射，即使规则数量相同也能解释受影响的申请。缺少上下文时列出缺口 |
+| 三，生命周期 | 已有策略使用量、清理建议及审批文件。补充责任人、业务用途、审批单、失效日期和再认证历史，参考 [FireMon 的工单流程](https://docs.firemon.com/enterprise/Content/PLANNER/About_Policy_Planner.htm) | 同名规则在不同设备、视图和序位可独立复核。重命名与替换不能错绑旧审批，证据窗口不足的零命中不触发删除 |
+| 四，持续合规 | 在单次审计之上，建立安全区域访问矩阵、例外有效期与整改追踪，参考 [Tufin 的分区与规则复核](https://www.tufin.com/tufin-orchestration-suite/securetrack) | 基于阶段二的路径和阶段三的责任归属。分别用授权、越界、过期例外与证据不全的合成申请验收，并关联整改前后的证据 |
+| 五，运行验证与 AI 辅助 | 将历史流量观测与申请、方案和回读结果关联，保留逐跳解释与可复核来源 | 同一配置版本的已知允许与拒绝案例能独立比较。身份、时间、路径或服务不一致时拒绝据此确认。AI 默认严格判定，保留独立授权与人工执行边界 |
+
 ## 模型 19 的验收重点
 
 新增验收包括月度与跨时区时段、设备 DNS 证据绑定、应用成员逐跳一致性、分段审批及跨日志根恢复。详见[分段与复核决策](adr/0023-verified-scopes.md)。
