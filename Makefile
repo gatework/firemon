@@ -5,6 +5,9 @@ include standard.mk
 
 CHECK_EXTRA += fuzz pilot
 build: FIREMON_BIN ?= $(CURDIR)/bin/firemon
+# GNU Make 3.81 loses the implicit export after the target-specific default.
+# Both corpus targets must pass the selected CLI through to the replay tool.
+export FIREMON_BIN
 
 build:
 	$(GO) build -o "$(FIREMON_BIN)" ./cmd/firemon
