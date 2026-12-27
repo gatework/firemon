@@ -208,7 +208,7 @@ func premisesShort(premises []access.Premise) string {
 
 // flowServiceText writes a service, protocol numbers as ip/N.
 func flowServiceText(f access.Flow) string {
-	service := strings.TrimPrefix(protocolNumbers("x -> x "+f.Service), "x -> x ")
+	service := explicitProtocols(f.Service)
 	if f.ExplicitApplications {
 		apps := "应用 " + strings.Join(f.Applications, "、")
 		if f.Service == "any" {

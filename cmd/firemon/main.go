@@ -1,15 +1,11 @@
 // Command firemon queries, designs and deploys firewall policy for
-// Hillstone and PAN-OS devices.
+// Hillstone, PAN-OS and Alibaba Cloud Firewall.
 package main
 
 import (
 	"context"
 	"os"
-	"strings"
-
 	"time"
-
-	"github.com/spf13/cobra"
 
 	"golang.org/x/term"
 
@@ -20,7 +16,7 @@ import (
 )
 
 func main() {
-	os.Exit(ncli.RunAppProcess("firemon", cli.StartupCommands, bindStartupSchema, func(ctx context.Context) int {
+	os.Exit(ncli.RunAppProcess("firemon", cli.StartupCommands, cli.BindResultSchema, func(ctx context.Context) int {
 		env := bootstrap.Environ(os.Environ())
 		return cli.Run(ctx, os.Args[1:], cli.Deps{
 			Program: os.Args[0], Interactive: term.IsTerminal(int(os.Stdin.Fd())),
@@ -28,9 +24,4 @@ func main() {
 			Stdin: os.Stdin, Stdout: os.Stdout, Stderr: os.Stderr, Now: time.Now,
 		})
 	}))
-}
-
-func bindStartupSchema(cmd *cobra.Command) {
-	path := strings.TrimPrefix(strings.ReplaceAll(cmd.CommandPath(), " ", "."), "firemon.")
-	ncli.SetResultSchema(cmd, cli.ResultSchema(path))
 }

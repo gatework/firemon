@@ -78,6 +78,9 @@ func (r *recipe) Validate() error {
 		return fmt.Errorf("%w: incomplete segment", ErrReview)
 	}
 	s := r.Source
+	if r.Binding != nil && s != (Source{}) {
+		return fmt.Errorf("%w: binding and configuration source are mutually exclusive", ErrReview)
+	}
 	if (s.Environment == "") != (s.Member == "") || (s.View != "" && s.Environment == "") || (s.Environment != "" && s.Snapshot != "") {
 		return fmt.Errorf("%w: inconsistent configuration source", ErrReview)
 	}

@@ -90,6 +90,9 @@ type Book struct {
 
 // Protection records the provider's evidence of traffic protection.
 type Protection struct {
+	// ParentID binds a NAT proxy to its gateway, a CEN firewall to its
+	// group, or a diversion policy to its transit firewall.
+	ParentID   string `json:"parent_id,omitempty"`
 	ResourceID string `json:"resource_id,omitempty"`
 	Address    string `json:"address,omitempty"`
 	Region     string `json:"region,omitempty"`

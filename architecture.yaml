@@ -106,7 +106,12 @@ rules:
 
   - name: vendors own device syntax and depend only on the domain
     packages: [./vendors/...]
+    except: [./vendors/aliyuncloudfw]
     only_local: [., ./traffic, ./design, ./hits]
+
+  - name: cloud ACLs use the domain and share the operator intent grammar
+    packages: [./vendors/aliyuncloudfw]
+    only_local: [., ./traffic, ./intake]
 
   - name: the operator projects native commands
     packages: [./operator]

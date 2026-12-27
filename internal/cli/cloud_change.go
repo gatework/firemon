@@ -14,7 +14,6 @@ import (
 
 	"github.com/gatework/netops/v2/store/disk"
 
-	"github.com/gatework/firemon/intake"
 	"github.com/gatework/firemon/internal/workflow"
 	cloud "github.com/gatework/firemon/vendors/aliyuncloudfw"
 )
@@ -287,17 +286,10 @@ func cloudScopeFlags(cmd *cobra.Command) bool {
 }
 
 func (o *options) issueCloudPlan(cmd *cobra.Command) error {
-	src, dst, svc := stringFlag(cmd, "src"), stringFlag(cmd, "dst"), stringFlag(cmd, "service")
-	in, err := intake.Parse(src, dst, svc, intake.Options{})
+	_, i, err := cloudAccessInput(cmd)
 	if err != nil {
-		return &usageError{err}
+		return err
 	}
-	if len(in.Applications)+len(in.DstDomains) > 0 {
-		return &usageError{errors.New("云策略设计需要 IP 地址和协议端口")}
-	}
-	explicit, _ := cmd.Flags().GetBool("require-explicit")
-	override, _ := cmd.Flags().GetBool("override-deny")
-	i := cloud.Intent{Source: in.Src.String(), Destination: in.Dst.String(), Service: in.Service.String(), Action: "accept", OverrideDeny: override, RequireExplicit: explicit, Description: cmp.Or(stringFlag(cmd, "description"), stringFlag(cmd, "name"))}
 	s, err := o.cloudRead(cmd)
 	if err != nil {
 		return err

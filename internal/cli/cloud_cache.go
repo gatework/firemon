@@ -61,7 +61,11 @@ func (o *options) cloudCache(cmd *cobra.Command, args []string) error {
 		}
 		p := &printer{w: cmd.OutOrStdout()}
 		for _, x := range refs {
-			p.f("%s　%s　观测 %s　配置 %s\n", t.ID, x.ObservedAt, x.ID, x.Fingerprint)
+			var note string
+			if x.FixedOnly {
+				note = "　导入时观测时间超前，仅可按 ID 查看"
+			}
+			p.f("%s　%s　观测 %s　配置 %s%s\n", t.ID, x.ObservedAt, x.ID, x.Fingerprint, note)
 		}
 		return p.err
 	default:

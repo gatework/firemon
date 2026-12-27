@@ -22,6 +22,7 @@ type CloudSnapshotRef struct {
 	Fingerprint string    `json:"fingerprint"`
 	ObservedAt  time.Time `json:"observed_at"`
 	Unverified  bool      `json:"unverified,omitempty"`
+	FixedOnly   bool      `json:"fixed_only,omitempty"`
 	Revision    string    `json:"revision,omitempty"`
 }
 
@@ -77,16 +78,41 @@ func StoreCloudSnapshot(ctx context.Context, root string, s v.Snapshot) (string,
 // CollectCloudSnapshot serializes the entire live read and publication with
 // changes to this account, including updates to shared address books.
 func CollectCloudSnapshot(ctx context.Context, root string, t v.Target, collect func(context.Context, v.Target) (v.Snapshot, error)) (v.Snapshot, error) {
-	s, _, err := publishCloudSnapshot(ctx, root, t, collect)
+	s, _, err := publishCloudSnapshot(ctx, root, t, func(ctx context.Context, t v.Target) (v.Snapshot, error) {
+		return collectLiveCloud(ctx, t, collect)
+	})
 	return s, err
+}
+
+// collectLiveCloud bounds a provider observation to the current read. The
+// policy fingerprint intentionally excludes observation times and counters.
+func collectLiveCloud(ctx context.Context, t v.Target, collect func(context.Context, v.Target) (v.Snapshot, error)) (v.Snapshot, error) {
+	if collect == nil {
+		return v.Snapshot{}, errors.New("cloud snapshot: missing collector")
+	}
+	if err := ctx.Err(); err != nil {
+		return v.Snapshot{}, err
+	}
+	start := time.Now().UTC()
+	s, err := collect(ctx, t)
+	switch {
+	case err != nil:
+		return v.Snapshot{}, err
+	case ctx.Err() != nil:
+		return v.Snapshot{}, ctx.Err()
+	case s.Target != t:
+		return v.Snapshot{}, errors.New("cloud snapshot: collected target mismatch")
+	case !s.Complete:
+		return v.Snapshot{}, errors.New("cloud snapshot: incomplete observation")
+	case s.ObservedAt.Before(start) || s.ObservedAt.After(time.Now().UTC()):
+		return v.Snapshot{}, errors.New("cloud snapshot: observation outside collection interval")
+	}
+	return s, nil
 }
 
 func publishCloudSnapshot(ctx context.Context, root string, t v.Target, collect func(context.Context, v.Target) (v.Snapshot, error)) (s v.Snapshot, path string, err error) {
 	if err := t.Validate(); err != nil {
 		return s, "", err
-	}
-	if collect == nil {
-		return s, "", errors.New("cloud snapshot: missing collector")
 	}
 	files, err := store.Open(root)
 	if err != nil {
@@ -104,9 +130,6 @@ func publishCloudSnapshot(ctx context.Context, root string, t v.Target, collect 
 	s, err = collect(ctx, t)
 	if err != nil {
 		return v.Snapshot{}, "", err
-	}
-	if s.Target != t {
-		return v.Snapshot{}, "", errors.New("cloud snapshot: collected target mismatch")
 	}
 	path, err = storeCloudSnapshot(ctx, files, s, false)
 	if err != nil {
@@ -126,6 +149,8 @@ func storeCloudSnapshot(ctx context.Context, files *store.Store, s v.Snapshot, u
 	if err != nil {
 		return "", err
 	}
+	// Never promote a clock-skewed import later just because time passed.
+	ref.FixedOnly = ref.ObservedAt.After(time.Now().UTC())
 	ref.Revision, ref.Unverified = revision, unverified || ref.ObservedAt.Before(since)
 	key := cloudSnapshotKey(s.Target)
 	refs, err := readCloudRefs(ctx, files, key)
@@ -143,7 +168,7 @@ func storeCloudSnapshot(ctx context.Context, files *store.Store, s v.Snapshot, u
 			}
 			// Reimporting the same observation cannot turn it into new proof.
 			if !prev.Unverified && unverified {
-				refs[i] = ref
+				refs[i].Unverified = true
 				if _, err := files.WriteJSON(ctx, key+"/index.json", refs); err != nil {
 					return "", err
 				}
@@ -245,18 +270,19 @@ func latestCloudRef(ctx context.Context, files *store.Store, t v.Target) (CloudS
 	}
 	// Evidence imported before a write can have a clock ahead of ours.
 	// Never let it shadow a fresh observation under the new revision.
+	now := time.Now().UTC()
 	i := slices.IndexFunc(refs, func(r CloudSnapshotRef) bool {
-		return r.Revision == revision && !r.ObservedAt.Before(since)
+		return !r.FixedOnly && r.Revision == revision && !r.ObservedAt.Before(since) && !r.ObservedAt.After(now)
 	})
 	if i < 0 {
-		return CloudSnapshotRef{}, errors.New("cloud snapshot: stale after a policy or shared-book change; refresh or select a fixed observation")
+		return CloudSnapshotRef{}, errors.New("cloud snapshot: no current observation for this time and revision; refresh or select a fixed observation")
 	}
 	first := refs[i]
 	for _, r := range refs[i:] {
 		if !first.ObservedAt.Equal(r.ObservedAt) {
 			break
 		}
-		if r.Revision != revision {
+		if r.FixedOnly || r.Revision != revision {
 			continue
 		}
 		if r.Unverified {

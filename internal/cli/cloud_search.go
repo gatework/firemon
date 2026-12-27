@@ -129,11 +129,11 @@ func cloudAccessInput(cmd *cobra.Command) (intake.Request, cloud.Intent, error) 
 		return in, cloud.Intent{}, &usageError{err}
 	}
 	if len(in.DstDomains)+len(in.Applications) > 0 {
-		return in, cloud.Intent{}, &usageError{errors.New("此云策略表查询需要可核对的源、目的 IP 和协议端口")}
+		return in, cloud.Intent{}, &usageError{errors.New("云策略需要可核对的源、目的 IP 和协议端口")}
 	}
 	explicit, _ := cmd.Flags().GetBool("require-explicit")
 	override, _ := cmd.Flags().GetBool("override-deny")
-	intent := cloud.Intent{Source: in.Src.String(), Destination: in.Dst.String(), Service: in.Service.String(), Action: action,
+	intent := cloud.Intent{Source: in.Src.String(), Destination: in.Dst.String(), Service: explicitProtocols(in.Service.String()), Action: action,
 		Description: cmp.Or(stringFlag(cmd, "description"), stringFlag(cmd, "name")), OverrideDeny: override, RequireExplicit: explicit || action == "drop"}
 	return in, intent, nil
 }

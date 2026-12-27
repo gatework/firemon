@@ -254,13 +254,19 @@ func protocolNumbers(part string) string {
 	if i < 0 || !strings.Contains(part, " -> ") {
 		return part
 	}
-	items := strings.Split(part[i+1:], ",")
+	return part[:i+1] + explicitProtocols(part[i+1:])
+}
+
+// explicitProtocols renders the canonical ServiceSet for operator input.
+// A bare numeric protocol in that set would otherwise be read as a TCP port.
+func explicitProtocols(service string) string {
+	items := strings.Split(service, ",")
 	for j, item := range items {
 		if item != "" && strings.Trim(item, "0123456789") == "" {
 			items[j] = "ip/" + item
 		}
 	}
-	return part[:i+1] + strings.Join(items, ",")
+	return strings.Join(items, ",")
 }
 
 // timeBound describes when a rule is in force, for a rule bound to a

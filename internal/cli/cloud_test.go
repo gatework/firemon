@@ -3,7 +3,6 @@ package cli_test
 import (
 	"database/sql"
 	"encoding/json"
-
 	"fmt"
 	"os"
 	"path/filepath"
@@ -393,5 +392,33 @@ func TestHybridRequesterSearchUsesOriginalPacket(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestCloudServicePreservesProtocolNumber(t *testing.T) {
+	env := map[string]string{"HOME": t.TempDir()}
+	b, err := os.ReadFile("../../testdata/cloudfw/internet-in.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(t.TempDir(), "tcp-47.json")
+	if err := os.WriteFile(file, []byte(strings.Replace(string(b), "443/443", "47/47", 1)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		input, verdict, service string
+		code                    int
+	}{{"proto/47", "allowed", "ip/47", 0}, {"47", "denied", "tcp/47", 3}} {
+		code, out, diag := runEnv(t, env, "", "search", "--json", "--no-design", "--cloud-snapshot", file,
+			"--src", "192.0.2.45", "--dst", "203.0.113.80", "--service", tc.input)
+		var doc struct {
+			Result struct {
+				Intent   struct{ Service string }
+				Decision struct{ Verdict string }
+			}
+		}
+		if code != tc.code || json.Unmarshal([]byte(out), &doc) != nil || doc.Result.Intent.Service != tc.service || doc.Result.Decision.Verdict != tc.verdict {
+			t.Errorf("%s: exit %d, %s, %s", tc.input, code, out, diag)
+		}
 	}
 }

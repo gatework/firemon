@@ -63,8 +63,12 @@ func PrefixEntry(p netip.Prefix) AddressEntry {
 	return AddressEntry{Kind: AddressKindPrefix, Prefix: p.Masked()}
 }
 
-// HostEntry returns an entry for a single address.
+// HostEntry returns an entry for one unscoped address. Invalid and
+// interface-scoped addresses remain unresolved instead of losing their zone.
 func HostEntry(a netip.Addr) AddressEntry {
+	if !a.IsValid() || a.Zone() != "" {
+		return AddressEntry{}
+	}
 	return PrefixEntry(netip.PrefixFrom(a, a.BitLen()))
 }
 

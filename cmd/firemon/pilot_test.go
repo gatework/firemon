@@ -21,6 +21,7 @@ func TestBinaryPilot(t *testing.T) {
 	t.Parallel()
 	bin := testBinary(t)
 	t.Run("logging", func(t *testing.T) { checkProcessLogging(t, bin) })
+	t.Run("change-startup", func(t *testing.T) { checkChangeStartupFailure(t, bin) })
 	policy, err := os.ReadFile("testdata/pilot/policy.conf")
 	if err != nil {
 		t.Fatal(err)
@@ -407,6 +408,26 @@ func checkProcessLogging(t *testing.T, bin string) {
 		}
 		if complete != 1 {
 			t.Fatalf("got %d completions: %s", complete, &diag)
+		}
+	}
+}
+
+func checkChangeStartupFailure(t *testing.T, bin string) {
+	t.Helper()
+	dir := t.TempDir()
+	for _, action := range []string{"plan", "show", "apply", "verify"} {
+		args := []string{"change", "--json", "--" + action}
+		if action != "plan" {
+			args = append(args, "unavailable")
+		}
+		cmd := exec.CommandContext(t.Context(), bin, args...)
+		cmd.Env = []string{"HOME=" + dir}
+		cmd.Dir = dir
+		out, err := cmd.Output()
+		var doc binaryDocument
+		exit, ok := errors.AsType[*exec.ExitError](err)
+		if !ok || exit.ExitCode() != 2 || json.Unmarshal(out, &doc) != nil || !doc.matches("firemon.change."+action, 5) || len(doc.Issues) != 1 || doc.Issues[0].Field != "gatework.yml" {
+			t.Errorf("startup failure for %s: %v, %s", action, err, out)
 		}
 	}
 }

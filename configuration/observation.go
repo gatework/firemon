@@ -67,6 +67,7 @@ func (o *Observation) Save(ctx context.Context, st *store.Store, target device.D
 	if err != nil {
 		return row, failure.Wrap(failure.CodeStorage, "configuration: save collected member", err)
 	}
+	row.SessionIdentity, row.CollectionID = o.session()
 	return row, nil
 }
 
@@ -116,10 +117,44 @@ func (o *Observation) matches(target device.Device, now time.Time) bool {
 		if found || dim.Status != evidence.StatusComplete || dim.Source != o.Receipt.Source || !dim.ObservedAt.Equal(o.RecordedAt) {
 			return false
 		}
-		if len(dim.Commands) > 0 && (!dim.MatchesCommand("running-config") || dim.Commands[0].Digest != o.Digest || dim.Commands[0].Failure != "") {
+		if !o.matchesProof(dim) {
 			return false
 		}
 		found = true
 	}
 	return found
+}
+
+// Legacy and standalone readers can omit session identity entirely. Once
+// supplied, a proof must agree at every level of the running-config receipt.
+func (o *Observation) matchesProof(dim cache.DimensionReceipt) bool {
+	if dim.Identity != o.Receipt.Identity {
+		return false
+	}
+	if len(dim.Commands) == 0 {
+		return dim.Identity == ""
+	}
+	if !dim.MatchesCommand("running-config") {
+		return false
+	}
+	cmd := dim.Commands[0]
+	if cmd.Digest != o.Digest || cmd.Failure != "" || cmd.Identity != dim.Identity {
+		return false
+	}
+	return cmd.Identity == "" && cmd.CollectionID == "" || cmd.Identity == cache.IdentityMatched && cmd.CollectionID != ""
+}
+
+func (o *Observation) session() (cache.IdentityStatus, string) {
+	if proof := o.Proof(); proof != nil {
+		return proof.Identity, proof.CollectionID
+	}
+	return "", ""
+}
+
+func (o *Observation) confirms(d device.Device, r backup.Record, now time.Time) bool {
+	if !o.RecordedAt.Equal(r.CapturedAt) || o.Validate(d, now) != nil {
+		return false
+	}
+	identity, id := o.session()
+	return identity == r.SessionIdentity && id == r.CollectionID
 }

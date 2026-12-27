@@ -64,6 +64,9 @@ func TestUnreadableAddressOperandKeepsItsPolarity(t *testing.T) {
 	t.Parallel()
 	for _, body := range []string{
 		"ip 192.0.2.0/24\n  exclude range broken entry",
+		"ip 192.0.2.0 255.255.255.999",
+		"ip 192.0.2.0/24\n  exclude ip 192.0.2.0 255.255.255.999",
+		"ip 2001:db8::5%ethernet1",
 		"ip 192.0.2.0/24\n  exclude member \"unknown\"",
 		"ip broken\n  exclude ip 192.0.2.0/24",
 	} {

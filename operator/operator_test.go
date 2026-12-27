@@ -174,6 +174,16 @@ func TestArtifactOperations(t *testing.T) {
 	if out := call("objects", map[string]any{"device-config": "edge.conf", "vendor": "hillstone", "kind": "service"}); out["status"] != "ok" || out["result_version"] != json.Number("2") {
 		t.Fatal(out)
 	}
+	for _, mode := range []string{"strict", "inferred"} {
+		out := call("search", map[string]any{
+			"device-config": "edge.conf", "vendor": "hillstone", "strict": mode == "strict",
+			"src": "10.0.0.5", "dst": "203.0.113.208", "service": "udp/53",
+		})
+		result, _ := out["result"].(map[string]any)
+		if result["evaluation_mode"] != mode {
+			t.Errorf("operator search lost mode %s, got %v", mode, result["evaluation_mode"])
+		}
+	}
 	for _, operation := range []string{"search.plan", "change.show_file"} {
 		if out := call(operation, nil); out["status"] != "invalid" || out["result_version"] != 5 {
 			t.Errorf("%s: %v", operation, out)
@@ -259,4 +269,34 @@ func find(t *testing.T, catalog []netop.Operation, id string) netop.Operation {
 	}
 	t.Fatalf("missing operation %s", id)
 	return netop.Operation{}
+}
+
+// The transport decides which identities receive each permission. Verify
+// that read/plan never double as collection, review or deployment rights.
+func TestManagedPolicyAccess(t *testing.T) {
+	catalog := operator.OperationsForEnvironment("lab", t.TempDir())
+	for _, tc := range []struct{ id, permission, scope string }{
+		{"search", "read", "environment"},
+		{"search.plan", "plan", "environment"},
+		{"change.plan", "plan", "environment"},
+		{"search.live", "collect", "environment"},
+		{"collect", "collect", "environment"},
+		{"change.show_file", "sensitive_read", "environment"},
+		{"order.verify", "sensitive_read", "environment"},
+		{"change.verify", "verify", "receipt"},
+		{"change.apply", "operator_cli", "environment"},
+	} {
+		op := find(t, catalog, tc.id)
+		if permission, scope := op.ManagedAccess(); permission != tc.permission || scope != tc.scope {
+			t.Errorf("%s: access %q/%q, want %q/%q", tc.id, permission, scope, tc.permission, tc.scope)
+		}
+		review, execute := op.ManagedChange()
+		if tc.id == "change.apply" {
+			if review == nil || execute == nil {
+				t.Error("environment lost its separately managed deployment")
+			}
+		} else if review != nil || execute != nil {
+			t.Errorf("%s unexpectedly exposes deployment", tc.id)
+		}
+	}
 }

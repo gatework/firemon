@@ -298,3 +298,31 @@ func TestApplicationPremisesKeepMemberAndServiceProvenance(t *testing.T) {
 		}
 	}
 }
+
+func TestPremiseOnlyReportsInactiveSchedule(t *testing.T) {
+	t.Parallel()
+	block := rule("block", firemon.ActionDeny, "", "", "", "")
+	block.Window = firemon.TimeWindow{Start: now.Add(-time.Hour), End: now.Add(time.Hour)}
+	block.Conditions = []firemon.Condition{firemon.Criterion(firemon.ConditionUser, "user ops", "ops")}
+	cfg := site(block, rule("fallback", firemon.ActionPermit, "", "", "", "")).Config()
+	a := batchAnalyzer(t, cfg)
+	q := query.Request{Src: traffic.NewAddressSet(prefix("10.1.0.9/32")), Dst: traffic.NewAddressSet(prefix("192.0.2.10/32")),
+		Service: traffic.PortService(traffic.ProtocolTCP, traffic.Port(443)), At: now}
+	check := func(want query.Verdict, kinds ...string) {
+		t.Helper()
+		got, err := a.Evaluate(t.Context(), q)
+		if err != nil || got.Verdict != want || (len(kinds) == 0 && len(got.Premises) != 0) ||
+			(len(kinds) > 0 && (len(got.Premises) != 1 || !slices.Equal(got.Premises[0].Kinds, kinds))) {
+			t.Fatalf("query at %s users=%v: %v, premises %+v, err %v", q.At, q.Users, got.Verdict, got.Premises, err)
+		}
+	}
+	check(query.VerdictAllowed, access.PremiseUser)
+	q.Users = []string{"ops"}
+	check(query.VerdictDenied)
+	q.At = now.Add(-2 * time.Hour)
+	check(query.VerdictAllowed, access.PremiseSchedule)
+	q.Users = nil
+	check(query.VerdictAllowed, access.PremiseUser, access.PremiseSchedule)
+	q.At = now.Add(2 * time.Hour)
+	check(query.VerdictAllowed)
+}

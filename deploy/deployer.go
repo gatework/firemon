@@ -266,7 +266,7 @@ func (d *Deployer) runSession(ctx context.Context, req Request, step *progress, 
 		}
 		return err
 	}
-	if err == nil && r.Persistence != Confirmed {
+	if err == nil && !r.CandidateBatch && r.Persistence != Confirmed {
 		err = attempt.Save(ctx, func(ctx context.Context) error { return step.save(ctx, req.Device, p.requireActive) })
 	}
 	// The verified running state is observed independently of a startup
@@ -286,11 +286,10 @@ func (p *progress) recordResult(rec apply.Record) {
 	} else if rec.Pending != nil {
 		r.Writes = Unconfirmed
 		if r.CandidateBatch {
-			_, attempted, committed := p.session.CommitState()
 			switch {
-			case !attempted:
+			case !p.transport.commitAttempted:
 				r.Writes, r.Persistence = Skipped, Skipped
-			case committed:
+			case p.transport.commitConfirmed:
 				r.Writes, r.Persistence = Confirmed, Confirmed
 			default:
 				r.Persistence = Unconfirmed

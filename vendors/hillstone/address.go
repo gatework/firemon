@@ -60,7 +60,9 @@ func (s *state) address(b block, head *words) {
 			d.description = w.next()
 		case exclude || kw == "ip" || kw == "range" || kw == "host":
 			e, ok := addressEntry(kw, w)
-			if !ok {
+			// A malformed dotted mask may leave a valid host followed by
+			// an unread token. Neither inclusion nor exclusion is exact.
+			if !ok || !w.done() {
 				s.diagnose(l, "invalid address")
 				d.invalid = append(d.invalid, strings.TrimSpace(l.Text))
 				// An unknown inclusion still contributes a member. An unknown
@@ -121,7 +123,8 @@ func parsePrefix(text, mask string) (netip.Prefix, bool) {
 	if m, err := netip.ParseAddr(mask); err == nil && m.Is4() {
 		return netip.Prefix{}, false // non-contiguous mask
 	}
-	return netip.PrefixFrom(addr, addr.BitLen()), true
+	host := firemon.HostEntry(addr)
+	return host.Prefix, host.Prefix.IsValid()
 }
 
 // interfacePrefix parses an interface address: "A/LEN" or "A MASK". The

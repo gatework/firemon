@@ -121,6 +121,13 @@ func TestSignedBoundaryCollections(t *testing.T) {
 			if !s.Complete || !s.Protected || len(s.Rules) != 1 || len(s.Books) != 2 || s.Rules[0].Action != "drop" || len(s.Rules[0].Raw) == 0 {
 				t.Fatalf("incomplete collection %+v", s)
 			}
+			if b != "internet" {
+				for _, p := range s.Protection {
+					if p.ParentID != s.Target.ResourceID {
+						t.Errorf("missing target binding for %s: %+v", b, p)
+					}
+				}
+			}
 			if b == "nat" && (len(s.NATMappings) != 2 || s.NATMappings[0].InternalPort != "9443" || s.NATMappings[1].Source != "10.1.0.0/16") {
 				t.Fatalf("mappings = %+v", s.NATMappings)
 			}
@@ -322,5 +329,57 @@ func TestPublicControlPlaneIsIndependentOfAssetRegion(t *testing.T) {
 		if *c.cloud.Endpoint != tc.endpoint || *c.network.RegionId != tc.region || *c.network.Endpoint == tc.endpoint || *c.identity.Endpoint == tc.endpoint {
 			t.Fatalf("incorrect product endpoints for %s: Cloudfw %s, VPC %s, STS %s", tc.region, *c.cloud.Endpoint, *c.network.Endpoint, *c.identity.Endpoint)
 		}
+	}
+}
+
+func TestLogRequiresExplicitTupleAndTimes(t *testing.T) {
+	f := LogFilter{RuleID: "acl", Source: "192.0.2.1", Destination: "198.51.100.2", Protocol: "tcp", Port: 0, Start: time.Unix(0, 0), End: time.Unix(200, 0)}
+	row := fields{"RuleId": f.RuleID, "Direction": "out", "SrcIP": f.Source, "DstIP": f.Destination, "IpProtocol": "tcp", "DstPort": "0", "MemberUid": "123456", "StartTime": "0", "EndTime": "0", "RuleSource": "3", "RuleResult": "0"}
+	if _, ok := matchingLog(row, target("internet"), f); !ok {
+		t.Fatal("rejected explicit values")
+	}
+	for _, field := range []string{"DstPort", "StartTime", "EndTime"} {
+		for _, v := range []string{"", "invalid", "0.0"} {
+			row[field] = v
+			if _, ok := matchingLog(row, target("internet"), f); ok {
+				t.Errorf("accepted %s=%q as zero", field, v)
+			}
+		}
+		row[field] = "0"
+	}
+}
+
+func TestTransitDiversionBindsToCollectedFirewall(t *testing.T) {
+	for _, owner := range []string{"cen-fixture", "cen-other"} {
+		t.Run(owner, func(t *testing.T) {
+			c := clientFor(t, func(w http.ResponseWriter, r *http.Request) {
+				switch r.Header.Get("x-acs-action") {
+				case "DescribeTrFirewallsV2List":
+					answer(t, w, fields{"TotalCount": 1, "VpcTrFirewalls": []fields{{
+						"RegionNo": "cn-hangzhou", "CenId": owner, "FirewallId": "vfw-tr-fixture", "FirewallSwitchStatus": "opened",
+					}}})
+				case "DescribeTrFirewallV2RoutePolicyList":
+					if r.FormValue("FirewallId") != "vfw-tr-fixture" || owner != "cen-fixture" {
+						t.Error("queried a diversion outside the selected firewall group")
+					}
+					answer(t, w, fields{"TotalCount": 2, "TrFirewallRoutePolicies": []fields{
+						{"TrFirewallRoutePolicyId": "route-1", "PolicyStatus": "opened"},
+						{"TrFirewallRoutePolicyId": "route-2", "PolicyStatus": "closed"},
+					}})
+				default:
+					fixture(t, w, r)
+				}
+			})
+			s, err := c.Collect(t.Context(), target("vpc"))
+			if owner != "cen-fixture" {
+				if err == nil {
+					t.Fatal("accepted a firewall from a different CEN")
+				}
+				return
+			}
+			if err != nil || !s.Protected || len(s.Protection) != 4 || s.Protection[1].ParentID != "cen-fixture" || s.Protection[2].ParentID != "vfw-tr-fixture" || s.Protection[3].ParentID != "vfw-tr-fixture" {
+				t.Fatalf("transit ownership: %+v, err=%v", s.Protection, err)
+			}
+		})
 	}
 }

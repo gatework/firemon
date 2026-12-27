@@ -14,9 +14,13 @@ Alibaba Cloud Firewall internet, VPC and NAT ACL tables can be searched, reviewe
 go install github.com/gatework/firemon/cmd/firemon@latest
 ```
 
+## Upgrading to policy model 21
+
+Review the [project audit and upgrade checklist](docs/review-model-21.md) before changing writers. Rebuild physical plans and orders from verified configuration text and approve them again. Recollect NAT, CEN and transit firewall observations to capture their parent resources. The CLI JSON envelope and result versions stay unchanged.
+
 ## Upgrading from v0.27 through v0.30
 
-CLI and linked operations use [`gatework.operation.v2`](docs/cli-json-v2.md). Decode `result` by `operation` and `result_version`. Search, change actions and order verification use result version 5. Policy model 20 requires fresh approval. See [observation and operation contracts](docs/adr/0024-observation-and-operation-contracts.md). Before switching writers, resolve outstanding executions with the previous version and retain all journals. See the [policy review](docs/policy-review.md) for reproducible cases.
+CLI and linked operations use [`gatework.operation.v2`](docs/cli-json-v2.md). Decode `result` by `operation` and `result_version`. Search, change actions and order verification use result version 5. Rebuild approvals using the current policy model. See [observation and operation contracts](docs/adr/0024-observation-and-operation-contracts.md). Before switching writers, resolve outstanding executions with the previous version and retain all journals. See the [policy review](docs/policy-review.md) for reproducible cases.
 
 ### Earlier installations on v0.25
 

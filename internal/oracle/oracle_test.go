@@ -12,6 +12,7 @@ import (
 	"github.com/gatework/firemon/internal/oracle"
 	"github.com/gatework/firemon/query"
 	"github.com/gatework/firemon/traffic"
+	"github.com/gatework/firemon/vendors/hillstone"
 )
 
 var at = time.Date(2026, 11, 18, 10, 30, 0, 0, time.UTC)
@@ -494,6 +495,44 @@ func TestOracleApplicationDefaultWithExplicitServices(t *testing.T) {
 			}
 			if msg, ok, skipped := compare(fw, engine, fw.Rules()[0], p); !ok || skipped {
 				t.Errorf("port %d unresolved=%t skipped=%t: %s", port, unresolved, skipped, msg)
+			}
+		}
+	}
+}
+
+// Invalid masks cannot turn a possible deny into a host-only test or a
+// possible exclusion into an unconditional permit for the rest of a subnet.
+func TestHillstoneMalformedMaskFirstMatch(t *testing.T) {
+	t.Parallel()
+	const zones = "zone trust\nexit\nzone dmz\nexit\n"
+	const rule = "rule id 1\n  action %s\n  src-addr partial\n  dst-addr Any\n  service Any\nexit\n" +
+		"rule id 2\n  action %s\n  src-addr Any\n  dst-addr Any\n  service Any\nexit\n"
+	p := oracle.Packet{Src: netip.MustParseAddr("192.0.2.5"), Dst: netip.MustParseAddr("198.51.100.7"), Protocol: traffic.ProtocolTCP, SrcPort: 3024, DstPort: 443, From: "trust", To: "dmz"}
+	for _, tc := range []struct{ operand, first, second string }{
+		{"ip 192.0.2.0 255.255.255.999", "deny", "permit"},
+		{"ip 192.0.2.0/24\n  exclude ip 192.0.2.0 255.255.255.999", "permit", "deny"},
+	} {
+		text := zones + "address partial\n  " + tc.operand + "\nexit\n" + fmt.Sprintf(rule, tc.first, tc.second)
+		cfg, err := hillstone.New(hillstone.Options{}).ParseContext(t.Context(), text)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fw, err := firemon.Compile(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		v := oracle.Decide(fw, p, at)
+		if v.Settled() || len(v.Possible) != 1 || v.Possible[0].ID() != "1" || v.Rule == nil || v.Rule.ID() != "2" {
+			t.Fatalf("invalid first-match proof for %q: %+v", tc.operand, v)
+		}
+		engine := query.New(fw, query.Options{})
+		if msg, ok, skipped := compare(fw, engine, v.Possible[0], p); !ok || skipped {
+			t.Fatalf("not independently confirmed: skipped=%t, %s", skipped, msg)
+		}
+		for _, strict := range []bool{true, false} {
+			res, err := engine.QueryContext(t.Context(), query.Request{Src: host(p.Src), Dst: host(p.Dst), Service: p.Service(), FromZone: p.From, ToZone: p.To, At: at, Strict: strict})
+			if err != nil || res.Verdict != query.VerdictIndeterminate {
+				t.Fatalf("strict=%t: %+v, %v", strict, res, err)
 			}
 		}
 	}

@@ -132,7 +132,21 @@ func (a Archive) check() error {
 	if a.CacheDir == "" || a.Environment == "" {
 		return errors.New("configuration: environment and cache directory required")
 	}
-	return nil
+	if a.Paths.Dir == "" {
+		return nil // standalone SDK storage
+	}
+	// Recover the installation root from <home>/environments/<name> and
+	// ask NetOps to revalidate the complete binding before touching a store.
+	root := filepath.Dir(filepath.Dir(a.Paths.Dir))
+	layout, err := bootstrap.ResolveLayout(bootstrap.Env{Environ: map[string]string{"GATEWORK_HOME": root}})
+	if err != nil {
+		return err
+	}
+	paths, err := layout.Environment(a.Environment)
+	if err != nil || paths.Dir != a.Paths.Dir || paths.SharedCache() != a.CacheDir {
+		return bootstrap.FieldError("environment")
+	}
+	return layout.CheckEnvironment(a.Environment)
 }
 func (a Archive) now() time.Time {
 	if a.Now != nil {

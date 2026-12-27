@@ -279,3 +279,85 @@ func TestExplicitDropRequiresOverride(t *testing.T) {
 		t.Fatal("edited script bypassed deny without approval")
 	}
 }
+
+func TestIntentPortList(t *testing.T) {
+	s := baseline()
+	s.Rules[0].Proto, s.Rules[0].DestPort = "TCP", "80/80"
+	for _, tc := range []struct{ service, want string }{
+		{"80", "denied"}, {"80,53", "partial"}, {"80,443", "partial"},
+		{"tcp/53, 80", "partial"}, {"ip/80", "allowed"}, {" any ", "partial"},
+	} {
+		i := web()
+		i.Service = tc.service
+		got, err := cloud.Query(s, i)
+		if err != nil || got.Verdict != tc.want {
+			t.Errorf("service %q: want %q, got %+v, err=%v", tc.service, tc.want, got, err)
+		}
+	}
+}
+
+func TestAnyProtocolChecksWholePortBook(t *testing.T) {
+	for _, ports := range [][]string{{"0/65535", "broken"}, {"broken", "0/65535"}} {
+		s := baseline()
+		s.Rules[0].DestPort, s.Rules[0].DestPortType, s.Rules[0].DestPortGroup = "", "group", "ports"
+		s.Rules[0].Action = "accept"
+		s.Books = []cloud.Book{{UUID: "p1", Name: "ports", Type: "port", Members: ports}}
+		d, err := cloud.Query(s, web())
+		if err != nil || d.Verdict != "indeterminate" {
+			t.Errorf("book %v: decision %+v, err=%v", ports, d, err)
+		}
+	}
+}
+
+func TestBoundaryProtectionIdentity(t *testing.T) {
+	for _, tc := range []struct {
+		name, boundary, resource string
+		protection               []cloud.Protection
+		want                     string
+	}{
+		{"other VPC", "vpc", "vfw-one", []cloud.Protection{{ResourceID: "vfw-two", Status: "opened"}}, "indeterminate"},
+		{"contradictory VPC", "vpc", "vfw-one", []cloud.Protection{{ResourceID: "vfw-one", Status: "opened"}, {ResourceID: "vfw-one", Status: "closed"}}, "indeterminate"},
+		{"transit rule alone", "vpc", "vfw-tr-one", []cloud.Protection{{ResourceID: "route-one", Status: "opened"}}, "indeterminate"},
+		{"CEN with distinct firewall", "vpc", "cen-one", []cloud.Protection{{ParentID: "cen-one", ResourceID: "vfw-two", Status: "opened"}}, "allowed"},
+		{"CEN orphan route", "vpc", "cen-one", []cloud.Protection{{ParentID: "vfw-tr-one", ResourceID: "p1", Status: "opened"}}, "indeterminate"},
+		{"unbound CEN", "vpc", "cen-one", []cloud.Protection{{ResourceID: "vfw-two", Status: "opened"}}, "indeterminate"},
+		{"CEN transit", "vpc", "cen-one", []cloud.Protection{{ParentID: "cen-one", ResourceID: "vfw-tr-one", Status: "opened"}, {ParentID: "vfw-tr-one", ResourceID: "p1", Status: "opened"}, {ParentID: "vfw-tr-one", ResourceID: "p2", Status: "closed"}}, "allowed"},
+		{"transit missing routes", "vpc", "vfw-tr-one", []cloud.Protection{{ResourceID: "vfw-tr-one", Status: "opened"}}, "indeterminate"},
+		{"transit enabled", "vpc", "vfw-tr-one", []cloud.Protection{{ResourceID: "vfw-tr-one", Status: "opened"}, {ParentID: "vfw-tr-one", ResourceID: "p1", Status: "opened"}}, "allowed"},
+		{"wrong gateway", "nat", "ngw-one", []cloud.Protection{{ParentID: "ngw-two", ResourceID: "proxy-1", Status: "normal"}}, "indeterminate"},
+		{"two proxies", "nat", "ngw-one", []cloud.Protection{{ParentID: "ngw-one", ResourceID: "proxy-1", Status: "normal"}, {ParentID: "ngw-one", ResourceID: "proxy-2", Status: "normal"}}, "indeterminate"},
+		{"proxy and SNAT", "nat", "ngw-one", []cloud.Protection{{ParentID: "ngw-one", ResourceID: "proxy-1", Status: "normal"}, {ParentID: "ngw-one", ResourceID: "proxy-1", Status: "normal", Address: "192.0.2.0/24"}}, "allowed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := baseline()
+			s.Target.Boundary, s.Target.ResourceID, s.Rules = tc.boundary, tc.resource, nil
+			if tc.boundary == "vpc" {
+				s.Target.Direction = "both"
+			}
+			s.Protection = tc.protection
+			for i := range s.Protection {
+				s.Protection[i].Region = s.Target.Region
+			}
+			d, err := cloud.Query(s, web())
+			if err != nil || d.Verdict != tc.want {
+				t.Fatalf("want %s: got %+v err=%v", tc.want, d, err)
+			}
+		})
+	}
+}
+
+func TestIntentInheritsProtocolLikeOperatorInput(t *testing.T) {
+	s := baseline()
+	s.Rules[0].Proto, s.Rules[0].DestPort = "UDP", "67/67"
+	i := web()
+	i.Service = "udp/53,67"
+	if d, err := cloud.Query(s, i); err != nil || d.Verdict != "partial" {
+		t.Errorf("UDP/67 deny lost: %+v, %v", d, err)
+	}
+	for _, service := range []string{"tcp,80", "tcp/0", "53,,80"} {
+		i.Service = service
+		if _, err := cloud.Query(s, i); err == nil {
+			t.Errorf("ambiguous service %q accepted", service)
+		}
+	}
+}

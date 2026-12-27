@@ -327,3 +327,60 @@ func TestNativeCommitReadbackRecovery(t *testing.T) {
 		t.Fatal("accepted changed live version", err)
 	}
 }
+
+type missingCommitProof struct {
+	*candidateBatch
+	attempted bool
+}
+
+func (s *missingCommitProof) CommitState() (bool, bool, bool) {
+	return true, s.calls > 0 && s.attempted, false
+}
+
+func TestNativeCommitRequiresIndependentEvidence(t *testing.T) {
+	t.Parallel()
+	for _, attempted := range []bool{false, true} {
+		root := t.TempDir()
+		p, dev := nativeFixture(t, root)
+		s := &missingCommitProof{candidateBatch: dev, attempted: attempted}
+		guard := testGuard(t)
+		connect := func(bootstrap.Platform) (deploy.Opener, deploy.Guard, *deploy.Publication, error) {
+			return func(ctx context.Context, run func(context.Context, deploy.Session) error) (error, error) {
+				return run(ctx, s), nil
+			}, guard, nil, nil
+		}
+		run := func() (deploy.Attempt, error) {
+			return workflow.RunChange(t.Context(), testJournals(t, root), p, "", p.Document.Digest(), "", connect, func() time.Time { return now })
+		}
+		r, err := run()
+		if err == nil || r.Writes != deploy.Unconfirmed || r.Persistence != deploy.Unconfirmed || s.saves != 0 ||
+			r.Record.Acked != 0 || r.CandidateIssue != "missing_commit_evidence" || s.calls != 1 || s.closed != 1 {
+			t.Errorf("attempted=%t writes=%s persisted=%s saves=%d acked=%d issue=%q calls=%d closed=%d err=%v",
+				attempted, r.Writes, r.Persistence, s.saves, r.Record.Acked, r.CandidateIssue, s.calls, s.closed, err)
+		}
+		if _, err := run(); err == nil || s.calls != 1 || s.saves != 0 {
+			t.Errorf("unverified commit reopened for writes: commits=%d saves=%d err=%v", s.calls, s.saves, err)
+		}
+	}
+}
+
+type staleCommitProof struct{ *candidateBatch }
+
+func (*staleCommitProof) CommitState() (bool, bool, bool) { return true, true, true }
+
+func TestNativeCommitRejectsPriorTransactionEvidence(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	p, dev := nativeFixture(t, root)
+	s := &staleCommitProof{dev}
+	guard := testGuard(t)
+	connect := func(bootstrap.Platform) (deploy.Opener, deploy.Guard, *deploy.Publication, error) {
+		return func(ctx context.Context, run func(context.Context, deploy.Session) error) (error, error) {
+			return run(ctx, s), nil
+		}, guard, nil, nil
+	}
+	r, err := workflow.RunChange(t.Context(), testJournals(t, root), p, "", p.Document.Digest(), "", connect, func() time.Time { return now })
+	if err == nil || s.calls != 0 || s.locked || r.MayHaveWritten() {
+		t.Fatalf("reused earlier commit evidence: commits=%d locked=%t writes=%s err=%v", s.calls, s.locked, r.Writes, err)
+	}
+}
