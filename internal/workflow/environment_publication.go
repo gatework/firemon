@@ -57,6 +57,9 @@ func (p *EnvironmentPublication) Name() string { return p.profile.Name }
 
 // Path locates the publication marker.
 func (p *EnvironmentPublication) Path() string {
+	if paths, err := p.profile.Paths.Module("firemon"); err == nil {
+		return filepath.Join(paths.Changes(), "publications", p.key+".json")
+	}
 	return filepath.Join(p.profile.CacheDir, "firemon", "publications", p.key+".json")
 }
 
@@ -138,7 +141,7 @@ func (p *EnvironmentPublication) Publish(ctx context.Context, raw string, observ
 	if p.lock == nil || observedAt.Before(prior.At) {
 		return errors.New("回读时间早于设备变更或更新未持锁，请重新采集")
 	}
-	root := filepath.Join(p.profile.CacheDir, "configurations")
+	root := p.profile.Storage().Configurations
 	digest := evidence.DigestString(raw)
 	if p.Verifying && persistence == deploy.Confirmed && (p.prior.Review != p.Review || (p.prior.Digest != "" && p.prior.Digest != digest)) {
 		// A read of an older plan's expected bytes cannot settle another write's save.
@@ -231,8 +234,10 @@ func (p *EnvironmentPublication) Key() string { return p.key }
 // Member is the target selected at publication time.
 func (p *EnvironmentPublication) Member() device.Device { return p.member }
 
-// CacheDir returns the bound environment's archive root.
-func (p *EnvironmentPublication) CacheDir() string { return p.profile.CacheDir }
+// ConfigurationsDir returns the bound environment's archive root.
+func (p *EnvironmentPublication) ConfigurationsDir() string {
+	return p.profile.Storage().Configurations
+}
 
 func (p *EnvironmentPublication) write(ctx context.Context, marker EnvironmentRevision) error {
 	if !marker.valid() {
@@ -259,7 +264,7 @@ func (p *EnvironmentPublication) acquire(ctx context.Context) error {
 }
 
 func (p *EnvironmentPublication) confirm(ctx context.Context, marker EnvironmentRevision) error {
-	a, err := archive.OpenExisting(filepath.Join(p.profile.CacheDir, "configurations"))
+	a, err := archive.OpenExisting(p.profile.Storage().Configurations)
 	if err != nil {
 		return err
 	}

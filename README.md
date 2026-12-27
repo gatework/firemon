@@ -20,16 +20,16 @@ CLI and linked operations use [`gatework.operation.v2`](docs/cli-json-v2.md). De
 
 ### Earlier installations on v0.25
 
-Keep the previous binary and its private data together. Resolve outstanding writes against their original receipts. This release uses the [NetOps v2 data layout](https://github.com/gatework/netops/blob/HEAD/docs/v2.md) and a new snapshot format. It does not migrate existing journals. Collect fresh evidence and review a new plan before resuming changes. A missing receipt in the new directory cannot establish whether a previous write succeeded.
+Keep the previous binary and its private data together. Resolve outstanding writes against their original receipts. This release uses [Gatework directory layout 3](docs/operations-lifecycle.md) and a new snapshot format. It does not migrate existing journals. Collect fresh evidence and review a new plan before resuming changes. A missing receipt in the new directory cannot establish whether a previous write succeeded.
 
-- Keep one write journal per environment. For an initial custom root, pass `--journal` to the CLI. In Go, bind the versioned path once via `filestore.JournalEnvironment.Bind`. Use historical directories for inspection and verification of original attempts.
+- Keep the journal and all its receipts in `data/changes/firemon/` under the selected environment. Managed journal bindings are relative to the environment. Use the previous binary for read-only inspection of earlier releases.
 - `netconnector.OpenConfigurations` returns `*collection.Configurations`. For HA roles use `OpenRoleConfigurations` and call `Inventory()`. Use `terminal.Recorder` for `SSHConfig.Recorder`. The explicit `--dump` output may include sensitive configuration text. Ordinary diagnostic summaries omit raw lines.
 
 ## Command line
 
 When multiple firewalls explicitly protect the same subnet, search evaluates each participating firewall in policy order. The order includes each crossing and carries changes only for members that need them.
 
-For a multi-device access request, `search --plan-out DIR` exports verified physical member changes. It adds a content-addressed `.order` file when the whole request is settled. Keep these files together. After the change, `firemon order --verify FILE` rechecks the original flows from member receipts and observed configurations. When upgrading from v0.14.0 or v0.15.0, replace `verify --order FILE` with `order --verify FILE`. Rebuild and review physical orders and member plans from earlier models using the archived configuration text. Historical receipts remain bound to the original approval. The JSON operation is `firemon.order.verify` with `result_version` 5. Use `--journal DIR` to read an existing execution journal. Exit 0 confirms the control-plane evidence for the entire order. Exit 4 identifies missing evidence, drift or unresolved access.
+For a multi-device access request, `search --plan-out DIR` exports verified physical member changes. It adds a content-addressed `.order` file when the whole request is settled. Keep these files together. After the change, `firemon order --verify FILE` rechecks the original flows from member receipts and observed configurations. When upgrading from v0.14.0 or v0.15.0, replace `verify --order FILE` with `order --verify FILE`. Rebuild and review physical orders and member plans from earlier models using the archived configuration text. Historical receipts remain bound to the original approval. The JSON operation is `firemon.order.verify` with `result_version` 5. Use `--environment lab` to read the receipts recorded in that environment. Exit 0 confirms the control-plane evidence for the entire order. Exit 4 identifies missing evidence, drift or unresolved access.
 
 For an access query, supply the source, destinations and service. Use `firemon search --help` for usage, examples, and all command and global options.
 
@@ -96,17 +96,16 @@ At `-vv` the report also identifies alternative rules considered for extension a
 
 Export a single request or CSV batch with `search --plan-out DIR`. A partial physical result keeps `needs_review` and lists the unresolved original tuples in `pending_scopes`. A script can select the verified device file from `firewalls[].artifact` and inspect its `change_scopes`. The report is under `result` for a single request and `result[].report` for CSV. Use `change --show FILE` to review each device plan and `change --verify ATTEMPT` for a fresh read against one execution. Use `order --verify FILE --environment lab` for the whole order, or add `--snapshot ID` to select a post-change configuration capture. This offline check requires every changed member’s persistence receipt and current policy evidence. It returns 4 while any member or dependent request needs review.
 
-Set the tool defaults with `--settings FILE`. Firemon otherwise reads `$FIREMON_CONFIG`, `./firemon.yml`, or `~/.gatework/firemon.yml`. Paths in settings resolve relative to the settings file. Use `--environment lab` to choose an inventory and shared cache. The environment can also be selected by `GATEWORK_ENVIRONMENT` or the settings field `environment`. The optional Firemon topology supplies HA roles and security-zone ownership. Direct SSH credentials can be read from an explicit `--env-file` or the adjacent private dotenv file.
+The CLI reads `gatework.yml` under `GATEWORK_HOME` (default `~/.gatework`). Start with a new root for layout version 3. If that location has older settings, use a separate empty absolute directory. Select an environment with `--environment lab` or `GATEWORK_ENVIRONMENT=lab`. Firemon reads `environments/lab/config/firemon.yml` and the inventory specified by its sibling `environment.yml`. Keep topology references inside that config directory. Firemon does not discover YAML from the working directory. Supply device credentials in `environments/lab/secrets/devices.env` or specify `--env-file` inside that secrets directory. Service deployments can pin external read-only credentials separately.
 
-Run `firemon collect` to read the current running configurations, then use `firemon search --src 192.0.2.5 --dst 198.51.100.25 --service 22`. Port `22` means TCP/22. An ordinary search reads the most recent saved configuration for each device, including after its refresh interval expires. Use `--live` to reconnect during a query. Collection and search use the configured environment or `default.yml`, and can match Firemon's standalone topology to swtele's inventory. With none of these configured they use the sole named inventory environment. If several are available, set `environment` once in `firemon.yml`. When only a topology and a local NetOps configuration backup are available, search verifies the backup's SHA-256 receipts and identifies its batch in the output.
+Run `firemon collect` to read the current running configurations, then use `firemon search --src 192.0.2.5 --dst 198.51.100.25 --service 22`. Port `22` means TCP/22. An ordinary search reads the most recent saved configuration for each device, including after its refresh interval expires. Use `--live` to reconnect during a query. Collection batches remain in `data/collections/firemon/batches/`. An explicit `collect --output DIR` exports an additional copy. Deleting the export leaves the managed receipts intact. The latest successful collection is published under `data/collections/firemon/latest`.
 
 A Go backend can open the same fixed set, query the object catalog and NAT, evaluate access, and replay a sealed device plan. See the [executable Go example](configuration/example_test.go) and [CLI JSON migration](docs/cli-json-v2.md).
 
 Import a backup directory with `firemon cache --import DIR --environment lab`. Use its snapshot ID to repeat an analysis against the same configurations. Query JSON places the report in `result` and includes the device evidence in `evidence` where available. `firemon cache --status` shows the environment's current coverage.
 
 ```yaml
-# ~/.gatework/firemon.yml
-environment: lab
+# ~/.gatework/environments/lab/config/firemon.yml
 timezone: Asia/Shanghai
 firewalls:
   - name: LAB-EDGE-FW01
@@ -159,17 +158,17 @@ A failed read returns a nonzero exit status even when an older configuration is 
 
 For an HA group, `search --live` selects the unique active member from roles observed on the configuration sessions. An incomplete roster or ambiguous roles require review. A collected snapshot preserves those observations for offline analysis. File imports use the declared roles. `snapshot --show` displays the roster and both role sources.
 
-With a Firemon topology and a standalone `swtele.yml`, Firemon uses the device inventory named by swtele's `inventory` setting. It collects only the physical members listed in the topology, including HA peers. It matches stable device IDs, hostnames or management addresses, including the `name-IP` form. Credentials come from the process environment or the private `~/.gatework/.env` file (mode `0600`). Set `NC_DEVICE_USERNAME` and `NC_DEVICE_PASSWORD`, or their platform-specific equivalents. The default SSH policy verifies the host key against `~/.ssh/known_hosts`.
+With a Firemon topology, collection includes the listed physical members and their HA peers. It matches stable device IDs, hostnames or management addresses, including the `name-IP` form. Credentials come from the process environment or the private environment file (mode `0600`). Set `NC_DEVICE_USERNAME` and `NC_DEVICE_PASSWORD`, or their platform-specific equivalents.
 
-To select a separate environment, use `--environment lab`, set `environment: lab` in `firemon.yml`, or export `GATEWORK_ENVIRONMENT=lab`. Firemon also recognizes `~/.gatework/environments/default.yml`. Collection includes all supported firewalls in that environment. Use `--topology FILE` to collect only registered members, or narrow the selection with `--select` and `--exclude`.
+Without a topology, collection includes all supported firewalls in the selected environment. Use `--topology FILE` to collect only registered members, or narrow the selection with `--select` and `--exclude`.
 
 ```yaml
-# ~/.gatework/environments/lab.yml
+# ~/.gatework/environments/lab/config/environment.yml
 inventory: lab-devices.yml
 ```
 
 ```yaml
-# ~/.gatework/environments/lab-devices.yml
+# ~/.gatework/environments/lab/config/lab-devices.yml
 devices:
   - {id: edge-a, mgmt: 192.0.2.10, platform: palo_alto}
   - {id: edge-b, mgmt: 192.0.2.11, platform: hillstone}
@@ -307,7 +306,7 @@ Test layers: unit and golden tests use synthetic fixtures under `testdata/`; the
 
 ## 工具运行设置
 
-设备选择、缓存与快照、输出格式和退出码遵循[网络运维 CLI 契约](https://github.com/gatework/netops/blob/HEAD/docs/cli-contract.md)。
+设备选择、缓存与快照、输出格式和退出码遵循[网络运维 CLI 契约](https://github.com/gatework/netops/blob/v2.4.0/docs/cli-contract.md)。
 
 `firemon settings --show --json` 显示配置路径及来源。`firemon settings --validate --settings FILE` 校验设置文件的字段与类型。
 

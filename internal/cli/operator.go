@@ -30,7 +30,16 @@ func RunOperation(ctx context.Context, args []string, out, errOut io.Writer) int
 
 // RunOperatorEnvironment pins a linked operation to the serving environment.
 func RunOperatorEnvironment(ctx context.Context, environment string, args []string, out, errOut io.Writer) int {
-	return Run(ctx, args, Deps{operatorEnvironment: environment, Stdin: strings.NewReader(""), Stdout: out, Stderr: errOut, Environ: nboot.Environ(os.Environ()), Getenv: os.Getenv, Now: time.Now})
+	environ := nboot.Environ(os.Environ())
+	if environ["GATEWORK_HOME"] != "" {
+		if name := ncli.InvocationEnvironment(OperatorCommands, args, environment); name != "" {
+			environ["GATEWORK_ENVIRONMENT"] = name
+		}
+	}
+	return Run(ctx, args, Deps{
+		operatorEnvironment: environment, Stdin: strings.NewReader(""), Stdout: out, Stderr: errOut,
+		Environ: environ, Getenv: func(key string) string { return environ[key] }, Now: time.Now,
+	})
 }
 
 // Pin the environment even if a settings file changes after server startup.
@@ -72,7 +81,7 @@ func (o *options) showOperatorSettings(cmd *cobra.Command, _ []string) error {
 	return ncli.WriteCommandResult(cmd, settings.DescribeResolved(layout, doc, profile, ""), nil)
 }
 
-// A named cache also holds snapshots for other tools. A physical Firemon
+// A shared snapshot store also holds sets for other tools. A physical Firemon
 // snapshot must belong to the bound environment and contain only firewalls.
 func firewallSnapshot(s *snapshot.Set, environment string) bool {
 	return s.Manifest.Environment == environment && len(s.Manifest.Members) > 0 &&
@@ -87,9 +96,9 @@ func (o *options) physicalSnapshotView(cmd *cobra.Command, args []string, show f
 	if err != nil {
 		return err
 	}
-	ctx, cache := cmd.Context(), scope.Profile.CacheDir
+	ctx, dir := cmd.Context(), scope.Profile.Storage().Snapshots
 	if cmd.Name() == "show" {
-		set, err := snapshot.OpenSet(ctx, cache, args[0])
+		set, err := snapshot.OpenSetAt(ctx, dir, args[0])
 		if errors.Is(err, fs.ErrNotExist) {
 			return ncli.ErrNoData
 		}
@@ -101,13 +110,13 @@ func (o *options) physicalSnapshotView(cmd *cobra.Command, args []string, show f
 		}
 		return show(cmd, args)
 	}
-	ids, err := snapshot.SetIDs(cache)
+	ids, err := snapshot.SetIDsAt(dir)
 	if err != nil {
 		return err
 	}
 	visible := []string{}
 	for _, id := range ids {
-		set, err := snapshot.OpenSet(ctx, cache, id)
+		set, err := snapshot.OpenSetAt(ctx, dir, id)
 		if err != nil {
 			return err
 		}

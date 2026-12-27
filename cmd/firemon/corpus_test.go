@@ -151,14 +151,24 @@ func (p binaryProbe) run(t *testing.T, args ...string) ([]byte, int) {
 	return nil, -1
 }
 
+func initLab(t *testing.T, home string) string {
+	t.Helper()
+	root := filepath.Join(home, ".gatework")
+	profiles := filepath.Join(root, "environments", "lab", "config")
+	if err := os.MkdirAll(profiles, 0700); err != nil {
+		t.Fatal("creating environment directory failed")
+	}
+	if err := os.WriteFile(filepath.Join(root, "gatework.yml"), []byte("layout_version: 3\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return profiles
+}
+
 // importMember archives one configuration under a synthetic physical identity.
 func (p binaryProbe) importMember(t *testing.T, path, platform, name string, flags ...string) string {
 	t.Helper()
 	backups := filepath.Join(p.work, "import")
-	profiles := filepath.Join(p.work, ".gatework", "environments")
-	if err := os.MkdirAll(profiles, 0700); err != nil {
-		t.Fatal("creating environment directory failed")
-	}
+	profiles := initLab(t, p.work)
 	if err := os.MkdirAll(backups, 0700); err != nil {
 		t.Fatal("creating backup directory failed")
 	}
@@ -170,7 +180,7 @@ func (p binaryProbe) importMember(t *testing.T, path, platform, name string, fla
 		platform = "palo_alto"
 	}
 	for file, data := range map[string][]byte{
-		filepath.Join(profiles, "lab.yml"):             []byte("inventory: devices.yml\n"),
+		filepath.Join(profiles, "environment.yml"):     []byte("inventory: devices.yml\n"),
 		filepath.Join(profiles, "devices.yml"):         []byte("devices:\n  - {id: " + name + ", name: " + name + ", mgmt: 192.0.2.30, platform: " + platform + "}\n"),
 		filepath.Join(backups, name+"-192.0.2.30.txt"): raw,
 	} {

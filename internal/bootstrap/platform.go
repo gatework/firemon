@@ -32,11 +32,6 @@ func Lookup(vendor firemon.Vendor, loc *time.Location, book firemon.ServiceBook)
 	return platform.For(vendor, platform.Options{Location: loc, Services: book})
 }
 
-// OpenHitStore opens the private rule counter store.
-func OpenHitStore(root string) (*filestore.Store, error) {
-	return filestore.New(root, netconnector.PrivateFiles{})
-}
-
 // OpenSnapshots opens the local running-configuration observations used for change verification.
 func OpenSnapshots(root string) (*filestore.Store, error) {
 	return filestore.New(root, netconnector.PrivateFiles{})

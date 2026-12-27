@@ -43,8 +43,11 @@ func TopologyEnvironment(ctx context.Context, layout nboot.Env) (nboot.Environme
 	if ssh.Port < 0 || ssh.Port > 65535 || ssh.ConnectRetries < 0 || ssh.LoginTimeout < 0 || ssh.CommandTimeout < 0 {
 		return profile, fmt.Errorf("%s 中的 SSH 端口、重试次数或超时时间无效", doc.Path)
 	}
-	return nboot.Environment{
-		Name: "default", Inventory: nboot.ResolvePath(settings.Inventory, base, layout.Home),
-		CacheDir: filepath.Join(layout.EnvironmentDir("default"), "cache"), ConfigTTL: 24 * time.Hour, SSH: ssh,
-	}, nil
+	profile, err = layout.StorageProfile(layout.EnvironmentName(nil))
+	if err != nil {
+		return profile, err
+	}
+	profile.Inventory = nboot.ResolvePath(settings.Inventory, base, layout.Home)
+	profile.ConfigTTL, profile.SSH = 24*time.Hour, ssh
+	return profile, nil
 }

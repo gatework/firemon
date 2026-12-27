@@ -26,7 +26,7 @@ func (a Archive) OpenSnapshotSet(ctx context.Context, id string) (*SnapshotSet, 
 	if err := a.check(); err != nil {
 		return nil, err
 	}
-	raw, err := snapshot.OpenSet(ctx, a.CacheDir, id)
+	raw, err := snapshot.OpenSetAt(ctx, a.directory(), id)
 	if err != nil {
 		return nil, err
 	}

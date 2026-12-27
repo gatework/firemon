@@ -33,7 +33,7 @@ func (d *deviceFlags) register(cmd *cobra.Command) {
 	f.StringVar(&d.host, "host", "", "设备管理 `IP`，在线读取时用于 SSH，本地导入或方案导出时用于标识设备")
 	f.StringVar(&d.user, "ssh-user", "", "SSH 登录`账号`，密码从 "+envPassword+" 读取")
 	f.IntVar(&d.port, "port", 22, "设备 SSH 端口")
-	f.StringVar(&d.knownHosts, "known-hosts", "", "SSH known_hosts `文件`（默认使用当前用户的）")
+	f.StringVar(&d.knownHosts, "known-hosts", "", "SSH known_hosts `文件`（默认使用环境 config/known_hosts）")
 	f.DurationVar(&d.timeout, "command-timeout", 2*time.Minute, "单条设备命令的超时时间")
 }
 
@@ -68,7 +68,11 @@ func (o *options) deviceClient(p bootstrap.Platform, zone string) (*netconnector
 
 func (o *options) profileDeviceClient(p bootstrap.Platform, zone string, ssh nboot.SSHSettings) (*netconnector.Client, error) {
 	d := o.device
-	s := netconnector.SSHConfig{SSH: ssh, Host: d.host, Username: d.user, Port: d.port, KnownHosts: cmp.Or(d.knownHosts, ssh.KnownHosts), CommandTimeout: d.timeout,
+	knownHosts, err := o.deps.layout().ManagedKnownHosts(cmp.Or(d.knownHosts, ssh.KnownHosts))
+	if err != nil {
+		return nil, &usageError{err}
+	}
+	s := netconnector.SSHConfig{SSH: ssh, Host: d.host, Username: d.user, Port: d.port, KnownHosts: knownHosts, CommandTimeout: d.timeout,
 		HAStateCommand: p.HAStateCommand, HARole: p.HARole}
 	if err := bootstrap.ConfigureLiveSSH(&s, p.Vendor, o.deps.Getenv, o.deps.Environ); err != nil {
 		return nil, &usageError{err}

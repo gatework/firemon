@@ -9,7 +9,6 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/gatework/firemon/adapter/filestore"
-	"github.com/gatework/firemon/adapter/netconnector"
 	"github.com/gatework/firemon/hits"
 	"github.com/gatework/firemon/inventory"
 )
@@ -34,7 +33,7 @@ func (o *options) reviewCounters(cmd *cobra.Command, f convergeFlags, targets []
 		var snapshots []hits.Snapshot
 		for j, d := range t.Devices {
 			key := cmp.Or(d.Evidence.Snapshot, d.Name)
-			s, err := filestore.ReadLatestHits(cmd.Context(), o.store, key, netconnector.PrivateFiles{})
+			s, err := o.counterArchive().ReadLatest(cmd.Context(), key)
 			if errors.Is(err, filestore.ErrNotFound) {
 				continue
 			}

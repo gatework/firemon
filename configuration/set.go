@@ -19,16 +19,28 @@ import (
 	"github.com/gatework/firemon/adapter/yamlfile"
 	"github.com/gatework/firemon/inventory"
 	"github.com/gatework/firemon/platform"
+	"github.com/gatework/netops/v2/bootstrap"
 	"github.com/gatework/netops/v2/device"
 	"github.com/gatework/netops/v2/store/snapshot"
 )
 
-// Archive uses the same environment cache directory as the NetOps configuration
-// archive. Now supplies publication time and is optional.
+// Archive shares NetOps evidence stores. Use NewArchive for managed storage.
+// Standalone SDK callers may supply only CacheDir and Environment.
 type Archive struct {
 	CacheDir    string
+	Paths       bootstrap.EnvironmentPaths
 	Environment string
 	Now         func() time.Time
+}
+
+// NewArchive binds publication, configuration and staging directories to the
+// selected environment without retaining the inventory or credentials.
+func NewArchive(profile bootstrap.Environment) Archive {
+	return Archive{CacheDir: profile.CacheDir, Environment: profile.Name, Paths: profile.Paths}
+}
+
+func (a Archive) storage() bootstrap.StoragePaths {
+	return (bootstrap.Environment{CacheDir: a.CacheDir, Paths: a.Paths}).Storage()
 }
 
 // Target binds one expected physical member to the declarations that apply to it.
@@ -130,11 +142,7 @@ func (a Archive) now() time.Time {
 }
 
 func (a Archive) directory() string {
-	root := filepath.Clean(a.CacheDir)
-	if filepath.Base(root) == "cache" {
-		root = filepath.Dir(root)
-	}
-	return filepath.Join(root, "snapshots")
+	return a.storage().Snapshots
 }
 
 // The embedded NetOps manifest uses the same schema as the shared evidence reader.

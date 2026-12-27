@@ -4,6 +4,10 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path/filepath"
+
+	"github.com/gatework/netops/v2/bootstrap"
+	"github.com/gatework/netops/v2/store/disk"
 
 	"github.com/gatework/netops/v2/batch"
 	"github.com/gatework/netops/v2/cache"
@@ -51,7 +55,17 @@ func Collect(ctx context.Context, a Archive, req CollectionRequest, reader Reade
 	}
 	root := req.BackupRoot
 	if root == "" {
-		root, err = os.MkdirTemp("", "firemon-collect-")
+		var tmp string
+		if paths, pathErr := a.Paths.Module("firemon"); pathErr == nil {
+			tmp = filepath.Join(paths.Run(), "tmp")
+			if err = bootstrap.CheckManagedPath(paths.Dir, tmp); err != nil {
+				return nil, err
+			}
+			if err = disk.PrepareDir(tmp); err != nil {
+				return nil, err
+			}
+		}
+		root, err = os.MkdirTemp(tmp, "firemon-collect-")
 		if err != nil {
 			return nil, err
 		}

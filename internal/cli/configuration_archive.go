@@ -64,7 +64,8 @@ func (o *options) importConfiguration(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
-	repo := configuration.Archive{Environment: s.Profile.Name, CacheDir: s.Profile.CacheDir, Now: o.deps.Now}
+	repo := configuration.NewArchive(s.Profile)
+	repo.Now = o.deps.Now
 	fixed, err := repo.Import(cmd.Context(), configuration.ImportRequest{Directory: args[0], Scope: scope, DryRun: preview})
 	if err != nil {
 		return err
@@ -122,14 +123,14 @@ func (o *options) showConfigurationSet(cmd *cobra.Command, args []string, shared
 	if err != nil {
 		return err
 	}
-	source, err := snapshot.OpenSet(cmd.Context(), s.Profile.CacheDir, args[0])
+	source, err := snapshot.OpenSetAt(cmd.Context(), s.Profile.Storage().Snapshots, args[0])
 	if err != nil {
 		return err
 	}
 	if source.Manifest.Kind != "configuration" {
 		return shared(cmd, args)
 	}
-	fixed, err := (configuration.Archive{CacheDir: s.Profile.CacheDir, Environment: s.Profile.Name}).OpenSnapshotSet(cmd.Context(), args[0])
+	fixed, err := configuration.NewArchive(s.Profile).OpenSnapshotSet(cmd.Context(), args[0])
 	if err != nil {
 		return err
 	}

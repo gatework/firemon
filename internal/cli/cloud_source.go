@@ -36,6 +36,9 @@ func cloudArtifactCommand(cmd *cobra.Command) bool {
 }
 
 func (o *options) changeJournal(cmd *cobra.Command) string {
+	if layout := o.deps.layout(); layout.Managed() {
+		return layout.Paths(o.environmentName).Changes()
+	}
 	// Only the explicit flag is an unversioned user root. Both the
 	// environment tool directory and indexed absolute paths are resolved.
 	return cmp.Or(o.journals.Root(), nboot.VersionedDir(stringFlag(cmd, "journal")), filepath.Join(o.toolDir, "deploy"))
@@ -46,7 +49,7 @@ func (o *options) bindCloudCommands(root *cobra.Command) {
 	for _, path := range []string{"collect", "search", "block", "nat", "parse", "audit", "converge", "hits collect", "change"} {
 		cmd, _, _ := root.Find(strings.Fields(path))
 		if cmd.Flag("journal") == nil {
-			cmd.Flags().String("journal", "", "云策略表的观测与执行记录`目录`（默认使用环境目录）")
+			cmd.Flags().String("journal", "", "旧版参数，改用 --environment 选择执行环境")
 		}
 		cmd.Flags().StringVar(&o.cloudTarget, "cloud-target", "", "拓扑中阿里云策略表的 `ID`，按账号、地域、边界和方向核查")
 		cmd.Flags().StringVar(&o.cloudSnapshot, "cloud-snapshot", "", "固定的阿里云策略表观测`文件`（collect --snapshot-out 导出）")

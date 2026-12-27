@@ -14,6 +14,7 @@ import (
 
 	"github.com/gatework/firemon"
 	"github.com/gatework/firemon/hits"
+	"github.com/gatework/netops/v2/bootstrap"
 	"github.com/gatework/netops/v2/store/disk"
 )
 
@@ -25,6 +26,44 @@ const (
 // ReadLatestHits reads an existing counter archive without creating a store.
 // A missing root has the same meaning as a missing member within it.
 func ReadLatestHits(ctx context.Context, root, member string, files Files) (hits.Snapshot, error) {
+	return (CounterArchive{Root: root, Files: files}).ReadLatest(ctx, member)
+}
+
+// CounterArchive can dedicate its whole root to counters. SDK stores also
+// contain configuration snapshots and keep counters in a member subdirectory.
+type CounterArchive struct {
+	Root     string
+	Files    Files
+	ByMember bool
+}
+
+// Open creates the archive for an explicit import or collection.
+func (a CounterArchive) Open() (*Store, error) {
+	s, err := New(a.Root, a.Files)
+	if err != nil {
+		return nil, err
+	}
+	s.memberCounters = a.ByMember
+	return s, nil
+}
+
+func (s *Store) counterDir(device string) (string, error) {
+	if err := ValidateName(device); err != nil {
+		return "", err
+	}
+	if !s.memberCounters {
+		return filepath.Join(s.root, device, hitsDir), nil
+	}
+	dir := filepath.Join(s.root, device)
+	if err := bootstrap.CheckManagedPath(s.root, filepath.Join(dir, ".write.lock")); err != nil {
+		return "", err
+	}
+	return dir, nil
+}
+
+// ReadLatest never creates an empty counter archive.
+func (a CounterArchive) ReadLatest(ctx context.Context, member string) (hits.Snapshot, error) {
+	root, files := a.Root, a.Files
 	if files == nil {
 		return hits.Snapshot{}, errors.New("filestore: file operations required")
 	}
@@ -34,7 +73,7 @@ func ReadLatestHits(ctx context.Context, root, member string, files Files) (hits
 		}
 		return hits.Snapshot{}, err
 	}
-	s := Store{root: root, files: files}
+	s := Store{root: root, files: files, memberCounters: a.ByMember}
 	return s.LatestHits(ctx, member)
 }
 
@@ -66,10 +105,10 @@ func (s Snapshot) BindHits(observation hits.Snapshot) (hits.Snapshot, error) {
 // identical retry preserves the original receipt. Conflicting evidence
 // for the same instant returns ErrChanged.
 func (s *Store) SaveHits(ctx context.Context, device string, snap hits.Snapshot) (err error) {
-	if err := ValidateName(device); err != nil {
+	dir, err := s.counterDir(device)
+	if err != nil {
 		return err
 	}
-	dir := filepath.Join(s.root, device, hitsDir)
 	if err := s.files.PrepareDirectory(dir); err != nil {
 		return fmt.Errorf("filestore: %w", err)
 	}
@@ -167,10 +206,10 @@ func sameHitObservation(a, b hits.Snapshot) bool {
 
 // LatestHits returns the most recent hit counters of a device.
 func (s *Store) LatestHits(ctx context.Context, device string) (hits.Snapshot, error) {
-	if err := ValidateName(device); err != nil {
+	dir, err := s.counterDir(device)
+	if err != nil {
 		return hits.Snapshot{}, err
 	}
-	dir := filepath.Join(s.root, device, hitsDir)
 	entries, err := os.ReadDir(dir)
 	if errors.Is(err, os.ErrNotExist) {
 		return hits.Snapshot{}, fmt.Errorf("%w: hits of %s", ErrNotFound, device)
@@ -226,6 +265,11 @@ func (s *Store) LatestHits(ctx context.Context, device string) (hits.Snapshot, e
 }
 
 func (s *Store) readHits(ctx context.Context, file string) (hits.Snapshot, error) {
+	if s.memberCounters {
+		if err := bootstrap.CheckManagedPath(s.root, file); err != nil {
+			return hits.Snapshot{}, err
+		}
+	}
 	body, err := s.files.Read(ctx, file, maxFile)
 	if err != nil {
 		return hits.Snapshot{}, fmt.Errorf("filestore: read hits: %w", err)

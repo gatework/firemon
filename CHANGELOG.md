@@ -4,6 +4,13 @@ All notable changes are documented here, following [Keep a Changelog](https://ke
 
 ## [Unreleased]
 
+## v0.32.0（2026-12-27）
+
+- 统一策略采集、命中观测、变更计划和回执路径。使用可搬迁的批次引用，并单独保留最新尝试。
+- 收紧配置与导出路径检查，显式选择证据目录。原有工单、审批和设备执行限制继续生效。
+
+**目录切换要求**：默认根为 `~/.gatework`，可通过 `GATEWORK_HOME` 选择全新绝对路径。先停止旧写入者并保留只读副本。用新版 NetOps CLI 执行 `netops settings migrate --from-config DIR --dry-run --json` 预览配置。重新部署凭据并重建缓存，旧记录只用原工具查看。参阅[布局和迁移步骤](https://github.com/gatework/netops/blob/v2.4.0/docs/layout-v3.md)。
+
 ## v0.31.0（2026-12-26）
 
 - CLI 与操作注册表接入 NetOps v2。按 `gatework.operation.v2` 解析操作标识、请求 ID、结果版本及状态。模型 20 和业务结果版本保持不变。详见 [JSON 迁移](docs/cli-json-v2.md)。

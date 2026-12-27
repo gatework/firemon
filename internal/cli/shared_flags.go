@@ -25,7 +25,7 @@ func (o *options) bindOperationFlags(root *cobra.Command) {
 		o.bindSources(c, bind)
 		switch c.Name() {
 		case "hits", "converge":
-			c.PersistentFlags().StringVar(&o.hitsDirectory, "hits-dir", "", "物理成员的策略命中计数归档目录")
+			c.PersistentFlags().StringVar(&o.hitsDirectory, "hits-dir", "", "旧版参数，改用 --environment 选择计数归档所属环境")
 		case "search", "health":
 			c.Flags().StringVar(&o.format, "format", "text", "报告格式（text、markdown、json）")
 		}
