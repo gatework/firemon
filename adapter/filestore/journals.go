@@ -11,9 +11,9 @@ import (
 	"slices"
 	"time"
 
-	"github.com/gatework/netops/bootstrap"
-	"github.com/gatework/netops/store"
-	"github.com/gatework/netops/store/environment"
+	"github.com/gatework/netops/v2/bootstrap"
+	"github.com/gatework/netops/v2/store"
+	"github.com/gatework/netops/v2/store/environment"
 )
 
 // Journals identifies one environment's write root and all known evidence

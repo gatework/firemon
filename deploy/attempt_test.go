@@ -9,10 +9,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/apply"
-	"github.com/gatework/netops/change"
-	"github.com/gatework/netops/failure"
-	netjournal "github.com/gatework/netops/store/journal"
+	"github.com/gatework/netops/v2/apply"
+	"github.com/gatework/netops/v2/change"
+	"github.com/gatework/netops/v2/failure"
+	netjournal "github.com/gatework/netops/v2/store/journal"
 
 	"github.com/gatework/firemon"
 	"github.com/gatework/firemon/adapter/filestore"

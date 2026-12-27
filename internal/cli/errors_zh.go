@@ -10,8 +10,8 @@ import (
 
 	"github.com/gatework/firemon/intake"
 	"github.com/gatework/firemon/internal/bootstrap"
-	"github.com/gatework/netops/config"
-	"github.com/gatework/netops/term"
+	"github.com/gatework/netops/v2/config"
+	"github.com/gatework/netops/v2/term"
 )
 
 // vendor parses a vendor flag with a Chinese error that says what to set.

@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"io"
 
-	"github.com/gatework/netops/bootstrap"
+	"github.com/gatework/netops/v2/bootstrap"
 
 	"go.yaml.in/yaml/v3"
 

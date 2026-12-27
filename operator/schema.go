@@ -3,12 +3,12 @@ package operator
 import (
 	"strings"
 
-	op "github.com/gatework/netops/operator"
+	op "github.com/gatework/netops/v2/operator"
 )
 
 // Describe the stable wire fields. The rule, receipt and vendor details are
 // extensible. Use explicit alternatives for custom JSON encodings and CSV.
-func outputSchema(t task, version string) map[string]any {
+func outputSchema(t task) map[string]any {
 	type shape = map[string]any
 	scalar := func(kind string) shape { return shape{"type": kind} }
 	object := func(required string, fields shape) shape {
@@ -65,7 +65,5 @@ func outputSchema(t task, version string) map[string]any {
 	default:
 		schema = op.WithResultSchema(shape{"type": []string{"object", "array"}})
 	}
-	props, _ := schema["properties"].(shape)
-	props["schema"] = shape{"type": "string", "const": version}
 	return schema
 }

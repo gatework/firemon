@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/gatework/netops/parse"
+	"github.com/gatework/netops/v2/parse"
 )
 
 // statement is one "set" command: its words and its first and last line.

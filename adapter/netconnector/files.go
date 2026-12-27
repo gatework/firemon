@@ -4,7 +4,7 @@ import (
 	"context"
 	"io"
 
-	"github.com/gatework/netops/store/disk"
+	"github.com/gatework/netops/v2/store/disk"
 )
 
 // PrivateFiles provides private, atomic storage for snapshots, through

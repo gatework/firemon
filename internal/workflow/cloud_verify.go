@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gatework/netops/store"
+	"github.com/gatework/netops/v2/store"
 
 	"github.com/gatework/firemon/adapter/aliyun"
 	"github.com/gatework/firemon/traffic"

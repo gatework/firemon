@@ -8,10 +8,10 @@ import (
 	"time"
 
 	"github.com/gatework/firemon/configuration"
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/store/archive"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/store/archive"
 )
 
 func TestCollectionRetainsMultiSystemRawAndReportsAnalysisGap(t *testing.T) {

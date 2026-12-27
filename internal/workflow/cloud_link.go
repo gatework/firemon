@@ -4,8 +4,8 @@ import (
 	"context"
 	"errors"
 
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/store"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/store"
 )
 
 // A missing reverse pointer cannot make a rolled-back approval look live.

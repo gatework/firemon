@@ -7,7 +7,7 @@ import (
 	"testing"
 
 	"github.com/gatework/firemon/adapter/yamlfile"
-	"github.com/gatework/netops/bootstrap"
+	"github.com/gatework/netops/v2/bootstrap"
 )
 
 func TestMappingStrictDocument(t *testing.T) {

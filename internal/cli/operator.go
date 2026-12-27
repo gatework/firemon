@@ -14,10 +14,10 @@ import (
 
 	"github.com/gatework/firemon/adapter/netconnector"
 	"github.com/gatework/firemon/adapter/yamlfile"
-	nboot "github.com/gatework/netops/bootstrap"
-	ncli "github.com/gatework/netops/cli"
-	"github.com/gatework/netops/cli/settings"
-	"github.com/gatework/netops/store/snapshot"
+	nboot "github.com/gatework/netops/v2/bootstrap"
+	ncli "github.com/gatework/netops/v2/cli"
+	"github.com/gatework/netops/v2/cli/settings"
+	"github.com/gatework/netops/v2/store/snapshot"
 )
 
 // OperatorCommands returns a fresh command tree for operation discovery.

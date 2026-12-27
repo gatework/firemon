@@ -4,7 +4,7 @@ import (
 	"context"
 	"strings"
 
-	"github.com/gatework/netops/parse"
+	"github.com/gatework/netops/v2/parse"
 )
 
 // block is one top-level StoneOS block: its head line and body lines. A

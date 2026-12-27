@@ -10,14 +10,14 @@ import (
 
 	"golang.org/x/term"
 
-	"github.com/gatework/netops/bootstrap"
-	ncli "github.com/gatework/netops/cli"
+	"github.com/gatework/netops/v2/bootstrap"
+	ncli "github.com/gatework/netops/v2/cli"
 
 	"github.com/gatework/firemon/internal/cli"
 )
 
 func main() {
-	// Consume the level once at process startup. NetOps v1.3 reads it
+	// Consume the level once at process startup. RunProcess reads it
 	// before calling the command, which would both duplicate completion
 	// logs and bypass the JSON error envelope for a bad setting.
 	env := bootstrap.Environ(os.Environ())

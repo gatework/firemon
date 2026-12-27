@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/gatework/netops/change"
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/change"
+	"github.com/gatework/netops/v2/evidence"
 
 	"github.com/gatework/firemon/adapter/filestore"
 	"github.com/gatework/firemon/deploy"

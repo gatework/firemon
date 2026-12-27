@@ -10,7 +10,7 @@ import (
 
 	"github.com/spf13/cobra"
 
-	nboot "github.com/gatework/netops/bootstrap"
+	nboot "github.com/gatework/netops/v2/bootstrap"
 
 	"github.com/gatework/firemon/adapter/netconnector"
 	"github.com/gatework/firemon/internal/bootstrap"

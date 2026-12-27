@@ -13,13 +13,13 @@ import (
 
 	"github.com/spf13/cobra"
 
-	nbootstrap "github.com/gatework/netops/bootstrap"
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	netinv "github.com/gatework/netops/inventory"
-	"github.com/gatework/netops/store/archive"
-	"github.com/gatework/netops/store/snapshot"
+	nbootstrap "github.com/gatework/netops/v2/bootstrap"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	netinv "github.com/gatework/netops/v2/inventory"
+	"github.com/gatework/netops/v2/store/archive"
+	"github.com/gatework/netops/v2/store/snapshot"
 
 	"github.com/gatework/firemon"
 	"github.com/gatework/firemon/adapter/filestore"

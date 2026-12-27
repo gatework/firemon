@@ -5,7 +5,7 @@ import (
 	"strings"
 
 	"github.com/gatework/firemon/traffic"
-	"github.com/gatework/netops/set/ipset"
+	"github.com/gatework/netops/v2/set/ipset"
 )
 
 // Naming names the objects and rules a plan creates. Nil functions fall

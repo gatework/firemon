@@ -12,10 +12,10 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/store/archive"
-	"github.com/gatework/netops/store/disk"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/store/archive"
+	"github.com/gatework/netops/v2/store/disk"
 
 	"github.com/gatework/firemon"
 	"github.com/gatework/firemon/adapter/netconnector"

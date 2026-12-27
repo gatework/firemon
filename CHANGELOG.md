@@ -4,6 +4,11 @@ All notable changes are documented here, following [Keep a Changelog](https://ke
 
 ## [Unreleased]
 
+## v0.31.0（2026-12-26）
+
+- CLI 与操作注册表接入 NetOps v2。按 `gatework.operation.v2` 解析操作标识、请求 ID、结果版本及状态。模型 20 和业务结果版本保持不变。详见 [JSON 迁移](docs/cli-json-v2.md)。
+- 数据写入独立的 v2 目录。旧库只读保留，在原版本核对未决执行，重新采集或从可核验原始配置导入。重新生成待审批计划，人工核对确认摘要及适用的范围摘要。
+
 ## v0.30.0（2026-12-26）
 
 - 策略模型升级至 20。旧模型待执行计划必须重建并重新审批。在途执行用原版本核对回执，保留旧库和原始配置，从备份重新导入或采集。

@@ -13,13 +13,13 @@ import (
 	"github.com/gatework/firemon/platform"
 	"github.com/gatework/firemon/vendors/paloalto"
 	"github.com/gatework/net-connector/driver"
-	"github.com/gatework/netops/bootstrap"
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/collection"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/ops"
+	"github.com/gatework/netops/v2/bootstrap"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/collection"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/ops"
 )
 
 type firewallSession struct {
@@ -60,7 +60,7 @@ type firewallPort struct {
 	opens   int
 }
 
-func (*firewallPort) CanConnect(context.Context, device.Device) bool { return true }
+func (*firewallPort) CheckCredentials(ctx context.Context, _ device.Device) error { return ctx.Err() }
 
 func (p *firewallPort) Open(ctx context.Context, d device.Device, run func(context.Context, ops.Session) error) (error, error) {
 	p.opens++

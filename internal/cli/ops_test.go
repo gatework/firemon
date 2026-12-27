@@ -400,9 +400,12 @@ func TestSearch_CurrentPermitWithWiderRequest(t *testing.T) {
 				t.Fatalf("%v %v: exit %d, expected verified change: %s%s", scope, opts, code, out, diag)
 			}
 			if slices.Contains(opts, "--json") {
-				for _, required := range []string{`"status": "full-match"`, `"status": "allowed"`, `"disposition": "verified_change"`, `"needs_review": false`} {
-					if !strings.Contains(out, required) {
-						t.Errorf("%v: missing %s: %s", scope, required, out)
+				for _, required := range []struct {
+					key   string
+					value any
+				}{{"status", "full-match"}, {"status", "allowed"}, {"disposition", "verified_change"}, {"needs_review", false}} {
+					if !hasField(t, out, required.key, required.value) {
+						t.Errorf("%v: missing %s=%v: %s", scope, required.key, required.value, out)
 					}
 				}
 			} else if !strings.Contains(out, "需要变更") || !strings.Contains(out, "放通") || !strings.Contains(out, "新增") || strings.Contains(out, "无需变更") {
@@ -415,7 +418,7 @@ func TestSearch_CurrentPermitWithWiderRequest(t *testing.T) {
 	plans := t.TempDir()
 	code, out, diag := run(t, "", slices.Concat(cfg, request, []string{"--host", "192.0.2.8", "--schedule", "worktime", "--until", "2026-11-19", "--plan-out", plans, "--json"})...)
 	files, err := os.ReadDir(plans)
-	if code != cli.ExitUndecided || !strings.Contains(out, `"status": "full-match"`) || !strings.Contains(out, `"disposition": "review_required"`) ||
+	if code != cli.ExitUndecided || !hasField(t, out, "status", "full-match") || !hasField(t, out, "disposition", "review_required") ||
 		strings.Contains(out, `"artifact"`) || err != nil || len(files) > 0 {
 		t.Fatalf("unverified schedule exported %v, %v: %d %s%s", files, err, code, out, diag)
 	}

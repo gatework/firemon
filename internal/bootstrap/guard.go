@@ -6,13 +6,13 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/gatework/netops/operator"
+	"github.com/gatework/netops/v2/operator"
 
-	"github.com/gatework/netops/authz"
-	nbootstrap "github.com/gatework/netops/bootstrap"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/lease"
-	filelease "github.com/gatework/netops/store/lease"
+	"github.com/gatework/netops/v2/authz"
+	nbootstrap "github.com/gatework/netops/v2/bootstrap"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/lease"
+	filelease "github.com/gatework/netops/v2/store/lease"
 
 	"github.com/gatework/firemon/deploy"
 )

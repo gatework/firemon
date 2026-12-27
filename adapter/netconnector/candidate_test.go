@@ -10,10 +10,10 @@ import (
 	"github.com/gatework/net-connector/connectortest"
 	"github.com/gatework/net-connector/driver"
 	"github.com/gatework/net-connector/terminal"
-	"github.com/gatework/netops/change"
-	"github.com/gatework/netops/credential"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/secret"
+	"github.com/gatework/netops/v2/change"
+	"github.com/gatework/netops/v2/credential"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/secret"
 
 	"github.com/gatework/firemon"
 	"github.com/gatework/firemon/deploy"
@@ -186,7 +186,7 @@ func TestSharedCandidateDriver(t *testing.T) {
 	const op = "\r\nadmin@fw(active)> "
 	const conf = "\r\n[edit]\r\nadmin@fw(active)# "
 	const edit = "set deviceconfig system hostname fw"
-	const token = "firemon-fixture"
+	const token = "firemon-lock-test"
 	const ours = "admin active " + token + op
 	steps := []connectortest.Step{
 		connectortest.Send(op), connectortest.Reply("set cli pager off\n", op),

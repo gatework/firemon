@@ -10,7 +10,7 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/gatework/netops/store/disk"
+	"github.com/gatework/netops/v2/store/disk"
 )
 
 var ordinaryDeviceName = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)

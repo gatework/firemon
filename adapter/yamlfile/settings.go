@@ -8,8 +8,8 @@ import (
 
 	"go.yaml.in/yaml/v3"
 
-	"github.com/gatework/netops/batch"
-	"github.com/gatework/netops/bootstrap"
+	"github.com/gatework/netops/v2/batch"
+	"github.com/gatework/netops/v2/bootstrap"
 )
 
 // Settings are the operator's defaults, read from the user configuration

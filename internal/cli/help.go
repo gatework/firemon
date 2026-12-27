@@ -12,8 +12,8 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 
-	ncli "github.com/gatework/netops/cli"
-	"github.com/gatework/netops/term"
+	ncli "github.com/gatework/netops/v2/cli"
+	"github.com/gatework/netops/v2/term"
 )
 
 func executeCLI(ctx context.Context, root *cobra.Command, args []string, program string) (*cobra.Command, error) {

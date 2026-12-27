@@ -4,7 +4,7 @@ import (
 	"math"
 	"strconv"
 
-	"github.com/gatework/netops/set"
+	"github.com/gatework/netops/v2/set"
 )
 
 // PortRange is an inclusive range of 16-bit numbers: TCP, UDP and SCTP ports,

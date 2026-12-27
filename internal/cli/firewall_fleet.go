@@ -9,7 +9,7 @@ import (
 	"github.com/gatework/firemon/adapter/netconnector"
 	"github.com/gatework/firemon/adapter/yamlfile"
 	"github.com/gatework/firemon/inventory"
-	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/v2/device"
 )
 
 type firewallTarget struct {

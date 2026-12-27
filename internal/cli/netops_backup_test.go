@@ -5,7 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	nbootstrap "github.com/gatework/netops/bootstrap"
+	nbootstrap "github.com/gatework/netops/v2/bootstrap"
 )
 
 func TestSearchBackupUsesOneCompletedConfigurationBatch(t *testing.T) {

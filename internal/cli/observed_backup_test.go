@@ -5,10 +5,10 @@ import (
 	"time"
 
 	"github.com/gatework/firemon/platform"
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/store"
-	"github.com/gatework/netops/store/backup"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/store"
+	"github.com/gatework/netops/v2/store/backup"
 )
 
 func fixtureObservationTime() time.Time {

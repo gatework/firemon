@@ -10,9 +10,9 @@ import (
 	"github.com/gatework/firemon/configuration"
 	"github.com/gatework/firemon/internal/bootstrap"
 	"github.com/gatework/firemon/internal/workflow"
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/store/snapshot"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/store/snapshot"
 )
 
 // fixedMembers resolves selectors against the identities recorded by the import.

@@ -16,12 +16,12 @@ import (
 	"github.com/gatework/firemon/configuration"
 	"github.com/gatework/firemon/internal/cli"
 	"github.com/gatework/firemon/inventory"
-	"github.com/gatework/netops/bootstrap"
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/store/archive"
-	"github.com/gatework/netops/store/snapshot"
+	"github.com/gatework/netops/v2/bootstrap"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/store/archive"
+	"github.com/gatework/netops/v2/store/snapshot"
 )
 
 type testConfigurationReader func(context.Context, device.Device, cache.Mode) (configuration.Observation, error)
@@ -65,7 +65,7 @@ func TestFleetCommandsReportUnconfirmedHA(t *testing.T) {
 		t.Errorf("block omitted an unevaluated cluster: %d %s %s", code, out, diag)
 	}
 	code, out, diag = runEnv(t, env, "", "config", "--ip", "198.51.100.22", "--snapshot", set.ID, "--json")
-	if code != cli.ExitUndecided || !strings.Contains(out, `"reason": "unconfirmed_ha_role"`) {
+	if code != cli.ExitUndecided || !hasField(t, out, "reason", "unconfirmed_ha_role") {
 		t.Errorf("usage omitted an unevaluated cluster: %d %s %s", code, out, diag)
 	}
 }
@@ -169,7 +169,7 @@ func TestHistoricalSearchUsesSealedHAAndBookWithoutSourceInventory(t *testing.T)
 		t.Fatalf("historical HA roster %+v", members)
 	}
 	code, out, diag = runEnv(t, env, "", "snapshot", "show", id, "--json")
-	if code != cli.ExitOK || !strings.Contains(out, `"model_version"`) || !strings.Contains(out, `"origin": "import"`) {
+	if code != cli.ExitOK || !strings.Contains(out, `"model_version"`) || !hasField(t, out, "origin", "import") {
 		t.Fatalf("historical manifest %d %s %s", code, diag, out)
 	}
 }

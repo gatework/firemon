@@ -10,18 +10,19 @@ import (
 	"testing"
 	"time"
 
-	ncli "github.com/gatework/netops/cli"
+	ncli "github.com/gatework/netops/v2/cli"
 
 	"github.com/gatework/firemon"
 	"github.com/gatework/firemon/adapter/filestore"
 	"github.com/gatework/firemon/hits"
 	"github.com/gatework/firemon/internal/bootstrap"
 	"github.com/gatework/firemon/inventory"
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/term"
 )
 
 func TestHitCollectionUsesArchivedParserInputs(t *testing.T) {
@@ -80,19 +81,34 @@ func TestCounterExportRetainsUnconfirmedRows(t *testing.T) {
 		t.Fatal(cmd, rest, err)
 	}
 	o.json = true
+	emit := func(readErr error, code int) error {
+		sink := term.NewCommandOutput(&out)
+		cmd.SetOut(sink)
+		err := o.reportCounterEvidence(cmd, p, output, f, readErr, false)
+		sink.Finish(&code)
+		cmd.SetOut(&out)
+		return err
+	}
 	closeErr := failure.New(failure.CodeClosed, "close")
-	if err := o.reportCounterEvidence(cmd, p, output, f, closeErr, false); !errors.Is(err, closeErr) {
+	if err := emit(closeErr, term.ExitError); !errors.Is(err, closeErr) {
 		t.Fatal(err)
 	}
 	var doc struct {
 		Schema    string
-		Freshness []cache.Freshness
+		Operation string
+		Status    string
+		Version   int               `json:"result_version"`
+		Evidence  []cache.Freshness `json:"evidence"`
 		Result    struct {
 			Counters    []hits.Counter
 			Unconfirmed bool
 		}
 	}
-	if err := json.Unmarshal(out.Bytes(), &doc); err != nil || doc.Schema != "firemon.hits.collect.v2" || len(doc.Freshness) != 1 || doc.Freshness[0].Device.ID != "edge" || doc.Freshness[0].Failure != failure.CodeClosed || doc.Freshness[0].Receipt.Source != cache.SourceCollected || !doc.Result.Unconfirmed || len(doc.Result.Counters) != 1 || doc.Result.Counters[0].Hits != 7 {
+	if err := json.Unmarshal(out.Bytes(), &doc); err != nil || doc.Schema != term.OperationSchema ||
+		doc.Operation != "firemon.hits.collect" || doc.Version != 2 || doc.Status != "partial" ||
+		len(doc.Evidence) != 1 || doc.Evidence[0].Device.ID != "edge" || doc.Evidence[0].Failure != failure.CodeClosed ||
+		doc.Evidence[0].Receipt == nil || doc.Evidence[0].Receipt.Source != cache.SourceCollected || !doc.Result.Unconfirmed ||
+		len(doc.Result.Counters) != 1 || doc.Result.Counters[0].Hits != 7 {
 		t.Fatalf("lost diagnostic counters: %s %v", out.Bytes(), err)
 	}
 	if _, err := hits.Decode(&out, time.Time{}, time.Time{}); !errors.Is(err, hits.ErrFormat) {
@@ -104,7 +120,7 @@ func TestCounterExportRetainsUnconfirmedRows(t *testing.T) {
 		Commands: []cache.CommandReceipt{{Command: output.Command, Source: cache.SourceCollected, ObservedAt: output.RecordedAt}},
 	}}
 	out.Reset()
-	if err := o.reportCounterEvidence(cmd, p, output, f, nil, false); err != nil {
+	if err := emit(nil, term.ExitOK); err != nil {
 		t.Fatal(err)
 	}
 	export := out.String()
@@ -112,15 +128,27 @@ func TestCounterExportRetainsUnconfirmedRows(t *testing.T) {
 	if err != nil || snap.Firewall != "edge" || !snap.Taken.Equal(output.RecordedAt) || len(snap.Counters) != 1 {
 		t.Fatalf("confirmed collection did not round-trip: %+v %v", snap, err)
 	}
-	for _, received := range []string{
-		strings.Replace(export, `"edge"`, `"other"`, 1),
-		strings.Replace(export, `"policy_hits"`, `"routes"`, 1),
-		strings.Replace(export, `"complete"`, `"partial"`, 1),
-		strings.Replace(export, "firemon.hits.collect.v2", "firemon.health.v2", 1),
+	for _, tc := range []struct{ name, old, replacement string }{
+		{"member", `"edge"`, `"other"`},
+		{"dimension", `"policy_hits"`, `"routes"`},
+		{"receipt", `"complete"`, `"partial"`},
+		{"operation", "firemon.hits.collect", "firemon.health"},
+		{"version", `"result_version":2`, `"result_version":3`},
+		{"status", `"status":"ok"`, `"status":"partial"`},
+		{"schema", term.OperationSchema, "firemon.hits.collect.v2"},
+		{"evidence", `"evidence"`, `"no_evidence"`},
+		{"request", `"request_id"`, `"no_request_id"`},
 	} {
-		if _, err := hits.Decode(strings.NewReader(received), time.Time{}, time.Time{}); !errors.Is(err, hits.ErrFormat) {
-			t.Fatalf("accepted foreign or incomplete evidence: %v", err)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			received := strings.Replace(export, tc.old, tc.replacement, 1)
+			if received == export || !json.Valid([]byte(received)) {
+				t.Fatal("counter fixture mutation did not produce a different JSON document")
+			}
+			if _, err := hits.Decode(strings.NewReader(received), time.Time{}, time.Time{}); !errors.Is(err, hits.ErrFormat) {
+				t.Fatalf("accepted foreign or incomplete evidence: %v", err)
+			}
+		})
 	}
 	o.json = false
 	out.Reset()

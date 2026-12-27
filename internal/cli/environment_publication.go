@@ -4,9 +4,9 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/gatework/netops/bootstrap"
-	"github.com/gatework/netops/device"
-	roster "github.com/gatework/netops/inventory"
+	"github.com/gatework/netops/v2/bootstrap"
+	"github.com/gatework/netops/v2/device"
+	roster "github.com/gatework/netops/v2/inventory"
 
 	"github.com/gatework/firemon"
 	"github.com/gatework/firemon/adapter/netconnector"

@@ -13,8 +13,9 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/term"
 )
 
 // ErrFormat reports counters that cannot be read.
@@ -66,13 +67,20 @@ func Decode(r io.Reader, taken, since time.Time) (Snapshot, error) {
 		var doc struct {
 			Schema    string          `json:"schema"`
 			Result    json.RawMessage `json:"result"`
-			Freshness json.RawMessage `json:"freshness"`
+			Operation string          `json:"operation"`
+			RequestID string          `json:"request_id"`
+			Version   int             `json:"result_version"`
+			Status    string          `json:"status"`
+			Evidence  json.RawMessage `json:"evidence"`
 		}
 		if err := decodeObject(body, &doc); err != nil {
 			return Snapshot{}, fmt.Errorf("%w: %w", ErrFormat, err)
 		}
-		wrapped := doc.Schema != "" || doc.Result != nil
+		wrapped := doc.Schema != "" || doc.Result != nil || doc.Operation != ""
 		if wrapped {
+			if doc.Schema != term.OperationSchema || doc.RequestID == "" || doc.Version != 2 || doc.Status != "ok" {
+				return Snapshot{}, fmt.Errorf("%w: expected a successful counter operation", ErrFormat)
+			}
 			body = doc.Result
 		}
 		type snapshotFields Snapshot
@@ -91,7 +99,7 @@ func Decode(r io.Reader, taken, since time.Time) (Snapshot, error) {
 			return Snapshot{}, fmt.Errorf("%w: counters must be an array", ErrFormat)
 		}
 		if wrapped {
-			if err := s.checkReceipt(doc.Schema, doc.Freshness); err != nil {
+			if err := s.checkReceipt(doc.Operation, doc.Evidence); err != nil {
 				return Snapshot{}, fmt.Errorf("%w: %w", ErrFormat, err)
 			}
 		}
@@ -102,20 +110,20 @@ func Decode(r io.Reader, taken, since time.Time) (Snapshot, error) {
 
 // Each export represents one physical member. Never merge a failed online
 // refresh or another member's receipt into evidence for an unused rule.
-func (s Snapshot) checkReceipt(schema string, raw json.RawMessage) error {
+func (s Snapshot) checkReceipt(operation string, raw json.RawMessage) error {
 	if s.Taken.IsZero() && s.ImportedAt.IsZero() {
 		return errors.New("missing observation or import time")
 	}
 	var source string
-	switch schema {
-	case "firemon.hits.collect.v1", "firemon.hits.collect.v2":
+	switch operation {
+	case "firemon.hits.collect", "firemon.hits.collect.cached":
 		source = "collected"
-	case "firemon.hits.import.v1", "firemon.hits.import.v2":
+	case "firemon.hits.import":
 		source = "file"
-	case "firemon.hits.show.v1", "firemon.hits.show.v2":
+	case "firemon.hits.show":
 		source = "stored"
 	default:
-		return errors.New("unexpected counter result schema")
+		return errors.New("unexpected counter operation")
 	}
 	var rows []struct {
 		cache.Freshness

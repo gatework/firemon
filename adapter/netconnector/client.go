@@ -12,17 +12,17 @@ import (
 	"github.com/gatework/net-connector/transport"
 	"github.com/gatework/net-connector/transport/ssh"
 	"github.com/gatework/net-connector/vendors"
-	"github.com/gatework/netops/store/recording"
+	"github.com/gatework/netops/v2/store/recording"
 
-	nboot "github.com/gatework/netops/bootstrap"
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/change"
-	"github.com/gatework/netops/credential"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/secret"
-	"github.com/gatework/netops/store/archive"
+	nboot "github.com/gatework/netops/v2/bootstrap"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/change"
+	"github.com/gatework/netops/v2/credential"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/secret"
+	"github.com/gatework/netops/v2/store/archive"
 
 	"github.com/gatework/firemon"
 	"github.com/gatework/firemon/deploy"
@@ -140,7 +140,7 @@ func newClient(vendor firemon.Vendor, host string, t transport.Dialer, creds cre
 	if err != nil {
 		return nil, err
 	}
-	d, err := connector.NewDialer(connector.Options{Identity: connector.IdentityEnforce, Recorder: recorder, Registry: vendors.Builtin(), Credentials: creds, Transport: t, Port: port, Timeout: timeout})
+	d, err := connector.NewDialer(connector.Options{Recorder: recorder, Registry: vendors.Builtin(), Credentials: creds, Transport: t, Port: port, Timeout: timeout})
 	if err != nil {
 		return nil, fmt.Errorf("netconnector: %w", err)
 	}
@@ -395,7 +395,8 @@ func (s *session) Save(ctx context.Context) error {
 	if err := s.requireRunning(); err != nil {
 		return err
 	}
-	return s.s.Save(ctx)
+	_, saveErr := s.s.Save(ctx)
+	return saveErr
 }
 
 // CommitState preserves affirmative evidence even if a later step fails.

@@ -12,9 +12,9 @@ import (
 	"strings"
 
 	"github.com/gatework/firemon/internal/cli"
-	"github.com/gatework/netops/bootstrap"
-	"github.com/gatework/netops/operator"
-	"github.com/gatework/netops/store/artifact"
+	"github.com/gatework/netops/v2/bootstrap"
+	"github.com/gatework/netops/v2/operator"
+	"github.com/gatework/netops/v2/store/artifact"
 )
 
 type invocation struct {
@@ -161,7 +161,7 @@ func (c *invocation) finish(ctx context.Context, doc map[string]any) (map[string
 		return doc, nil
 	}
 	ref := ""
-	if c.files.HasOutput() && doc["status"] != "invalid" && doc["status"] != "failed" && doc["status"] != "incomplete" && doc["status"] != "interrupted" {
+	if c.files.HasOutput() && doc["status"] != "invalid" && doc["status"] != "failed" && doc["status"] != "partial" && doc["status"] != "denied" && doc["status"] != "interrupted" {
 		name, files, err := c.files.PublishDirectory(ctx)
 		if err != nil {
 			return nil, err

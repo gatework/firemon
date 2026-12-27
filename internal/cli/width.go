@@ -3,7 +3,7 @@ package cli
 import (
 	"strings"
 
-	"github.com/gatework/netops/term"
+	"github.com/gatework/netops/v2/term"
 )
 
 // padRight fills s with spaces to width columns.

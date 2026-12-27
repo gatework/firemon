@@ -4,7 +4,7 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/gatework/netops/store"
+	"github.com/gatework/netops/v2/store"
 
 	"github.com/gatework/firemon/adapter/aliyun"
 	v "github.com/gatework/firemon/vendors/aliyuncloudfw"

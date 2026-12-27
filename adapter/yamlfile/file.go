@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"net/netip"
 
-	"github.com/gatework/netops/bootstrap"
+	"github.com/gatework/netops/v2/bootstrap"
 
 	"github.com/gatework/firemon/inventory"
 	cloud "github.com/gatework/firemon/vendors/aliyuncloudfw"

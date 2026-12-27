@@ -8,7 +8,7 @@ import (
 	"os"
 	"path"
 
-	"github.com/gatework/netops/store/artifact"
+	"github.com/gatework/netops/v2/store/artifact"
 )
 
 func stageOrderPlans(ctx context.Context, files *artifact.Workspace, ref, stagedPath string) error {

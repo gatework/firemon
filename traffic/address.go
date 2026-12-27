@@ -9,8 +9,8 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/gatework/netops/set"
-	"github.com/gatework/netops/set/ipset"
+	"github.com/gatework/netops/v2/set"
+	"github.com/gatework/netops/v2/set/ipset"
 )
 
 // ErrInvalidAddress reports invalid input or a set with no lossless text encoding.

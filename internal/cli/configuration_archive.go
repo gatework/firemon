@@ -10,11 +10,11 @@ import (
 
 	"github.com/gatework/firemon/configuration"
 	"github.com/gatework/firemon/inventory"
-	ncli "github.com/gatework/netops/cli"
-	"github.com/gatework/netops/cli/cachecmd"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/store/snapshot"
-	"github.com/gatework/netops/term"
+	ncli "github.com/gatework/netops/v2/cli"
+	"github.com/gatework/netops/v2/cli/cachecmd"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/store/snapshot"
+	"github.com/gatework/netops/v2/term"
 )
 
 // acquisitionScope binds the configured zones and HA role to each physical ID

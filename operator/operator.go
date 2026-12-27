@@ -11,7 +11,8 @@ import (
 	"github.com/spf13/cobra"
 
 	domain "github.com/gatework/firemon/internal/cli"
-	op "github.com/gatework/netops/operator"
+	op "github.com/gatework/netops/v2/operator"
+	"github.com/gatework/netops/v2/term"
 )
 
 // Operations exposes Firemon using the caller-selected suite environment.
@@ -127,42 +128,29 @@ func catalog(s scope) []op.Operation {
 			cmd, _, _ := root.Find(strings.Split(t.path, "."))
 			configure(&ops[i], t, cmd, s)
 		}
-		schema := operationSchema(ops[i].ID, t)
-		if t.effect != "operator_cli" {
-			ops[i].OutputSchema = outputSchema(t, schema)
+		if t.effect == "operator_cli" {
+			ops[i] = ops[i].WithResultVersions(1)
+			continue
 		}
+		ops[i].OutputSchema = outputSchema(t)
+		ops[i] = ops[i].WithResultVersions(domain.ResultVersion(t.path))
+		id := ops[i].ID
+		schema := domain.ResultSchema(t.path)
 		invoke := ops[i].Invoke
 		ops[i].Invoke = func(ctx context.Context, args map[string]any) (map[string]any, error) {
 			doc, err := invoke(ctx, args)
-			if doc != nil {
+			if doc != nil && doc["schema"] == nil {
+				// Locally rejected inputs never reached the CLI. Use the
+				// same domain version as successful invocations.
 				doc["schema"] = schema
 			}
-			return doc, err
+			return term.OperationDocument(id, term.RequestID(ctx), doc), err
 		}
 	}
 	if s.bound {
 		return op.DeclareAccess(ops, grants)
 	}
 	return ops
-}
-
-// An operator may expose distinct read and plan operations backed by one CLI
-// command. All outcomes carry the command's machine contract.
-func operationSchema(id string, t task) string {
-	if t.path == "" {
-		return id + ".v2"
-	}
-	if t.path != "change" {
-		return domain.ResultSchema(t.path)
-	}
-	action := t.action
-	switch action {
-	case "show_file":
-		action = "show"
-	case "cloud_review", "cloud_rollback":
-		action = "plan"
-	}
-	return domain.ResultSchema("change." + action)
 }
 
 func configure(item *op.Operation, t task, cmd *cobra.Command, s scope) {
