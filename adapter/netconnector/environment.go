@@ -43,7 +43,11 @@ func (c *RoleConfigurations) Inventory() *device.Inventory { return c.source.Inv
 
 // Read resolves the configuration without probing the HA role.
 func (c *RoleConfigurations) Read(ctx context.Context, d device.Device, mode cache.Mode) (archive.Observation, error) {
-	return c.source.Read(ctx, d, mode)
+	obs, err := c.source.Read(ctx, d, mode)
+	if err != nil {
+		obs.Text = ""
+	}
+	return obs, err
 }
 
 // SelectFirewall resolves one supported inventory member before any connection.

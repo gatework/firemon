@@ -35,7 +35,7 @@ func (o *options) checkFleet(cmd *cobra.Command) (*inventory.Inventory, map[stri
 	fws := map[string]*firemon.Firewall{}
 	if o.single() {
 		if o.device.host != "" && !o.read.Live {
-			if err := o.checkPolicyTarget(memberIdentity{name: o.device.host, host: o.device.host}); err != nil {
+			if err := o.checkPolicyTarget(cmd.Context(), memberIdentity{name: o.device.host, host: o.device.host}); err != nil {
 				return nil, nil, nil, err
 			}
 		}
@@ -48,7 +48,7 @@ func (o *options) checkFleet(cmd *cobra.Command) (*inventory.Inventory, map[stri
 			name = o.evidence.identity.Name
 		}
 		host := cmp.Or(loaded.Host, o.device.host)
-		member, zones, err := o.singleTopology(name, host)
+		member, zones, err := o.singleTopology(cmd.Context(), name, host)
 		if err != nil {
 			return nil, nil, nil, err
 		}

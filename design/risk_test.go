@@ -40,3 +40,39 @@ func TestPlan_Risks(t *testing.T) {
 		t.Fatalf("most severe first: %+v", risks)
 	}
 }
+
+func TestReviewRiskPolicy(t *testing.T) {
+	t.Parallel()
+	fw, err := firemon.Compile(lab())
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy := design.DefaultRiskPolicy()
+	policy.SensitiveServices[0].Name = "changed"
+	if design.DefaultRiskPolicy().SensitiveServices[0].Name == "changed" {
+		t.Fatal("risk settings escaped a single review")
+	}
+	for _, tc := range []struct {
+		prefix string
+		policy design.RiskPolicy
+		want   design.RiskCode
+	}{
+		{"::/0", design.RiskPolicy{}, design.RiskAnyAddress},
+		{"2001:db8::/47", design.RiskPolicy{}, design.RiskWideNetwork},
+		{"2001:db8::/48", design.RiskPolicy{}, ""},
+		{"2001:db8::/48", design.RiskPolicy{IPv6Prefix: 64}, design.RiskWideNetwork},
+		{"10.0.0.0/15", design.RiskPolicy{}, design.RiskWideNetwork},
+		{"10.0.0.0/16", design.RiskPolicy{}, ""},
+		{"10.0.0.0/16", design.RiskPolicy{IPv4Prefix: 24}, design.RiskWideNetwork},
+	} {
+		r := rule("1", firemon.ActionPermit, "trust", "dmz", []firemon.AddressRef{inline(tc.prefix)}, []firemon.AddressRef{inline("2001:db8::1/128")}, "HTTPS")
+		p := &design.Plan{Changes: []design.Change{design.AddRule{Rule: r}}}
+		_, got, err := p.PreviewWithPolicy(fw, tc.policy)
+		if err != nil || tc.want == "" && len(got) != 0 || tc.want != "" && (len(got) != 1 || got[0].Code != tc.want) {
+			t.Errorf("%s: risks %v, error %v", tc.prefix, got, err)
+		}
+	}
+	if _, _, err := (&design.Plan{}).PreviewWithPolicy(fw, design.RiskPolicy{IPv6Prefix: 129}); err == nil {
+		t.Fatal("out of range prefix accepted")
+	}
+}

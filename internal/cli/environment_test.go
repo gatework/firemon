@@ -154,7 +154,9 @@ func TestEnvironmentEvidence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = configs.Observe(t.Context(), dev, "", cache.ModeLive, time.Hour, func(context.Context) (string, error) { return string(raw), nil })
+	_, err = configs.ObserveSession(t.Context(), dev, "", cache.ModeLive, time.Hour, func(context.Context) (archive.ReadResult, error) {
+		return archive.ReadResult{Text: string(raw), ObservedAt: time.Date(2026, 11, 16, 10, 0, 0, 0, time.UTC)}, nil
+	})
 	if err != nil {
 		t.Fatal(err)
 	}

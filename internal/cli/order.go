@@ -46,7 +46,9 @@ func newOrderCmd(o *options) *cobra.Command {
 	return group
 }
 
-func (o *options) verifyOrder(cmd *cobra.Command, path string) error {
+func (o *options) verifyOrder(cmd *cobra.Command, path string) (stageErr error) {
+	started := time.Now()
+	defer func() { o.stage(cmd.Context(), "verify", started, stageErr) }()
 	order, err := readOrder(cmd.Context(), path)
 	if err != nil {
 		return &usageError{err}
@@ -97,10 +99,7 @@ type orderEvidence struct {
 // Opening observations during verification must not initialize a missing
 // journal or a parsed-cache directory in an older journal.
 func (o *options) orderEvidence(ctx context.Context, journal string) (s orderEvidence, err error) {
-	s.book, err = o.serviceBook()
-	if err != nil {
-		return s, err
-	}
+	s.book = o.bookInput
 	s.journal, err = filestore.New(filepath.Join(journal, "observations"), readOnlyFiles{})
 	if err == nil {
 		s.snapshots, err = s.journal.List(ctx)
@@ -137,7 +136,7 @@ func (s orderEvidence) parse(ctx context.Context, o *options, m orderMember, obs
 	reader := *o
 	reader.device.host, reader.toolDir = m.Device.Host, "" // Verification parses in memory.
 	if m.TimeZone != "" && !reader.timezoneExplicit {
-		reader.timezone, reader.timezoneDefault = m.TimeZone, false
+		reader.timezone, reader.timezoneDefault = m.TimeZone, m.TimeZoneFallback
 	}
 	book := m.ServiceOverrides
 	if o.book != "" {
@@ -190,7 +189,7 @@ func (s orderEvidence) archived(ctx context.Context, m orderMember, ip netip.Add
 		return empty, errors.New("设备清单身份或视图与工单不符")
 	}
 	publication := newEnvironmentPublication(s.profile, d)
-	if err := publication.beforeRead(ctx, cache.ModeOffline); err != nil {
+	if err := publication.BeforeRead(ctx, cache.ModeOffline); err != nil {
 		return empty, err
 	}
 	if s.archive == nil {
@@ -200,7 +199,7 @@ func (s orderEvidence) archived(ctx context.Context, m orderMember, ip netip.Add
 	if errors.Is(err, archive.ErrNotFound) {
 		// An absent member can use its journal readback. A broken object or
 		// a failed first collection is evidence of a different condition.
-		_, _, statusErr := s.archive.Status(ctx, publication.key)
+		_, _, statusErr := s.archive.Status(ctx, publication.Key())
 		if errors.Is(statusErr, archive.ErrNotFound) {
 			return empty, errNoOrderObservation
 		}
@@ -208,7 +207,7 @@ func (s orderEvidence) archived(ctx context.Context, m orderMember, ip netip.Add
 	if err != nil {
 		return empty, err
 	}
-	phase, err := publication.checkRead(ctx, archive.Observation{RecordedAt: obs.RecordedAt, Digest: obs.Digest}, nil)
+	phase, err := publication.CheckRead(ctx, archive.Observation{RecordedAt: obs.RecordedAt, Digest: obs.Digest}, nil)
 	if err != nil {
 		return empty, err
 	}
@@ -364,44 +363,44 @@ func (s orderEvidence) boundObservation(ctx context.Context, o *options, m order
 // environmentObservation uses the acquisition marker's time and digest. Import time,
 // cached reads and fallback configuration cannot establish a physical observation.
 func (s orderEvidence) environmentObservation(ctx context.Context, o *options, env *environmentPublication, m orderMember) (filestore.Snapshot, error) {
-	snapshot := filestore.Snapshot{Device: env.name() + "/" + env.member.ID, Environment: env.name(), Member: env.member.ID,
-		View: env.member.Labels["view"], Host: env.member.Mgmt.String(), Vendor: m.Vendor}
-	marker, err := env.read(ctx)
+	snapshot := filestore.Snapshot{Device: env.Name() + "/" + env.Member().ID, Environment: env.Name(), Member: env.Member().ID,
+		View: env.Member().Labels["view"], Host: env.Member().Mgmt.String(), Vendor: m.Vendor}
+	marker, err := env.Read(ctx)
 	if err != nil || marker.At.IsZero() {
 		return snapshot, err
 	}
 	if marker.Digest == "" {
 		snapshot.PendingSince = marker.At
-		return snapshot, env.pending()
+		return snapshot, env.Pending()
 	}
-	a, err := archive.OpenExisting(filepath.Join(env.profile.CacheDir, "configurations"))
+	a, err := archive.OpenExisting(filepath.Join(env.CacheDir(), "configurations"))
 	if err != nil {
 		return snapshot, err
 	}
 	// A collector may have stored a newer physical read and stopped before
 	// publishing its marker. A known newer observation invalidates the old proof.
-	head, status, err := a.Status(ctx, env.key)
+	head, status, err := a.Status(ctx, env.Key())
 	if err != nil {
 		return snapshot, err
 	}
 	if head != nil && head.Checked.Equal(marker.At) && head.Version.Digest != marker.Digest {
-		return snapshot, env.pending()
+		return snapshot, env.Pending()
 	}
 	if status != nil && status.Receipt != nil && status.Receipt.Source == cache.SourceCollected {
 		for _, dim := range status.Receipt.Dimensions {
 			if dim.Dimension == "configuration" && dim.ObservedAt.After(marker.At) {
-				return snapshot, env.pending()
+				return snapshot, env.Pending()
 			}
 		}
 	}
 	// An import can become the archive head after a physical observation. The
 	// marker pins the exact observed bytes, including when a newer file differs.
-	version, err := a.At(ctx, env.key, marker.At)
+	version, err := a.At(ctx, env.Key(), marker.At)
 	if err != nil {
 		return snapshot, err
 	}
 	if version.Digest != marker.Digest {
-		return snapshot, env.pending()
+		return snapshot, env.Pending()
 	}
 	raw, err := a.Get(ctx, version)
 	if err != nil {

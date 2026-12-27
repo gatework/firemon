@@ -14,7 +14,6 @@ import (
 
 	"github.com/gatework/netops/store/disk"
 
-	"github.com/gatework/firemon"
 	"github.com/gatework/firemon/intake"
 	"github.com/gatework/firemon/internal/workflow"
 	"github.com/gatework/firemon/traffic"
@@ -22,22 +21,23 @@ import (
 )
 
 type cloudAccessReport struct {
-	TargetKind     string              `json:"target_kind"`
-	Target         cloud.Target        `json:"target"`
-	Intent         cloud.Intent        `json:"intent"`
-	Decision       cloud.Decision      `json:"decision"`
-	Baseline       string              `json:"baseline"`
-	Rules          []string            `json:"matched_policies,omitempty"`
-	Possible       []string            `json:"possible_policies,omitempty"`
-	Books          []string            `json:"referenced_books,omitempty"`
-	Forward        string              `json:"forward,omitempty"`
-	Rollback       string              `json:"rollback,omitempty"`
-	Artifact       string              `json:"artifact,omitempty"`
-	Review         string              `json:"review,omitempty"`
-	Evidence       *cloud.Snapshot     `json:"evidence,omitempty"`
-	Flows          *cloudFlows         `json:"flow_matrix,omitempty"`
-	EvaluatedAt    time.Time           `json:"evaluated_at,omitzero"`
-	MatchedTraffic []cloudMatchTraffic `json:"matched_traffic,omitempty"`
+	EvaluationMode string                       `json:"evaluation_mode"`
+	TargetKind     string                       `json:"target_kind"`
+	Target         cloud.Target                 `json:"target"`
+	Intent         cloud.Intent                 `json:"intent"`
+	Decision       cloud.Decision               `json:"decision"`
+	Baseline       string                       `json:"baseline"`
+	Rules          []string                     `json:"matched_policies,omitempty"`
+	Possible       []string                     `json:"possible_policies,omitempty"`
+	Books          []string                     `json:"referenced_books,omitempty"`
+	Forward        string                       `json:"forward,omitempty"`
+	Rollback       string                       `json:"rollback,omitempty"`
+	Artifact       string                       `json:"artifact,omitempty"`
+	Review         string                       `json:"review,omitempty"`
+	Evidence       *cloud.Snapshot              `json:"evidence,omitempty"`
+	Flows          *cloudFlows                  `json:"flow_matrix,omitempty"`
+	EvaluatedAt    time.Time                    `json:"evaluated_at,omitzero"`
+	MatchedTraffic []workflow.CloudMatchTraffic `json:"matched_traffic,omitempty"`
 }
 
 func (o *options) cloudAccess(cmd *cobra.Command) error {
@@ -101,7 +101,7 @@ func (o *options) printSameCloudEndpoint(cmd *cobra.Command, f checkFlags, req i
 		return err
 	}
 	if o.json {
-		return writeJSON(cmd, cloudSearchReview{TargetKind: targetKind, Verdict: verdict, Disposition: "no_change", Flows: flows, EvaluatedAt: f.evaluatedAt})
+		return writeJSON(cmd, cloudSearchReview{EvaluationMode: evaluationMode(f.strict), TargetKind: targetKind, Verdict: verdict, Disposition: "no_change", Flows: flows, EvaluatedAt: f.evaluatedAt})
 	}
 	p := &printer{w: cmd.OutOrStdout()}
 	o.cloudHeading(p, "结论", "无需变更。"+cloudVerdict(verdict))
@@ -141,15 +141,12 @@ func cloudAccessInput(cmd *cobra.Command) (intake.Request, cloud.Intent, error) 
 type cloudEvaluator func(cloud.Intent, func(string, traffic.Region)) (cloud.Decision, error)
 
 func (o *options) cloudEvaluator(ctx context.Context, s cloud.Snapshot) cloudEvaluator {
-	compile := sync.OnceValues(func() (*firemon.Firewall, error) {
-		cfg, err := o.cloudConfig(ctx, s)
-		if err != nil {
-			return nil, err
-		}
-		return firemon.Compile(cfg)
-	})
+	evaluator := sync.OnceValue(func() *cloud.Evaluator { return cloud.NewEvaluator(s) })
 	return func(i cloud.Intent, observe func(string, traffic.Region)) (cloud.Decision, error) {
-		return cloud.QueryWithMatchTraffic(s, i, compile, observe)
+		if err := ctx.Err(); err != nil {
+			return cloud.Decision{}, err
+		}
+		return evaluator().Query(ctx, i, observe)
 	}
 }
 
@@ -172,7 +169,7 @@ func assessCloud(s cloud.Snapshot, i cloud.Intent, verbosity int, rawRules bool,
 	if err != nil {
 		return cloudAccessReport{}, err
 	}
-	r := cloudAccessReport{TargetKind: "cloud", Target: s.Target, Intent: i, Decision: d, Baseline: key}
+	r := cloudAccessReport{EvaluationMode: "strict", TargetKind: "cloud", Target: s.Target, Intent: i, Decision: d, Baseline: key}
 	if verbosity >= 2 {
 		r.Evidence = &s
 	}
@@ -197,7 +194,7 @@ func (r *cloudAccessReport) addRules(s cloud.Snapshot, matched map[string]traffi
 			}
 			blocks = append(blocks, cloud.RenderRule(*rule))
 			if deciding {
-				r.MatchedTraffic = append(r.MatchedTraffic, cloudMatchTraffic{Rule: id, Original: matched[id].Spaces()})
+				r.MatchedTraffic = append(r.MatchedTraffic, workflow.CloudMatchTraffic{Rule: id, Original: matched[id].Spaces()})
 			}
 			if strings.EqualFold(rule.SourceType, "group") {
 				referenced[rule.Source] = true
@@ -220,9 +217,9 @@ func (r *cloudAccessReport) addRules(s cloud.Snapshot, matched map[string]traffi
 }
 
 func (o *options) designCloud(cmd *cobra.Command, s cloud.Snapshot, r *cloudAccessReport, out string) error {
-	change, err := cloud.Design(s, r.Intent)
-	if err == nil {
-		err = cloud.Verify(s, change, r.Intent)
+	change, err := cloud.DesignContext(cmd.Context(), s, r.Intent)
+	if cmd.Context().Err() != nil {
+		return cmd.Context().Err()
 	}
 	if err == nil {
 		return o.renderCloudChange(cmd, s, r, out, change)

@@ -43,7 +43,7 @@ func (b *builder) build() error {
 			}
 			id := b.id(Kind(s.Kind.String()), s.Name)
 			id.Scope = ScopeShared
-			o := Object{ID: id, Source: evidence(s.Lines, false), Shadowed: true, Description: s.Description, Values: slices.Concat(s.Values, s.Members)}
+			o := Object{ID: id, Source: evidence(s.Lines, false), Shadowed: true, Tags: s.Tags, Description: s.Description, Values: slices.Concat(s.Values, s.Members)}
 			for _, e := range s.AddressEntries {
 				if set, ok := e.Set(); ok {
 					o.addr = o.addr.Union(set)
@@ -87,7 +87,7 @@ func evidence(lines []string, builtin bool) Source {
 	}
 }
 
-func (b *builder) named(kind firemon.ObjectKind, name, description string, builtin bool, values []string) Object {
+func (b *builder) named(kind firemon.ObjectKind, name, description string, builtin bool, tags, values []string) Object {
 	id := b.id(Kind(kind.String()), name)
 	if b.shared[firemon.ObjectRef{Kind: kind, Name: name}] {
 		id.Scope = ScopeShared
@@ -99,7 +99,7 @@ func (b *builder) named(kind firemon.ObjectKind, name, description string, built
 	if builtin && len(lines) == 0 {
 		id.Scope = ScopeBuiltin
 	}
-	o := Object{ID: id, Description: description, Source: evidence(lines, builtin), Builtin: builtin, Values: values}
+	o := Object{ID: id, Description: description, Source: evidence(lines, builtin), Builtin: builtin, Tags: tags, Values: values}
 	switch kind {
 	case firemon.ObjectKindUnset, firemon.ObjectKindSchedule:
 	case firemon.ObjectKindAddress, firemon.ObjectKindAddressGroup:
@@ -146,14 +146,14 @@ func namespace(k Kind) Kind {
 func (b *builder) objects() {
 	c := b.cfg
 	for _, a := range c.Addresses {
-		b.add(b.named(firemon.ObjectKindAddress, a.Name, a.Description, a.Predefined, addressValues(a.Entries, a.Invalid)))
+		b.add(b.named(firemon.ObjectKindAddress, a.Name, a.Description, a.Predefined, a.Tags, addressValues(a.Entries, a.Invalid)))
 	}
 	for _, g := range c.AddressGroups {
 		values := slices.Concat(addressValues(g.Entries, g.Invalid), g.Members)
 		if g.Filter != "" {
 			values = append(values, g.Filter)
 		}
-		o := b.named(firemon.ObjectKindAddressGroup, g.Name, g.Description, g.Predefined, values)
+		o := b.named(firemon.ObjectKindAddressGroup, g.Name, g.Description, g.Predefined, g.Tags, values)
 		b.add(o)
 		b.objectOperands(o.ID, g.ObjectOperands())
 	}
@@ -162,15 +162,15 @@ func (b *builder) objects() {
 		for _, e := range s.Entries {
 			values = append(values, e.String())
 		}
-		b.add(b.named(firemon.ObjectKindService, s.Name, s.Description, s.Predefined, append(values, s.Invalid...)))
+		b.add(b.named(firemon.ObjectKindService, s.Name, s.Description, s.Predefined, s.Tags, append(values, s.Invalid...)))
 	}
 	for _, g := range c.ServiceGroups {
-		o := b.named(firemon.ObjectKindServiceGroup, g.Name, g.Description, g.Predefined, g.Members)
+		o := b.named(firemon.ObjectKindServiceGroup, g.Name, g.Description, g.Predefined, g.Tags, g.Members)
 		b.add(o)
 		b.objectOperands(o.ID, g.ObjectOperands())
 	}
 	for _, s := range c.Schedules {
-		o := b.named(firemon.ObjectKindSchedule, s.Name, s.Description, false, nil)
+		o := b.named(firemon.ObjectKindSchedule, s.Name, s.Description, false, s.Tags, nil)
 		if s.Unsupported != "" {
 			o.Values = []string{s.Unsupported}
 		}

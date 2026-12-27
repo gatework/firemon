@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"net/netip"
 	"time"
@@ -19,13 +20,9 @@ import (
 // acquisitionScope binds the configured zones and HA role to each physical ID
 // before its configuration is archived. Only these interpretation inputs leave
 // the CLI, independently of credential/profile settings.
-func (o *options) acquisitionScope(devices []device.Device) (configuration.Scope, error) {
+func (o *options) acquisitionScope(ctx context.Context, devices []device.Device) (configuration.Scope, error) {
 	var scope configuration.Scope
-	entries, err := o.topologyEntries()
-	if err != nil {
-		return scope, err
-	}
-	book, err := o.serviceBook()
+	entries, err := o.topologyEntries(ctx)
 	if err != nil {
 		return scope, err
 	}
@@ -38,7 +35,7 @@ func (o *options) acquisitionScope(devices []device.Device) (configuration.Scope
 		return scope, err
 	}
 	for i, d := range devices {
-		scope.Targets = append(scope.Targets, configuration.Target{Device: d, Topology: bindings[i], TimeZone: o.timezone, PreferDeviceTimeZone: o.timezoneDefault, Services: book})
+		scope.Targets = append(scope.Targets, configuration.Target{Device: d, Topology: bindings[i], TimeZone: o.timezone, PreferDeviceTimeZone: o.timezoneDefault, Services: o.bookInput})
 	}
 	if o.topology != nil {
 		scope.IgnoreOwnershipRoutes = o.topology.IgnoreOwnershipRoutes
@@ -63,7 +60,7 @@ func (o *options) importConfiguration(cmd *cobra.Command, args []string) error {
 	if s.Members.Len() == 0 {
 		return &usageError{errors.New("设备清单中没有符合选择条件的防火墙")}
 	}
-	scope, err := o.acquisitionScope(s.Members.All())
+	scope, err := o.acquisitionScope(cmd.Context(), s.Members.All())
 	if err != nil {
 		return err
 	}
@@ -108,13 +105,16 @@ func (o *options) importConfiguration(cmd *cobra.Command, args []string) error {
 
 type checkedConfiguration struct {
 	snapshot.Member
-	Name        string                  `json:"firewall"`
-	Cluster     string                  `json:"cluster,omitempty"`
-	Role        string                  `json:"role,omitempty"`
-	ObservedHA  inventory.HAObservation `json:"ha_observation,omitzero"`
-	Integrity   string                  `json:"integrity"`
-	Fingerprint string                  `json:"fingerprint,omitempty"`
-	TimeZone    string                  `json:"timezone,omitempty"`
+	Name             string                  `json:"firewall"`
+	Cluster          string                  `json:"cluster,omitempty"`
+	Role             string                  `json:"role,omitempty"`
+	ObservedHA       inventory.HAObservation `json:"ha_observation,omitzero"`
+	HAIssue          string                  `json:"ha_issue,omitempty"`
+	DNSIssue         string                  `json:"device_dns_issue,omitempty"`
+	Integrity        string                  `json:"integrity"`
+	Fingerprint      string                  `json:"fingerprint,omitempty"`
+	TimeZone         string                  `json:"timezone,omitempty"`
+	TimeZoneFallback bool                    `json:"time_zone_fallback,omitempty"`
 }
 
 func (o *options) showConfigurationSet(cmd *cobra.Command, args []string, shared func(*cobra.Command, []string) error) error {
@@ -144,12 +144,12 @@ func (o *options) showConfigurationSet(cmd *cobra.Command, args []string, shared
 	}{Manifest: source.Manifest, ID: fixed.ID, Origin: fixed.Origin, ModelVersion: fixed.ModelVersion, ImportedAt: fixed.ImportedAt, Gaps: fixed.Gaps}
 	table := term.NewTable("设备", "地址", "状态", "集群", "登记角色", "观测角色", "原文校验")
 	for _, m := range fixed.Members {
-		row := checkedConfiguration{Member: m.Member, Name: m.Topology.Name, Cluster: m.Topology.Cluster, Role: m.Topology.Role, ObservedHA: m.Evidence.HA, Integrity: "unavailable"}
+		row := checkedConfiguration{Member: m.Member, Name: m.Topology.Name, Cluster: m.Topology.Cluster, Role: m.Topology.Role, ObservedHA: m.Evidence.HA, HAIssue: m.HAIssue, DNSIssue: m.DNSIssue, Integrity: "unavailable"}
 		if m.Raw != "" {
 			row.Integrity = "verified"
 		}
 		if m.Config != nil {
-			row.TimeZone = m.Config.TimeZone
+			row.TimeZone, row.TimeZoneFallback = m.Config.TimeZone, m.Config.TimeZoneFallback
 			row.Fingerprint = m.Firewall.Fingerprint()
 		}
 		doc.Members = append(doc.Members, row)

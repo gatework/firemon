@@ -264,3 +264,38 @@ func TestServiceTargets(t *testing.T) {
 		}
 	}
 }
+
+func TestAddressMaskStaysWithinOneListItem(t *testing.T) {
+	t.Parallel()
+	for _, sep := range []string{",", "，", ";", "；", "、", "|", "\r", "\n"} {
+		for _, mask := range []string{"0.0.0.0", "255.255.255.0", "255.255.255.255"} {
+			list := "192.0.2.1" + sep + " " + mask
+			got, err := intake.Parse(list, list, "443", intake.Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			want, err := traffic.ParseAddressSet("192.0.2.1," + mask)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !got.Src.Equal(want) || !got.Dst.Equal(want) || len(got.SrcItems) != 2 || len(got.DstItems) != 2 ||
+				slices.Contains(codes(got.Notes), intake.CodeMask) {
+				t.Fatalf("%q merged across a separator: %s -> %s, notes %v", list, got.Src, got.Dst, got.Notes)
+			}
+		}
+	}
+	got, err := intake.Parse("192.0.2.0\t255.255.255.0,198.51.100.0 255.255.255.0", "any", "443", intake.Options{})
+	if err != nil || got.Src.String() != "192.0.2.0/24,198.51.100.0/24" {
+		t.Fatalf("dotted masks within list items: %s, %v", got.Src, err)
+	}
+}
+
+func TestIPv6RejectsDottedMask(t *testing.T) {
+	t.Parallel()
+	for _, input := range []string{"2001:db8::/255.255.255.0", "2001:db8::1/0.0.0.0"} {
+		got, err := intake.Parse(input, input, "443", intake.Options{})
+		if !errors.Is(err, intake.ErrInvalidItem) || !got.Src.IsEmpty() || !got.Dst.IsEmpty() {
+			t.Errorf("mixed address families %q became %s -> %s, %v", input, got.Src, got.Dst, err)
+		}
+	}
+}

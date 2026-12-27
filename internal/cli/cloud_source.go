@@ -100,14 +100,14 @@ func readCloudJSON(ctx context.Context, path string, value any) error {
 	return nil
 }
 
-func (o *options) lookupCloudTarget() (cloud.Target, error) {
+func (o *options) lookupCloudTarget(ctx context.Context) (cloud.Target, error) {
 	if o.inventoryFile == "" {
 		return cloud.Target{}, &usageError{errors.New("--cloud-target 需要 --topology 或设置中的拓扑文件")}
 	}
 	inv := o.topology
 	if inv == nil {
 		var err error
-		inv, err = yamlfile.Load(o.inventoryFile)
+		inv, err = yamlfile.Load(ctx, o.inventoryFile)
 		if err != nil {
 			return cloud.Target{}, &usageError{err}
 		}
@@ -143,7 +143,7 @@ func (o *options) cloudRead(cmd *cobra.Command) (cloud.Snapshot, error) {
 			return s, &usageError{err}
 		}
 		if o.cloudTarget != "" {
-			t, err := o.lookupCloudTarget()
+			t, err := o.lookupCloudTarget(cmd.Context())
 			if err != nil {
 				return s, err
 			}
@@ -155,7 +155,7 @@ func (o *options) cloudRead(cmd *cobra.Command) (cloud.Snapshot, error) {
 		}
 		return s, nil
 	}
-	t, err := o.lookupCloudTarget()
+	t, err := o.lookupCloudTarget(cmd.Context())
 	if err != nil {
 		return s, err
 	}
@@ -217,7 +217,7 @@ func (o *options) localCloudDefaults(cmd *cobra.Command, path string, settings y
 	if o.inventoryFile == "" {
 		return false, nil
 	}
-	inv, err := yamlfile.Load(o.inventoryFile)
+	inv, err := yamlfile.Load(cmd.Context(), o.inventoryFile)
 	if err != nil {
 		return false, &usageError{err}
 	}

@@ -2,6 +2,7 @@ package aliyuncloudfw
 
 import (
 	"cmp"
+	"context"
 	"fmt"
 	"slices"
 	"strings"
@@ -61,12 +62,17 @@ func checkDenyOverride(s Snapshot, d Decision, i Intent, action string) error {
 // Design generates exact first-match changes only after a determinate observation.
 // A covered default permit needs no rule unless explicitly requested.
 func Design(s Snapshot, i Intent) (Script, error) {
+	return DesignContext(context.Background(), s, i)
+}
+
+// DesignContext plans and validates a policy change within the caller's budget.
+func DesignContext(ctx context.Context, s Snapshot, i Intent) (Script, error) {
 	script := Script{Target: s.Target}
 	action, err := intentAction(i)
 	if err != nil {
 		return script, err
 	}
-	d, err := Query(s, i)
+	d, err := QueryContext(ctx, s, i)
 	if err != nil {
 		return script, err
 	}
@@ -110,7 +116,7 @@ func Design(s Snapshot, i Intent) (Script, error) {
 			}
 		}
 	}
-	if err := Verify(s, script, i); err != nil {
+	if err := VerifyContext(ctx, s, script, i); err != nil {
 		return Script{}, err
 	}
 	return script, nil
@@ -138,6 +144,11 @@ func setService(r *Rule, svc traffic.ServiceRange, ipVersion string) error {
 // traffic. Thus no intermediate step can affect an out-of-scope packet even
 // when priority changes or an existing action is narrowed or reversed.
 func Verify(s Snapshot, script Script, i Intent) error {
+	return VerifyContext(context.Background(), s, script, i)
+}
+
+// VerifyContext checks cancellation before every replay step and decision.
+func VerifyContext(ctx context.Context, s Snapshot, script Script, i Intent) error {
 	action, err := intentAction(i)
 	if err != nil {
 		return err
@@ -145,7 +156,7 @@ func Verify(s Snapshot, script Script, i Intent) error {
 	if s.Target != script.Target {
 		return fmt.Errorf("cloudfw: target differs from intent baseline")
 	}
-	before, err := Query(s, i)
+	before, err := QueryContext(ctx, s, i)
 	if err != nil {
 		return err
 	}
@@ -164,6 +175,9 @@ func Verify(s Snapshot, script Script, i Intent) error {
 	}
 	var added []string
 	for _, op := range script.Operations {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		next, err := verifyOperation(s, op, action, space)
 		if err != nil {
 			return err
@@ -178,7 +192,7 @@ func Verify(s Snapshot, script Script, i Intent) error {
 			return fmt.Errorf("cloudfw: new book %q is unused", name)
 		}
 	}
-	after, err := Query(s, i)
+	after, err := QueryContext(ctx, s, i)
 	if err != nil {
 		return err
 	}

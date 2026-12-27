@@ -59,6 +59,9 @@ func (s *state) buildSecurityRules() {
 		r := firemon.SecurityRuleSpec{ID: d.name, Name: d.name, Log: firemon.Logging{End: true}}
 		for _, attr := range d.attrs {
 			s.securityAttribute(&r, attr)
+			if slices.ContainsFunc(attr, multilineValue) {
+				r.Unrestorable = true
+			}
 		}
 		if r.Scope == firemon.ZoneScopeIntra && len(r.To) == 0 {
 			r.To = slices.Clone(r.From) // intrazone rules leave "to" implied
@@ -66,6 +69,8 @@ func (s *state) buildSecurityRules() {
 		s.cfg.Rules = append(s.cfg.Rules, r)
 	}
 }
+
+func multilineValue(value string) bool { return strings.ContainsAny(value, "\r\n\t\x00") }
 
 func malformedSecurityAttribute(attr []string) bool {
 	if len(attr) == 0 {
@@ -121,15 +126,21 @@ func (s *state) securityAttribute(r *firemon.SecurityRuleSpec, attr []string) {
 	case "log-setting":
 		r.Log.Forward = strings.Join(values, " ")
 	case "profile-setting":
-		r.Inspection = append(r.Inspection, inspection(values)...)
+		profiles := inspection(values)
+		if len(profiles) > 0 && len(inspectionLines("", profiles)) != len(profiles) {
+			r.Unrestorable = true
+		}
+		r.Inspection = append(r.Inspection, profiles...)
 	case "group-tag":
 		r.Group = strings.Join(values, " ")
 	case "source-user", "category", "hip-profiles", "source-hip", "destination-hip", "source-imei", "source-imsi", "source-nw-slice":
 		if vs := anyless(values); len(vs) > 0 {
 			r.Conditions = append(r.Conditions, firemon.Criterion(criterionKind(key), key+" "+strings.Join(vs, ","), vs...))
 		}
-	case "tag", "uuid":
-		// Labels and device-assigned identities do not constrain matching.
+	case "tag":
+		r.Tags = addTags(r.Tags, values)
+	case "uuid":
+	// Device-assigned identities do not constrain matching.
 	default:
 		// A new criterion must never silently turn into an unconditional rule.
 		r.Conditions = append(r.Conditions, firemon.Criterion(firemon.ConditionOther, "unknown security rule attribute", attr...))

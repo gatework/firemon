@@ -1,11 +1,13 @@
 package cli
 
 import (
+	"context"
 	"errors"
-	"os"
 	"strings"
 
 	"github.com/spf13/cobra"
+
+	"github.com/gatework/netops/store/disk"
 
 	"github.com/gatework/firemon"
 	"github.com/gatework/firemon/internal/bootstrap"
@@ -60,12 +62,12 @@ func newServicesCmd(o *options) *cobra.Command {
 	}
 }
 
-// serviceBook reads --predefined-service; nil means the vendor default.
-func (o *options) serviceBook() (firemon.ServiceBook, error) {
-	if o.book == "" {
-		return nil, nil //nolint:nilnil // a nil book selects the vendor default
-	}
-	raw, err := os.ReadFile(o.book)
+// Service overrides are read once before any fleet workers begin.
+// A fixed set carries its own effective book and ignores unselected paths.
+const maxServiceBookBytes = 4 << 20
+
+func readServiceBook(ctx context.Context, path string) (firemon.ServiceBook, error) {
+	raw, _, err := disk.ReadFile(ctx, path, maxServiceBookBytes)
 	if err != nil {
 		return nil, &usageError{err}
 	}

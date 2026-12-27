@@ -30,9 +30,10 @@ import (
 // An empty roster discovers supported firewalls in the backup. DryRun verifies
 // and computes the same ID without writing files.
 type ImportRequest struct {
-	Directory string
-	Scope     Scope
-	DryRun    bool
+	Directory    string
+	Scope        Scope
+	DryRun       bool
+	observations map[string]Observation
 }
 
 // Import verifies the backup, preserves missing or conflicting members and
@@ -43,11 +44,13 @@ func (a Archive) Import(ctx context.Context, req ImportRequest) (*SnapshotSet, e
 }
 
 type importBatch struct {
-	set      SnapshotSet
-	manifest manifest
-	staging  *store.Store
-	configs  *store.Store
-	receipts []backup.FileReceipt
+	now          time.Time
+	observations map[string]Observation
+	set          SnapshotSet
+	manifest     manifest
+	staging      *store.Store
+	configs      *store.Store
+	receipts     []backup.FileReceipt
 }
 
 func (a Archive) importDirectory(ctx context.Context, req ImportRequest, origin string) (*SnapshotSet, error) {
@@ -76,12 +79,13 @@ func (a Archive) importDirectory(ctx context.Context, req ImportRequest, origin 
 		return nil, errors.New("configuration: no physical firewall targets")
 	}
 	b := importBatch{
+		now: a.now(), observations: req.observations,
 		set: SnapshotSet{Environment: a.Environment, Origin: origin, ModelVersion: firemon.ModelVersion, Topology: yamlfile.File{IgnoreOwnershipRoutes: scope.IgnoreOwnershipRoutes, ExcludeRouteOwnership: scope.ExcludeRouteOwnership}},
 		manifest: manifest{Manifest: snapshot.Manifest{Schema: snapshot.Schema, Environment: a.Environment, Kind: "configuration"}, Interpretation: &interpretation{
 			Version: 1, ModelVersion: firemon.ModelVersion, Origin: origin, IgnoreOwnershipRoutes: scope.IgnoreOwnershipRoutes, ExcludeRouteOwnership: scope.ExcludeRouteOwnership}},
 	}
 	if origin == "import" {
-		b.set.ImportedAt = a.now()
+		b.set.ImportedAt = b.now
 	}
 	if discovered {
 		b.manifest.Interpretation.ScopeDiscovered = true
@@ -252,6 +256,18 @@ func (b *importBatch) add(ctx context.Context, verify *backup.Verification, t Ta
 	if err != nil {
 		return err
 	}
+	obs := b.observations[t.Device.ID]
+	if row.Status == "available" && row.TimeBasis == "observation" && row.ObservedAt.After(b.now) {
+		row = snapshot.Member{Device: t.Device, Status: "invalid", Reason: "future_observation"}
+		raw = ""
+	}
+	if row.Status == "available" && b.set.Origin == "collect" {
+		obs.Text = raw
+		if !obs.RecordedAt.Equal(row.ObservedAt) || obs.Validate(t.Device, b.now) != nil {
+			row = snapshot.Member{Device: t.Device, Status: "invalid", Reason: "unconfirmed_collection"}
+			raw = ""
+		}
+	}
 	m := Member{Member: row, Topology: t.Topology, TopologyDeclared: t.topologyDeclared, Raw: raw}
 	ref := modelRef{DeviceID: t.Device.ID, Topology: t.Topology, TopologyDeclared: t.topologyDeclared}
 	receipt := backup.FileReceipt{Selection: backup.Target(t.Device), Status: row.Status, Code: row.Reason}
@@ -261,17 +277,8 @@ func (b *importBatch) add(ctx context.Context, verify *backup.Verification, t Ta
 		if err != nil {
 			return err
 		}
-		if t.DeviceDNS != nil {
-			m.DeviceDNS, err = t.DeviceDNS.Bind(t.Device.Mgmt, m.Firewall)
-			if err != nil {
-				return err
-			}
-			cache := *t.DeviceDNS
-			cache.Records = m.DeviceDNS
-			ref.DeviceDNS = &cache
-		}
-		if b.set.Origin == "collect" && t.HA.Valid() && !t.HA.ObservedAt.Before(row.ObservedAt) {
-			ref.HA, m.Evidence.HA = t.HA, t.HA
+		if b.set.Origin == "collect" {
+			m.bindProbes(&ref, &obs, b.now)
 		}
 		for _, view := range m.Views {
 			digest, err := b.saveModel(ctx, view, m.Platform.Services)
@@ -344,6 +351,20 @@ func (s *SnapshotSet) append(m Member, issue string) {
 	s.Topology.Firewalls = append(s.Topology.Firewalls, m.Topology)
 }
 
+// Preserve the exact binding independently of the public projection. A
+// caller editing labels, a timestamp or the time basis cannot promote bytes
+// under another cache key.
+type observationIdentity struct {
+	environment string
+	key         string
+	digest      evidence.Digest
+	at          time.Time
+}
+
+func (m *Member) identity(environment string) observationIdentity {
+	return observationIdentity{environment: environment, key: store.DeviceKey(m.Device, m.Device.Labels["view"]), digest: m.Digest, at: m.ObservedAt.UTC()}
+}
+
 func (s *SnapshotSet) bindEvidence() {
 	s.byHost = make(map[netip.Addr]int, len(s.Members))
 	for i := range s.Members {
@@ -356,6 +377,7 @@ func (s *SnapshotSet) bindEvidence() {
 		m.Evidence = inventory.Evidence{Source: "snapshot", SnapshotID: s.ID, ImportedAt: s.ImportedAt, HA: m.Evidence.HA}
 		if m.TimeBasis == "observation" {
 			m.Evidence.CollectedAt = m.ObservedAt
+			m.verified = m.identity(s.Environment)
 		}
 		if m.Firewall != nil {
 			m.Evidence.Fingerprint = m.Firewall.Fingerprint()
@@ -366,6 +388,12 @@ func (s *SnapshotSet) bindEvidence() {
 // UpdateCache merges the pinned raw configurations by their recorded time,
 // preserving newer observations already held by the shared NetOps live cache.
 func (a Archive) UpdateCache(ctx context.Context, s *SnapshotSet, preview bool) (int, error) {
+	if err := a.check(); err != nil {
+		return 0, err
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	if s == nil || s.Environment != a.Environment {
 		return 0, errors.New("configuration: cache environment differs")
 	}
@@ -375,13 +403,13 @@ func (a Archive) UpdateCache(ctx context.Context, s *SnapshotSet, preview bool) 
 		if err := ctx.Err(); err != nil {
 			return updated, err
 		}
-		if m.Status != "available" || m.Raw == "" {
+		if m.Status != "available" || m.Raw == "" || m.TimeBasis != "observation" || m.ObservedAt.IsZero() || m.ObservedAt.After(a.now()) {
 			continue
 		}
-		if evidence.DigestString(m.Raw) != m.Digest {
+		if m.verified != m.identity(s.Environment) || evidence.DigestString(m.Raw) != m.Digest {
 			return updated, snapshot.ErrCorrupt
 		}
-		item := config.Backup{Device: store.DeviceKey(m.Device, m.Device.Labels["view"]), Text: m.Raw, At: m.ObservedAt, Source: "backup"}
+		item := config.Backup{Device: m.verified.key, Text: m.Raw, At: m.ObservedAt, Source: "backup"}
 		changed, err := archive.Import(ctx, filepath.Join(a.CacheDir, "configurations"), item, preview)
 		if err != nil {
 			failures = append(failures, err)
@@ -390,4 +418,17 @@ func (a Archive) UpdateCache(ctx context.Context, s *SnapshotSet, preview bool) 
 		}
 	}
 	return updated, errors.Join(failures...)
+}
+
+func (m *Member) bindProbes(ref *modelRef, obs *Observation, now time.Time) {
+	obs.BindProbes(m.Device, m.Firewall, now)
+	if m.Config != nil && m.Config.HAEnabled && !obs.HA.Valid() && obs.HAIssue == "" {
+		obs.HAIssue = "unconfirmed_ha_role"
+	}
+	ref.HA, m.Evidence.HA = obs.HA, obs.HA
+	ref.HAIssue, m.HAIssue = obs.HAIssue, obs.HAIssue
+	ref.DNSIssue, m.DNSIssue = obs.DNSIssue, obs.DNSIssue
+	if obs.DeviceDNS != nil {
+		ref.DeviceDNS, m.DeviceDNS = obs.DeviceDNS, obs.DeviceDNS.Records
+	}
 }

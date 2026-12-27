@@ -87,27 +87,40 @@ func TestFixedSetPinsInterpretationAndMissingMembers(t *testing.T) {
 	}
 }
 
-type readFunc func(context.Context, device.Device, cache.Mode) (archive.Observation, error)
+func observed(target device.Device, at time.Time) configuration.Observation {
+	raw := "hostname " + target.ID + "\n"
+	obs := archive.Observation{
+		Text: raw, Digest: evidence.DigestString(raw), RecordedAt: at,
+		Receipt: &cache.Receipt{Device: target, Source: cache.SourceCollected,
+			Dimensions: []cache.DimensionReceipt{{Dimension: "configuration", Source: cache.SourceCollected, ObservedAt: at, Status: evidence.StatusComplete}}},
+	}
+	return configuration.Observation{TimeBasis: "observation", Observation: obs}
+}
 
-func (f readFunc) Read(ctx context.Context, d device.Device, mode cache.Mode) (archive.Observation, error) {
+type readFunc func(context.Context, device.Device, cache.Mode) (configuration.Observation, error)
+
+func (f readFunc) Read(ctx context.Context, d device.Device, mode cache.Mode) (configuration.Observation, error) {
 	return f(ctx, d, mode)
 }
 
 func TestCollectedSnapshotKeepsObservedActiveMember(t *testing.T) {
 	t.Parallel()
 	at := time.Date(2026, time.November, 26, 3, 0, 0, 0, time.UTC)
-	reader := readFunc(func(_ context.Context, target device.Device, _ cache.Mode) (archive.Observation, error) {
-		return archive.Observation{Text: "hostname " + target.ID + "\n", RecordedAt: at, Receipt: &cache.Receipt{Device: target, Source: cache.SourceCollected}}, nil
+	reader := readFunc(func(_ context.Context, target device.Device, _ cache.Mode) (configuration.Observation, error) {
+		obs := observed(target, at)
+		obs.HA = inventory.HAObservation{Role: firemon.HARoleStandby, ObservedAt: at.Add(time.Second)}
+		if target.ID == "west" {
+			obs.HA.Role = firemon.HARoleActive
+		}
+		return obs, nil
 	})
 	targets := []configuration.Target{
 		{Device: device.Device{ID: "east", Platform: "hillstone", Mgmt: netip.MustParseAddr("192.0.2.10")},
-			Topology: yamlfile.Firewall{Name: "east", Cluster: "pair", Role: "active"},
-			HA:       inventory.HAObservation{Role: firemon.HARoleStandby, ObservedAt: at.Add(time.Second)}},
+			Topology: yamlfile.Firewall{Name: "east", Cluster: "pair", Role: "active"}},
 		{Device: device.Device{ID: "west", Platform: "hillstone", Mgmt: netip.MustParseAddr("192.0.2.11")},
-			Topology: yamlfile.Firewall{Name: "west", Cluster: "pair", Role: "backup"},
-			HA:       inventory.HAObservation{Role: firemon.HARoleActive, ObservedAt: at.Add(time.Second)}},
+			Topology: yamlfile.Firewall{Name: "west", Cluster: "pair", Role: "backup"}},
 	}
-	a := configuration.Archive{CacheDir: t.TempDir(), Environment: "lab", Now: func() time.Time { return at }}
+	a := configuration.Archive{CacheDir: t.TempDir(), Environment: "lab", Now: func() time.Time { return at.Add(2 * time.Second) }}
 	s, err := configuration.Collect(t.Context(), a, configuration.CollectionRequest{Scope: configuration.Scope{Targets: targets}}, reader)
 	if err != nil {
 		t.Fatal(err)
@@ -118,7 +131,7 @@ func TestCollectedSnapshotKeepsObservedActiveMember(t *testing.T) {
 	}
 	devices := sealed.Inventory.Devices("pair")
 	if len(devices) != 2 || devices[0].ID != "west" || !devices[0].Evaluated || devices[0].DeclaredRole != inventory.RoleBackup ||
-		devices[0].Evidence.HA != targets[1].HA || len(sealed.Inventory.CoverageGaps()) != 0 {
+		devices[0].Evidence.HA != (inventory.HAObservation{Role: firemon.HARoleActive, ObservedAt: at.Add(time.Second)}) || len(sealed.Inventory.CoverageGaps()) != 0 {
 		t.Fatalf("sealed roles %+v, gaps %+v", devices, sealed.Inventory.CoverageGaps())
 	}
 }
@@ -130,18 +143,20 @@ func TestCollectUsesOnlyFreshObservations(t *testing.T) {
 	d := device.Device{ID: "fw", Name: "fw", Mgmt: netip.MustParseAddr("192.0.2.3"), Platform: "hillstone"}
 	a := configuration.Archive{CacheDir: t.TempDir(), Environment: "test"}
 	req := configuration.CollectionRequest{Scope: configuration.Scope{Targets: []configuration.Target{{Device: d}}}}
-	reader := readFunc(func(_ context.Context, target device.Device, mode cache.Mode) (archive.Observation, error) {
+	reader := readFunc(func(_ context.Context, target device.Device, mode cache.Mode) (configuration.Observation, error) {
 		if mode != cache.ModeLive || target.ID != "fw" {
 			t.Fatalf("collection request %v %v", mode, target)
 		}
-		return archive.Observation{Text: "hostname fw\n", RecordedAt: at, Receipt: &cache.Receipt{Device: target, Source: cache.SourceCollected}}, nil
+		return observed(target, at), nil
 	})
 	s, err := configuration.Collect(ctx, a, req, reader)
 	if err != nil || len(s.Members) != 1 || len(s.Gaps) != 0 || !s.Members[0].Evidence.CollectedAt.Equal(at) || !s.Members[0].Evidence.ImportedAt.IsZero() {
 		t.Fatalf("collection %v %v", s, err)
 	}
-	fallback := readFunc(func(context.Context, device.Device, cache.Mode) (archive.Observation, error) {
-		return archive.Observation{Text: "hostname old", RecordedAt: at, Cached: true}, nil
+	fallback := readFunc(func(context.Context, device.Device, cache.Mode) (configuration.Observation, error) {
+		obs := observed(d, at)
+		obs.Cached = true
+		return obs, nil
 	})
 	partial, err := configuration.Collect(ctx, a, req, fallback)
 	if err != nil || len(partial.Gaps) != 1 || partial.Members[0].Config != nil {

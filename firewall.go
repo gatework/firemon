@@ -135,6 +135,10 @@ func (fw *Firewall) HAEnabled() bool { return fw.cfg.HAEnabled }
 // Location returns the device time zone.
 func (fw *Firewall) Location() *time.Location { return fw.loc }
 
+// TimeZoneFallback reports that the device time zone was unavailable.
+// A fallback UTC location cannot establish the activity of timed rules.
+func (fw *Firewall) TimeZoneFallback() bool { return fw.cfg.TimeZoneFallback }
+
 // Config returns a deep copy of the declarative configuration.
 func (fw *Firewall) Config() *Config { return fw.cfg.Clone() }
 
@@ -344,6 +348,23 @@ func (fw *Firewall) compileObjects(res *resolver) {
 	}
 }
 
+func (r *SecurityRule) compileSchedule(schedules map[string]*Schedule, fallback bool) {
+	name := r.spec.Schedule
+	if name != "" {
+		r.schedule = schedules[name]
+		switch {
+		case r.schedule == nil:
+			r.issues, r.certain = append(r.issues, Issue{Kind: IssueKindSchedule, Reason: "unknown schedule " + quote(name)}), false
+		case r.schedule.Unsupported != "":
+			r.issues, r.certain = append(r.issues, Issue{Kind: IssueKindSchedule, Reason: "unsupported schedule " + quote(name)}), false
+		}
+	}
+	if fallback && r.Scheduled() && !r.Ignored() {
+		r.clockUnknown, r.certain = true, false
+		r.issues = append(r.issues, Issue{Kind: IssueKindSchedule, Reason: "device time zone is unknown"})
+	}
+}
+
 func (fw *Firewall) compileRules(res *resolver) {
 	schedules := make(map[string]*Schedule, len(fw.cfg.Schedules))
 	for i := range fw.cfg.Schedules {
@@ -381,15 +402,7 @@ func (fw *Firewall) compileRules(res *resolver) {
 		}
 		slices.Sort(r.appSet)
 		r.appSet = slices.Compact(r.appSet)
-		if spec.Schedule != "" {
-			r.schedule = schedules[spec.Schedule]
-			switch {
-			case r.schedule == nil:
-				r.issues, r.certain = append(r.issues, Issue{Kind: IssueKindSchedule, Reason: "unknown schedule " + quote(spec.Schedule)}), false
-			case r.schedule.Unsupported != "":
-				r.issues, r.certain = append(r.issues, Issue{Kind: IssueKindSchedule, Reason: "unsupported schedule " + quote(spec.Schedule)}), false
-			}
-		}
+		r.compileSchedule(schedules, fw.TimeZoneFallback())
 		for _, z := range slices.Concat(spec.From, spec.To) {
 			if _, ok := fw.zones[z]; !ok {
 				r.issues, r.certain = append(r.issues, Issue{Kind: IssueKindZone, Reason: "unknown zone " + quote(z)}), false

@@ -238,3 +238,23 @@ func TestCoverageRetainsEarlierOppositeAction(t *testing.T) {
 		})
 	}
 }
+
+func TestNoLogIndependentOfBroadZeroHitsAndScope(t *testing.T) {
+	t.Parallel()
+	fw, err := firemon.Compile(&firemon.Config{
+		Vendor: firemon.VendorPaloAlto, VirtualSystem: "vsys2",
+		Rules: []firemon.SecurityRuleSpec{{ID: "wide", Action: firemon.ActionPermit}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Date(2026, 11, 18, 0, 0, 0, 0, time.UTC)
+	for _, scope := range []string{"vsys2", "vsys3", ""} {
+		snap := hits.Snapshot{Taken: at, Since: at.Add(-60 * 24 * time.Hour), VirtualSystem: &scope, Counters: []hits.Counter{{Rule: "wide"}}}
+		r := converge.Analyze(fw, converge.Options{Hits: &snap, Now: func() time.Time { return at }})
+		f, ok := r.Find("broad:wide")
+		if !ok || slices.Contains(f.Reasons, converge.ReasonNoHits) != (scope == "vsys2") || r.Count(converge.CategoryNoLog) != 1 || r.Count(converge.CategoryZeroHit) != 0 {
+			t.Fatalf("scope %q: %+v", scope, r)
+		}
+	}
+}

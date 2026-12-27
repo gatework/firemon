@@ -175,3 +175,28 @@ set vsys blue rulebase dos rules throttle source offices`)
 		t.Fatal("reference graph should protect members of a group used by policy forwarding")
 	}
 }
+
+func TestNativeTagSearchAndOwnership(t *testing.T) {
+	t.Parallel()
+	cfg, err := new(paloalto.Parser).Parse(`set shared address host ip-netmask 192.0.2.1
+set shared address host tag "shared data"
+set address host ip-netmask 192.0.2.2
+set address host tag "local data"
+set rulebase security rules permit action allow
+set rulebase security rules permit tag "rule data"`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx := indexOf(t, catalog.Configuration{DeviceID: "edge", Config: cfg})
+	for _, tag := range []string{"shared data", "local data", "rule data"} {
+		o := findOne(t, idx, catalog.Filter{Text: strings.ToUpper(tag)})
+		if !slices.Equal(o.Tags, []string{tag}) {
+			t.Fatalf("missing native tags: %+v", o)
+		}
+		o.Tags[0] = "changed"
+		again, ok := idx.Lookup(o.ID)
+		if !ok || again.Tags[0] != tag {
+			t.Fatal("result shared tags with the catalog")
+		}
+	}
+}

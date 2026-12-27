@@ -16,7 +16,7 @@ import (
 	"github.com/gatework/firemon/catalog"
 	"github.com/gatework/firemon/deploy"
 	"github.com/gatework/firemon/design"
-	"github.com/gatework/firemon/internal/bootstrap"
+	"github.com/gatework/firemon/internal/workflow"
 	"github.com/gatework/firemon/planfile"
 	"github.com/gatework/firemon/platform"
 	"github.com/gatework/firemon/query"
@@ -112,11 +112,11 @@ func (m *memberCheck) checkReceipt(ctx context.Context, path string, journal dep
 		m.Source = src
 	}
 	if b, ok := doc.Source(); ok {
-		if m.TimeZone != "" && (m.TimeZone != b.TimeZone || !maps.EqualFunc(m.ServiceOverrides, b.ServiceOverrides, slices.Equal[[]firemon.ServiceEntry])) {
+		if m.TimeZone != "" && (m.TimeZone != b.TimeZone || m.TimeZoneFallback != b.TimeZoneFallback || !maps.EqualFunc(m.ServiceOverrides, b.ServiceOverrides, slices.Equal[[]firemon.ServiceEntry])) {
 			m.Issues = append(m.Issues, "整单的解析时区或预定义服务与已审阅的设备方案不符")
 			return
 		}
-		m.TimeZone, m.ServiceOverrides = b.TimeZone, b.ServiceOverrides
+		m.TimeZone, m.TimeZoneFallback, m.ServiceOverrides = b.TimeZone, b.TimeZoneFallback, b.ServiceOverrides
 	}
 	if journal != nil {
 		rc, found, err := deploy.PreviousReview(ctx, journal, doc)
@@ -339,49 +339,31 @@ func (m *memberCheck) checkAccess(ctx context.Context, in design.Intent, at time
 		svc += " " + strings.Join(in.Applications, "、")
 	}
 	c := scopeCheck{Cluster: m.Cluster, Member: m.Device.Label(), Traffic: src + " → " + dst + " " + svc, NAT: in.NAT}
-	s := m.observation
-	if s.Firewall == nil {
-		c.Reason = "缺少可复核的运行配置"
-		return c
-	}
-	p, err := bootstrap.Lookup(m.Vendor, s.Firewall.Location(), s.ServiceBook)
-	if err != nil {
-		c.Reason = err.Error()
-		return c
-	}
-	planner := design.New(s.Firewall, design.Options{Capabilities: p.Capabilities, Now: func() time.Time { return at }})
-	policy, natIssue, err := planner.ObserveAccess(ctx, in)
+	observed, err := workflow.VerifyAccess(ctx, m.observation, m.Vendor, m.Cluster, in, at)
 	if err != nil {
 		c.Reason = zhReason(err.Error())
 		return c
 	}
-	if in.NAT != nil && in.NAT.Mode != design.NATModeUnset {
-		proven := natIssue == "" && policy != nil
-		c.NATVerified = &proven
-	}
-	if natIssue != "" {
-		c.NATIssue = zhReason(natIssue)
-	}
-	if policy != nil {
-		c.Paths, c.Premises = access.ObservedAccess(m.Cluster, policy)
-		c.Verdict = policy.Verdict
-	}
-	switch {
-	case c.NATIssue != "":
+	c.Verdict, c.Paths, c.Premises = observed.Verdict, observed.Paths, observed.Premises
+	c.Verified, c.NATVerified = observed.Verified, observed.NATVerified
+	switch observed.Issue {
+	case workflow.NoObservation:
+		c.Reason = "缺少可复核的运行配置"
+	case workflow.NATPending:
+		c.NATIssue = zhReason(observed.Detail)
 		c.Reason = "申请的 NAT 尚待核验"
-	case policy == nil:
+	case workflow.NoPath:
 		c.Reason = "缺少访问路径依据"
-	case len(policy.UnknownZones) > 0:
-		c.Reason = "运行配置缺少区域 " + strings.Join(policy.UnknownZones, "、")
-	case policy.Incomplete:
+	case workflow.UnknownZones:
+		c.Reason = "运行配置缺少区域 " + strings.Join(observed.UnknownZones, "、")
+	case workflow.Incomplete:
 		c.Reason = "查询预算仅覆盖部分流量"
-	case policy.ZonesNeeded && (policy.Unplaced || in.Strict):
+	case workflow.Unplaced:
 		c.Reason = "透明转发区域待核实"
-	case !policy.Unrouted.IsEmpty():
-		c.Reason = "目的地址缺少路由 " + policy.Unrouted.String()
-	default:
-		c.Verified = policy.Verdict == query.VerdictAllowed
-		c.Reason = "访问" + text(verdictText, policy.Verdict, "待核实")
+	case workflow.Unrouted:
+		c.Reason = "目的地址缺少路由 " + observed.Detail
+	case workflow.PolicyDecision:
+		c.Reason = "访问" + text(verdictText, c.Verdict, "待核实")
 	}
 	return c
 }

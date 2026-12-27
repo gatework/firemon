@@ -16,12 +16,13 @@ import (
 )
 
 type cloudSearchReview struct {
-	TargetKind  string      `json:"target_kind"`
-	Verdict     string      `json:"verdict"`
-	Disposition string      `json:"disposition"`
-	Reasons     []string    `json:"reasons,omitempty"`
-	Flows       *cloudFlows `json:"flow_matrix,omitempty"`
-	EvaluatedAt time.Time   `json:"evaluated_at,omitzero"`
+	EvaluationMode string      `json:"evaluation_mode"`
+	TargetKind     string      `json:"target_kind"`
+	Verdict        string      `json:"verdict"`
+	Disposition    string      `json:"disposition"`
+	Reasons        []string    `json:"reasons,omitempty"`
+	Flows          *cloudFlows `json:"flow_matrix,omitempty"`
+	EvaluatedAt    time.Time   `json:"evaluated_at,omitzero"`
 }
 
 // discoverCloudSearch selects a policy scope from observed assets. A matching
@@ -33,7 +34,7 @@ func (o *options) discoverCloudSearch(cmd *cobra.Command, f checkFlags) (bool, e
 	inv := o.topology
 	if inv == nil {
 		var err error
-		inv, err = yamlfile.Load(o.inventoryFile)
+		inv, err = yamlfile.Load(cmd.Context(), o.inventoryFile)
 		if err != nil {
 			return true, &usageError{err}
 		}
@@ -89,7 +90,7 @@ func (o *options) discoverCloudSearch(cmd *cobra.Command, f checkFlags) (bool, e
 }
 
 func (o *options) discoveryReview(cmd *cobra.Command, f checkFlags, req *intake.Request, reasons []string) error {
-	r := cloudSearchReview{TargetKind: "cloud", Verdict: "indeterminate", Disposition: "review_required", Reasons: reasons, EvaluatedAt: f.evaluatedAt}
+	r := cloudSearchReview{EvaluationMode: evaluationMode(f.strict), TargetKind: "cloud", Verdict: "indeterminate", Disposition: "review_required", Reasons: reasons, EvaluatedAt: f.evaluatedAt}
 	if req != nil {
 		var err error
 		r.Flows, err = assessCloudFlows(*req, f.flowPage, r.Verdict, unprovenCloudFlow)

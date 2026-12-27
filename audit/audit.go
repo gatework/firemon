@@ -3,6 +3,7 @@ package audit
 import (
 	"cmp"
 	"context"
+	"math"
 	"slices"
 	"strings"
 	"time"
@@ -54,7 +55,10 @@ func RunContext(ctx context.Context, fw *firemon.Firewall, opts Options) (Report
 		if err := ctx.Err(); err != nil {
 			return Report{}, err
 		}
-		r.Findings = append(r.Findings, ruleFindings(rule, at)...)
+		for _, finding := range ruleFindings(rule, at) {
+			finding.RuleNumber = rule.RuleNumber()
+			r.Findings = append(r.Findings, finding)
+		}
 		if !sure[i] || rule.Match().IsEmpty() {
 			continue
 		}
@@ -63,6 +67,7 @@ func RunContext(ctx context.Context, fw *firemon.Firewall, opts Options) (Report
 			r.Incomplete = append(r.Incomplete, rule.ID())
 		}
 		if f != nil {
+			f.RuleNumber = rule.RuleNumber()
 			r.Findings = append(r.Findings, *f)
 		}
 	}
@@ -376,16 +381,14 @@ func coveredAnyOrder(ctx context.Context, r *firemon.SecurityRule, earlier []*fi
 func volume(s traffic.Space) float64 {
 	count := func(a traffic.AddressSet) float64 {
 		var n float64
-		for _, rg := range a.Ranges() {
-			from, to := rg.From().As16(), rg.To().As16()
-			n += float64(uint32(to[12])<<24|uint32(to[13])<<16|uint32(to[14])<<8|uint32(to[15])) -
-				float64(uint32(from[12])<<24|uint32(from[13])<<16|uint32(from[14])<<8|uint32(from[15])) + 1
+		for _, p := range a.Prefixes() {
+			n += math.Ldexp(1, p.Addr().BitLen()-p.Bits())
 		}
 		return n
 	}
 	ports := 0.0
 	for rg := range s.Service.All() {
-		ports += float64(int(rg.ProtocolHigh)-int(rg.ProtocolLow)+1) * float64(int(rg.Dst.High)-int(rg.Dst.Low)+1)
+		ports += float64(int(rg.ProtocolHigh)-int(rg.ProtocolLow)+1) * float64(int(rg.Src.High)-int(rg.Src.Low)+1) * float64(int(rg.Dst.High)-int(rg.Dst.Low)+1)
 	}
 	return count(s.Src) * count(s.Dst) * ports
 }

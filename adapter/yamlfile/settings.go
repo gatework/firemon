@@ -1,12 +1,12 @@
 package yamlfile
 
 import (
+	"context"
 	"errors"
 	"fmt"
-	"io/fs"
-	"os"
-	"strings"
 	"time"
+
+	"go.yaml.in/yaml/v3"
 
 	"github.com/gatework/netops/batch"
 	"github.com/gatework/netops/bootstrap"
@@ -34,11 +34,8 @@ func (s Settings) HasTopology() bool {
 }
 
 // LoadSettings reads a settings file; a missing file is the zero value.
-func LoadSettings(path string) (Settings, error) {
-	raw, err := os.ReadFile(path)
-	if errors.Is(err, fs.ErrNotExist) {
-		return Settings{}, nil
-	}
+func LoadSettings(ctx context.Context, path string) (Settings, error) {
+	raw, _, err := bootstrap.ReadFile(ctx, path, true)
 	if err != nil {
 		return Settings{}, fmt.Errorf("yamlfile: %w", err)
 	}
@@ -49,7 +46,10 @@ func LoadSettings(path string) (Settings, error) {
 func ParseSettings(raw []byte) (Settings, error) {
 	var s Settings
 	if err := bootstrap.DecodeYAML(raw, &s); err != nil {
-		if strings.Contains(err.Error(), "field inventory not found") {
+		var legacy struct {
+			Inventory yaml.Node `yaml:"inventory"`
+		}
+		if yaml.Unmarshal(raw, &legacy) == nil && !legacy.Inventory.IsZero() {
 			return Settings{}, fmt.Errorf("yamlfile: 旧版 inventory 请迁移到环境设备清单或 topology，临时忽略旧配置可用 --no-settings: %w", err)
 		}
 		return Settings{}, fmt.Errorf("yamlfile: settings: %w", err)

@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/gatework/firemon"
+	"github.com/gatework/firemon/traffic"
 )
 
 // addressDraft collects one StoneOS address book entry across its forward
@@ -81,7 +82,7 @@ func addressEntry(kind string, w *words) (firemon.AddressEntry, bool) {
 	case "ip":
 		addr := w.next()
 		p, ok := parsePrefix(addr, w.peek())
-		if _, mask := maskBits(w.peek()); mask && !strings.Contains(addr, "/") && p.Addr().Is4() {
+		if _, mask := traffic.IPv4MaskBits(w.peek()); mask && !strings.Contains(addr, "/") && p.Addr().Is4() {
 			w.next()
 		}
 		return firemon.PrefixEntry(p), ok
@@ -111,33 +112,16 @@ func parsePrefix(text, mask string) (netip.Prefix, bool) {
 	if err != nil {
 		return netip.Prefix{}, false
 	}
-	if m, err := netip.ParseAddr(mask); err == nil && m.Is4() && addr.Is4() {
-		bits, ok := maskBits(mask)
-		if !ok {
-			return netip.Prefix{}, false // non-contiguous mask
+	if n, ok := traffic.IPv4MaskBits(mask); ok {
+		if !addr.Is4() {
+			return netip.Prefix{}, false
 		}
-		return netip.PrefixFrom(addr, bits).Masked(), true
+		return netip.PrefixFrom(addr, n).Masked(), true
 	}
-	if bits, ok := maskBits(mask); ok && addr.Is4() {
-		return netip.PrefixFrom(addr, bits).Masked(), true
+	if m, err := netip.ParseAddr(mask); err == nil && m.Is4() {
+		return netip.Prefix{}, false // non-contiguous mask
 	}
 	return netip.PrefixFrom(addr, addr.BitLen()), true
-}
-
-// maskBits converts a contiguous dotted netmask to a prefix length.
-func maskBits(mask string) (int, bool) {
-	m, err := netip.ParseAddr(mask)
-	if err != nil || !m.Is4() {
-		return 0, false
-	}
-	b := m.As4()
-	v := uint32(b[0])<<24 | uint32(b[1])<<16 | uint32(b[2])<<8 | uint32(b[3])
-	ones := 0
-	for v&0x80000000 != 0 {
-		ones++
-		v <<= 1
-	}
-	return ones, v == 0
 }
 
 // interfacePrefix parses an interface address: "A/LEN" or "A MASK". The
@@ -147,10 +131,10 @@ func interfacePrefix(addr, mask string) (netip.Prefix, bool) {
 		return p, true
 	}
 	a, err := netip.ParseAddr(addr)
-	if err != nil {
+	if err != nil || !a.Is4() {
 		return netip.Prefix{}, false
 	}
-	bits, ok := maskBits(mask)
+	bits, ok := traffic.IPv4MaskBits(mask)
 	if !ok {
 		return netip.Prefix{}, false
 	}

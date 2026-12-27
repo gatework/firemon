@@ -14,9 +14,9 @@ Alibaba Cloud Firewall internet, VPC and NAT ACL tables can be searched, reviewe
 go install github.com/gatework/firemon/cmd/firemon@latest
 ```
 
-## Upgrading from v0.27
+## Upgrading from v0.27 through v0.29
 
-Search, change actions and order verification use [v4 JSON contracts](docs/cli-json-v2.md). Policy model 19 requires fresh approval. Before switching writers, resolve outstanding executions with the previous version and retain all journals. See the [policy review](docs/policy-review.md) for reproducible cases.
+Search, change actions and order verification use [v5 JSON contracts](docs/cli-json-v2.md). Policy model 20 requires fresh approval. See [observation and operation contracts](docs/adr/0024-observation-and-operation-contracts.md). Before switching writers, resolve outstanding executions with the previous version and retain all journals. See the [policy review](docs/policy-review.md) for reproducible cases.
 
 ### Earlier installations on v0.25
 
@@ -29,7 +29,7 @@ Keep the previous binary and its private data together. Resolve outstanding writ
 
 When multiple firewalls explicitly protect the same subnet, search evaluates each participating firewall in policy order. The order includes each crossing and carries changes only for members that need them.
 
-For a multi-device access request, `search --plan-out DIR` exports verified physical member changes. It adds a content-addressed `.order` file when the whole request is settled. Keep these files together. After the change, `firemon order --verify FILE` rechecks the original flows from member receipts and observed configurations. When upgrading from v0.14.0 or v0.15.0, replace `verify --order FILE` with `order --verify FILE`. Rebuild and review physical orders and member plans from earlier models using the archived configuration text. Historical receipts remain bound to the original approval. The JSON schema is `firemon.order.verify.v4`. Use `--journal DIR` to read an existing execution journal. Exit 0 confirms the control-plane evidence for the entire order. Exit 4 identifies missing evidence, drift or unresolved access.
+For a multi-device access request, `search --plan-out DIR` exports verified physical member changes. It adds a content-addressed `.order` file when the whole request is settled. Keep these files together. After the change, `firemon order --verify FILE` rechecks the original flows from member receipts and observed configurations. When upgrading from v0.14.0 or v0.15.0, replace `verify --order FILE` with `order --verify FILE`. Rebuild and review physical orders and member plans from earlier models using the archived configuration text. Historical receipts remain bound to the original approval. The JSON schema is `firemon.order.verify.v5`. Use `--journal DIR` to read an existing execution journal. Exit 0 confirms the control-plane evidence for the entire order. Exit 4 identifies missing evidence, drift or unresolved access.
 
 For an access query, supply the source, destinations and service. Use `firemon search --help` for usage, examples, and all command and global options.
 

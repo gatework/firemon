@@ -43,6 +43,15 @@ func (tr *translator) rules(ctx context.Context) error {
 			continue
 		}
 		res := tr.rule(src, compiled[i])
+		if src.Unrestorable {
+			res.approximate("native rule attributes cannot be reproduced on the target")
+		}
+		if len(src.Tags) > 0 {
+			res.approximate(nativeTagsLost)
+		}
+		if tr.src.TimeZoneFallback && compiled[i].Scheduled() {
+			res.approximate("device time zone is unconfirmed")
+		}
 		var ids []string
 		for _, r := range res.rules {
 			if res.fidelity == FidelityUntranslatable {

@@ -189,31 +189,8 @@ func Merge(firewall string, members []string, snaps ...Snapshot) Snapshot {
 // for its member, so it cannot extend another member's observation window.
 func MergeAt(at time.Time, firewall string, members []string, snaps ...Snapshot) Snapshot {
 	out := Snapshot{Firewall: firewall, ExpectedMembers: slices.Clone(members)}
-	observed := make(map[string]Snapshot, len(snaps))
-	ambiguous := make(map[string]bool)
-	future := make(map[string]bool)
-	for _, s := range snaps {
-		if s.ObservedAfter(at) {
-			future[s.Firewall] = true
-			continue
-		}
-		old, ok := observed[s.Firewall]
-		switch {
-		case !ok || s.Taken.After(old.Taken):
-			observed[s.Firewall] = s
-			delete(ambiguous, s.Firewall)
-		case s.Taken.Equal(old.Taken) && !old.CompatiblePolicy(s):
-			ambiguous[s.Firewall] = true
-		case s.Taken.Equal(old.Taken) && !old.SameCounters(s):
-			// Conflicting observations for one physical member at the
-			// same instant establish use only. Indexed keeps its largest
-			// positive count for a rule instead of counting aliases twice.
-			old.Counters = append(slices.Clone(old.Counters), s.Counters...)
-			old.Counters = slices.DeleteFunc(old.Counters, func(c Counter) bool { return c.Hits == 0 })
-			old.RosterIncomplete = old.RosterIncomplete || s.RosterIncomplete
-			observed[s.Firewall] = old
-		}
-	}
+	observed, ambiguous, future := latestObservations(at, snaps)
+	seenHosts := map[string]bool{}
 	merged := memberCounters{byRule: make(map[string]*ruleTotal)}
 	allSince := true
 	for _, member := range members {
@@ -221,15 +198,23 @@ func MergeAt(at time.Time, firewall string, members []string, snaps ...Snapshot)
 			out.FutureMembers = append(out.FutureMembers, member)
 		}
 		s, ok := observed[member]
-		if !ok || ambiguous[member] || member == "" || len(s.ExpectedMembers) > 1 || (s.Vendor != firemon.VendorUnset && out.Vendor != firemon.VendorUnset && s.Vendor != out.Vendor) {
+		host := firemon.ManagementHost(s.Host)
+		if !ok || ambiguous[member] || !s.matchesMember(member, out) || seenHosts[host] {
 			out.MissingMembers = append(out.MissingMembers, member)
 			allSince = false
 			continue
 		}
 		delete(observed, member)
+		if host != "" {
+			seenHosts[host] = true
+		}
 		out.Vendor = cmp.Or(out.Vendor, s.Vendor)
+		if out.VirtualSystem == nil && s.VirtualSystem != nil {
+			scope := *s.VirtualSystem
+			out.VirtualSystem = &scope
+		}
 		if len(members) == 1 {
-			out.Fingerprint, out.VirtualSystem = s.Fingerprint, s.VirtualSystem
+			out.Fingerprint, out.Host = s.Fingerprint, host
 		}
 		out.RosterIncomplete = out.RosterIncomplete || s.RosterIncomplete
 		out.LatestTaken = latest(out.LatestTaken, latest(s.LatestTaken, s.Taken))
@@ -253,6 +238,43 @@ func MergeAt(at time.Time, firewall string, members []string, snaps ...Snapshot)
 		}
 	}
 	return out
+}
+
+func latestObservations(at time.Time, snaps []Snapshot) (map[string]Snapshot, map[string]bool, map[string]bool) {
+	observed := make(map[string]Snapshot, len(snaps))
+	ambiguous := make(map[string]bool)
+	future := make(map[string]bool)
+	for _, s := range snaps {
+		if s.ObservedAfter(at) {
+			future[s.Firewall] = true
+			continue
+		}
+		old, ok := observed[s.Firewall]
+		if ok && s.Taken.Equal(old.Taken) && old.sameOrigin(s) {
+			// A duplicate with fewer recorded fields must not erase the scope.
+			old.VirtualSystem = cmp.Or(old.VirtualSystem, s.VirtualSystem)
+			old.Host = cmp.Or(old.Host, s.Host)
+			old.Fingerprint = cmp.Or(old.Fingerprint, s.Fingerprint)
+			old.Vendor = cmp.Or(old.Vendor, s.Vendor)
+			observed[s.Firewall] = old
+		}
+		switch {
+		case !ok || s.Taken.After(old.Taken):
+			observed[s.Firewall] = s
+			delete(ambiguous, s.Firewall)
+		case s.Taken.Equal(old.Taken) && !old.sameOrigin(s):
+			ambiguous[s.Firewall] = true
+		case s.Taken.Equal(old.Taken) && !old.SameCounters(s):
+			// Conflicting observations for one physical member at the
+			// same instant establish use only. Indexed keeps its largest
+			// positive count for a rule instead of counting aliases twice.
+			old.Counters = append(slices.Clone(old.Counters), s.Counters...)
+			old.Counters = slices.DeleteFunc(old.Counters, func(c Counter) bool { return c.Hits == 0 })
+			old.RosterIncomplete = old.RosterIncomplete || s.RosterIncomplete
+			observed[s.Firewall] = old
+		}
+	}
+	return observed, ambiguous, future
 }
 
 // memberCounters sums positive evidence and counts independent, attributable
@@ -350,6 +372,18 @@ func (x Index) Judge(rule string, minWindow time.Duration) Verdict {
 	default:
 		return VerdictUnknown
 	}
+}
+
+// matchesMember rules out counter collections previously merged under a
+// different identity or policy namespace.
+func (s Snapshot) matchesMember(member string, out Snapshot) bool {
+	return member != "" && (len(s.ExpectedMembers) == 0 || len(s.ExpectedMembers) == 1 && s.ExpectedMembers[0] == member) &&
+		(out.VirtualSystem == nil || s.MatchesVirtualSystem(*out.VirtualSystem)) &&
+		(s.Vendor == firemon.VendorUnset || out.Vendor == firemon.VendorUnset || out.Vendor == s.Vendor)
+}
+
+func (s Snapshot) sameOrigin(other Snapshot) bool {
+	return s.CompatiblePolicy(other) && (s.Host == "" || other.Host == "" || firemon.ManagementHost(s.Host) == firemon.ManagementHost(other.Host))
 }
 
 // window is how long counter c has observed as of the snapshot.

@@ -59,7 +59,8 @@ func TestSearchRejectsPartialCSVRow(t *testing.T) {
 
 func TestSearchResolutionStrategies(t *testing.T) {
 	t.Parallel()
-	cfg := evidenceConfig(t, `set address client ip-netmask 10.0.0.3
+	cfg := evidenceConfig(t, `set deviceconfig system timezone UTC
+set address client ip-netmask 10.0.0.3
 set address server ip-netmask 192.0.2.7
 set service ssh-port protocol tcp port 22
 set rulebase security rules web from trust

@@ -71,3 +71,26 @@ func BenchmarkQuery(b *testing.B) {
 		})
 	}
 }
+
+func BenchmarkQueryDeviceDNS(b *testing.B) {
+	cfg := largeConfig(2000)
+	cfg.Semantics.DeviceResolvedFQDN = true
+	cfg.Rules[5].Destination = []firemon.AddressRef{firemon.NamedAddress("cdn")}
+	fw, err := firemon.Compile(cfg)
+	if err != nil {
+		b.Fatal(err)
+	}
+	ip := netip.MustParseAddr("172.16.0.5")
+	e := query.New(fw, query.Options{DeviceDNS: []firemon.DeviceDNSRecord{
+		{Name: "cdn.example.com", Addresses: []netip.Addr{ip}, ObservedAt: at, ExpiresAt: at.Add(time.Hour)},
+	}})
+	r := query.Request{At: at, Strict: true, Src: traffic.NewAddressSet(netip.MustParsePrefix("10.0.5.9/32")),
+		Dst: traffic.AddressRange(ip, ip), Service: traffic.PortService(traffic.ProtocolTCP, traffic.Port(1005))}
+	b.ReportAllocs()
+	for b.Loop() {
+		got, err := e.Query(r)
+		if err != nil || got.Verdict != query.VerdictAllowed {
+			b.Fatalf("device DNS: %v %v", got, err)
+		}
+	}
+}

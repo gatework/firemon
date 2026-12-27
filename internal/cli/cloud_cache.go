@@ -43,7 +43,7 @@ func (o *options) cloudCache(cmd *cobra.Command, args []string) error {
 	if err := cloudFlags(cmd, "dry-run"); err != nil {
 		return err
 	}
-	t, err := o.lookupCloudTarget()
+	t, err := o.lookupCloudTarget(cmd.Context())
 	if err != nil {
 		return err
 	}

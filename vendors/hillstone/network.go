@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/gatework/firemon"
+	"github.com/gatework/firemon/traffic"
 	"github.com/gatework/netops/parse"
 )
 
@@ -122,7 +123,7 @@ func (s *state) route(vr string, ipv6 bool, w *words) bool {
 	dstText := w.next()
 	mask := ""
 	if !strings.Contains(dstText, "/") {
-		if _, ok := maskBits(w.peek()); ok {
+		if _, ok := traffic.IPv4MaskBits(w.peek()); ok {
 			mask = w.next()
 		}
 	}

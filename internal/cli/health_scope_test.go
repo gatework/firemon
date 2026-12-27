@@ -51,7 +51,7 @@ func TestHealthOfflineSources(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	env, id := importFirewallDir(t, dir, "--predefined-service", book, "--timezone", "UTC")
+	env, id := importFirewallDir(t, observedBackup(t, dir, fixtureObservationTime()), "--predefined-service", book, "--timezone", "UTC")
 	badDefault := maps.Clone(env)
 	badDefault["FIREMON_TOPOLOGY"] = filepath.Join(dir, "absent.yaml")
 	var baseline health.Device
@@ -228,7 +228,7 @@ set rulebase security rules incomplete-address action deny
 			t.Fatal(err)
 		}
 	}
-	env, id := importFirewallDir(t, dir, "--predefined-service", book, "--timezone", "UTC", "--topology", roster)
+	env, id := importFirewallDir(t, observedBackup(t, dir, fixtureObservationTime()), "--predefined-service", book, "--timezone", "UTC", "--topology", roster)
 	env["FIREMON_CONFIG"] = settings
 	for _, source := range [][]string{{"--snapshot", id, "--environment", "lab"}, {"--offline", "--environment", "lab", "--topology", roster}} {
 		args := append([]string{"health", "--predefined-service", book}, source...)
@@ -271,4 +271,33 @@ func followupArgs(t *testing.T, next string) []string {
 		t.Fatal(err)
 	}
 	return strings.Split(strings.TrimSuffix(string(raw), "\x00"), "\x00")
+}
+
+func TestHealthUnscorablePolicy(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		input  string
+		reason string
+	}{
+		{"set deviceconfig system hostname lab\n", "no_rules"},
+		{"set deviceconfig system hostname lab\nset network shared-gateway gw\nset rulebase security rules example action deny\n", "incomplete_configuration"},
+	} {
+		path := filepath.Join(t.TempDir(), "lab.conf")
+		if err := os.WriteFile(path, []byte(tc.input), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		args := []string{"audit", "--score", "--vendor", "paloalto", "--device-config", path, "--no-settings", "--offline", "-v"}
+		code, out, msg := run(t, "", append(args, "--json")...)
+		var report healthScopeReport
+		if code != cli.ExitUndecided || json.Unmarshal(resultJSON(t, "health", out), &report) != nil ||
+			len(report.Devices) != 1 || report.Devices[0].Score != nil || report.Devices[0].ScoreReason != tc.reason || len(report.Priorities) != 0 || !strings.Contains(out, `"score": null`) {
+			t.Errorf("invalid unscorable report: exit %d %s %s", code, out, msg)
+		}
+		for _, format := range []string{"text", "markdown"} {
+			code, out, msg = run(t, "", append(args, "--format", format)...)
+			if code != cli.ExitUndecided || !strings.Contains(out, tc.reason) {
+				t.Errorf("%s: exit %d %s %s", format, code, out, msg)
+			}
+		}
+	}
 }

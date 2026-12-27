@@ -1,8 +1,10 @@
 package traffic
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"math/bits"
 	"net/netip"
 	"strings"
 	"sync"
@@ -38,6 +40,19 @@ var (
 	anyIPv4 = sync.OnceValue(func() AddressSet { return NewAddressSet(netip.MustParsePrefix("0.0.0.0/0")) })
 	anyIPv6 = sync.OnceValue(func() AddressSet { return NewAddressSet(netip.MustParsePrefix("::/0")) })
 )
+
+// IPv4MaskBits returns the prefix length of a contiguous dotted IPv4 mask.
+// The mask is valid only if its leading ones and trailing zeros cover all bits.
+func IPv4MaskBits(mask string) (int, bool) {
+	addr, err := netip.ParseAddr(mask)
+	if err != nil || !addr.Is4() {
+		return 0, false
+	}
+	octets := addr.As4()
+	value := binary.BigEndian.Uint32(octets[:])
+	ones := bits.LeadingZeros32(^value)
+	return ones, ones+bits.TrailingZeros32(value) == 32
+}
 
 // NewAddressSet returns the union of prefixes. Invalid prefixes are ignored.
 // Callers that accept untrusted text use ParseAddressSet instead.

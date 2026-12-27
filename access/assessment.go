@@ -251,7 +251,7 @@ func Build(notes []intake.Note, t inventory.Trace, fws map[string]*firemon.Firew
 					pr.Applications[i] = fw.ApplicationDisplay(a)
 				}
 			}
-			r.Premises = mergePremise(r.Premises, pr)
+			r.Premises = append(r.Premises, pr)
 		}
 		f.Plan = planFor(plans, c.Cluster)
 		previewPlan(&f, fws[c.Cluster])

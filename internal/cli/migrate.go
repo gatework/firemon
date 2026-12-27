@@ -78,7 +78,7 @@ func (o *options) migrate(cmd *cobra.Command, f migrateFlags) error {
 	}
 	var m migrate.Mapping
 	if f.mapping != "" {
-		if m, err = yamlfile.LoadMapping(f.mapping); err != nil {
+		if m, err = yamlfile.LoadMapping(cmd.Context(), f.mapping); err != nil {
 			return &usageError{err}
 		}
 	}

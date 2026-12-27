@@ -54,7 +54,7 @@ func TestCollectTopologyForcesLiveReadForEachMember(t *testing.T) {
 		{ID: "a", Platform: "hillstone", Mgmt: netip.MustParseAddr("192.0.2.1")},
 		{ID: "b", Platform: "hillstone", Mgmt: netip.MustParseAddr("192.0.2.2")},
 	} {
-		_, err := archive.Import(t.Context(), cacheDir, config.Backup{Device: store.DeviceKey(d, ""), Text: string(body), At: time.Now().UTC(), Source: "test"}, false)
+		_, err := archive.Import(t.Context(), cacheDir, config.Backup{Device: store.DeviceKey(d, ""), Text: string(body), At: time.Date(2026, 11, 16, 10, 0, 0, 0, time.UTC), Source: "test"}, false)
 		if err != nil {
 			t.Fatal(err)
 		}

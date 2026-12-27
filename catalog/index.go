@@ -107,6 +107,8 @@ type NAT struct {
 // Object describes one declaration. RuleNumber is its one-based position in
 // its native table. Shadowed is true for shared declarations hidden locally.
 type Object struct {
+	Tags          []string `json:"tags,omitempty"`
+	Group         string   `json:"group,omitempty"`
 	ID            ID       `json:"id"`
 	DisplayName   string   `json:"display_name,omitempty"`
 	Description   string   `json:"description,omitempty"`
@@ -124,6 +126,7 @@ type Object struct {
 
 func (o Object) clone() Object {
 	o.Values = slices.Clone(o.Values)
+	o.Tags = slices.Clone(o.Tags)
 	o.Source.Lines = slices.Clone(o.Source.Lines)
 	if o.NAT != nil {
 		detail := *o.NAT
@@ -160,7 +163,7 @@ type Reference struct {
 }
 
 // Filter restricts a query to the supplied fields. Name is exact. Text is a
-// case-insensitive substring of the name, display name, description or values.
+// case-insensitive substring of the name, display name, description, group, tags or values.
 // Offset starts at zero. Limit defaults to 50 and is bounded at 500.
 type Filter struct {
 	DeviceID      string
@@ -296,7 +299,7 @@ func (f Filter) matches(o Object, needle string) bool {
 
 func (o Object) contains(needle string) bool {
 	match := func(s string) bool { return strings.Contains(strings.ToLower(s), needle) }
-	return match(o.ID.Name) || match(o.DisplayName) || match(o.Description) || slices.ContainsFunc(o.Values, match)
+	return match(o.ID.Name) || match(o.DisplayName) || match(o.Description) || match(o.Group) || slices.ContainsFunc(o.Tags, match) || slices.ContainsFunc(o.Values, match)
 }
 
 // Lookup returns an independent copy of the object with exactly this identity.

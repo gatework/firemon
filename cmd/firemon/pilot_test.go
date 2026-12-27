@@ -3,9 +3,12 @@
 package main_test
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -17,6 +20,7 @@ import (
 func TestBinaryPilot(t *testing.T) {
 	t.Parallel()
 	bin := testBinary(t)
+	t.Run("logging", func(t *testing.T) { checkProcessLogging(t, bin) })
 	policy, err := os.ReadFile("testdata/pilot/policy.conf")
 	if err != nil {
 		t.Fatal(err)
@@ -364,4 +368,45 @@ func (ticket pilotTicket) nativeChange(path pilotPath) ([]string, []string) {
 
 func matchesTransaction(commands []struct{ Text string }, lines []string) bool {
 	return slices.EqualFunc(commands, lines, func(cmd struct{ Text string }, line string) bool { return cmd.Text == line })
+}
+
+// Exercise the process wrapper too. In-process CLI tests cannot observe a
+// second logger or an early exit before the JSON error has been written.
+func checkProcessLogging(t *testing.T, bin string) {
+	t.Helper()
+	for _, level := range []string{"debug", "invalid-level"} {
+		dir := t.TempDir()
+		cmd := exec.CommandContext(t.Context(), bin, "search", "--no-settings", "--json",
+			"--src", "10.0.0.8", "--dst", "198.51.100.20", "--service", "80", "--device-config", "absent.conf")
+		cmd.Dir = dir
+		cmd.Env = []string{"HOME=" + dir, "GATEWORK_LOG_LEVEL=" + level, "GATEWORK_ENVIRONMENT=lab"}
+		var diag bytes.Buffer
+		cmd.Stderr = &diag
+		out, err := cmd.Output()
+		var doc struct {
+			Schema string
+			Issues []struct{ Field string }
+		}
+		exit, ok := errors.AsType[*exec.ExitError](err)
+		if !ok || json.Unmarshal(out, &doc) != nil || doc.Schema != "firemon.search.v5" {
+			t.Fatalf("%s: missing search error envelope, %v, %s, %s", level, err, out, &diag)
+		}
+		if level == "invalid-level" {
+			if exit.ExitCode() != 2 || len(doc.Issues) != 1 || doc.Issues[0].Field != "GATEWORK_LOG_LEVEL" ||
+				strings.Contains(diag.String()+string(out), level) {
+				t.Fatalf("bad log level: %s, %s", out, &diag)
+			}
+			continue
+		}
+		var complete int
+		for line := range strings.Lines(diag.String()) {
+			var event struct{ Stage string }
+			if json.Unmarshal([]byte(line), &event) == nil && (event.Stage == "complete" || event.Stage == "finished") {
+				complete++
+			}
+		}
+		if complete != 1 {
+			t.Fatalf("got %d completions: %s", complete, &diag)
+		}
+	}
 }

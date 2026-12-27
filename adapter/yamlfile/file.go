@@ -1,16 +1,13 @@
 package yamlfile
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net/netip"
-	"os"
 
-	"go.yaml.in/yaml/v3"
+	"github.com/gatework/netops/bootstrap"
 
 	"github.com/gatework/firemon/inventory"
 	cloud "github.com/gatework/firemon/vendors/aliyuncloudfw"
@@ -84,8 +81,8 @@ func (f *File) Roster() (*inventory.Roster, error) {
 
 // Load reads and validates an inventory file. Unknown keys are errors, so
 // typos do not silently drop protected networks.
-func Load(path string) (*File, error) {
-	raw, err := os.ReadFile(path)
+func Load(ctx context.Context, path string) (*File, error) {
+	raw, _, err := bootstrap.ReadFile(ctx, path, false)
 	if err != nil {
 		return nil, fmt.Errorf("yamlfile: %w", err)
 	}
@@ -103,14 +100,9 @@ func Load(path string) (*File, error) {
 
 // Parse decodes and validates inventory YAML.
 func Parse(raw []byte) (*File, error) {
-	dec := yaml.NewDecoder(bytes.NewReader(raw))
-	dec.KnownFields(true)
 	var f File
-	if err := dec.Decode(&f); err != nil {
-		return nil, fmt.Errorf("yamlfile: %w", err)
-	}
-	if err := dec.Decode(new(any)); !errors.Is(err, io.EOF) {
-		return nil, errors.New("yamlfile: topology must contain a single YAML document")
+	if err := bootstrap.DecodeYAML(raw, &f); err != nil {
+		return nil, fmt.Errorf("yamlfile: topology: %w", err)
 	}
 	if err := f.validate(); err != nil {
 		return nil, err

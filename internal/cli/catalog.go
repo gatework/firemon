@@ -229,7 +229,7 @@ func (o *options) catalogIndex(cmd *cobra.Command) (*catalog.Index, error) {
 
 func (o *options) catalogFleet(cmd *cobra.Command, inputs *catalogInputs) error {
 	ctx := cmd.Context()
-	topology, err := o.topologyEntries()
+	topology, err := o.topologyEntries(cmd.Context())
 	if err != nil {
 		return err
 	}

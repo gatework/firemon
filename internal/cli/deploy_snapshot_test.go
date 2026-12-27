@@ -47,7 +47,7 @@ func TestSnapshotRefreshDoesNotReplaceConcurrentCollection(t *testing.T) {
 	if err := os.Chtimes(file, at, at); err != nil {
 		t.Fatal(err)
 	}
-	latest := importSnapshot(t, env, dir)
+	latest := importSnapshot(t, env, observedBackup(t, dir, at))
 	second := parse("--snapshot", latest)
 	if latest == baseline || first == second || parse("--offline") != second {
 		t.Fatal("the later collection did not establish an independent baseline")

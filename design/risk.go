@@ -2,6 +2,7 @@ package design
 
 import (
 	"cmp"
+	"errors"
 	"slices"
 	"strings"
 
@@ -46,7 +47,7 @@ type RiskCode string
 const (
 	// RiskAnyAddress: a permit opens any source or destination.
 	RiskAnyAddress RiskCode = "any-address"
-	// RiskWideNetwork: a permit opens a network wider than /16.
+	// RiskWideNetwork: a permit opens a network wider than the configured prefix.
 	RiskWideNetwork RiskCode = "wide-network"
 	// RiskAnyService: a permit opens every service.
 	RiskAnyService RiskCode = "any-service"
@@ -77,16 +78,29 @@ type Risk struct {
 // maxPorts is the port count above which a permit counts as wide.
 const maxPorts = 100
 
-// widestPrefix is the shortest IPv4 prefix length a permit may open
-// without a wide-network risk.
-const widestPrefix = 16
-
-// SensitiveServices are the services that cross zones only with care,
-// with the reason they are listed. Callers may replace the list.
-var SensitiveServices = []struct {
+// SensitiveService is a named set of services requiring cross-zone review.
+type SensitiveService struct {
 	Name    string
 	Service traffic.ServiceSet
-}{
+}
+
+// RiskPolicy sets review thresholds independently of firewall behavior.
+// The zero value uses the defaults. Supply a non-nil empty service list to
+// omit the cross-zone sensitive-service check.
+type RiskPolicy struct {
+	// IPv4Prefix and IPv6Prefix are the shortest permitted prefix lengths
+	// before a wide-network warning. Zero selects /16 and /48 respectively.
+	IPv4Prefix        int
+	IPv6Prefix        int
+	SensitiveServices []SensitiveService
+}
+
+// DefaultRiskPolicy returns an independent policy for the calling review.
+func DefaultRiskPolicy() RiskPolicy {
+	return RiskPolicy{IPv4Prefix: 16, IPv6Prefix: 48, SensitiveServices: slices.Clone(defaultSensitiveServices)}
+}
+
+var defaultSensitiveServices = []SensitiveService{
 	{"FTP", traffic.PortService(traffic.ProtocolTCP, traffic.Port(21))},
 	{"Telnet", traffic.PortService(traffic.ProtocolTCP, traffic.Port(23))},
 	{"MSRPC", traffic.PortService(traffic.ProtocolTCP, traffic.Port(135))},
@@ -114,6 +128,21 @@ func (p *Plan) Risks(fw *firemon.Firewall) []Risk {
 // Preview applies the plan locally and assesses its risks using the same
 // resulting configuration. VerifyBefore checks the reviewed baseline separately.
 func (p *Plan) Preview(fw *firemon.Firewall) (*firemon.Firewall, []Risk, error) {
+	return p.PreviewWithPolicy(fw, RiskPolicy{})
+}
+
+// PreviewWithPolicy applies the change locally and grades it with the given
+// review policy. The caller's thresholds never change another review.
+func (p *Plan) PreviewWithPolicy(fw *firemon.Firewall, policy RiskPolicy) (*firemon.Firewall, []Risk, error) {
+	if policy.IPv4Prefix < 0 || policy.IPv4Prefix > 32 || policy.IPv6Prefix < 0 || policy.IPv6Prefix > 128 {
+		return nil, nil, errors.New("design: invalid risk policy prefix length")
+	}
+	defaults := DefaultRiskPolicy()
+	policy.IPv4Prefix = cmp.Or(policy.IPv4Prefix, defaults.IPv4Prefix)
+	policy.IPv6Prefix = cmp.Or(policy.IPv6Prefix, defaults.IPv6Prefix)
+	if policy.SensitiveServices == nil {
+		policy.SensitiveServices = defaults.SensitiveServices
+	}
 	after, err := p.ApplyTo(fw)
 	if err != nil {
 		return nil, nil, err
@@ -130,7 +159,7 @@ func (p *Plan) Preview(fw *firemon.Firewall) (*firemon.Firewall, []Risk, error) 
 			continue
 		}
 		if r, ok := after.Rule(id); ok && r.Action() == firemon.ActionPermit {
-			out = append(out, permitRisks(after, r)...)
+			out = append(out, policy.permitRisks(after, r)...)
 		}
 	}
 	for _, id := range p.Bypassed {
@@ -143,7 +172,7 @@ func (p *Plan) Preview(fw *firemon.Firewall) (*firemon.Firewall, []Risk, error) 
 }
 
 // permitRisks grades what a permit rule opens.
-func permitRisks(fw *firemon.Firewall, r *firemon.SecurityRule) []Risk {
+func (policy RiskPolicy) permitRisks(fw *firemon.Firewall, r *firemon.SecurityRule) []Risk {
 	m := r.Match()
 	if r.DefaultPorts() {
 		m.Service, _ = fw.RuleServices(r, r.Applications())
@@ -151,9 +180,9 @@ func permitRisks(fw *firemon.Firewall, r *firemon.SecurityRule) []Risk {
 	var out []Risk
 	for _, side := range []traffic.AddressSet{m.Src, m.Dst} {
 		switch {
-		case side.ContainsSet(traffic.AnyIPv4()):
+		case anyFamily(side):
 			out = append(out, Risk{Level: RiskHigh, Code: RiskAnyAddress, Rule: r.ID(), Detail: "any"})
-		case wider(side):
+		case policy.wider(side):
 			out = append(out, Risk{Level: RiskMedium, Code: RiskWideNetwork, Rule: r.ID(), Detail: side.String()})
 		}
 	}
@@ -166,7 +195,7 @@ func permitRisks(fw *firemon.Firewall, r *firemon.SecurityRule) []Risk {
 	from, to := r.Zones()
 	crossZone := len(from) == 0 || len(to) == 0 || !slices.Equal(from, to)
 	if crossZone && !m.Service.IsAny() {
-		for _, s := range SensitiveServices {
+		for _, s := range policy.SensitiveServices {
 			if m.Service.Overlaps(s.Service) {
 				out = append(out, Risk{Level: RiskMedium, Code: RiskSensitiveService, Rule: r.ID(), Detail: s.Name})
 			}
@@ -190,10 +219,17 @@ func bypassRisk(r *firemon.SecurityRule) Risk {
 	return Risk{Level: RiskMedium, Code: RiskBypassDeny, Rule: r.ID(), Detail: m.String()}
 }
 
-// wider reports addresses holding an IPv4 network wider than /16.
-func wider(s traffic.AddressSet) bool {
+func anyFamily(s traffic.AddressSet) bool {
+	return s.ContainsSet(traffic.AnyIPv4()) || s.ContainsSet(traffic.AnyIPv6())
+}
+
+func (policy RiskPolicy) wider(s traffic.AddressSet) bool {
 	for _, p := range s.Prefixes() {
-		if p.Addr().Is4() && p.Bits() < widestPrefix {
+		threshold := policy.IPv4Prefix
+		if p.Addr().Is6() {
+			threshold = policy.IPv6Prefix
+		}
+		if p.Bits() < threshold {
 			return true
 		}
 	}
@@ -206,7 +242,7 @@ func network(s traffic.AddressSet) bool {
 	if _, single := s.Single(); single || s.IsEmpty() {
 		return false
 	}
-	return !s.ContainsSet(traffic.AnyIPv4())
+	return !anyFamily(s)
 }
 
 // portCount counts the TCP and UDP destination ports of s.

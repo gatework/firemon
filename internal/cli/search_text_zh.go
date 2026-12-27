@@ -13,7 +13,6 @@ import (
 const (
 	missingActiveText     = "集群缺少已登记的主设备配置"
 	reviewPublicationPath = "公网发布路径尚未确认，请核对 --nat-ip 与现有映射的转发路径"
-	ticketLineLabel       = "第 %d 行"
 	ticketAfterChanges    = "工单 %s 执行后：%s"
 	ticketGrantedAfter    = "需先执行工单 %s，执行后此申请已放通"
 	reviewDomain          = "未定位到域名流量经过的防火墙，请核对域名解析和目的区域（--resolve 或 --to-zone）"

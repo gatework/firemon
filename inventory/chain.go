@@ -334,7 +334,9 @@ func (inv *Inventory) forwardingPeers(m *member, p query.Path, dst traffic.Addre
 		}
 		ambiguous = ambiguous || count > 1
 	}
-	if p.PolicyRoute != "" && (p.PolicyNextHop.IsValid() || p.DestinationNAT == nil) {
+	// An equivalent branch may erase the rule label without changing
+	// its gateway. DNAT can instead trigger a fresh routing-table lookup.
+	if p.PolicyForwarded {
 		add(p.PolicyNextHop, dst)
 		return peers, ambiguous
 	}

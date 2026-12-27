@@ -17,16 +17,16 @@ func TestOperatorReadbackScope(t *testing.T) {
 			t.Fatalf("accepted physical deployment from %q", s)
 		}
 	}
-	config, err := yamlfile.Load(o.inventoryFile)
+	config, err := yamlfile.Load(t.Context(), o.inventoryFile)
 	if err != nil {
 		t.Fatal(err)
 	}
 	target := config.CloudTargets[0]
-	if err := o.checkOperatorTarget(target); err != nil {
+	if err := o.checkOperatorTarget(t.Context(), target); err != nil {
 		t.Fatal(err)
 	}
 	target.AccountID = "0000000000000000"
-	if err := o.checkOperatorTarget(target); err == nil {
+	if err := o.checkOperatorTarget(t.Context(), target); err == nil {
 		t.Fatal("accepted changed cloud account under known target id")
 	}
 	if s := o.operatorSettings(yamlfile.Settings{Environment: "another", Topology: "foreign.yml"}); s.Topology != "" || o.read.Environment != "lab" {

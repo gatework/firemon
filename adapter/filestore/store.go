@@ -10,7 +10,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -64,6 +63,8 @@ type Snapshot struct {
 	CollectedAt time.Time      `json:"collected_at,omitzero"`
 	SavedAt     time.Time      `json:"saved_at,omitzero"`
 	Fingerprint string         `json:"fingerprint"`
+	// VirtualSystem binds counter imports even when only Head was read.
+	VirtualSystem string `json:"virtual_system,omitempty"`
 	// Model is the firemon.ModelVersion the configuration was stored with.
 	Model int `json:"model,omitempty"`
 	// File identifies an imported backup. CollectedAt is the time of a
@@ -71,7 +72,8 @@ type Snapshot struct {
 	File       string    `json:"file,omitempty"`
 	ImportedAt time.Time `json:"imported_at,omitzero"`
 	// TimeZone is the parser's schedule time zone, retained for model upgrades.
-	TimeZone string `json:"time_zone,omitempty"`
+	TimeZone         string `json:"time_zone,omitempty"`
+	TimeZoneFallback bool   `json:"time_zone_fallback,omitempty"`
 	// Config and Raw are stored in their own files.
 	Config *firemon.Config `json:"-"`
 	// Firewall is the verified index built when loading Config.
@@ -171,16 +173,10 @@ func (s *Store) Refresh(ctx context.Context, snap Snapshot, expected *Snapshot) 
 // BindHost reconciles a recorded management address with one supplied by
 // the caller. Equivalent IP spellings and DNS host-name case are immaterial.
 func BindHost(recorded, requested string) (string, error) {
-	normalize := func(name string) string {
-		if a, err := netip.ParseAddr(name); err == nil {
-			return a.Unmap().String()
-		}
-		return strings.ToLower(strings.TrimSuffix(name, "."))
-	}
-	if recorded != "" && requested != "" && normalize(recorded) != normalize(requested) {
+	if recorded != "" && requested != "" && firemon.ManagementHost(recorded) != firemon.ManagementHost(requested) {
 		return "", ErrChanged
 	}
-	return normalize(cmp.Or(recorded, requested)), nil
+	return firemon.ManagementHost(cmp.Or(recorded, requested)), nil
 }
 
 // Load returns the device's latest configuration. Raw is populated from the
@@ -206,6 +202,9 @@ func (s *Store) Load(ctx context.Context, device string) (Snapshot, error) {
 	if err := restoreZone(cfg); err != nil {
 		return Snapshot{}, err
 	}
+	if m.TimeZoneFallback != cfg.TimeZoneFallback {
+		return Snapshot{}, ErrCorrupt
+	}
 	m.Config = cfg
 	m.ServiceBook = collectedServices(stored.ServiceBook, cfg.Services)
 	if stored.RuleSourceVersion < ruleSourceVersion && len(cfg.Rules) > 0 {
@@ -228,7 +227,7 @@ func (s *Store) Load(ctx context.Context, device string) (Snapshot, error) {
 	if err != nil {
 		return Snapshot{}, err
 	}
-	if m.Firewall.Fingerprint() != m.Fingerprint || cfg.Vendor != m.Vendor {
+	if m.Firewall.Fingerprint() != m.Fingerprint || cfg.Vendor != m.Vendor || cfg.VirtualSystem != m.VirtualSystem {
 		return Snapshot{}, ErrCorrupt
 	}
 	return m.Snapshot, nil
@@ -300,7 +299,8 @@ func (s *Store) save(ctx context.Context, snap Snapshot, expected *string) (_ Sn
 	}
 	snap.Firewall = fw
 	snap.Fingerprint, snap.Vendor, snap.Model = fw.Fingerprint(), snap.Config.Vendor, firemon.ModelVersion
-	snap.TimeZone = snap.Config.TimeZone
+	snap.VirtualSystem = snap.Config.VirtualSystem
+	snap.TimeZone, snap.TimeZoneFallback = snap.Config.TimeZone, snap.Config.TimeZoneFallback
 	if snap.TimeZone == "" && snap.Config.Location != nil {
 		snap.TimeZone = snap.Config.Location.String()
 	}

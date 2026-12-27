@@ -15,7 +15,7 @@ func (o *options) bindOperationFlags(root *cobra.Command) {
 	f.StringVar(&o.vendor, "vendor", "", "设备`厂商`，可选 hillstone 或 paloalto")
 	f.StringVar(&o.inventoryFile, "topology", "", "记录防火墙 HA 集群与安全区域归属的 YAML `文件`")
 	f.StringVar(&o.book, "predefined-service", "", "设备上实际的预定义服务表 JSON `文件`，覆盖厂商默认值（见 config --services）")
-	f.StringVar(&o.timezone, "timezone", "", "时间计划采用的 IANA `时区`名称（默认取 $FIREMON_TIMEZONE、配置文件或本机时区）")
+	f.StringVar(&o.timezone, "timezone", "", "时间计划采用的 IANA `时区`名称（默认依次取 $FIREMON_TIMEZONE、配置文件和设备声明，未知时按 UTC 解析并标记待核实）")
 	bind := func(c *cobra.Command, names ...string) {
 		for _, name := range names {
 			c.PersistentFlags().AddFlag(f.Lookup(name))

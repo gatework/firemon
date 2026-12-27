@@ -1,12 +1,15 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
+
+	ncli "github.com/gatework/netops/cli"
 
 	"github.com/gatework/firemon"
 	"github.com/gatework/firemon/access"
@@ -114,6 +117,16 @@ func (o *options) applySearchReadDefault(cmd *cobra.Command) {
 	}
 }
 
+func missingTraffic(src, dst, service, message string) error {
+	field := "service"
+	if strings.TrimSpace(src) == "" {
+		field = "src"
+	} else if strings.TrimSpace(dst) == "" {
+		field = "dst"
+	}
+	return &usageError{ncli.WithIssue(errors.New(message), field, "required")}
+}
+
 func (f *checkFlags) validateSource(cmd *cobra.Command) error {
 	if f.file == "" {
 		var missing []string
@@ -125,9 +138,9 @@ func (f *checkFlags) validateSource(cmd *cobra.Command) error {
 		switch len(missing) {
 		case 0:
 		case 3:
-			return &usageError{errors.New("请提供 --src 源地址 --dst 目的地址 --service 服务，或用 --file 读取 CSV")}
+			return missingTraffic(f.src, f.dst, f.service, "请提供 --src 源地址 --dst 目的地址 --service 服务，或用 --file 读取 CSV")
 		default:
-			return &usageError{errors.New("缺少 " + strings.Join(missing, " "))}
+			return missingTraffic(f.src, f.dst, f.service, "缺少 "+strings.Join(missing, " "))
 		}
 	}
 	if f.file != "" {
@@ -225,16 +238,24 @@ func (o *options) check(cmd *cobra.Command, f checkFlags) error {
 
 // answer is one request answered: the report and the plans behind it.
 type answer struct {
-	rep   searchReport
 	plans []inventory.ClusterPlan
+	rep   searchReport
 	trace inventory.Trace
 }
 
 // answer locates the request of f across inv, designs the changes it
 // needs and builds the report, scripts attached.
 func (o *options) answer(cmd *cobra.Command, f checkFlags, inv *inventory.Inventory, platforms map[string]bootstrap.Platform, fws map[string]*firemon.Firewall, inputs intake.Options) (answer, error) {
+	proposal, err := o.assess(cmd.Context(), cmd, f, inv, fws, inputs)
+	if err != nil {
+		return answer{}, err
+	}
+	return renderAnswer(proposal, platforms)
+}
+
+func (o *options) assess(ctx context.Context, cmd *cobra.Command, f checkFlags, inv *inventory.Inventory, fws map[string]*firemon.Firewall, inputs intake.Options) (access.Proposal, error) {
 	if !f.plan && f.until != "" {
-		return answer{}, &usageError{fmt.Errorf("工单有效期用于设计限时变更，%s 仅核查现状，请删除有效期或切换到设计模式", f.queryOnlyFlag())}
+		return access.Proposal{}, &usageError{fmt.Errorf("工单有效期用于设计限时变更，%s 仅核查现状，请删除有效期或切换到设计模式", f.queryOnlyFlag())}
 	}
 	inputs.Application = f.application
 	in, err := intake.Parse(f.src, f.dst, f.service, inputs)
@@ -243,14 +264,14 @@ func (o *options) answer(cmd *cobra.Command, f checkFlags, inv *inventory.Invent
 			p := &printer{w: cmd.ErrOrStderr()}
 			printNotes(p, in.Notes)
 		}
-		return answer{}, &usageError{err}
+		return access.Proposal{}, &usageError{err}
 	}
 	nat, err := f.nat.intent()
 	if err != nil {
-		return answer{}, &usageError{err}
+		return access.Proposal{}, &usageError{err}
 	}
 	if nat != nil && len(in.Targets) > 1 {
-		return answer{}, &usageError{errors.New("一个 NAT 变更只能指定一个服务目标，请分别申请")}
+		return access.Proposal{}, &usageError{errors.New("一个 NAT 变更只能指定一个服务目标，请分别申请")}
 	}
 	scope := in.BaseScope()
 	scope.FromZone, scope.ToZone, scope.VirtualRouter = f.fromZone, f.toZone, f.vr
@@ -259,33 +280,39 @@ func (o *options) answer(cmd *cobra.Command, f checkFlags, inv *inventory.Invent
 	req.Strict, req.At = f.strict, f.evaluatedAt
 	if f.resolve && len(in.DstDomains) > 0 {
 		req.RequireResolvedDomains = true
-		req.Resolved = o.dns.resolve(cmd.Context(), in.DstDomains)
-		if err := cmd.Context().Err(); err != nil {
-			return answer{}, err
+		req.Resolved = o.dns.resolve(ctx, in.DstDomains)
+		if err := ctx.Err(); err != nil {
+			return access.Proposal{}, err
 		}
 	}
+	started := time.Now()
 	analyzer := access.NewAnalyzer(inv).WithOptions(access.Options{
 		Input: in, FlowPage: f.flowPage, Resolved: req.Resolved, RequireResolvedDomains: req.RequireResolvedDomains,
 		MissingConfigurations: o.missingConfigs,
 	})
 	var proposal access.Proposal
 	if f.plan {
-		until, deadlineErr := o.searchDeadline(cmd, f, inv, req, fws, in.Targets, nat != nil)
+		until, deadlineErr := o.searchDeadline(ctx, f, inv, req, fws, in.Targets, nat != nil)
 		if deadlineErr != nil {
-			return answer{}, deadlineErr
+			return access.Proposal{}, deadlineErr
 		}
 		intent := design.ForScope(scope)
 		intent.Schedule, intent.Until, intent.Strict = f.schedule, until, f.strict
 		intent.Name, intent.Description, intent.NAT = f.name, f.description, nat
 		intent.NoLog, intent.LogSetting = f.noLog, o.logSetting
 		intent.Override = f.overrideDeny
-		proposal, err = analyzer.PlanTargets(cmd.Context(), intent, in.Targets)
+		proposal, err = analyzer.PlanTargets(ctx, intent, in.Targets)
 	} else {
-		proposal.Assessment, err = analyzer.EvaluateTargets(cmd.Context(), req, in.Targets)
+		proposal.Assessment, err = analyzer.EvaluateTargets(ctx, req, in.Targets)
 	}
+	o.stage(ctx, "evaluate", started, err)
 	if err != nil {
-		return answer{}, err
+		return access.Proposal{}, err
 	}
+	return proposal, nil
+}
+
+func renderAnswer(proposal access.Proposal, platforms map[string]bootstrap.Platform) (answer, error) {
 	result := newSearchReport(proposal.Assessment)
 	if err := attachScripts(&result.Assessment, platforms); err != nil {
 		return answer{}, err
@@ -297,11 +324,11 @@ func (o *options) answer(cmd *cobra.Command, f checkFlags, inv *inventory.Invent
 }
 
 // A local deadline follows the clocks of every device the request crosses.
-func (o *options) searchDeadline(cmd *cobra.Command, f checkFlags, inv *inventory.Inventory, req query.Request, fws map[string]*firemon.Firewall, targets []firemon.ServiceTarget, publication bool) (time.Time, error) {
+func (o *options) searchDeadline(ctx context.Context, f checkFlags, inv *inventory.Inventory, req query.Request, fws map[string]*firemon.Firewall, targets []firemon.ServiceTarget, publication bool) (time.Time, error) {
 	var crossings []inventory.Crossing
 	if f.until != "" && !publication {
 		for _, target := range targets {
-			trace, err := inv.LocateContext(cmd.Context(), req.WithTarget(target))
+			trace, err := inv.LocateContext(ctx, req.WithTarget(target))
 			if err != nil {
 				return time.Time{}, err
 			}

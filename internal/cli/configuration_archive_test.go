@@ -19,13 +19,14 @@ import (
 	"github.com/gatework/netops/bootstrap"
 	"github.com/gatework/netops/cache"
 	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/evidence"
 	"github.com/gatework/netops/store/archive"
 	"github.com/gatework/netops/store/snapshot"
 )
 
-type testConfigurationReader func(context.Context, device.Device, cache.Mode) (archive.Observation, error)
+type testConfigurationReader func(context.Context, device.Device, cache.Mode) (configuration.Observation, error)
 
-func (f testConfigurationReader) Read(ctx context.Context, target device.Device, mode cache.Mode) (archive.Observation, error) {
+func (f testConfigurationReader) Read(ctx context.Context, target device.Device, mode cache.Mode) (configuration.Observation, error) {
 	return f(ctx, target, mode)
 }
 
@@ -39,14 +40,19 @@ func TestFleetCommandsReportUnconfirmedHA(t *testing.T) {
 	a := configuration.Archive{Environment: "lab", CacheDir: filepath.Join(bootstrap.VersionedDir(env["GATEWORK_DATA_HOME"]), "environments", "lab", "cache"), Now: func() time.Time { return at }}
 	scope := configuration.Scope{Targets: []configuration.Target{
 		{Device: active, Topology: yamlfile.Firewall{Name: "active", Cluster: "site", Role: "active"}},
-		{Device: backup, Topology: yamlfile.Firewall{Name: "backup", Cluster: "site", Role: "backup"},
-			HA: inventory.HAObservation{Role: firemon.HARoleStandby, ObservedAt: at}},
+		{Device: backup, Topology: yamlfile.Firewall{Name: "backup", Cluster: "site", Role: "backup"}},
 	}}
-	reader := testConfigurationReader(func(_ context.Context, target device.Device, _ cache.Mode) (archive.Observation, error) {
+	reader := testConfigurationReader(func(_ context.Context, target device.Device, _ cache.Mode) (configuration.Observation, error) {
 		if target.ID == active.ID {
-			return archive.Observation{}, errors.New("configuration unavailable")
+			return configuration.Observation{}, errors.New("configuration unavailable")
 		}
-		return archive.Observation{Text: "hostname backup\n", RecordedAt: at, Receipt: &cache.Receipt{Device: target, Source: cache.SourceCollected}}, nil
+		const raw = "hostname backup\n"
+		obs := archive.Observation{
+			Text: raw, Digest: evidence.DigestString(raw), RecordedAt: at,
+			Receipt: &cache.Receipt{Device: target, Source: cache.SourceCollected,
+				Dimensions: []cache.DimensionReceipt{{Dimension: "configuration", Source: cache.SourceCollected, ObservedAt: at, Status: evidence.StatusComplete}}},
+		}
+		return configuration.Observation{TimeBasis: "observation", HA: inventory.HAObservation{Role: firemon.HARoleStandby, ObservedAt: at}, Observation: obs}, nil
 	})
 	set, err := configuration.Collect(t.Context(), a, configuration.CollectionRequest{Scope: scope}, reader)
 	if err != nil {
@@ -66,7 +72,7 @@ func TestFleetCommandsReportUnconfirmedHA(t *testing.T) {
 
 func TestBlockReportsMissingStandaloneConfiguration(t *testing.T) {
 	t.Parallel()
-	src := firewallFiles(t, "checked", hillstoneConf, "missing", hillstoneConf)
+	src := observedBackup(t, firewallFiles(t, "checked", hillstoneConf, "missing", hillstoneConf), fixtureObservationTime())
 	env := firewallEnvironment(t, src)
 	env["GATEWORK_DATA_HOME"] = t.TempDir()
 	importSnapshot(t, env, src, "--select", "id=checked")

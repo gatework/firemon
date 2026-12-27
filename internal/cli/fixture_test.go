@@ -154,7 +154,10 @@ func resultJSON(t *testing.T, command, output string) json.RawMessage {
 
 func expectedSchema(command string) string {
 	if command == "search" || command == "order.verify" || strings.HasPrefix(command, "change.") || command == "change" {
-		return "firemon." + command + ".v4"
+		return "firemon." + command + ".v5"
+	}
+	if command == "audit" || command == "health" || command == "converge" || command == "converge.plan" {
+		return "firemon." + command + ".v3"
 	}
 	return "firemon." + command + ".v2"
 }

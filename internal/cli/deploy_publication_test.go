@@ -71,7 +71,7 @@ func TestPublicationChoosesPhysicalMember(t *testing.T) {
 		{"", "../other", nil, ""},
 	} {
 		o := &options{inventoryFile: tc.roster}
-		got, _, err := o.publicationMember(tc.explicit, target, firemon.VendorHillstone, tc.snaps)
+		got, _, err := o.publicationMember(t.Context(), tc.explicit, target, firemon.VendorHillstone, tc.snaps)
 		if got != tc.want || (err != nil) != (tc.want == "") {
 			t.Errorf("roster %q explicit %q aliases %d: got %q, err %v", tc.roster, tc.explicit, len(tc.snaps), got, err)
 		}

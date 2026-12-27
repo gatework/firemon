@@ -61,7 +61,7 @@ func TestBackupTopologyBindsInventoryToPhysicalMembers(t *testing.T) {
 		t.Fatal(err)
 	}
 	o := &options{inventoryFile: path}
-	topology, zones, err := o.backupTopology(members)
+	topology, zones, err := o.backupTopology(t.Context(), members)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -140,7 +140,7 @@ func TestPolicyMembers(t *testing.T) {
 	if only, err := o.policyMembers(entries[:1], nil); err != nil || len(only) != 0 || len(o.policyGaps) != 1 || o.policyGaps[0].ClusterID != "edge" {
 		t.Fatalf("standby-only scope: members %v, gaps %v, error %v", only, o.policyGaps, err)
 	}
-	if err := o.checkPolicyTarget(memberIdentity{name: "standby", host: "192.0.2.10"}); err == nil {
+	if err := o.checkPolicyTarget(t.Context(), memberIdentity{name: "standby", host: "192.0.2.10"}); err == nil {
 		t.Fatal("standby accepted as a direct policy target")
 	}
 }

@@ -2,9 +2,11 @@ package migrate_test
 
 import (
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/gatework/firemon"
+	"github.com/gatework/firemon/internal/bootstrap"
 	"github.com/gatework/firemon/migrate"
 )
 
@@ -137,5 +139,40 @@ func TestMigrationReviewsNativeTreatment(t *testing.T) {
 				t.Errorf("untranslatable %q is active on the target", line)
 			}
 		}
+	}
+}
+
+func TestMigrationReportsLostTagsAndNativeScope(t *testing.T) {
+	t.Parallel()
+	const raw = `set address web ip-netmask 192.0.2.10
+set address web tag critical
+set rulebase security rules access tag critical
+set rulebase security rules access action allow
+set rulebase security rules access destination web
+`
+	src, err := platform(t, firemon.VendorPaloAlto).Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	web := firemon.ObjectRef{Kind: firemon.ObjectKindAddress, Name: "web"}
+	src.Declarations = &firemon.Declarations{
+		Shared:       []firemon.SharedDeclaration{{ObjectRef: web, Shadowed: true}},
+		Unrestorable: []firemon.ObjectRef{{Kind: firemon.ObjectKindService, Name: "custom"}},
+	}
+	target, err := bootstrap.MigrationTarget(platform(t, firemon.VendorHillstone))
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := migrate.Translate(src, migrate.Mapping{}, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, loss := range []migrate.Item{item(res, migrate.ItemKindAddress, "web"), item(res, migrate.ItemKindRule, "access")} {
+		if loss.Fidelity < migrate.FidelityApproximate || !strings.Contains(loss.Reason, "tags") {
+			t.Errorf("native tag loss not reported: %+v", loss)
+		}
+	}
+	if !containsReview(res, migrate.ReviewSourceEvidence, "address web") || !containsReview(res, migrate.ReviewSourceEvidence, "service custom") {
+		t.Errorf("native scope omitted: %+v", res.ReviewIssues)
 	}
 }

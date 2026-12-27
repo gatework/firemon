@@ -1,6 +1,7 @@
 package query_test
 
 import (
+	"errors"
 	"net/netip"
 	"testing"
 	"time"
@@ -439,5 +440,72 @@ func TestPolicySpaceDefaultsToEngineClock(t *testing.T) {
 	}
 	if p := e.Evaluate("trust", "dmz", space, at.Add(-time.Hour)); p.Verdict != query.VerdictAllowed {
 		t.Errorf("explicit time before the deny ignored, got %v", p.Verdict)
+	}
+}
+
+func TestFallbackTimeZoneCannotSettleTimedTraffic(t *testing.T) {
+	t.Parallel()
+	for _, timed := range []firemon.SecurityRuleSpec{
+		{ID: "night", Action: firemon.ActionDeny, Schedule: "nights", Services: []string{"https"}},
+		{ID: "expired", Action: firemon.ActionDeny, Window: firemon.TimeWindow{End: at.Add(-time.Hour)}, Services: []string{"https"}},
+		{ID: "future", Action: firemon.ActionDeny, Window: firemon.TimeWindow{Start: at.Add(time.Hour)}, Services: []string{"https"}},
+	} {
+		cfg := lab(firemon.AddressStageOriginal, timed, permit("rest", "", "", "", ""))
+		cfg.TimeZone, cfg.Location = "UTC", time.UTC
+		explicit := engine(t, cfg)
+		cfg.TimeZoneFallback = true
+		fallback := engine(t, cfg)
+		r := fallback.Firewall().Rules()[0]
+		if r.ActiveAt(at) || r.InactiveAt(at) || r.ExpiredAt(at) || r.Decidable() ||
+			fallback.Firewall().Fingerprint() == explicit.Firewall().Fingerprint() {
+			t.Fatalf("unknown clock treated as confirmed UTC: %s", timed.ID)
+		}
+		if _, err := explicit.Firewall().PolicyTimes(at, "", []*firemon.SecurityRule{r}); !errors.Is(err, firemon.ErrScheduleProof) {
+			t.Fatalf("unknown peer clock in proof: %v", err)
+		}
+		if _, err := fallback.Firewall().PolicyTimes(at, "nights", nil); !errors.Is(err, firemon.ErrScheduleProof) {
+			t.Fatalf("unknown schedule clock in proof: %v", err)
+		}
+		for _, strict := range []bool{false, true} {
+			q := req(t, "10.0.0.9", "172.16.0.10", "tcp/443")
+			q.Strict = strict
+			if got, err := fallback.Query(q); err != nil || got.Verdict != query.VerdictIndeterminate {
+				t.Fatalf("missing time zone for %s: %+v %v", timed.ID, got, err)
+			}
+			if got, err := explicit.Query(q); err != nil || got.Verdict != query.VerdictAllowed {
+				t.Fatalf("explicit UTC for %s: %+v %v", timed.ID, got, err)
+			}
+			q.Service = svc(t, "tcp/80")
+			if got, err := fallback.Query(q); err != nil || got.Verdict != query.VerdictAllowed {
+				t.Fatalf("unaffected traffic for %s: %+v %v", timed.ID, got, err)
+			}
+		}
+	}
+}
+
+func TestPolicyRouteFoldPreservesDistinctGateways(t *testing.T) {
+	t.Parallel()
+	cfg := lab(firemon.AddressStageOriginal, permit("1", "trust", "dmz", "", ""))
+	cfg.PolicyBindings = []firemon.PolicyBinding{{Policy: "divert", Interface: "e1"}}
+	first := firemon.PolicyRoute{
+		ID: "ops", Policy: "divert", Interface: "e2", VirtualRouter: "vr", NextHop: netip.MustParseAddr("172.16.0.2"),
+		Conditions: []firemon.Condition{firemon.Criterion(firemon.ConditionUser, "user ops", "ops")},
+	}
+	second := firemon.PolicyRoute{ID: "default", Policy: "divert", Interface: "e2", VirtualRouter: "vr", NextHop: netip.MustParseAddr("172.16.0.3")}
+	cfg.PolicyRoutes = []firemon.PolicyRoute{first, second}
+	e := engine(t, cfg)
+	for _, strict := range []bool{true, false} {
+		res, err := e.Query(query.Request{Src: addrs(t, "10.0.0.5"), Dst: addrs(t, "198.51.100.80"), Service: svc(t, "tcp/443"), Strict: strict})
+		if err != nil || len(res.Paths) != 2 {
+			t.Fatalf("strict=%t, expected two forwarding decisions: %+v, %v", strict, res, err)
+		}
+		want := map[netip.Addr]bool{first.NextHop: true, second.NextHop: false}
+		for _, path := range res.Paths {
+			taken, found := want[path.PolicyNextHop]
+			if !found || !path.PolicyForwarded || len(path.Conditions) != 1 || path.Conditions[0].Matches != taken {
+				t.Fatalf("strict=%t, unexpected path via %v with %+v", strict, path.PolicyNextHop, path.Conditions)
+			}
+			delete(want, path.PolicyNextHop)
+		}
 	}
 }

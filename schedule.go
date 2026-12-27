@@ -64,6 +64,7 @@ func timeOfDay(t time.Time) time.Duration {
 // Schedule is a named time restriction. A schedule is active when any
 // absolute window or any recurrence contains the instant.
 type Schedule struct {
+	Tags        []string     `json:"tags,omitempty"`
 	Name        string       `json:"name"`
 	Description string       `json:"description,omitempty"`
 	Windows     []TimeWindow `json:"windows,omitempty"`

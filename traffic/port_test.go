@@ -25,8 +25,17 @@ func TestPortSet_Operations(t *testing.T) {
 		t.Fatalf("bad complement %s", other)
 	}
 	ranges := web.Ranges()
-	ranges[0] = traffic.AnyPort
+	ranges[0] = traffic.AnyPort()
 	if web.Contains(0) || !web.Contains(443) {
 		t.Fatal("mutating the returned ranges changed the set")
+	}
+}
+
+func TestAnyPortReturnsIndependentValues(t *testing.T) {
+	t.Parallel()
+	narrowed := traffic.AnyPort()
+	narrowed.Low = 1024
+	if narrowed.IsAny() || traffic.AnyPort() != (traffic.PortRange{High: math.MaxUint16}) || !traffic.AllPorts().IsAll() {
+		t.Fatal("changing a local port range changed the wildcard")
 	}
 }

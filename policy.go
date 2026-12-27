@@ -28,9 +28,10 @@ type SecurityRule struct {
 	appsIncomplete bool
 	// certain is set when Match is certainly matched even though the rule
 	// is undecidable: its unresolved parts can only add to the match.
-	certain  bool
-	schedule *Schedule
-	loc      *time.Location
+	certain      bool
+	schedule     *Schedule
+	loc          *time.Location
+	clockUnknown bool // UTC was only a parsing fallback for this timed rule
 }
 
 // DeviceDNSNames returns the read-only names of observed FQDNs used
@@ -165,7 +166,7 @@ func (r *SecurityRule) Ignored() bool {
 // ActiveAt reports whether the rule is enabled and its schedule and window
 // allow instant t.
 func (r *SecurityRule) ActiveAt(t time.Time) bool {
-	if r.Ignored() {
+	if r.Ignored() || r.clockUnknown {
 		return false
 	}
 	local := t.In(cmpLoc(r.loc))
@@ -182,6 +183,9 @@ func (r *SecurityRule) InactiveAt(t time.Time) bool {
 	if r.Ignored() {
 		return true
 	}
+	if r.clockUnknown {
+		return false
+	}
 	local := t.In(cmpLoc(r.loc))
 	if !r.definition().ActiveAt(local) {
 		return true
@@ -193,6 +197,9 @@ func (r *SecurityRule) InactiveAt(t time.Time) bool {
 // instant t: its validity window has ended, or its schedule has only
 // absolute windows that all ended.
 func (r *SecurityRule) ExpiredAt(t time.Time) bool {
+	if r.clockUnknown {
+		return false
+	}
 	local := t.In(cmpLoc(r.loc))
 	if end := r.definition().Window.End; !end.IsZero() && !local.Before(end) {
 		return true

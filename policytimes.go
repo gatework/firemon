@@ -27,6 +27,9 @@ const maxPolicyInstants = 1 << 17
 // and time zone. An unmodelled schedule is a possible match throughout
 // the validity window, so the window still splits time.
 func (fw *Firewall) PolicyTimes(at time.Time, schedule string, timed []*SecurityRule) ([]time.Time, error) {
+	if schedule != "" && fw.TimeZoneFallback() || slices.ContainsFunc(timed, func(r *SecurityRule) bool { return r.clockUnknown }) {
+		return nil, fmt.Errorf("%w: device time zone is unknown", ErrScheduleProof)
+	}
 	loc := cmpLoc(fw.loc)
 	var want *Schedule
 	if schedule != "" {

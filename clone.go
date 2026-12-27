@@ -10,30 +10,35 @@ func (r Route) Clone() Route {
 
 // Clone returns an independent copy of the Address definition.
 func (a Address) Clone() Address {
+	a.Tags = slices.Clone(a.Tags)
 	a.Entries, a.Invalid = slices.Clone(a.Entries), slices.Clone(a.Invalid)
 	return a
 }
 
 // Clone returns an independent copy of the AddressGroup definition.
 func (g AddressGroup) Clone() AddressGroup {
+	g.Tags = slices.Clone(g.Tags)
 	g.Members, g.Entries, g.Invalid = slices.Clone(g.Members), slices.Clone(g.Entries), slices.Clone(g.Invalid)
 	return g
 }
 
 // Clone returns an independent copy of the Service definition.
 func (s Service) Clone() Service {
+	s.Tags = slices.Clone(s.Tags)
 	s.Entries, s.Invalid = slices.Clone(s.Entries), slices.Clone(s.Invalid)
 	return s
 }
 
 // Clone returns an independent copy of the ServiceGroup definition.
 func (g ServiceGroup) Clone() ServiceGroup {
+	g.Tags = slices.Clone(g.Tags)
 	g.Members = slices.Clone(g.Members)
 	return g
 }
 
 // Clone returns an independent copy of the Schedule definition.
 func (s Schedule) Clone() Schedule {
+	s.Tags = slices.Clone(s.Tags)
 	s.Windows = slices.Clone(s.Windows)
 	s.Recurrences = cloneEach(s.Recurrences, func(r Recurrence) Recurrence {
 		r.Days = slices.Clone(r.Days)
@@ -51,6 +56,7 @@ func (m StaticMappingSpec) Clone() StaticMappingSpec {
 
 // Clone returns an independent copy of the NATRuleSpec definition.
 func (n NATRuleSpec) Clone() NATRuleSpec {
+	n.Tags = slices.Clone(n.Tags)
 	n.From, n.To = slices.Clone(n.From), slices.Clone(n.To)
 	n.Source, n.Destination = slices.Clone(n.Source), slices.Clone(n.Destination)
 	n.Services = slices.Clone(n.Services)
@@ -76,6 +82,7 @@ func (i Interface) Clone() Interface {
 
 // Clone returns a rule with independent selectors, conditions and treatment.
 func (r SecurityRuleSpec) Clone() SecurityRuleSpec {
+	r.Tags = slices.Clone(r.Tags)
 	r.From, r.To = slices.Clone(r.From), slices.Clone(r.To)
 	r.Source, r.Destination = slices.Clone(r.Source), slices.Clone(r.Destination)
 	r.Services = slices.Clone(r.Services)

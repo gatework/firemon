@@ -1,17 +1,6 @@
 package intake
 
-import (
-	"strings"
-	"unicode"
-)
-
-// fields splits operator input on commas, semicolons, whitespace and their
-// full-width and Chinese forms.
-func fields(text string) []string {
-	return strings.FieldsFunc(text, func(r rune) bool {
-		return listSeparator(r) || unicode.IsSpace(r)
-	})
-}
+import "strings"
 
 func listSeparator(r rune) bool {
 	switch r {

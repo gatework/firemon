@@ -36,6 +36,7 @@ func TestZonesSuggest_InventoryYAML(t *testing.T) {
 	standby := fmt.Sprintf("  - name: %q\n    cluster: %q\n    role: backup\n", first, cluster)
 	active := fmt.Sprintf("  - name: %q\n    cluster: %q\n    role: active\n", second, cluster)
 	pair := topology(active + standby)
+	dir = observedBackup(t, dir, fixtureObservationTime())
 	env, id := importFirewallDir(t, dir)
 	pairID := importSnapshot(t, env, dir, "--topology", pair)
 	standbyID := importSnapshot(t, env, dir, "--topology", topology(standby))

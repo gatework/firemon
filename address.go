@@ -121,6 +121,7 @@ func (e AddressEntry) String() string {
 // Address is a named address object: hosts, subnets, ranges and domain
 // names, optionally minus excluded entries.
 type Address struct {
+	Tags        []string       `json:"tags,omitempty"`
 	Name        string         `json:"name"`
 	Description string         `json:"description,omitempty"`
 	Entries     []AddressEntry `json:"entries"`
@@ -136,6 +137,7 @@ type Address struct {
 // Hillstone, where any address object may contain members, inline entries
 // declared next to the members are kept in Entries.
 type AddressGroup struct {
+	Tags        []string       `json:"tags,omitempty"`
 	Name        string         `json:"name"`
 	Description string         `json:"description,omitempty"`
 	Members     []string       `json:"members,omitempty"`

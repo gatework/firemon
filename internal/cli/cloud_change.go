@@ -2,6 +2,7 @@ package cli
 
 import (
 	"cmp"
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -19,7 +20,7 @@ import (
 )
 
 func (o *options) cloudPlan(cmd *cobra.Command) error {
-	if err := cloudFlags(cmd, "plan-file", "script", "rollback-of", "journal", "verbose", "require-explicit", "override-deny", "src", "dst", "service", "description", "name"); err != nil {
+	if err := cloudFlags(cmd, "strict", "plan-file", "script", "rollback-of", "journal", "verbose", "require-explicit", "override-deny", "src", "dst", "service", "description", "name"); err != nil {
 		return err
 	}
 	ctx := cmd.Context()
@@ -118,7 +119,10 @@ func (o *options) showCloud(cmd *cobra.Command, ref string) (bool, error) {
 
 func (o *options) printCloudOrder(cmd *cobra.Command, order workflow.CloudOrder) error {
 	if o.json {
-		return writeJSON(cmd, order)
+		return writeJSON(cmd, struct {
+			workflow.CloudOrder
+			EvaluationMode string `json:"evaluation_mode"`
+		}{order, "strict"})
 	}
 	p := &printer{w: cmd.OutOrStdout()}
 	p.f("目标策略表　%s　%s\n审批摘要　%s\n", order.Baseline.Target.ID, order.Baseline.Target.Region, order.Digest)
@@ -176,7 +180,7 @@ func (o *options) runCloudChange(cmd *cobra.Command, ref string, verify bool) (b
 	if err != nil || !ok {
 		return ok, err
 	}
-	if err := o.checkOperatorTarget(order.Baseline.Target); err != nil {
+	if err := o.checkOperatorTarget(cmd.Context(), order.Baseline.Target); err != nil {
 		return true, err
 	}
 	if cmd.Flags().Changed("confirm-scope") {
@@ -308,7 +312,10 @@ func (o *options) issueCloudPlan(cmd *cobra.Command) error {
 		}
 		return errUndecided
 	}
-	script, err := cloud.Design(s, i)
+	script, err := cloud.DesignContext(cmd.Context(), s, i)
+	if cmd.Context().Err() != nil {
+		return cmd.Context().Err()
+	}
 	if err != nil {
 		return o.cloudPending(cmd, err.Error())
 	}
@@ -340,12 +347,12 @@ func (o *options) cacheCloudReadback(cmd *cobra.Command, r workflow.CloudResult,
 	return err
 }
 
-func (o *options) checkOperatorTarget(want cloud.Target) error {
+func (o *options) checkOperatorTarget(ctx context.Context, want cloud.Target) error {
 	if o.deps.operatorEnvironment == "" {
 		return nil
 	}
 	o.cloudTarget = want.ID
-	target, err := o.lookupCloudTarget()
+	target, err := o.lookupCloudTarget(ctx)
 	if err != nil || target != want {
 		return &usageError{errors.New("云端回读要求方案绑定服务拓扑中登记的策略表")}
 	}

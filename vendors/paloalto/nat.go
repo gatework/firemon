@@ -46,7 +46,13 @@ func (s *state) natAttribute(n *firemon.NATRuleSpec, attr []string, bidirectiona
 	case "description":
 		n.Description = strings.Join(values, " ")
 		return true
-	case "tag", "group-tag", "uuid":
+	case "tag":
+		n.Tags = addTags(n.Tags, values)
+		return true
+	case "group-tag":
+		n.Group = strings.Join(values, " ")
+		return true
+	case "uuid":
 		return true
 	}
 	if len(values) == 0 || slices.Contains(values, "") {

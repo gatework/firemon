@@ -512,3 +512,46 @@ func TestTranslatedClientPartition(t *testing.T) {
 		}
 	}
 }
+
+// Either policy route selects the same gateway. Even with no user supplied,
+// the gateway has to receive the packet and its denial must count.
+func TestPolicyRouteFoldKeepsTransitDenial(t *testing.T) {
+	t.Parallel()
+	edge := firewall(t, []link{
+		{"lan", "users", "10.1.0.1/24"}, {"wan", "outside", "198.51.100.1/30"}, {"link", "transit", "192.0.2.1/30"},
+	}, []route{{"0.0.0.0/0", "198.51.100.2"}}, firemon.SecurityRuleSpec{ID: "permit", Action: firemon.ActionPermit}).Config()
+	core := firewall(t, []link{{"in", "transit", "192.0.2.2/30"}, {"out", "outside", "203.0.113.1/30"}},
+		[]route{{"0.0.0.0/0", "203.0.113.2"}}, firemon.SecurityRuleSpec{ID: "stop", Action: firemon.ActionDeny})
+	edge.PolicyBindings = []firemon.PolicyBinding{{Policy: "inspect", Interface: "lan"}}
+	fallback := firemon.PolicyRoute{Policy: "inspect", ID: "fallback", Interface: "link", NextHop: netip.MustParseAddr("192.0.2.2")}
+	ops := fallback
+	ops.ID = "ops"
+	ops.Conditions = []firemon.Condition{firemon.Criterion(firemon.ConditionUser, "user ops", "ops")}
+	for _, rules := range [][]firemon.PolicyRoute{{fallback}, {ops, fallback}} {
+		edge.PolicyRoutes = rules
+		fw, err := firemon.Compile(edge)
+		if err != nil {
+			t.Fatal(err)
+		}
+		inv, err := inventory.New([]inventory.Member{{Name: "edge", Firewall: fw}, {Name: "core", Firewall: core}}, inventory.Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, strict := range []bool{true, false} {
+			req := request("10.1.0.5", "198.51.100.80", "tcp/443")
+			req.Strict = strict
+			r, err := access.NewAnalyzer(inv).Evaluate(t.Context(), req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if r.Verdict != query.VerdictDenied || r.Disposition != access.ChangeRequired || len(r.Trace.Crossings) != 2 {
+				t.Fatalf("%d PBR rules, strict=%t: %v %s, %d crossings", len(rules), strict, r.Verdict, r.Disposition, len(r.Trace.Crossings))
+			}
+			paths := r.Trace.Crossings[0].Paths
+			if len(paths) != 1 || paths[0].PolicyNextHop != fallback.NextHop || len(paths[0].Conditions) != 0 ||
+				(len(rules) == 2 && paths[0].PolicyRoute != "") || r.Trace.Crossings[1].Verdict != query.VerdictDenied {
+				t.Fatalf("unexpected crossing evidence: %+v", r.Trace.Crossings)
+			}
+		}
+	}
+}

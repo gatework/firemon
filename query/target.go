@@ -55,8 +55,9 @@ func (e *search) discoverTargets(ctx context.Context, res *Result, table *firemo
 type appTarget struct {
 	incomplete   bool // explicit group with no reliable enumeration
 	service      traffic.ServiceSet
-	app          string   // named or inferred application; empty when several or none
-	family       []string // applications matched against rules
+	app          string             // named or inferred application; empty when several or none
+	family       []string           // applications matched against rules
+	guesses      []firemon.AppGuess // preserve service-to-family evidence when evaluation paths coalesce
 	inferred     bool
 	unidentified bool
 }
@@ -72,6 +73,7 @@ func (t appTarget) tag(paths []Path, domain string, resolved bool) []Path {
 	for i := range paths {
 		p := &paths[i]
 		p.Domain, p.DomainResolved, p.Application = domain, resolved, t.app
+		p.guesses = t.guesses
 		p.AppFamily, p.AppInferred, p.AppUnidentified = slices.Clone(t.family), t.inferred, t.unidentified
 	}
 	return paths
@@ -106,6 +108,7 @@ func (e *Engine) appTargets(req Request) []appTarget {
 		}
 		t := &out[i]
 		t.service = t.service.Union(g.Service)
+		t.guesses = append(t.guesses, g)
 		t.family = append(t.family, g.Apps...)
 		t.unidentified = t.unidentified || g.Unidentified()
 		if t.app == "" && len(g.Apps) > 0 && !t.unidentified && len(t.family) == len(g.Apps) {
@@ -298,6 +301,25 @@ func (e *Engine) ruleView(r *firemon.SecurityRule, p *Path) view {
 
 func (e *Engine) possibleApplication(r *firemon.SecurityRule, p *Path) bool {
 	return r.ApplicationsIncomplete() || p.AppUnidentified && e.unknownApps[r]
+}
+
+// ApplicationGuesses returns the standard-port assumptions for this
+// path's incoming service. One evaluation can represent several different
+// families when the policy treats them identically.
+func (p *Path) ApplicationGuesses() []firemon.AppGuess {
+	if !p.AppInferred {
+		return nil
+	}
+	if len(p.guesses) == 0 {
+		return []firemon.AppGuess{{Service: p.Original.Service, Apps: slices.Clone(p.AppFamily)}}
+	}
+	var out []firemon.AppGuess
+	for _, g := range p.guesses {
+		if s := g.Service.Intersect(p.Original.Service); !s.IsEmpty() {
+			out = append(out, firemon.AppGuess{Service: s, Apps: slices.Clone(g.Apps)})
+		}
+	}
+	return out
 }
 
 // matchApps are the applications a path is matched as: the family of an

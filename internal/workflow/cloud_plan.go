@@ -44,14 +44,14 @@ func SealCloud(ctx context.Context, root string, baseline v.Snapshot, intent v.I
 }
 
 func sealCloud(ctx context.Context, root string, baseline v.Snapshot, intent v.Intent, script v.Script, original string) (CloudOrder, error) {
-	p, err := buildCloudOrder(baseline, intent, script, original)
+	p, err := buildCloudOrder(ctx, baseline, intent, script, original)
 	if err != nil {
 		return CloudOrder{}, err
 	}
 	return p, saveCloudOrder(ctx, root, p)
 }
 
-func buildCloudOrder(baseline v.Snapshot, intent v.Intent, script v.Script, original string) (CloudOrder, error) {
+func buildCloudOrder(ctx context.Context, baseline v.Snapshot, intent v.Intent, script v.Script, original string) (CloudOrder, error) {
 	p := CloudOrder{Version: 1, Baseline: baseline, Intent: intent, Original: original}
 	if script.Target != baseline.Target || !baseline.Complete || !baseline.Protected || len(script.Operations) == 0 {
 		return CloudOrder{}, errors.New("cloud order: a complete protected baseline and operations for the same target are required")
@@ -73,7 +73,7 @@ func buildCloudOrder(baseline v.Snapshot, intent v.Intent, script v.Script, orig
 		return CloudOrder{}, err
 	}
 	if original == "" {
-		if err = v.Verify(baseline, reparsed, intent); err != nil {
+		if err = v.VerifyContext(ctx, baseline, reparsed, intent); err != nil {
 			return CloudOrder{}, err
 		}
 		restored, _, err := v.Simulate(next, inverse)
@@ -160,7 +160,7 @@ func VerifyCloudOrder(ctx context.Context, root string, p CloudOrder) (CloudOrde
 	if err != nil {
 		return CloudOrder{}, err
 	}
-	checked, err := buildCloudOrder(p.Baseline, p.Intent, script, "")
+	checked, err := buildCloudOrder(ctx, p.Baseline, p.Intent, script, "")
 	if err == nil && checked.Digest != p.Digest {
 		err = errors.New("cloud order: the inverse or canonical script changed on replay")
 	}

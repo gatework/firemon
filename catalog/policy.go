@@ -26,7 +26,7 @@ func (b *builder) policies() error {
 			return fmt.Errorf("catalog: duplicate rule in native NAT table %+v", id)
 		}
 		rules[key] = id
-		b.add(Object{ID: id, DisplayName: n.Name, Description: n.Description, Disabled: n.Disabled, RuleNumber: r.RuleNumber(), NAT: &detail,
+		b.add(Object{ID: id, DisplayName: n.Name, Tags: n.Tags, Group: n.Group, Description: n.Description, Disabled: n.Disabled, RuleNumber: r.RuleNumber(), NAT: &detail,
 			Source: evidence(b.cfg.NATSource(n.VirtualRouter, n.TableSide(), n.ID), false), Values: slices.Concat(refValues(n.Source), refValues(n.Destination),
 				refValues(n.TranslatedSource.Addresses), refValues(n.TranslatedDestination.Addresses), n.Services)})
 		b.objectOperands(id, n.ObjectOperands())
@@ -66,7 +66,7 @@ func (b *builder) securityRules() {
 		id.Table = "security"
 		values := slices.Concat(refValues(r.Source), refValues(r.Destination), r.Services)
 		values = append(values, r.Action.String())
-		b.add(Object{ID: id, DisplayName: r.Name, Description: r.Description, Disabled: r.Disabled, RuleNumber: i + 1, Values: values,
+		b.add(Object{ID: id, DisplayName: r.Name, Tags: r.Tags, Group: r.Group, Description: r.Description, Disabled: r.Disabled, RuleNumber: i + 1, Values: values,
 			Source: evidence(b.cfg.Source[firemon.SourceKey(firemon.SourceRule, r.ID)], false)})
 		b.objectOperands(id, r.ObjectOperands())
 		b.use(id, KindZone, "from-zone", r.From...)

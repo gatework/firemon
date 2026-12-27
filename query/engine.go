@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	"github.com/gatework/firemon"
@@ -22,6 +23,7 @@ type Engine struct {
 	schedules ScheduleMode
 	activity  func(*firemon.SecurityRule) Activity
 	deviceDNS []dnsObservation
+	dnsView   *atomic.Pointer[dnsView]
 	activeDNS map[string]dnsObservation
 	bridges   bool // some zone forwards at layer 2
 	pre       []natEntry
@@ -50,6 +52,9 @@ func New(fw *firemon.Firewall, opts Options) *Engine {
 		fw: fw, rules: fw.Rules(), now: now, deviceDNS: observations(opts.DeviceDNS),
 		max: positiveOr(opts.MaxSpaces, DefaultMaxSpaces), maxPaths: positiveOr(opts.MaxPaths, DefaultMaxPaths),
 		schedules: opts.Schedules, activity: opts.Activity, bridges: fw.Bridges(), gaps: fw.EvaluationGaps(),
+	}
+	if len(e.deviceDNS) > 0 && fw.Semantics().DeviceResolvedFQDN {
+		e.dnsView = new(atomic.Pointer[dnsView])
 	}
 	e.pre = e.preEntries()
 	e.appPorts = applicationPorts(fw, e.rules)

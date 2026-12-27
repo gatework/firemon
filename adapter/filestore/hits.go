@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gatework/firemon"
 	"github.com/gatework/firemon/hits"
 	"github.com/gatework/netops/store/disk"
 )
@@ -40,8 +41,14 @@ func ReadLatestHits(ctx context.Context, root, member string, files Files) (hits
 // BindHits attributes an observation to this named snapshot. A declared
 // historical fingerprint or a verified live fingerprint always takes precedence.
 func (s Snapshot) BindHits(observation hits.Snapshot) (hits.Snapshot, error) {
-	if s.Config != nil && (observation.Fingerprint == "" || observation.Fingerprint == s.Fingerprint) && !observation.MatchesVirtualSystem(s.Config.VirtualSystem) {
-		return hits.Snapshot{}, fmt.Errorf("%w: hit counters belong to a different virtual system", ErrChanged)
+	if observation.Fingerprint == "" || observation.Fingerprint == s.Fingerprint {
+		scope := s.VirtualSystem
+		if s.Config != nil {
+			scope = s.Config.VirtualSystem
+		}
+		if (s.Config != nil || s.Model == firemon.ModelVersion) && !observation.MatchesVirtualSystem(scope) {
+			return hits.Snapshot{}, fmt.Errorf("%w: hit counters belong to a different virtual system", ErrChanged)
+		}
 	}
 	bound, ok := observation.Bind(s.Device, s.Vendor, s.Fingerprint)
 	if !ok {
@@ -83,7 +90,7 @@ func (s *Store) SaveHits(ctx context.Context, device string, snap hits.Snapshot)
 	if err != nil && !errors.Is(err, ErrNotFound) {
 		return err
 	}
-	if snap.VirtualSystem != nil && snap.Fingerprint == "" && member.Fingerprint != "" {
+	if snap.VirtualSystem != nil && member.Fingerprint != "" && member.Model != firemon.ModelVersion && (snap.Fingerprint == "" || snap.Fingerprint == member.Fingerprint) {
 		member.Snapshot, err = s.Load(ctx, device)
 		if err != nil {
 			return err
@@ -198,6 +205,9 @@ func (s *Store) LatestHits(ctx context.Context, device string) (hits.Snapshot, e
 		snap, err := s.readHits(ctx, filepath.Join(dir, name))
 		if err != nil {
 			return hits.Snapshot{}, err
+		}
+		if snap.Firewall != "" && snap.Firewall != device {
+			return hits.Snapshot{}, fmt.Errorf("%w: hit counters belong to another member", ErrChanged)
 		}
 		at, last := cmp.Or(snap.Taken, snap.ImportedAt), cmp.Or(latest.Taken, latest.ImportedAt)
 		if len(seen) == 1 || at.After(last) {

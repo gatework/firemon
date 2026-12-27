@@ -84,14 +84,19 @@ func (o *options) health(cmd *cobra.Command, f healthFlags) error {
 		}
 		counts := health.CountsOf(t.Firewall, review)
 		members, _ := physicalMembers(t.Devices, nil)
+		device := health.Device{
+			Cluster: t.Name, Counts: counts,
+			Score: health.Assess(counts), ScoreReason: counts.ScoreReason(),
+		}
 		report.Devices[i] = healthResult{
-			Cluster: t.Name, Counts: counts, Score: health.Assess(counts),
-			Label: t.Label(), MemberCount: len(members), EvaluatedMember: t.Devices[0],
+			Device: device, Label: t.Label(),
+			MemberCount: len(members), EvaluatedMember: t.Devices[0],
 		}
 		return nil
 	}); err != nil {
 		return err
 	}
+	unscored := false
 	var roster []inventory.Device
 	devices := make([]health.Device, len(targets))
 	for i, r := range report.Devices {
@@ -102,6 +107,7 @@ func (o *options) health(cmd *cobra.Command, f healthFlags) error {
 		}
 		roster = append(roster, targets[i].Devices...)
 		devices[i] = r.Device
+		unscored = unscored || r.Score == nil
 		report.Summary.Rules += r.Counts.Rules
 		report.Summary.Ineffective += r.Counts.Ineffective
 		report.Summary.Safe += r.Counts.Safe
@@ -123,7 +129,7 @@ func (o *options) health(cmd *cobra.Command, f healthFlags) error {
 		}
 		err = p.err
 	}
-	if err == nil && len(report.CoverageGaps) > 0 {
+	if err == nil && (unscored || len(report.CoverageGaps) > 0) {
 		return errUndecided
 	}
 	return err
@@ -131,7 +137,11 @@ func (o *options) health(cmd *cobra.Command, f healthFlags) error {
 
 func healthRow(r healthResult, verbose bool) []string {
 	c := r.Counts
-	row := []string{r.Cluster, r.Label, itoa(r.MemberCount), itoa(r.Score.Value), itoa(c.Rules), itoa(c.Ineffective), itoa(c.Safe)}
+	score := "待复核（" + r.ScoreReason + "）"
+	if r.Score != nil {
+		score = itoa(r.Score.Value)
+	}
+	row := []string{r.Cluster, r.Label, itoa(r.MemberCount), score, itoa(c.Rules), itoa(c.Ineffective), itoa(c.Safe)}
 	if verbose {
 		row = append(row, itoa(c.Broad), itoa(c.NoLog), itoa(c.Unused), itoa(c.Empty), itoa(c.Mergeable), itoa(c.Unreadable))
 	}
@@ -173,6 +183,9 @@ func printHealth(p *printer, report healthReport, markdown, verbose bool) {
 	if verbose {
 		p.f("\n扣分明细（健康分 = 100 − 各项占比 × 权重）：\n")
 		for _, r := range results {
+			if r.Score == nil {
+				continue
+			}
 			parts := make([]string, 0, len(r.Score.Deductions))
 			for _, d := range r.Score.Deductions {
 				if d.Points > 0 {

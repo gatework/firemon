@@ -174,3 +174,37 @@ func TestSaveHitsKeepsOneImmutableObservation(t *testing.T) {
 		})
 	}
 }
+
+func TestHitsHeadRejectsConflictingScopeAndMember(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	store, err := filestore.New(root, netconnector.PrivateFiles{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &firemon.Config{Vendor: firemon.VendorPaloAlto, VirtualSystem: "vsys2"}
+	if _, err := store.Save(t.Context(), filestore.Snapshot{Device: "member", Config: cfg, Raw: "synthetic"}); err != nil {
+		t.Fatal(err)
+	}
+	head, err := store.Head(t.Context(), "member")
+	if err != nil || head.Config != nil || head.VirtualSystem != "vsys2" {
+		t.Fatalf("scope unavailable in head: %v", err)
+	}
+	snap := hits.Snapshot{Firewall: "member", Fingerprint: head.Fingerprint, VirtualSystem: new(string), Taken: time.Unix(1_800_000_000, 0)}
+	if _, err := head.BindHits(snap); !errors.Is(err, filestore.ErrChanged) {
+		t.Fatalf("head accepted foreign VSYS: %v", err)
+	}
+	if err := store.SaveHits(t.Context(), head.Device, snap); !errors.Is(err, filestore.ErrChanged) {
+		t.Fatalf("matching fingerprint bypassed namespace: %v", err)
+	}
+	snap.VirtualSystem = &cfg.VirtualSystem
+	if err := store.SaveHits(t.Context(), head.Device, snap); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(filepath.Join(root, "member"), filepath.Join(root, "foreign")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.LatestHits(t.Context(), "foreign"); !errors.Is(err, filestore.ErrChanged) {
+		t.Fatalf("foreign head supplied observations: %v", err)
+	}
+}

@@ -91,3 +91,17 @@ func compileConfig(t *testing.T, cfg *firemon.Config) *firemon.Firewall {
 	}
 	return fw
 }
+
+func TestIPv6RejectsDottedMask(t *testing.T) {
+	t.Parallel()
+	cfg := mustParse(t, hillstone.Options{}, "interface ethernet0/0\n  ipv6 address 2001:db8::1 0.0.0.0\nexit\n")
+	if len(cfg.Interfaces) != 1 || len(cfg.Interfaces[0].Addresses) != 0 {
+		t.Fatalf("accepted an IPv4 mask on an IPv6 interface: %+v", cfg.Interfaces)
+	}
+	for _, d := range cfg.Diagnostics {
+		if d.BlocksEvaluation() {
+			return
+		}
+	}
+	t.Fatal("no forwarding diagnostic for the invalid interface address")
+}

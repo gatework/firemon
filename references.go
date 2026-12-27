@@ -238,9 +238,10 @@ func appendNames(out []ObjectOperand, kind ObjectKind, role string, names ...str
 // rule, policy route, interface, route or external construct through
 // group membership. It is immutable.
 type References struct {
-	users map[ObjectRef][]Use
-	live  map[ObjectRef]bool
-	all   []ObjectRef // declared, non-predefined objects in declaration order
+	protected map[ObjectRef]string
+	users     map[ObjectRef][]Use
+	live      map[ObjectRef]bool
+	all       []ObjectRef // declared, non-predefined objects in declaration order
 }
 
 // Users returns the constructs that refer to o directly, groups included.
@@ -329,6 +330,7 @@ func buildReferences(cfg *Config) References {
 	b.roots()
 	b.groups()
 	b.propagate()
+	b.protectObjects()
 	return b.r
 }
 

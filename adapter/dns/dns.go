@@ -5,9 +5,10 @@ package dns
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net"
 	"net/netip"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -23,8 +24,8 @@ const (
 
 // Resolver looks names up. The zero value uses net.DefaultResolver, up to
 // four concurrent lookups, five seconds overall and at most 32 distinct
-// concrete names. A custom Lookup must honor cancellation and be safe for
-// concurrent use.
+// concrete names. A custom Lookup is called with "ip4" and "ip6". It must
+// honor cancellation and be safe for concurrent use.
 type Resolver struct {
 	Lookup       func(ctx context.Context, network, host string) ([]netip.Addr, error)
 	Timeout      time.Duration // per name, default five seconds
@@ -94,10 +95,8 @@ func (r Resolver) resolveAll(ctx context.Context, hosts []string) [][]netip.Addr
 					return
 				}
 				call, cancel := context.WithTimeout(ctx, r.Timeout)
-				addrs, err := r.Lookup(call, "ip", hosts[i])
-				if err == nil && !expired(call) && !slices.ContainsFunc(addrs, func(a netip.Addr) bool {
-					return !a.IsValid() || a.Zone() != ""
-				}) {
+				addrs, err := lookupBoth(call, r.Lookup, hosts[i])
+				if err == nil && !expired(call) {
 					answers[i] = addrs
 				}
 				cancel()
@@ -113,4 +112,34 @@ func (r Resolver) resolveAll(ctx context.Context, hosts []string) [][]netip.Addr
 func expired(ctx context.Context) bool {
 	deadline, ok := ctx.Deadline()
 	return ctx.Err() != nil || ok && !time.Now().Before(deadline)
+}
+
+// Query the system resolver separately for both families. An "ip" lookup
+// can silently drop an entire family on a temporary resolver failure.
+// Keep system split-DNS routing and accept authoritative single-stack hosts.
+func lookupBoth(ctx context.Context, lookup func(context.Context, string, string) ([]netip.Addr, error), name string) ([]netip.Addr, error) {
+	var answers []netip.Addr
+	for _, network := range []string{"ip4", "ip6"} {
+		if err := ctx.Err(); err != nil {
+			return nil, fmt.Errorf("dns: %s lookup: %w", network, err)
+		}
+		addrs, err := lookup(ctx, network, name)
+		if err != nil {
+			if dnsErr, ok := errors.AsType[*net.DNSError](err); ok && dnsErr.IsNotFound && !dnsErr.IsTimeout && !dnsErr.IsTemporary && len(addrs) == 0 {
+				continue
+			}
+			return nil, fmt.Errorf("dns: %s lookup: %w", network, err)
+		}
+		if len(addrs) == 0 {
+			return nil, errors.New("dns: missing address family response")
+		}
+		for _, addr := range addrs {
+			addr = addr.Unmap()
+			if !addr.IsValid() || addr.Zone() != "" || addr.Is4() != (network == "ip4") {
+				return nil, errors.New("dns: invalid address family response")
+			}
+			answers = append(answers, addr)
+		}
+	}
+	return answers, nil
 }

@@ -26,3 +26,12 @@ func ManagementID(addr netip.Addr) string {
 	}
 	return id
 }
+
+// ManagementHost normalizes a management address or DNS name for equality
+// checks. Equivalent IP spellings and absolute DNS names identify one host.
+func ManagementHost(name string) string {
+	if a, err := netip.ParseAddr(name); err == nil {
+		return a.Unmap().String()
+	}
+	return strings.ToLower(strings.TrimSuffix(name, "."))
+}

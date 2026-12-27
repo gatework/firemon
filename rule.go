@@ -116,6 +116,9 @@ func (l Logging) Enabled() bool { return l.Start || l.End || l.Deny }
 // SecurityRuleSpec is one entry of the ordered security rulebase. Empty zone,
 // address, service and application lists mean "any".
 type SecurityRuleSpec struct {
+	Tags []string `json:"tags,omitempty"`
+	// Unrestorable marks native attributes the vendor cannot reproduce during rollback.
+	Unrestorable bool `json:"unrestorable,omitempty"`
 	// ID is the device identifier: the Hillstone rule id, or the PAN-OS rule
 	// name.
 	ID          string `json:"id"`
@@ -180,7 +183,7 @@ func (r SecurityRuleSpec) Applications() []string {
 // that cannot be restored by an automatic rollback. A vendor renderer still
 // checks the typed criteria and responses it can express on the device.
 func (r SecurityRuleSpec) HasUnrenderedAttributes() bool {
-	if len(r.InvalidServices) != 0 || len(r.Handling) != 0 || r.DenyResponse != "" && r.Action != ActionDeny {
+	if r.Unrestorable || len(r.InvalidServices) != 0 || len(r.Handling) != 0 || r.DenyResponse != "" && r.Action != ActionDeny {
 		return true
 	}
 	if r.Action != ActionPermit && r.Action != ActionDeny && !(r.Action == ActionUnset && r.Incomplete != "") {

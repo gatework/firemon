@@ -245,6 +245,9 @@ func fieldSet(s traffic.Space, f design.Field) traffic.AddressSet {
 
 // deleteObject records the deletion of an object with its definition.
 func (b *builder) deleteObject(o firemon.ObjectRef) error {
+	if reason := b.fw.References().CleanupIssue(o); reason != "" {
+		return fmt.Errorf("%w: %s: %s", ErrNotSafe, o, reason)
+	}
 	var ch design.Change
 	switch o.Kind {
 	case firemon.ObjectKindAddress:

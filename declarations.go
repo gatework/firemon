@@ -9,6 +9,9 @@ import (
 // Declarations retains native namespace evidence alongside the effective model.
 // A single policy export may inherit shared objects and override others locally.
 type Declarations struct {
+	// Unrestorable identifies effective objects whose native attributes could
+	// not be reproduced by the vendor. They remain available for inspection.
+	Unrestorable  []ObjectRef         `json:"unrestorable,omitempty"`
 	VirtualSystem string              `json:"virtual_system,omitempty"`
 	Shared        []SharedDeclaration `json:"shared,omitempty"`
 }
@@ -18,6 +21,7 @@ type Declarations struct {
 // definitions retain their own source and group members for reference queries.
 type SharedDeclaration struct {
 	ObjectRef
+	Tags           []string       `json:"tags,omitempty"`
 	Shadowed       bool           `json:"shadowed,omitempty"`
 	Lines          []string       `json:"lines,omitempty"`
 	Members        []string       `json:"members,omitempty"`
@@ -32,7 +36,9 @@ func (d *Declarations) clone() *Declarations {
 		return nil
 	}
 	out := *d
+	out.Unrestorable = slices.Clone(d.Unrestorable)
 	out.Shared = cloneEach(d.Shared, func(s SharedDeclaration) SharedDeclaration {
+		s.Tags = slices.Clone(s.Tags)
 		s.Lines = slices.Clone(s.Lines)
 		s.Members = slices.Clone(s.Members)
 		s.Values = slices.Clone(s.Values)

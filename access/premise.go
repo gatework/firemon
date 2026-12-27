@@ -36,10 +36,12 @@ const (
 type Premise struct {
 	Kinds   []string `json:"kinds"`
 	Cluster string   `json:"cluster,omitempty"`
+	Member  string   `json:"member,omitempty"`
 	// Service and Applications describe an application premise; no
 	// applications means the ports belong to no standard application.
-	Service      string   `json:"service,omitempty"`
-	Applications []string `json:"applications,omitempty"`
+	Service         string   `json:"service,omitempty"`
+	Applications    []string `json:"applications,omitempty"`
+	AppUnidentified bool     `json:"app_unidentified,omitempty"`
 	// Rule, Name, Criteria and Action describe the rule a criterion
 	// premise is about and what it does when its criterion holds; Traffic
 	// is what it would decide if the criterion held.
@@ -64,12 +66,19 @@ func premisesOf(c inventory.Crossing) []Premise {
 	}
 	index := make(map[*firemon.SecurityRule]int)
 	var evidence []ruleEvidence
-	var appSvc traffic.ServiceSet
-	var apps []string
+	var out []Premise
+	seen := make(map[string][][]string)
 	for _, p := range c.Paths {
 		if p.AppInferred && p.AppDecisive {
-			appSvc = appSvc.Union(p.Original.Service)
-			apps = append(apps, p.AppFamily...)
+			for _, g := range p.ApplicationGuesses() {
+				service := g.Service.String()
+				if slices.ContainsFunc(seen[service], func(apps []string) bool { return slices.Equal(apps, g.Apps) }) {
+					continue
+				}
+				seen[service] = append(seen[service], g.Apps)
+				out = append(out, Premise{Kinds: []string{PremiseApplication}, Cluster: c.Cluster, Member: c.Firewall,
+					Service: service, Applications: g.Apps, AppUnidentified: g.Unidentified()})
+			}
 		}
 		for _, d := range p.Decisions {
 			for _, r := range d.Conditional() {
@@ -88,12 +97,9 @@ func premisesOf(c inventory.Crossing) []Premise {
 			}
 		}
 	}
-	var out []Premise
-	if !appSvc.IsEmpty() {
-		out = append(out, Premise{Kinds: []string{PremiseApplication}, Service: appSvc.String(), Applications: foldApps(apps)})
-	}
 	for _, e := range evidence {
 		pr := e.premise
+		pr.Member = c.Firewall
 		pr.Traffic = boundedText(e.spaces)
 		labels := make([]string, len(pr.Decisions))
 		for i, decision := range pr.Decisions {
@@ -133,23 +139,6 @@ func rulePremise(cluster string, p *query.Path, r *firemon.SecurityRule) Premise
 		}
 	}
 	return pr
-}
-
-// mergePremise adds pr to the report's premises: one application premise
-// for every firewall, the services and applications joined.
-func mergePremise(all []Premise, pr Premise) []Premise {
-	if pr.RuleID != "" || len(pr.Kinds) != 1 || pr.Kinds[0] != PremiseApplication {
-		return append(all, pr)
-	}
-	i := slices.IndexFunc(all, func(x Premise) bool { return x.RuleID == "" && slices.Equal(x.Kinds, pr.Kinds) })
-	if i < 0 {
-		return append([]Premise{pr}, all...)
-	}
-	a, _ := traffic.ParseServiceSet(all[i].Service)
-	b, _ := traffic.ParseServiceSet(pr.Service)
-	all[i].Service = a.Union(b).String()
-	all[i].Applications = foldApps(append(slices.Clone(all[i].Applications), pr.Applications...))
-	return all
 }
 
 func byDomainIssue(r *firemon.SecurityRule) bool {

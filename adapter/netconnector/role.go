@@ -26,10 +26,10 @@ var _ roleSource = (*connector.Session)(nil)
 // DNSCapture is optional, session-local evidence. Its text is never mixed
 // into the running configuration, logs or the configuration fingerprint.
 type DNSCapture struct {
-	Text     string
+	Text     string `json:"-"`
 	Started  time.Time
 	Received time.Time
-	Err      error
+	Err      error `json:"-"`
 }
 
 func (d *DNSCapture) read(ctx context.Context, s commandSource, v firemon.Vendor) {
@@ -47,19 +47,31 @@ func (d *DNSCapture) read(ctx context.Context, s commandSource, v firemon.Vendor
 	d.Received = time.Now().UTC()
 }
 
-// ReadWithRole reads a configuration and its HA role on one managed device
-// session. An unsuccessful role probe leaves the role unknown.
-func (c *RoleConfigurations) ReadWithRole(ctx context.Context, d device.Device, command string, interpret func(string, string) firemon.HARole) (archive.Observation, firemon.HARole, time.Time, error) {
-	return c.ReadWithEvidence(ctx, d, command, interpret, nil)
+// SessionEvidence reports optional probes separately from configuration failures.
+type SessionEvidence struct {
+	Role       firemon.HARole
+	ObservedAt time.Time
+	HAIssue    failure.Code
+	DNS        DNSCapture
 }
 
-// ReadWithEvidence also captures the device's read-only FQDN table if dns is non-nil.
-func (c *RoleConfigurations) ReadWithEvidence(ctx context.Context, d device.Device, command string, interpret func(string, string) firemon.HARole, dns *DNSCapture) (archive.Observation, firemon.HARole, time.Time, error) {
+func probeSession(ctx context.Context, s roleSource, v firemon.Vendor, command string, interpret func(string, string) firemon.HARole, withDNS bool) SessionEvidence {
+	role := observeRole(ctx, s, command, interpret)
+	probes := SessionEvidence{Role: role.role, ObservedAt: role.at, HAIssue: failure.Primary(role.err)}
+	if withDNS {
+		probes.DNS.read(ctx, s, v)
+	}
+	return probes
+}
+
+// ReadWithEvidence reads the version-bearing configuration, runtime HA
+// role and optionally the FQDN table on the same managed device session.
+func (c *RoleConfigurations) ReadWithEvidence(ctx context.Context, d device.Device, command string, interpret func(string, string) firemon.HARole, withDNS bool) (archive.Observation, SessionEvidence, error) {
 	v, supported := FirewallVendor(d.Platform)
 	if !supported {
-		return archive.Observation{}, firemon.HARoleUnknown, time.Time{}, ErrUnsupportedVendor
+		return archive.Observation{}, SessionEvidence{}, ErrUnsupportedVendor
 	}
-	var role roleObservation
+	var probes SessionEvidence
 	obs, err := c.source.ReadAnnotated(ctx, d, func(ctx context.Context, session ops.Session, text string) (string, error) {
 		s, ok := session.(roleSource)
 		if !ok {
@@ -67,15 +79,15 @@ func (c *RoleConfigurations) ReadWithEvidence(ctx context.Context, d device.Devi
 		}
 		text, err := annotateVersion(ctx, s, v, text)
 		if err == nil {
-			role = observeRole(ctx, s, command, interpret)
-			dns.read(ctx, s, v)
+			probes = probeSession(ctx, s, v, command, interpret, withDNS)
 		}
 		return text, err
 	})
-	if obs.Text == "" {
-		return obs, firemon.HARoleUnknown, time.Time{}, errors.Join(err, role.err)
+	if err = errors.Join(err, ctx.Err()); err != nil {
+		obs.Text = ""
+		return obs, SessionEvidence{}, err
 	}
-	return obs, role.role, role.at, errors.Join(err, ctx.Err())
+	return obs, probes, nil
 }
 
 type roleObservation struct {

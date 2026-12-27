@@ -97,7 +97,7 @@ func changeAction(cmd *cobra.Command) string {
 	return ""
 }
 
-const intentOptions = "src dst service application from-zone to-zone virtual-router name description schedule no-log override-deny nat nat-ip nat-port egress"
+const intentOptions = "strict src dst service application from-zone to-zone virtual-router name description schedule no-log override-deny nat nat-ip nat-port egress"
 
 func (f *changeFlags) validate(cmd *cobra.Command, args []string) error {
 	if err := usageArgs(cobra.NoArgs)(cmd, args); err != nil {
@@ -130,7 +130,7 @@ func (f *changeFlags) validate(cmd *cobra.Command, args []string) error {
 			return err
 		}
 		if f.planFile == "" && !cmd.Flags().Changed("rollback-of") && (f.intent.src == "" || f.intent.dst == "" || f.intent.service == "") {
-			return &usageError{errors.New("请指定 --src、--dst 和 --service，或用 --plan-file 导入已审阅方案")}
+			return missingTraffic(f.intent.src, f.intent.dst, f.intent.service, "请指定 --src、--dst 和 --service，或用 --plan-file 导入已审阅方案")
 		}
 	case "show":
 		if strings.HasPrefix(f.show, "-") {
@@ -273,7 +273,7 @@ func (o *options) runChange(cmd *cobra.Command, p *filestore.StoredPlan, root, s
 	if source == "" && !p.Document.RequireActive() {
 		// A sealed HA approval names the physical member. Deploy will check
 		// its observed role on the session before using the approval.
-		if err := o.checkPolicyTarget(memberIdentity{name: p.Target.ID, hostname: p.Target.Name, host: p.Target.Mgmt.String()}); err != nil {
+		if err := o.checkPolicyTarget(cmd.Context(), memberIdentity{name: p.Target.ID, hostname: p.Target.Name, host: p.Target.Mgmt.String()}); err != nil {
 			return err
 		}
 	}
@@ -295,7 +295,9 @@ func (o *options) runChange(cmd *cobra.Command, p *filestore.StoredPlan, root, s
 				o.device.timeout = ssh.CommandTimeout
 			}
 		}
-		client, err := o.profileDeviceClient(platform, p.TimeZone, ssh)
+		reader := *o
+		reader.timezone, reader.timezoneDefault = p.TimeZone, p.TimeZoneFallback
+		client, err := reader.profileDeviceClient(platform, p.TimeZone, ssh)
 		if err != nil {
 			return nil, guard, nil, err
 		}

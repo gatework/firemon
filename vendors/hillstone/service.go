@@ -74,7 +74,7 @@ func portEntry(proto string, w *words) (firemon.ServiceEntry, bool) {
 	if err != nil {
 		return firemon.ServiceEntry{}, false
 	}
-	e := firemon.ServiceEntry{Protocol: p, Src: traffic.AnyPort, Dst: traffic.AnyPort}
+	e := firemon.ServiceEntry{Protocol: p, Src: traffic.AnyPort(), Dst: traffic.AnyPort()}
 	for !w.done() {
 		var r *traffic.PortRange
 		switch w.next() {
@@ -110,7 +110,7 @@ func icmpEntry(proto string, w *words) (firemon.ServiceEntry, bool) {
 	if err != nil {
 		return firemon.ServiceEntry{}, false
 	}
-	e := firemon.ServiceEntry{Protocol: p, Src: traffic.AnyPort, Dst: traffic.AnyPort}
+	e := firemon.ServiceEntry{Protocol: p, Src: traffic.AnyPort(), Dst: traffic.AnyPort()}
 	if w.done() {
 		return e, true
 	}
@@ -145,7 +145,7 @@ func protocolEntry(text string) (firemon.ServiceEntry, bool) {
 	if err != nil {
 		return firemon.ServiceEntry{}, false
 	}
-	return firemon.ServiceEntry{Protocol: p, Src: traffic.AnyPort, Dst: traffic.AnyPort}, true
+	return firemon.ServiceEntry{Protocol: p, Src: traffic.AnyPort(), Dst: traffic.AnyPort()}, true
 }
 
 func portNumber(text string) (uint16, bool) {

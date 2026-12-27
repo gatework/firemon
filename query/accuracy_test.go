@@ -23,7 +23,7 @@ func TestPolicyRouteAfterDNATKeepsOriginalService(t *testing.T) {
 			cfg.Services = append(cfg.Services,
 				firemon.Service{Name: "echo", Entries: []firemon.ServiceEntry{firemon.PortEntry(traffic.ProtocolICMP, traffic.ICMPRange(8, 0, 255))}},
 				firemon.Service{Name: "reply", Entries: []firemon.ServiceEntry{firemon.PortEntry(traffic.ProtocolICMP, traffic.ICMPRange(0, 0, 255))}},
-				firemon.Service{Name: "redirect", Entries: []firemon.ServiceEntry{{Protocol: traffic.ProtocolTCP, Src: traffic.Port(3010), Dst: traffic.AnyPort}}})
+				firemon.Service{Name: "redirect", Entries: []firemon.ServiceEntry{{Protocol: traffic.ProtocolTCP, Src: traffic.Port(3010), Dst: traffic.AnyPort()}}})
 			cfg.PolicyRoutes = []firemon.PolicyRoute{{Policy: "split", ID: "1", Interface: "e0", Services: []string{"redirect", "echo"}}}
 			cfg.PolicyBindings = []firemon.PolicyBinding{{Policy: "split", Zone: "trust"}}
 			res := queryOne(t, cfg, req(t, "10.0.0.5", "198.51.100.8", "tcp/80<-4010,tcp/443<-3010,icmp/8,icmp/0"))

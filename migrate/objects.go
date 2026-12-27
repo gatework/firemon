@@ -349,6 +349,7 @@ func (tr *translator) schedules() {
 		if f == FidelityApproximate {
 			tr.scheduleLoss[s.Name] = reason
 		}
+		out.Tags = nil
 		out.Name = tr.names.name(nsSchedule, s.Name)
 		tr.out.Schedules = append(tr.out.Schedules, out)
 		tr.changes.schedules = append(tr.changes.schedules, design.AddSchedule{Schedule: out})

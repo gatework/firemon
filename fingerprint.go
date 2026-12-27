@@ -31,8 +31,8 @@ func fingerprint(cfg *Config) (string, error) {
 		return cmp.Or(cmp.Compare(a.Impact, b.Impact), cmp.Compare(a.Reason, b.Reason))
 	})
 	c.Diagnostics = slices.Compact(c.Diagnostics)
-	c.Source = nil       // how the text is written does not change the firewall
-	c.Declarations = nil // native scope evidence and shadowed text are for inspection
+	c.Source = nil // how the text is written does not change the firewall
+	c.Declarations = declarationIdentity(cfg.Declarations)
 	byName := func(a, b string) int { return strings.Compare(a, b) }
 	c.VirtualRouters = sortedForFingerprint(c.VirtualRouters, func(a, b VirtualRouter) int { return byName(a.Name, b.Name) })
 	c.Zones = sortedForFingerprint(c.Zones, func(a, b Zone) int { return byName(a.Name, b.Name) })
@@ -91,4 +91,23 @@ func compareBool(a, b bool) int {
 	default:
 		return -1
 	}
+}
+
+// Scope and hidden declarations change whether an object can be removed.
+// Preserve their semantic fields, never their raw text or source ordering.
+func declarationIdentity(d *Declarations) *Declarations {
+	if d == nil || len(d.Shared)+len(d.Unrestorable) == 0 {
+		return nil
+	}
+	compare := func(a, b ObjectRef) int {
+		return cmp.Or(cmp.Compare(a.Kind, b.Kind), cmp.Compare(a.Name, b.Name))
+	}
+	out := *d
+	out.Shared = slices.Clone(d.Shared)
+	for i := range out.Shared {
+		out.Shared[i].Lines = nil
+	}
+	slices.SortFunc(out.Shared, func(a, b SharedDeclaration) int { return compare(a.ObjectRef, b.ObjectRef) })
+	out.Unrestorable = sortedForFingerprint(d.Unrestorable, compare)
+	return &out
 }

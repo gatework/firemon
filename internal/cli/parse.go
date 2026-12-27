@@ -75,13 +75,15 @@ func newParseCmd(o *options) *cobra.Command {
 // summary is the parse report.
 type summary struct {
 	inventory.Evidence
-	Host          string               `json:"host,omitempty"`
-	Vendor        firemon.Vendor       `json:"vendor"`
-	Hostname      string               `json:"hostname,omitempty"`
-	VirtualSystem string               `json:"virtual_system,omitempty"`
-	Version       string               `json:"version"`
-	Counts        map[string]int       `json:"counts"`
-	Diagnostics   []firemon.Diagnostic `json:"diagnostics"`
+	Host             string               `json:"host,omitempty"`
+	Vendor           firemon.Vendor       `json:"vendor"`
+	Hostname         string               `json:"hostname,omitempty"`
+	VirtualSystem    string               `json:"virtual_system,omitempty"`
+	Version          string               `json:"version"`
+	TimeZone         string               `json:"time_zone,omitempty"`
+	TimeZoneFallback bool                 `json:"time_zone_fallback,omitempty"`
+	Counts           map[string]int       `json:"counts"`
+	Diagnostics      []firemon.Diagnostic `json:"diagnostics"`
 	// Issues are the configuration problems and what cannot be decided
 	// offline in rules that are in force; disabled and incomplete rules
 	// decide nothing.
@@ -120,7 +122,7 @@ func summarize(loaded workflow.Loaded) summary {
 		diagnostics[i] = firemon.Diagnostic{Line: d.Line, Reason: d.Reason, Impact: d.Impact}
 	}
 	return summary{
-		Evidence: loaded.Evidence, Host: loaded.Host,
+		Evidence: loaded.Evidence, Host: loaded.Host, TimeZone: cfg.TimeZone, TimeZoneFallback: cfg.TimeZoneFallback,
 		Vendor: cfg.Vendor, Hostname: cfg.Hostname, VirtualSystem: cfg.VirtualSystem, Version: cfg.Version,
 		Counts: map[string]int{
 			"zones": len(cfg.Zones), "interfaces": len(cfg.Interfaces), "routes": len(cfg.Routes),

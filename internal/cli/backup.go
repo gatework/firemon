@@ -3,31 +3,26 @@ package cli
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
-	"io"
 	"net/netip"
-
-	"github.com/gatework/firemon"
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/config"
-	"github.com/gatework/netops/parse"
-
 	"os"
-
 	"slices"
 	"strings"
 
-	"github.com/gatework/firemon/configuration"
-
-	"errors"
-
 	"github.com/spf13/cobra"
 
+	"github.com/gatework/firemon"
 	"github.com/gatework/firemon/adapter/yamlfile"
+	"github.com/gatework/firemon/configuration"
 	"github.com/gatework/firemon/internal/bootstrap"
 	"github.com/gatework/firemon/internal/workflow"
 	"github.com/gatework/firemon/inventory"
+	"github.com/gatework/netops/cache"
+	"github.com/gatework/netops/config"
 	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/parse"
+	"github.com/gatework/netops/store/disk"
 )
 
 // backupAddress reads the management address from a <name>-<IP>.txt backup label.
@@ -54,30 +49,12 @@ type backupConfig struct {
 
 // readBackup identifies the same bytes that will be parsed and archived.
 func readBackup(ctx context.Context, path string) (backupConfig, error) {
-	if err := ctx.Err(); err != nil {
-		return backupConfig{}, err
-	}
-	f, err := os.Open(path)
-	if err != nil {
-		return backupConfig{}, err
-	}
-	defer f.Close()
-	stop := context.AfterFunc(ctx, func() { _ = f.Close() })
-	defer stop()
-	raw, err := io.ReadAll(io.LimitReader(f, parse.DefaultMaxBytes+1))
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		return backupConfig{}, ctxErr
-	}
+	raw, _, err := disk.ReadFile(ctx, path, parse.DefaultMaxBytes)
 	if err != nil {
 		return backupConfig{}, err
 	}
 	config := backupConfig{text: string(raw)}
 	config.vendor, config.zone = bootstrap.IdentifyConfig(config.text)
-	// Large files belonging to other network equipment can be skipped in
-	// a mixed directory. Supported configurations must be complete.
-	if len(raw) > parse.DefaultMaxBytes && config.vendor.Valid() {
-		return backupConfig{}, &parse.LimitError{Resource: "bytes", Limit: parse.DefaultMaxBytes, Observed: len(raw)}
-	}
 	return config, nil
 }
 
@@ -111,7 +88,7 @@ func (o *options) inventory(cmd *cobra.Command) (*inventory.Inventory, map[strin
 	if err != nil {
 		return nil, nil, err
 	}
-	topology, zones, err := o.backupTopology(members)
+	topology, zones, err := o.backupTopology(cmd.Context(), members)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -289,14 +266,14 @@ func (o *options) fixedFirewallMembers(cmd *cobra.Command) ([]backupMember, erro
 	return out, nil
 }
 
-func (o *options) topologyEntries() ([]yamlfile.Firewall, error) {
+func (o *options) topologyEntries(ctx context.Context) ([]yamlfile.Firewall, error) {
 	if o.topology != nil {
 		return o.topology.Firewalls, nil
 	}
 	if o.inventoryFile == "" {
 		return nil, nil
 	}
-	f, err := yamlfile.Load(o.inventoryFile)
+	f, err := yamlfile.Load(ctx, o.inventoryFile)
 	if err != nil {
 		return nil, inventoryError(err, o.inventoryFile)
 	}
@@ -305,8 +282,8 @@ func (o *options) topologyEntries() ([]yamlfile.Firewall, error) {
 }
 
 // backupTopology binds topology declarations to the physical member IDs used by the evidence source.
-func (o *options) backupTopology(members []backupMember) (map[string]yamlfile.Firewall, []inventory.ZoneBinding, error) {
-	entries, err := o.topologyEntries()
+func (o *options) backupTopology(ctx context.Context, members []backupMember) (map[string]yamlfile.Firewall, []inventory.ZoneBinding, error) {
+	entries, err := o.topologyEntries(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -419,9 +396,9 @@ func resolveTopologyMember(fw yamlfile.Firewall, members []memberIdentity, byAdd
 }
 
 // singleTopology restricts the declared zone bindings to the reviewed physical member.
-func (o *options) singleTopology(name, host string) (inventory.Membership, []inventory.ZoneBinding, error) {
+func (o *options) singleTopology(ctx context.Context, name, host string) (inventory.Membership, []inventory.ZoneBinding, error) {
 	member := inventory.Membership{Name: name}
-	entries, err := o.topologyEntries()
+	entries, err := o.topologyEntries(ctx)
 	if err != nil {
 		return member, nil, err
 	}

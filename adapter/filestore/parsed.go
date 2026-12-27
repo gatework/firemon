@@ -115,7 +115,7 @@ func (s *Store) recovered(ctx context.Context, m *manifest, original []byte) (Sn
 		return Snapshot{}, false
 	}
 	// Hash the bytes actually read as old manifests need not name hashes.
-	key, err := json.Marshal([]any{"recovery", parserVersion, firemon.ModelVersion, ruleSourceVersion, zone, m.Vendor, m.Model, m.Fingerprint, digest(original), digest([]byte(m.Raw))})
+	key, err := json.Marshal([]any{"recovery", parserVersion, firemon.ModelVersion, ruleSourceVersion, zone, m.TimeZoneFallback, m.Vendor, m.Model, m.Fingerprint, digest(original), digest([]byte(m.Raw))})
 	if err != nil {
 		return Snapshot{}, false
 	}
@@ -142,6 +142,7 @@ func (s *Store) recovered(ctx context.Context, m *manifest, original []byte) (Sn
 		}
 		cfg = m.Config
 	}
+	cfg.TimeZoneFallback = m.TimeZoneFallback
 	fw, err := firemon.Compile(cfg)
 	if err != nil || (m.Model == firemon.ModelVersion && fw.Fingerprint() != m.Fingerprint) {
 		return Snapshot{}, false

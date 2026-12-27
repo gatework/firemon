@@ -89,7 +89,13 @@ func (d *Deployer) run(ctx context.Context, req Request, source string) (result 
 		return result, err
 	}
 	defer func() { err = errors.Join(err, unlock()) }()
-	err = h.run(ctx, *d, req, pending)
+	// A lock may become available in the same instant the caller stops
+	// waiting. Never carry a cancelled admission into credentials or I/O.
+	if err = ctx.Err(); err == nil {
+		err = h.run(ctx, *d, req, pending)
+	} else {
+		err = failure.Wrap(failure.Primary(err), "deploy", err).Because("member_lock")
+	}
 	err = h.finish(ctx, err)
 	return result, err
 }
@@ -180,6 +186,9 @@ func (h *attemptHistory) run(ctx context.Context, d Deployer, req Request, pendi
 		r.Receipt = prev
 		return err
 	} else if err := h.log.CheckHistory(ctx); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if d.prepare != nil {

@@ -49,8 +49,7 @@ func collectionFixture(ctx context.Context, t *testing.T, out, diag *bytes.Buffe
 
 func TestCollectBatchLimitsLiveReadsAndWritesSnapshot(t *testing.T) {
 	t.Parallel()
-	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
-	defer cancel()
+	ctx := t.Context()
 	var terminal bytes.Buffer
 	o, cmd, devices := collectionFixture(ctx, t, &terminal, &terminal)
 	a, err := archive.Open(filepath.Join(o.profile.CacheDir, "configurations"))
@@ -79,6 +78,10 @@ func TestCollectBatchLimitsLiveReadsAndWritesSnapshot(t *testing.T) {
 		case <-ctx.Done():
 			return archive.Observation{}, ctx.Err()
 		case <-ready:
+		case <-time.After(6 * time.Second):
+			// Bound the rendezvous, not the subsequent snapshot I/O.
+			t.Error("concurrent readers did not reach the barrier")
+			return archive.Observation{}, context.DeadlineExceeded
 		}
 		return a.Observe(ctx, d, "", mode, time.Hour, func(context.Context) (string, error) {
 			if d.ID == devices[1].ID {

@@ -1,6 +1,7 @@
 package access
 
 import (
+	"net/netip"
 	"slices"
 
 	"github.com/gatework/firemon"
@@ -31,6 +32,8 @@ type Path struct {
 	DeviceDNS         []firemon.DeviceDNSRecord `json:"device_dns,omitempty"`
 	DNSExclusions     []query.DNSExclusion      `json:"dns_exclusions,omitempty"`
 	AppUnidentified   bool                      `json:"app_unidentified,omitempty"`
+	PolicyForwarded   bool                      `json:"policy_forwarded,omitempty"`
+	PolicyNextHop     netip.Addr                `json:"policy_next_hop,omitzero"`
 	BypassPolicyRoute string                    `json:"bypass_policy_route,omitempty"`
 	PolicyRoute       string                    `json:"policy_route,omitempty"`
 	Conditions        []query.Condition         `json:"conditions,omitempty"`
@@ -93,6 +96,7 @@ func pathSummary(p query.Path) Path {
 		From: p.From, To: p.To, Ingress: p.Ingress, Egress: p.Egress, Domain: p.Domain, Application: p.Application,
 		Applications: p.AppFamily, AppInferred: p.AppInferred, AppDecisive: p.AppDecisive, AppUnidentified: p.AppUnidentified, DeviceDNS: p.DeviceDNS, DNSExclusions: p.DNSExclusions,
 		VirtualRouter: p.VirtualRouter, EgressVirtualRouter: p.EgressVirtualRouter,
+		PolicyForwarded: p.PolicyForwarded, PolicyNextHop: p.PolicyNextHop,
 		BypassPolicyRoute: p.BypassPolicyRoute, PolicyRoute: p.PolicyRoute, Conditions: p.Conditions, NATSkipped: p.NATSkipped, Verdict: p.Verdict,
 	}
 	for _, d := range p.Decisions {

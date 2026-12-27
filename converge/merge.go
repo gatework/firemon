@@ -18,7 +18,7 @@ import (
 // rules' traffic up to the first rule's position changes no decision: no
 // rule in between with different treatment, or that cannot be evaluated, may
 // match it.
-func mergeable(ctx context.Context, fw *firemon.Firewall, flagged map[string]bool, at time.Time, budget int) (out []Finding, incomplete []string) {
+func mergeable(ctx context.Context, fw *firemon.Firewall, flagged map[int]bool, at time.Time, budget int) (out []Finding, incomplete []string) {
 	rules := fw.Rules()
 	buckets := map[mergeClass][]*firemon.SecurityRule{}
 	var keys []mergeClass
@@ -42,9 +42,9 @@ func mergeable(ctx context.Context, fw *firemon.Firewall, flagged map[string]boo
 	return out, incomplete
 }
 
-func mergeEligible(r *firemon.SecurityRule, flagged map[string]bool, at time.Time) bool {
+func mergeEligible(r *firemon.SecurityRule, flagged map[int]bool, at time.Time) bool {
 	spec := r.Spec()
-	return !spec.HasUnrenderedAttributes() && !r.Ignored() && r.Decidable() && !r.Scheduled() && !r.ExpiredAt(at) && !flagged[r.ID()] &&
+	return !spec.HasUnrenderedAttributes() && !r.Ignored() && r.Decidable() && !r.Scheduled() && !r.ExpiredAt(at) && !flagged[r.RuleNumber()] &&
 		(r.Action() == firemon.ActionPermit || r.Action() == firemon.ActionDeny) &&
 		!spec.NegateSource && !spec.NegateDestination && !r.Match().IsEmpty()
 }
@@ -57,13 +57,14 @@ type treatment struct {
 	log        firemon.Logging
 	group      string
 	inspection string
+	tags       string
 }
 
 func treatmentOf(r *firemon.SecurityRule) treatment {
 	spec := r.Spec()
 	t := treatment{
 		action: spec.Action, response: spec.DenyResponse, log: spec.Log,
-		group: spec.Group, inspection: sortedNames(spec.Inspection),
+		group: spec.Group, inspection: sortedNames(spec.Inspection), tags: sortedNames(spec.Tags),
 	}
 	if len(spec.Handling) > 0 {
 		// Opaque controls can have per-rule state. Retain their order.

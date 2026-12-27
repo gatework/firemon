@@ -6,6 +6,7 @@ import (
 
 	"github.com/gatework/firemon/access"
 	"github.com/gatework/firemon/intake"
+	"github.com/gatework/firemon/internal/workflow"
 	"github.com/gatework/firemon/traffic"
 	cloud "github.com/gatework/firemon/vendors/aliyuncloudfw"
 )
@@ -33,7 +34,7 @@ type cloudFlows struct {
 	Items        []cloudFlow `json:"items"`
 }
 
-type cloudFlowEvaluatorFunc func(traffic.Space) (string, error)
+type cloudFlowEvaluatorFunc = workflow.FlowEvaluator
 
 func unprovenCloudFlow(traffic.Space) (string, error) { return "indeterminate", nil }
 

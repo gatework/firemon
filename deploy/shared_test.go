@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gatework/netops/apply"
@@ -213,12 +214,27 @@ func secondRequest(t *testing.T, root string, fw *firemon.Firewall, in design.In
 }
 
 func TestConcurrentCLIAndSDKShareOnePhysicalExecution(t *testing.T) {
-	t.Parallel()
+	for _, fault := range []string{"", "partial", "unconfirmed"} {
+		t.Run("fault="+fault, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) { checkConcurrentAdmission(t, fault) })
+		})
+	}
+}
+
+func checkConcurrentAdmission(t *testing.T, fault string) {
+	t.Helper()
 	root := t.TempDir()
 	raw := fixture(t)
 	plan, commands := planFor(t, raw)
 	p, _ := issueForTest(t, root, firemon.VendorHillstone, raw, plan)
 	dev := &device{text: raw}
+	switch fault {
+	case "partial":
+		dev.failOn = commands[2]
+	case "unconfirmed":
+		dev.saveErr = errors.New("missing save acknowledgement")
+	}
+	release := make(chan struct{})
 	guard := testGuard(t)
 	clock := func() time.Time { return now }
 	var sessions atomic.Int32
@@ -226,7 +242,12 @@ func TestConcurrentCLIAndSDKShareOnePhysicalExecution(t *testing.T) {
 		if sessions.Add(1) != 1 {
 			return errors.New("second device session"), nil
 		}
-		return dev.open(ctx, run)
+		select {
+		case <-release:
+			return dev.open(ctx, run)
+		case <-ctx.Done():
+			return ctx.Err(), nil
+		}
 	}
 	connect := func(bootstrap.Platform) (deploy.Opener, deploy.Guard, *deploy.Publication, error) {
 		return open, guard, nil, nil
@@ -235,31 +256,48 @@ func TestConcurrentCLIAndSDKShareOnePhysicalExecution(t *testing.T) {
 	req := deploy.Request{Plan: plan, Device: labDevice, Review: p.Document, Confirm: p.Document.Digest()}
 	var cli, sdk deploy.Attempt
 	var cliErr, sdkErr error
-	start := make(chan struct{})
+	journals := testJournals(t, root)
 	var wg sync.WaitGroup
 	wg.Go(func() {
-		<-start
-		cli, cliErr = workflow.RunChange(t.Context(), testJournals(t, root), p, "", req.Confirm, "", connect, clock)
+		cli, cliErr = workflow.RunChange(t.Context(), journals, p, "", req.Confirm, "", connect, clock)
 	})
-	wg.Go(func() {
-		<-start
-		sdk, sdkErr = d.Deploy(t.Context(), req)
-	})
-	close(start)
+	synctest.Wait() // CLI owns the member and is held at the only opener.
+	wg.Go(func() { sdk, sdkErr = d.Deploy(t.Context(), req) })
+	synctest.Wait() // SDK is waiting for that member. No wall-clock sleeps.
+	if sessions.Load() != 1 || sdk.ID != "" || sdkErr != nil {
+		t.Errorf("expected one session and a waiting SDK, got %d sessions, SDK %q, %v", sessions.Load(), sdk.ID, sdkErr)
+	}
+	close(release)
 	wg.Wait()
+	if fault != "" {
+		checkInterruptedAdmission(t, dev, commands, sessions.Load(), cli, sdk, cliErr, sdkErr)
+		return
+	}
 	if cliErr != nil || sdkErr != nil {
 		t.Fatalf("CLI: %v, SDK: %v", cliErr, sdkErr)
 	}
 	if sessions.Load() != 1 || dev.saves != 1 || !slices.Equal(dev.writes, commands) {
 		t.Fatalf("sessions %d, saves %d, writes %d", sessions.Load(), dev.saves, len(dev.writes))
 	}
-	original, replay := cli, sdk
-	if cli.Previous {
-		original, replay = sdk, cli
+	if cli.Previous || !sdk.Previous || cli.ID == "" || sdk.ID == "" || cli.ID == sdk.ID ||
+		cli.Origin != cli.ID || sdk.Origin != cli.ID || sdk.Persistence != deploy.Confirmed {
+		t.Fatalf("original %q, replay %q, replay origin %q", cli.ID, sdk.ID, sdk.Origin)
 	}
-	if original.Previous || !replay.Previous || original.ID == "" || replay.ID == "" || original.ID == replay.ID ||
-		original.Origin != original.ID || replay.Origin != original.ID || replay.Persistence != deploy.Confirmed {
-		t.Fatalf("original %q, replay %q, replay origin %q", original.ID, replay.ID, replay.Origin)
+}
+
+func checkInterruptedAdmission(t *testing.T, dev *device, commands []string, sessions int32, cli, sdk deploy.Attempt, cliErr, sdkErr error) {
+	t.Helper()
+	if cliErr == nil || !cli.MayHaveWritten() || !errors.Is(sdkErr, deploy.ErrUnconfirmedExecution) ||
+		!sdk.Previous || sdk.Origin != cli.ID || sdk.ID == cli.ID || sdk.Failure != failure.CodeUnconfirmed {
+		t.Fatalf("CLI %q: %v, SDK %q (previous %t): %v", cli.ID, cliErr, sdk.ID, sdk.Previous, sdkErr)
+	}
+	wantSaves := 1
+	if dev.failOn != "" {
+		commands = commands[:2]
+		wantSaves = 0
+	}
+	if sessions != 1 || dev.saves != wantSaves || !slices.Equal(dev.writes, commands) {
+		t.Fatalf("interrupted execution was repeated: sessions %d, saves %d, writes %d", sessions, dev.saves, len(dev.writes))
 	}
 }
 
@@ -440,5 +478,72 @@ func TestSDKVerifiesOnlyTheOriginalCLIAttempt(t *testing.T) {
 	}
 	if id, err := j.Pending(t.Context(), labDevice.Mgmt); err != nil || id != "" {
 		t.Fatalf("marker %q, err %v", id, err)
+	}
+}
+
+func TestAdmissionFailureBeforeSession(t *testing.T) {
+	// Keep the cases sequential under one physical lock until all return.
+	root := t.TempDir()
+	raw := fixture(t)
+	plan, _ := planFor(t, raw)
+	p, _ := issueForTest(t, root, firemon.VendorHillstone, raw, plan)
+	h := historyFor(t, root)
+	req := deploy.Request{Device: labDevice, Review: p.Document, Confirm: p.Document.Digest()}
+	owner, err := h.Begin(t.Context(), deploy.Attempt{Plan: string(req.Confirm), Operation: "apply"}, labDevice.Mgmt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer owner.Close()
+	_, unlock, err := owner.Lock(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	d := deploy.NewDeferred(h, nil, func(context.Context, time.Time) (deploy.Preparation, error) {
+		t.Error("requested credentials while the member was locked")
+		return deploy.Preparation{}, errors.New("unexpected preparation")
+	})
+	for _, tc := range []admissionCase{
+		{failure.CodeBusy, time.Minute, 30 * time.Second, context.DeadlineExceeded},
+		{failure.CodeTimeout, time.Second, time.Second, context.DeadlineExceeded},
+		{failure.CodeCancelled, time.Minute, 0, context.Canceled},
+	} {
+		t.Run(tc.code.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				checkFailedAdmission(t, h, d, req, tc)
+			})
+		})
+	}
+}
+
+type admissionCase struct {
+	code           failure.Code
+	limit, elapsed time.Duration
+	cause          error
+}
+
+func checkFailedAdmission(t *testing.T, h *filestore.Executions, d *deploy.Deployer, req deploy.Request, tc admissionCase) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), tc.limit)
+	defer cancel()
+	start := time.Now()
+	var a deploy.Attempt
+	var err error
+	var wg sync.WaitGroup
+	wg.Go(func() { a, err = d.Deploy(ctx, req) })
+	synctest.Wait()
+	if tc.code == failure.CodeCancelled {
+		cancel()
+	}
+	wg.Wait()
+	if time.Since(start) != tc.elapsed || !errors.Is(err, tc.cause) || failure.Primary(err) != tc.code || failure.Reason(err) != "member_lock" {
+		t.Fatalf("admission took %v, code %q, cause %v", time.Since(start), failure.Primary(err), err)
+	}
+	stored, loadErr := h.Attempt(t.Context(), a.ID)
+	if loadErr != nil || stored.Failure != tc.code || stored.Status != "incomplete" || stored.MayHaveWritten() || stored.Origin != "" {
+		t.Fatalf("stored %q, failure %q, origin %q, error %v", stored.Status, stored.Failure, stored.Origin, loadErr)
+	}
+	if pending, err := h.Pending(t.Context(), req.Device.Mgmt); err != nil || pending != "" {
+		t.Fatalf("blocked attempt created a write marker %q: %v", pending, err)
 	}
 }
