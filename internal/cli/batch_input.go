@@ -9,6 +9,8 @@ import (
 	"os"
 	"slices"
 	"strings"
+
+	"github.com/gatework/firemon/internal/workflow"
 )
 
 // Bound the raw CSV (including comments) and the number of full reports
@@ -18,20 +20,7 @@ const (
 	maxTickets    = 1024
 )
 
-// ticket is one row of a batch file: an access request with its ticket
-// number, which names the rules designed for it.
-type ticket struct {
-	Line        int    `json:"line"`
-	ID          string `json:"ticket"`
-	Src         string `json:"src"`
-	Dst         string `json:"dst"`
-	Service     string `json:"service"`
-	FromZone    string `json:"from_zone,omitempty"`
-	ToZone      string `json:"to_zone,omitempty"`
-	Until       string `json:"until,omitempty"`
-	Description string `json:"description,omitempty"`
-	Application string `json:"application,omitempty"`
-}
+type ticket = workflow.Ticket
 
 // ticketResult is a ticket answered, or why it could not be.
 type ticketResult struct {

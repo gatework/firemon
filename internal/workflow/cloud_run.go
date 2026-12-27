@@ -169,7 +169,7 @@ func checkCloudReceipt(ctx context.Context, files *store.Store, p CloudOrder, re
 		return r.checkRestoration(ctx, live)
 	}
 	if result.DataPlane == "confirmed" {
-		f, action, ok := r.logFilter(live)
+		f, action, ok := r.logFilter(ctx, live)
 		if result.Status != "confirmed" || !ok || result.Log == nil || !cloudLogMatches(*result.Log, f, action, live.Target) {
 			return errors.New("cloud receipt: traffic log does not match the reviewed flow, time and rule")
 		}
@@ -323,7 +323,7 @@ func (r *cloudRun) apply(ctx context.Context) error {
 	}
 	// Re-evaluate protection and policy against the freshly collected baseline.
 	if p.Original == "" {
-		if err := v.Verify(live, r.script, p.Intent); err != nil {
+		if err := v.VerifyContext(ctx, live, r.script, p.Intent); err != nil {
 			return err
 		}
 	}

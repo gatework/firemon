@@ -9,21 +9,22 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/gatework/firemon/intake"
-	"github.com/gatework/firemon/inventory"
-	"github.com/gatework/firemon/query"
+	"github.com/gatework/firemon/internal/workflow"
+
 	"github.com/gatework/firemon/traffic"
 	cloud "github.com/gatework/firemon/vendors/aliyuncloudfw"
 )
 
 type hybridAccess struct {
-	TargetKind  string             `json:"target_kind"`
-	Physical    searchReport       `json:"physical"`
-	Cloud       *cloudAccessReport `json:"cloud,omitempty"`
-	Handoff     string             `json:"handoff"`
-	Review      string             `json:"review,omitempty"`
-	Verdict     string             `json:"verdict"`
-	Flows       *cloudFlows        `json:"flow_matrix"`
-	EvaluatedAt time.Time          `json:"evaluated_at,omitzero"`
+	EvaluationMode string             `json:"evaluation_mode"`
+	TargetKind     string             `json:"target_kind"`
+	Physical       searchReport       `json:"physical"`
+	Cloud          *cloudAccessReport `json:"cloud,omitempty"`
+	Handoff        string             `json:"handoff"`
+	Review         string             `json:"review,omitempty"`
+	Verdict        string             `json:"verdict"`
+	Flows          *cloudFlows        `json:"flow_matrix"`
+	EvaluatedAt    time.Time          `json:"evaluated_at,omitzero"`
 }
 
 // hybridSearch correlates the physical egress tuple with the cloud table's
@@ -58,8 +59,8 @@ func (o *options) hybridSearch(cmd *cobra.Command, f checkFlags) error {
 		return err
 	}
 	original := traffic.Space{Src: req.Src, Dst: req.Dst, Service: req.Service}
-	r := hybridAccess{TargetKind: "hybrid", Physical: a.rep, Verdict: "indeterminate", EvaluatedAt: f.evaluatedAt}
-	handoff, reason := hybridArrival(a.trace, original, s.Target)
+	r := hybridAccess{EvaluationMode: evaluationMode(f.strict), TargetKind: "hybrid", Physical: a.rep, Verdict: "indeterminate", EvaluatedAt: f.evaluatedAt}
+	handoff, reason := workflow.HybridArrival(a.trace, original, s.Target)
 	r.Review = reason
 	evaluate := unprovenCloudFlow
 	if r.Review == "" {
@@ -92,8 +93,8 @@ func (o *options) hybridSearch(cmd *cobra.Command, f checkFlags) error {
 	return r.exit()
 }
 
-func (o *options) assessHybrid(cmd *cobra.Command, f checkFlags, s cloud.Snapshot, r *hybridAccess, h hybridHandoff) (cloudFlowEvaluatorFunc, error) {
-	wire := h.translation.Translated
+func (o *options) assessHybrid(cmd *cobra.Command, f checkFlags, s cloud.Snapshot, r *hybridAccess, h workflow.HybridHandoff) (cloudFlowEvaluatorFunc, error) {
+	wire := h.Translation().Translated
 	r.Handoff = fmt.Sprintf("%s → %s %s", wire.Src.String(), wire.Dst.String(), wire.Service.String())
 	explicit, _ := cmd.Flags().GetBool("require-explicit")
 	intent := cloudPart(cloud.Intent{Action: "accept", RequireExplicit: explicit, OverrideDeny: f.overrideDeny, Description: f.description}, wire)
@@ -103,11 +104,11 @@ func (o *options) assessHybrid(cmd *cobra.Command, f checkFlags, s cloud.Snapsho
 		return nil, err
 	}
 	cr.EvaluatedAt = f.evaluatedAt
-	h.returnToOriginal(cr.MatchedTraffic)
+	h.ReturnToOriginal(cr.MatchedTraffic)
 	r.Cloud = &cr
 	if !f.noDesign && !r.needsReview() && r.cloudChange() {
 		switch {
-		case !wire.Equal(h.translation.Original):
+		case !wire.Equal(h.Translation().Original):
 			r.Review = "云端看到转换后的流量。请核实共享映射的其他来源，再审批云策略范围。"
 		default:
 			if err := o.designCloud(cmd, s, r.Cloud, ""); err != nil {
@@ -115,7 +116,7 @@ func (o *options) assessHybrid(cmd *cobra.Command, f checkFlags, s cloud.Snapsho
 			}
 		}
 	}
-	return h.evaluate(cr.Decision.Verdict, cloudFlowEvaluator(intent, evaluate)), nil
+	return h.Evaluate(cr.Decision.Verdict, cloudFlowEvaluator(intent, evaluate)), nil
 }
 
 func (r *hybridAccess) cloudChange() bool {
@@ -158,41 +159,6 @@ func (r *hybridAccess) suppressChanges() {
 	if r.Cloud != nil {
 		r.Cloud.Forward, r.Cloud.Rollback = "", ""
 	}
-}
-
-type hybridHandoff struct {
-	path        *query.Path
-	translation query.Translation
-}
-
-func hybridArrival(tr inventory.Trace, original traffic.Space, t cloud.Target) (hybridHandoff, string) {
-	var empty hybridHandoff
-	if t.Boundary != "internet" || t.Direction != "in" {
-		return empty, "此方向需要独立的云到设备路由或网关转发证据。"
-	}
-	if len(tr.Crossings) != 1 || len(tr.Ambiguous)+len(tr.ZonesNeeded)+len(tr.BridgeAssumed) > 0 {
-		return empty, "设备到公网边界的路径尚未唯一定位。"
-	}
-	c := tr.Crossings[0]
-	if c.Incomplete || c.ForwardingIssue != "" || len(c.ZoneConflicts) != 0 || len(c.Paths) != 1 {
-		return empty, "设备缺少一条覆盖完整请求的确定转发路径。"
-	}
-	p := &c.Paths[0]
-	if !p.Original.Equal(original) || p.Egress == "" || p.Incomplete || len(p.NATUncertain)+len(p.Conditions) > 0 {
-		return empty, "设备出口、地址转换或转发条件仍需核实。"
-	}
-	x := p.Translations()
-	if len(x) == 0 {
-		h := hybridHandoff{path: p, translation: query.Translation{Original: original, Translated: original}}
-		if h.hasVariableNAT(original) {
-			return empty, "设备的转换地址范围相同，但单个报文的出口地址仍需核实。"
-		}
-		return h, ""
-	}
-	if len(x) == 1 && x[0].Original.Equal(original) {
-		return hybridHandoff{path: p, translation: x[0]}, ""
-	}
-	return empty, "请求在设备上拆分为不同的转换范围，需按实际流量逐项核实。"
 }
 
 func (o *options) printHybrid(cmd *cobra.Command, r *hybridAccess, view reportView) error {

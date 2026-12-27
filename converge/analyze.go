@@ -3,6 +3,7 @@ package converge
 import (
 	"cmp"
 	"context"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -93,25 +94,27 @@ func AnalyzeContext(ctx context.Context, fw *firemon.Firewall, opts Options) (Re
 	}
 	r := Report{Incomplete: a.Incomplete, Baseline: fw.Fingerprint(), DuplicateRuleIDs: duplicateIDs(fw)}
 	counters := hitCounters(&r, opts.Hits, fw, at)
-	flagged := map[string]bool{} // rules already found ineffective
+	flagged := map[int]bool{} // rules already found ineffective
 	for _, f := range a.Findings {
 		if g, ok := fromAudit(f); ok {
 			r.Findings = append(r.Findings, g)
-			for _, id := range g.Rules {
-				flagged[id] = true
+			if g.RuleNumber != 0 {
+				flagged[g.RuleNumber] = true
 			}
 		}
 	}
 	cfg := fw.Config()
-	demoteUnrestorable(cfg, r.Findings)
+	demoteUnrestorable(cfg, fw.References(), r.Findings)
 	merges, cut := mergeable(ctx, fw, flagged, at, budget)
 	if err := ctx.Err(); err != nil {
 		return Report{}, err
 	}
 	r.Findings = append(r.Findings, merges...)
 	r.Incomplete = append(r.Incomplete, cut...)
-	r.Findings = append(r.Findings, broad(fw, flagged, counters, minWindow)...)
-	r.Findings = append(r.Findings, zeroHits(fw, flagged, counters, minWindow)...)
+	// Broad zero-hit findings are de-duplicated against zeroHits only.
+	zeroExcluded := maps.Clone(flagged)
+	r.Findings = append(r.Findings, broad(fw, zeroExcluded, counters, minWindow)...)
+	r.Findings = append(r.Findings, zeroHits(fw, zeroExcluded, counters, minWindow)...)
 	r.Findings = append(r.Findings, duplicateObjects(fw, cfg)...)
 	r.Findings = append(r.Findings, noLog(fw, flagged)...)
 	position := map[string]int{}
@@ -128,7 +131,7 @@ func AnalyzeContext(ctx context.Context, fw *firemon.Firewall, opts Options) (Re
 }
 
 func hitCounters(r *Report, s *hits.Snapshot, fw *firemon.Firewall, at time.Time) *hits.Index {
-	if s == nil || !s.MatchesConfig(fw.Vendor(), fw.Fingerprint()) {
+	if s == nil || !s.MatchesVirtualSystem(fw.VirtualSystem()) || !s.MatchesConfig(fw.Vendor(), fw.Fingerprint()) {
 		r.HitRosterIncomplete = fw.HAEnabled()
 		return nil
 	}
@@ -152,6 +155,9 @@ func hitCounters(r *Report, s *hits.Snapshot, fw *firemon.Firewall, at time.Time
 }
 
 func firstPosition(f Finding, position map[string]int) int {
+	if f.RuleNumber > 0 {
+		return f.RuleNumber
+	}
 	if len(f.Rules) == 0 {
 		return -1
 	}
@@ -161,7 +167,7 @@ func firstPosition(f Finding, position map[string]int) int {
 // fromAudit turns an audit finding into a review finding; undecidable and
 // permit-any findings are covered elsewhere.
 func fromAudit(f audit.Finding) (Finding, bool) {
-	g := Finding{Evidence: EvidenceStatic, Detail: f.Detail, By: f.By}
+	g := Finding{RuleNumber: f.RuleNumber, Evidence: EvidenceStatic, Detail: f.Detail, By: f.By}
 	switch f.Kind {
 	case audit.KindUnusedAddress, audit.KindUnusedService, audit.KindUnusedSchedule:
 		g.Category, g.Tier = CategoryUnusedObject, TierSafe
@@ -197,21 +203,7 @@ func fromAudit(f audit.Finding) (Finding, bool) {
 // demoteUnrestorable moves unused objects whose definition the model does
 // not hold completely (unparsed entries, unsupported periods) to review: a
 // rollback could not recreate them exactly.
-func demoteUnrestorable(cfg *firemon.Config, findings []Finding) {
-	partial := map[firemon.ObjectRef]bool{}
-	for _, a := range cfg.Addresses {
-		partial[firemon.ObjectRef{Kind: firemon.ObjectKindAddress, Name: a.Name}] = len(a.Invalid) > 0
-	}
-	for _, g := range cfg.AddressGroups {
-		partial[firemon.ObjectRef{Kind: firemon.ObjectKindAddressGroup, Name: g.Name}] = len(g.Invalid) > 0
-	}
-	for _, s := range cfg.Services {
-		partial[firemon.ObjectRef{Kind: firemon.ObjectKindService, Name: s.Name}] = len(s.Invalid) > 0
-	}
-	for _, s := range cfg.Schedules {
-		partial[firemon.ObjectRef{Kind: firemon.ObjectKindSchedule, Name: s.Name}] = s.Unsupported != ""
-	}
-	unread := unreadNames(cfg)
+func demoteUnrestorable(cfg *firemon.Config, refs firemon.References, findings []Finding) {
 	partialRule := map[string]bool{}
 	for _, r := range cfg.Rules {
 		partialRule[r.ID] = r.HasUnrenderedAttributes() || len(firemon.Criteria(r.Conditions)) > 0
@@ -221,15 +213,8 @@ func demoteUnrestorable(cfg *firemon.Config, findings []Finding) {
 		switch f.Category {
 		case CategoryUnusedObject:
 			for _, o := range f.Objects {
-				switch {
-				case partial[o]:
-					f.Tier = TierReview
-					f.Detail = "definition not fully modelled: a rollback could not recreate it"
-				case unread[o.Name]:
-					// A line the parser could not read names it: something
-					// the model does not see may use it.
-					f.Tier = TierReview
-					f.Detail = "named in a configuration line that was not parsed: it may be in use"
+				if reason := refs.CleanupIssue(o); reason != "" {
+					f.Tier, f.Detail = TierReview, reason
 				}
 			}
 		case CategoryNeverMatches, CategoryIncomplete, CategoryDisabled, CategoryExpired, CategoryRedundant:
@@ -322,32 +307,17 @@ func duplicateIDs(fw *firemon.Firewall) []string {
 	return out
 }
 
-// unreadNames returns the words of the configuration lines the parser did
-// not read, quotes and list brackets removed.
-func unreadNames(cfg *firemon.Config) map[string]bool {
-	out := map[string]bool{}
-	for _, d := range cfg.Diagnostics {
-		for _, w := range strings.FieldsFunc(d.Text, func(r rune) bool { return r == ' ' || r == '[' || r == ']' || r == '\t' }) {
-			out[strings.Trim(w, `"'`)] = true
-		}
-		for _, q := range strings.Split(d.Text, `"`)[1:] {
-			out[q] = true // quoted names with spaces
-		}
-	}
-	return out
-}
-
 // noLog lists the effective permit rules that log nothing: reviewing them
 // is the operator's call, nothing is changed.
-func noLog(fw *firemon.Firewall, flagged map[string]bool) []Finding {
+func noLog(fw *firemon.Firewall, flagged map[int]bool) []Finding {
 	var out []Finding
 	for _, r := range fw.Rules() {
-		if r.Ignored() || flagged[r.ID()] || r.Action() != firemon.ActionPermit || r.Spec().Log.Enabled() {
+		if r.Ignored() || flagged[r.RuleNumber()] || r.Action() != firemon.ActionPermit || r.Spec().Log.Enabled() {
 			continue
 		}
 		out = append(out, Finding{
 			ID: CategoryNoLog.String() + ":" + r.ID(), Category: CategoryNoLog, Tier: TierReview, Evidence: EvidenceStatic,
-			Rules: []string{r.ID()},
+			Rules: []string{r.ID()}, RuleNumber: r.RuleNumber(),
 		})
 	}
 	return out

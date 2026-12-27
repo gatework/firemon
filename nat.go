@@ -91,6 +91,8 @@ type Translation struct {
 // both; a rule whose translations are TranslationModeNone exempts traffic
 // from later NAT rules. Empty lists mean "any".
 type NATRuleSpec struct {
+	Tags          []string     `json:"tags,omitempty"`
+	Group         string       `json:"group,omitempty"`
 	ID            string       `json:"id"`
 	Name          string       `json:"name,omitempty"`
 	Description   string       `json:"description,omitempty"`

@@ -82,9 +82,12 @@ func translate(ctx context.Context, src *firemon.Config, fw *firemon.Firewall, m
 	if src.Vendor == t.Vendor {
 		return Result{}, ErrSameVendor
 	}
+	if err := m.Validate(); err != nil {
+		return Result{}, err
+	}
 	tr := &translator{
 		src: src, fw: fw, t: t, caps: t.Capabilities, m: m, names: newNamer(t),
-		out:    &firemon.Config{Vendor: t.Vendor, Semantics: t.Semantics, Location: src.Location, TimeZone: src.TimeZone, Hostname: src.Hostname},
+		out:    &firemon.Config{Vendor: t.Vendor, Semantics: t.Semantics, Location: src.Location, TimeZone: src.TimeZone, TimeZoneFallback: src.TimeZoneFallback, Hostname: src.Hostname},
 		broken: map[namespace]map[string]string{},
 	}
 	for _, name := range t.Services.Names() {
@@ -104,6 +107,7 @@ func translate(ctx context.Context, src *firemon.Config, fw *firemon.Firewall, m
 	tr.nat()
 	tr.policyRoutes()
 	tr.omissions()
+	tr.declarationLosses()
 	if err := ctx.Err(); err != nil {
 		return Result{}, err
 	}

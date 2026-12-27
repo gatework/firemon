@@ -18,10 +18,10 @@ const (
 // broad reviews enabled permits: two dimensions any, any service with a
 // wide or any address side, or a /8. Counters, when present, say whether
 // the rule is used at all; narrowing a used rule needs traffic logs.
-func broad(fw *firemon.Firewall, flagged map[string]bool, counters *hits.Index, minWindow time.Duration) []Finding {
+func broad(fw *firemon.Firewall, flagged map[int]bool, counters *hits.Index, minWindow time.Duration) []Finding {
 	var out []Finding
 	for _, r := range fw.Rules() {
-		if r.Action() != firemon.ActionPermit || r.Ignored() || !r.Decidable() || flagged[r.ID()] {
+		if r.Action() != firemon.ActionPermit || r.Ignored() || !r.Decidable() || flagged[r.RuleNumber()] {
 			continue
 		}
 		reasons := breadth(r)
@@ -30,13 +30,13 @@ func broad(fw *firemon.Firewall, flagged map[string]bool, counters *hits.Index, 
 		}
 		f := Finding{
 			ID: CategoryBroad.String() + ":" + r.ID(), Category: CategoryBroad, Tier: TierReview, Evidence: EvidenceStatic,
-			Rules: []string{r.ID()}, Reasons: reasons,
+			Rules: []string{r.ID()}, RuleNumber: r.RuleNumber(), Reasons: reasons,
 		}
 		if counters != nil {
 			switch counters.Judge(r.ID(), minWindow) {
 			case hits.VerdictUnused:
 				f.Reasons, f.Evidence = append(f.Reasons, ReasonNoHits), EvidenceBoth
-				flagged[r.ID()] = true // not reported again as zero-hit
+				flagged[r.RuleNumber()] = true // not reported again as zero-hit
 			case hits.VerdictUsed:
 				f.Reasons, f.Evidence = append(f.Reasons, ReasonHits), EvidenceBoth
 			case hits.VerdictUnknown:
@@ -113,18 +113,18 @@ func widest(s traffic.AddressSet) int {
 }
 
 // zeroHits reports enabled rules the counters saw unused over the window.
-func zeroHits(fw *firemon.Firewall, flagged map[string]bool, counters *hits.Index, minWindow time.Duration) []Finding {
+func zeroHits(fw *firemon.Firewall, flagged map[int]bool, counters *hits.Index, minWindow time.Duration) []Finding {
 	if counters == nil {
 		return nil
 	}
 	var out []Finding
 	for _, r := range fw.Rules() {
-		if r.Ignored() || flagged[r.ID()] || counters.Judge(r.ID(), minWindow) != hits.VerdictUnused {
+		if r.Ignored() || flagged[r.RuleNumber()] || counters.Judge(r.ID(), minWindow) != hits.VerdictUnused {
 			continue
 		}
 		out = append(out, Finding{
 			ID: CategoryZeroHit.String() + ":" + r.ID(), Category: CategoryZeroHit, Tier: TierReview, Evidence: EvidenceHits,
-			Rules: []string{r.ID()}, Reasons: []Reason{ReasonNoHits},
+			Rules: []string{r.ID()}, RuleNumber: r.RuleNumber(), Reasons: []Reason{ReasonNoHits},
 		})
 	}
 	return out

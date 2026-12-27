@@ -199,7 +199,12 @@ func (s *state) parseView(ctx context.Context, vsys string, local map[firemon.Ob
 				continue
 			}
 		}
+		before := len(s.cfg.Diagnostics)
 		s.dispatch(st)
+		if ref.Name != "" && (len(s.cfg.Diagnostics) != before || omittedAttribute(ref, attrs)) {
+			d := s.cfg.Declarations
+			d.Unrestorable = append(d.Unrestorable, ref)
+		}
 		s.recordSource(st, ref)
 	}
 	for i := range s.cfg.Declarations.Shared {
@@ -224,7 +229,7 @@ func (s *state) parseView(ctx context.Context, vsys string, local map[firemon.Ob
 	}
 	s.cfg.ApplicationGroups = groups.effective(s)
 	cfg := s.finish()
-	if err := ctx.Err(); err != nil {
+	if err := s.checkRestoration(ctx); err != nil {
 		return nil, err
 	}
 	return cfg, nil

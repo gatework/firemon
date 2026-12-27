@@ -36,7 +36,7 @@ func (d Diagnostic) BlocksEvaluation() bool {
 // ModelVersion numbers the shape of Config and what its fingerprint
 // covers. It changes whenever either does: a configuration stored by an
 // older version is parsed again from its text rather than trusted.
-const ModelVersion = 19
+const ModelVersion = 20
 
 // Config is the declarative configuration of one firewall as produced by a
 // vendor parser. Order is significant for Rules, NATRules and
@@ -55,6 +55,8 @@ type Config struct {
 	// TimeZone is the IANA name of Location, kept so a stored configuration
 	// can restore it.
 	TimeZone string `json:"time_zone,omitempty"`
+	// TimeZoneFallback means the parser used UTC because the device clock zone was unknown.
+	TimeZoneFallback bool `json:"time_zone_fallback,omitempty"`
 
 	VirtualRouters []VirtualRouter     `json:"virtual_routers,omitempty"`
 	Zones          []Zone              `json:"zones,omitempty"`
@@ -85,7 +87,7 @@ type Config struct {
 	// writes it, by SourceKey: what a query shows for a rule it hits, with
 	// the objects the rule names. It is not part of the fingerprint.
 	Source map[string][]string `json:"source,omitempty"`
-	// Declarations preserves native scope and shadowed definitions for read-only inspection.
+	// Declarations preserves native scope, shadowed definitions and cleanup restrictions.
 	Declarations *Declarations `json:"declarations,omitempty"`
 	// ApplicationGroups maps lowercase predefined application group names
 	// to their members (applications or groups), for rules that name a group.

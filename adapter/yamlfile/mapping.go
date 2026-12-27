@@ -1,11 +1,11 @@
 package yamlfile
 
 import (
-	"bytes"
-	"errors"
+	"context"
 	"fmt"
 	"io"
-	"os"
+
+	"github.com/gatework/netops/bootstrap"
 
 	"go.yaml.in/yaml/v3"
 
@@ -13,8 +13,8 @@ import (
 )
 
 // LoadMapping reads a migration mapping file.
-func LoadMapping(path string) (migrate.Mapping, error) {
-	raw, err := os.ReadFile(path)
+func LoadMapping(ctx context.Context, path string) (migrate.Mapping, error) {
+	raw, _, err := bootstrap.ReadFile(ctx, path, false)
 	if err != nil {
 		return migrate.Mapping{}, fmt.Errorf("yamlfile: %w", err)
 	}
@@ -24,10 +24,11 @@ func LoadMapping(path string) (migrate.Mapping, error) {
 // ParseMapping decodes a migration mapping; unknown keys are errors.
 func ParseMapping(raw []byte) (migrate.Mapping, error) {
 	var m migrate.Mapping
-	dec := yaml.NewDecoder(bytes.NewReader(raw))
-	dec.KnownFields(true)
-	if err := dec.Decode(&m); err != nil && !errors.Is(err, io.EOF) {
+	if err := bootstrap.DecodeYAML(raw, &m); err != nil {
 		return migrate.Mapping{}, fmt.Errorf("yamlfile: mapping: %w", err)
+	}
+	if err := m.Validate(); err != nil {
+		return migrate.Mapping{}, err
 	}
 	return m, nil
 }

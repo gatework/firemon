@@ -84,7 +84,11 @@ func TestReadWithRoleArchivesVersionFromSameSession(t *testing.T) {
 			t.Parallel()
 			ctx := t.Context()
 			c, port, d := openFirewallSession(t, &firewallSession{writable: tc.writable, roleErr: tc.roleErr})
-			obs, role, when, err := c.ReadWithRole(ctx, d, paloalto.HAStateCommand, paloalto.HARole)
+			obs, probes, err := c.ReadWithEvidence(ctx, d, paloalto.HAStateCommand, paloalto.HARole, false)
+			role, when := probes.Role, probes.ObservedAt
+			if probes.HAIssue != failure.Primary(tc.roleErr) {
+				t.Fatalf("HA issue = %s", probes.HAIssue)
+			}
 			if err != nil || role != tc.want || when.IsZero() != (tc.want == firemon.HARoleUnknown) {
 				t.Fatalf("role=%s observed=%v err=%v", role, when, err)
 			}
@@ -137,19 +141,18 @@ func TestReadWithEvidenceDeviceDNSOptIn(t *testing.T) {
 			c, port, d := openFirewallSession(t, &firewallSession{writable: true, dnsErr: tc.readErr})
 			version, _ := platform.VersionProbe(firemon.VendorPaloAlto)
 			want := []string{"configuration", version, paloalto.HAStateCommand}
-			var dns *DNSCapture
 			if tc.optIn {
-				dns = new(DNSCapture)
 				want = append(want, "show dns-proxy fqdn all")
 			}
-			obs, role, when, err := c.ReadWithEvidence(ctx, d, paloalto.HAStateCommand, paloalto.HARole, dns)
+			obs, probes, err := c.ReadWithEvidence(ctx, d, paloalto.HAStateCommand, paloalto.HARole, tc.optIn)
+			role, when, dns := probes.Role, probes.ObservedAt, probes.DNS
 			if err != nil || role != firemon.HARoleActive || when.IsZero() {
 				t.Fatalf("role=%s observed=%v err=%v", role, when, err)
 			}
 			if !slices.Equal(port.session.commands, want) || port.opens != 1 {
 				t.Fatalf("unexpected command sequence: %v on %d sessions", port.session.commands, port.opens)
 			}
-			if dns != nil {
+			if tc.optIn {
 				if !errors.Is(dns.Err, tc.readErr) || dns.Started.Before(when) || dns.Received.Before(dns.Started) {
 					t.Fatalf("DNS capture timestamps or error = %+v", dns)
 				}

@@ -195,7 +195,7 @@ func (r *cloudRun) verifyTraffic(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	filter, action, ok := r.logFilter(live)
+	filter, action, ok := r.logFilter(ctx, live)
 	if !ok {
 		return nil
 	}
@@ -226,9 +226,9 @@ func cloudLogMatches(row aliyun.Log, filter aliyun.LogFilter, action string, tar
 	return true
 }
 
-func (r *cloudRun) logFilter(live v.Snapshot) (aliyun.LogFilter, string, bool) {
+func (r *cloudRun) logFilter(ctx context.Context, live v.Snapshot) (aliyun.LogFilter, string, bool) {
 	intent := r.order.Intent
-	d, err := v.Query(live, intent)
+	d, err := v.QueryContext(ctx, live, intent)
 	if err != nil || d.Default || len(d.Matches) != 1 || (d.Verdict != "allowed" && d.Verdict != "denied") {
 		return aliyun.LogFilter{}, "", false
 	}
@@ -359,7 +359,7 @@ func buildCloudRollback(ctx context.Context, root, original string, review *Clou
 	if err := requireCloudMatch(p.Baseline, restored, nil); err != nil {
 		return CloudOrder{}, fmt.Errorf("cloud rollback: cannot restore original scoped policy: %w", err)
 	}
-	undo, err := buildCloudOrder(live, p.Intent, inverse, original)
+	undo, err := buildCloudOrder(ctx, live, p.Intent, inverse, original)
 	if err != nil || previous == "" {
 		return undo, err
 	}

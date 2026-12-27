@@ -1,10 +1,14 @@
 package cli
 
 import (
+	"cmp"
+	"context"
 	"errors"
 	"fmt"
 	"slices"
 	"strings"
+
+	"github.com/gatework/firemon/internal/workflow"
 
 	"github.com/spf13/cobra"
 
@@ -50,84 +54,32 @@ func (o *options) batch(cmd *cobra.Command, f checkFlags, format string, inv *in
 	return exit
 }
 
-// Recompute every dependent decision on the original inventory after a
-// withdrawal. No ticket may rely on an object or rule that will not be sent.
 func (o *options) reviewTickets(cmd *cobra.Command, f checkFlags, inv *inventory.Inventory, platforms map[string]bootstrap.Platform, inputs intake.Options, tickets []ticket) ([]ticketResult, error) {
-	held := make([]access.ReviewIssue, len(tickets))
-	for pass := 0; ; pass++ {
-		results, err := o.evaluateTickets(cmd, f, inv, platforms, inputs, tickets, held)
-		if err != nil || !f.plan || !errors.Is(batchExit(results), errUndecided) {
-			return results, err
-		}
-		reports := make([]*access.Assessment, len(results))
-		for i, r := range results {
-			reports[i] = &r.Report.Assessment
-		}
-		issues, err := access.ReviewBatchContext(cmd.Context(), reports)
-		if err != nil {
-			return nil, err
-		}
-		changed := false
-		for i, issue := range issues {
-			if issue.Code != "" && held[i].Code == "" {
-				held[i] = issue
-				changed = true
-			}
-		}
-		if !changed {
-			return results, nil
-		}
-		// A new interaction after a second replay means isolation could not
-		// be proved. Return the original policy observations without scripts.
-		if pass >= 2 {
-			for i := range held {
-				if held[i].Code == "" {
-					held[i] = access.ReviewIssue{Code: access.MergedPlanCoverage}
-				}
-			}
-			return o.evaluateTickets(cmd, f, inv, platforms, inputs, tickets, held)
-		}
-	}
-}
-
-func (o *options) evaluateTickets(cmd *cobra.Command, f checkFlags, inv *inventory.Inventory, platforms map[string]bootstrap.Platform, inputs intake.Options, tickets []ticket, held []access.ReviewIssue) ([]ticketResult, error) {
-	results := make([]ticketResult, 0, len(tickets))
-	history := newBatchHistory()
-	for i, t := range tickets {
-		if err := cmd.Context().Err(); err != nil {
-			return nil, err
-		}
+	rows, err := workflow.ReviewTickets(cmd.Context(), inv, tickets, f.plan, func(ctx context.Context, current *inventory.Inventory, t ticket) (access.Proposal, string, error) {
 		tf := f
 		tf.src, tf.dst, tf.service = t.Src, t.Dst, t.Service
 		tf.name, tf.application = t.ID, t.Application
-		tf.fromZone, tf.toZone = firstOf(t.FromZone, f.fromZone), firstOf(t.ToZone, f.toZone)
-		tf.until, tf.description = firstOf(t.Until, f.until), firstOf(t.Description, f.description)
-		fws := clusterFirewalls(inv)
-		a, err := o.answer(cmd, tf, inv, platforms, fws, inputs)
-		res := ticketResult{Ticket: t}
-		if err != nil {
-			if _, usage := errors.AsType[*usageError](err); !usage {
-				return nil, fmt.Errorf("工单 %s（第 %d 行）：%w", t.ID, t.Line, err)
-			}
-			res.Error = err.Error()
-		} else {
-			res.Report = &a.rep
-			res.DependsOn, res.DependencyLines = history.dependencies(a)
-			if issue := held[i]; issue.Code != "" {
-				a.rep.Assessment = a.rep.Withheld(issue)
-				a.rep.ReviewReason = issueText(a.rep.Assessment.ReviewReason)
-			} else if len(a.plans) > 0 {
-				history.record(a.rep.Assessment, t, res.DependencyLines)
-				inv, err = inv.AppliedContext(cmd.Context(), a.plans)
-				if err != nil {
-					return nil, err
-				}
-			}
+		tf.fromZone, tf.toZone = cmp.Or(t.FromZone, f.fromZone), cmp.Or(t.ToZone, f.toZone)
+		tf.until, tf.description = cmp.Or(t.Until, f.until), cmp.Or(t.Description, f.description)
+		proposal, err := o.assess(ctx, cmd, tf, current, clusterFirewalls(current), inputs)
+		if _, usage := errors.AsType[*usageError](err); usage {
+			return access.Proposal{}, err.Error(), nil
 		}
-		results = append(results, res)
-	}
-	if err := cmd.Context().Err(); err != nil {
+		return proposal, "", err
+	})
+	if err != nil {
 		return nil, err
+	}
+	results := make([]ticketResult, len(rows))
+	for i, r := range rows {
+		results[i] = ticketResult{Ticket: r.Ticket, Error: r.InputError, DependsOn: r.DependsOn, DependencyLines: r.DependencyLines}
+		if r.InputError == "" {
+			a, err := renderAnswer(r.Proposal, platforms)
+			if err != nil {
+				return nil, err
+			}
+			results[i].Report = &a.rep
+		}
 	}
 	return results, nil
 }
@@ -225,13 +177,6 @@ func batchMembers(results []ticketResult) map[string]*memberBatch {
 		}
 	}
 	return members
-}
-
-func firstOf(a, b string) string {
-	if a != "" {
-		return a
-	}
-	return b
 }
 
 // clusterFirewalls maps each cluster to the firewall it is evaluated on.

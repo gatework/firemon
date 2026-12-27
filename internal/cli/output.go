@@ -18,7 +18,9 @@ func ResultSchema(path string) string {
 	}
 	version := ".v2"
 	if path == "search" || path == "order.verify" || path == "change" || strings.HasPrefix(path, "change.") {
-		version = ".v4"
+		version = ".v5"
+	} else if path == "audit" || path == "health" || path == "converge" || path == "converge.plan" {
+		version = ".v3"
 	}
 	return "firemon." + path + version
 }

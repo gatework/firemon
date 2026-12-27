@@ -2,6 +2,7 @@ package traffic_test
 
 import (
 	"errors"
+	"net/netip"
 	"testing"
 
 	"github.com/gatework/firemon/traffic"
@@ -64,6 +65,22 @@ func TestAddressSet_Relation(t *testing.T) {
 	for _, tt := range tests {
 		if got := parse(tt.a).Relation(parse(tt.b)); got != tt.want {
 			t.Errorf("%s vs %s: got %s, want %s", tt.a, tt.b, got, tt.want)
+		}
+	}
+}
+
+func TestIPv4MaskBits(t *testing.T) {
+	t.Parallel()
+	full := netip.MustParseAddr("255.255.255.255")
+	for n := range 33 {
+		mask := netip.PrefixFrom(full, n).Masked().Addr().String()
+		if got, ok := traffic.IPv4MaskBits(mask); !ok || got != n {
+			t.Errorf("mask %q = %d, %t, want %d", mask, got, ok, n)
+		}
+	}
+	for _, mask := range []string{"", "255.0.255.0", "0.0.0.1", "255.255.255.253", "ffff::", "::ffff:255.255.255.0"} {
+		if _, ok := traffic.IPv4MaskBits(mask); ok {
+			t.Errorf("accepted invalid mask %q", mask)
 		}
 	}
 }

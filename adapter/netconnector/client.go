@@ -15,11 +15,14 @@ import (
 	"github.com/gatework/netops/store/recording"
 
 	nboot "github.com/gatework/netops/bootstrap"
+	"github.com/gatework/netops/cache"
 	"github.com/gatework/netops/change"
 	"github.com/gatework/netops/credential"
 	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/evidence"
 	"github.com/gatework/netops/failure"
 	"github.com/gatework/netops/secret"
+	"github.com/gatework/netops/store/archive"
 
 	"github.com/gatework/firemon"
 	"github.com/gatework/firemon/deploy"
@@ -217,37 +220,34 @@ func (c *Client) ReadHits(ctx context.Context, command func(virtualSystem string
 
 // RunningConfig includes a software version when the platform can supply one.
 func (c *Client) RunningConfig(ctx context.Context) (string, error) {
-	var text string
-	err := c.with(ctx, func(ctx context.Context, s *connector.Session) error {
-		var err error
-		text, err = readConfig(ctx, s, c.vendor)
-		return err
-	})
-	return text, err
+	obs, _, err := c.RunningObservation(ctx, false, false)
+	return obs.Text, err
 }
 
-// RunningConfigWithRole reads the running configuration and the current HA
-// role on one connection. A role error leaves a successful configuration read
-// available, with an unknown role and no role observation time.
-func (c *Client) RunningConfigWithRole(ctx context.Context) (string, firemon.HARole, time.Time, error) {
-	return c.RunningConfigWithEvidence(ctx, nil)
-}
-
-// RunningConfigWithEvidence opts into a cache read on the same connection
-// when dns is non-nil. An unavailable cache leaves the config usable.
-func (c *Client) RunningConfigWithEvidence(ctx context.Context, dns *DNSCapture) (string, firemon.HARole, time.Time, error) {
-	var text string
-	var observation roleObservation
+// RunningObservation reads one device without an environment archive. The
+// configuration time precedes the optional probes, even on slow sessions.
+func (c *Client) RunningObservation(ctx context.Context, withRole, withDNS bool) (archive.Observation, SessionEvidence, error) {
+	var obs archive.Observation
+	var probes SessionEvidence
 	err := c.with(ctx, func(ctx context.Context, s *connector.Session) error {
-		var err error
-		text, err = readConfig(ctx, s, c.vendor)
-		if err == nil {
-			observation = observeRole(ctx, s, c.roleCommand, c.readRole)
-			dns.read(ctx, s, c.vendor)
+		text, err := readConfig(ctx, s, c.vendor)
+		if err != nil {
+			return err
 		}
-		return err
+		at := time.Now().UTC()
+		obs = archive.Observation{Text: text, Digest: evidence.DigestString(text), RecordedAt: at,
+			Receipt: &cache.Receipt{Device: c.Device(), Source: cache.SourceCollected, Dimensions: []cache.DimensionReceipt{{
+				Dimension: "configuration", Status: evidence.StatusComplete, Source: cache.SourceCollected, ObservedAt: at,
+			}}}}
+		if withRole || withDNS {
+			probes = probeSession(ctx, s, c.vendor, c.roleCommand, c.readRole, withDNS)
+		}
+		return nil
 	})
-	return text, observation.role, observation.at, errors.Join(err, observation.err)
+	if err = errors.Join(err, ctx.Err()); err != nil {
+		return archive.Observation{}, SessionEvidence{}, err
+	}
+	return obs, probes, nil
 }
 
 type commandSource interface {

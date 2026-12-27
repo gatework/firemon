@@ -118,18 +118,22 @@ func deciderText(decisions []access.RuleDecision) string {
 
 func premiseText(pr access.Premise, labels map[string]string, verbose bool) string {
 	if len(pr.Kinds) == 1 && pr.Kinds[0] == access.PremiseApplication {
+		label := cmp.Or(labels[pr.Cluster], pr.Member, pr.Cluster)
+		if label != "" {
+			label += " "
+		}
 		const how = "（实际应用不同请用 --service app:名称 指定，或加 --strict 保守判定）"
 		if len(pr.Applications) == 0 {
-			return "应用识别：" + trafficText(pr.Service) + " 不是任何标准应用的端口，按未识别应用处理，按应用匹配的策略都不命中" + how
+			return label + "应用识别：" + trafficText(pr.Service) + " 不是任何标准应用的端口，按未识别应用处理，按应用匹配的策略都不命中" + how
 		}
 		limit := maxPremiseApps
 		if verbose {
 			limit = len(pr.Applications)
 		}
 		if len(pr.Applications) > limit {
-			return "应用识别：按标准端口识别应用（" + capped(pr.Applications, limit, "个应用") + "），应用列表不含它的策略不命中" + how
+			return label + "应用识别：" + trafficText(pr.Service) + " 按标准端口识别应用（" + capped(pr.Applications, limit, "个应用") + "），应用列表不含它的策略不命中" + how
 		}
-		return "应用识别：" + trafficText(pr.Service) + " 按标准端口识别为 " + strings.Join(pr.Applications, "、") + "，应用列表不含它的策略不命中" + how
+		return label + "应用识别：" + trafficText(pr.Service) + " 按标准端口识别为 " + strings.Join(pr.Applications, "、") + "，应用列表不含它的策略不命中" + how
 	}
 	if len(pr.Kinds) == 1 && pr.Kinds[0] == access.PremiseBridge {
 		return cmp.Or(labels[pr.Cluster], pr.Cluster) + " 还有透明（二层）网段，设备清单未绑定其区域网段：按三层路由判定，假设该流量不经过透明网段（如经过，用 firemon zones suggest 生成绑定，或加 --strict）"

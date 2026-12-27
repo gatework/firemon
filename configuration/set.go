@@ -33,8 +33,6 @@ type Archive struct {
 
 // Target binds one expected physical member to the declarations that apply to it.
 type Target struct {
-	// DeviceDNS is a cache observation bound to this member and model.
-	DeviceDNS        *firemon.DeviceDNS
 	topologyDeclared bool
 	Device           device.Device
 	Topology         yamlfile.Firewall
@@ -42,8 +40,6 @@ type Target struct {
 	TimeZone             string
 	PreferDeviceTimeZone bool
 	Services             firemon.ServiceBook
-	// HA is the role read on the same session as a collected configuration.
-	HA inventory.HAObservation
 }
 
 // Scope contains expected identities, including members without usable evidence.
@@ -61,7 +57,10 @@ type Gap = inventory.CoverageGap
 type Member struct {
 	snapshot.Member
 
+	verified  observationIdentity
 	DeviceDNS []firemon.DeviceDNSRecord
+	HAIssue   string
+	DNSIssue  string
 
 	// Views holds each parsed catalog namespace. A multi-system export can
 	// expose object evidence while its single policy Config remains unavailable.
@@ -162,11 +161,14 @@ type viewRef struct {
 
 type modelRef struct {
 	DeviceDNS        *firemon.DeviceDNS      `json:"device_dns,omitempty"`
+	HAIssue          string                  `json:"ha_issue,omitempty"`
+	DNSIssue         string                  `json:"device_dns_issue,omitempty"`
 	Views            []viewRef               `json:"views,omitempty"`
 	TopologyDeclared bool                    `json:"topology_declared,omitempty"`
 	DeviceID         string                  `json:"device_id"`
 	Topology         yamlfile.Firewall       `json:"topology"`
 	TimeZone         string                  `json:"timezone,omitempty"`
+	TimeZoneFallback bool                    `json:"time_zone_fallback,omitempty"`
 	Services         firemon.ServiceBook     `json:"service_overrides,omitempty"`
 	Digest           string                  `json:"model_sha256,omitempty"`
 	Fingerprint      string                  `json:"fingerprint,omitempty"`
@@ -311,7 +313,8 @@ func buildModel(ctx context.Context, m *Member, t Target) (modelRef, error) {
 	}
 	zone := t.TimeZone
 	if zone == "" || t.PreferDeviceTimeZone {
-		zone = cmp.Or(deviceZone, zone)
+		zone = cmp.Or(deviceZone, zone, "UTC")
+		ref.TimeZoneFallback = zone == "UTC" && deviceZone == ""
 	}
 	loc, err := Location(zone)
 	if err != nil {
@@ -333,11 +336,15 @@ func buildModel(ctx context.Context, m *Member, t Target) (modelRef, error) {
 			return ref, ctx.Err()
 		}
 		if len(views) > 1 {
+			for _, view := range views {
+				view.TimeZoneFallback = ref.TimeZoneFallback
+			}
 			m.Views = views
 			ref.Issue = "multiple_virtual_systems"
 		}
 		return ref, nil
 	}
+	m.Config.TimeZoneFallback = ref.TimeZoneFallback
 	m.Firewall, err = firemon.Compile(m.Config)
 	if err != nil {
 		m.Config = nil

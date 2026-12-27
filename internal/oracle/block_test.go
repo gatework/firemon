@@ -24,7 +24,7 @@ import (
 // zones, every other boundary packet decides as before, and the commands
 // read back to the prediction.
 func blockLoop(d device, host netip.Addr, port uint16) []string {
-	svc := traffic.NewService(traffic.ProtocolTCP, traffic.AnyPort, traffic.Port(port))
+	svc := traffic.NewService(traffic.ProtocolTCP, traffic.AnyPort(), traffic.Port(port))
 	in := design.Intent{Src: traffic.AnyAddress(), Dst: traffic.NewAddressSet(netip.PrefixFrom(host, host.BitLen())), Service: svc}
 	pl, err := platform.For(d.fw.Vendor(), platform.Options{})
 	if err != nil {

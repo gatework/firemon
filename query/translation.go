@@ -103,7 +103,7 @@ func rewriteDestinationPorts(part, target traffic.ServiceSet) traffic.ServiceSet
 			proto := traffic.Protocol(i)
 			dst := r.Dst
 			if proto.HasPorts() {
-				dst = traffic.AnyPort
+				dst = traffic.AnyPort()
 			}
 			possible = possible.Union(traffic.NewService(proto, r.Src, dst))
 		}

@@ -10,12 +10,20 @@ import (
 // A verified design may settle an indeterminate policy verdict.
 type searchReport struct {
 	access.Assessment
-	WorkOrder    string `json:"work_order,omitempty"`
-	ReviewReason string `json:"review_reason,omitempty"`
+	EvaluationMode string `json:"evaluation_mode"`
+	WorkOrder      string `json:"work_order,omitempty"`
+	ReviewReason   string `json:"review_reason,omitempty"`
+}
+
+func evaluationMode(strict bool) string {
+	if strict {
+		return "strict"
+	}
+	return "inferred"
 }
 
 func newSearchReport(assessment access.Assessment) searchReport {
-	return searchReport{Assessment: assessment, ReviewReason: issueText(assessment.ReviewReason)}
+	return searchReport{EvaluationMode: evaluationMode(assessment.Request.Strict), Assessment: assessment, ReviewReason: issueText(assessment.ReviewReason)}
 }
 
 func (r searchReport) exit() error {

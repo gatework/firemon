@@ -35,11 +35,23 @@ func observations(records []firemon.DeviceDNSRecord) []dnsObservation {
 	return out
 }
 
+// dnsView holds one immutable compilation per member engine, shared with
+// its At views. Repeated placement and replay at the same instant avoid
+// recompiling the whole rulebase. A changed instant or new evidence misses.
+// Concurrent misses may compile independently so no request waits for a peer.
+type dnsView struct {
+	at     time.Time
+	engine *Engine
+}
+
 // atDNS binds only device observations. The client's lookup determines the
 // packet destination and never fills in a missing device cache entry.
 func (e *Engine) atDNS(at time.Time) *Engine {
-	if len(e.deviceDNS) == 0 || !e.fw.Semantics().DeviceResolvedFQDN {
+	if e.dnsView == nil {
 		return e
+	}
+	if cached := e.dnsView.Load(); cached != nil && cached.at.Equal(at) {
+		return cached.engine
 	}
 	answers := make(map[string]traffic.AddressSet)
 	latest := make(map[string]dnsObservation)
@@ -63,8 +75,12 @@ func (e *Engine) atDNS(at time.Time) *Engine {
 	if len(answers) == 0 {
 		return e
 	}
-	bound := New(e.fw.WithDeviceDNS(answers), Options{Now: e.now, MaxSpaces: e.max, MaxPaths: e.maxPaths, Schedules: e.schedules, Activity: e.activity})
+	bound := New(e.fw.WithDeviceDNS(answers), Options{
+		Now: func() time.Time { return at }, MaxSpaces: e.max, MaxPaths: e.maxPaths,
+		Schedules: e.schedules, Activity: e.activity,
+	})
 	bound.activeDNS = latest
+	e.dnsView.Store(&dnsView{at: at, engine: bound})
 	return bound
 }
 

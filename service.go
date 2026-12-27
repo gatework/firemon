@@ -16,7 +16,7 @@ type ServiceEntry struct {
 
 // PortEntry returns destination ports dst of protocol p from any source port.
 func PortEntry(p traffic.Protocol, dst traffic.PortRange) ServiceEntry {
-	return ServiceEntry{Protocol: p, Src: traffic.AnyPort, Dst: dst}
+	return ServiceEntry{Protocol: p, Src: traffic.AnyPort(), Dst: dst}
 }
 
 // Set returns the tuples of the entry.
@@ -32,6 +32,7 @@ func (e ServiceEntry) String() string { return e.Set().String() }
 
 // Service is a named service object.
 type Service struct {
+	Tags        []string       `json:"tags,omitempty"`
 	Name        string         `json:"name"`
 	Description string         `json:"description,omitempty"`
 	Entries     []ServiceEntry `json:"entries"`
@@ -43,6 +44,7 @@ type Service struct {
 
 // ServiceGroup is a named collection of services and service groups.
 type ServiceGroup struct {
+	Tags        []string `json:"tags,omitempty"`
 	Name        string   `json:"name"`
 	Description string   `json:"description,omitempty"`
 	Members     []string `json:"members"`

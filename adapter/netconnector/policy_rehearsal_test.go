@@ -58,7 +58,7 @@ func TestClient_PANOSRunningPolicyReadback(t *testing.T) {
 	space := traffic.Space{
 		Src:     traffic.NewAddressSet(netip.MustParsePrefix("192.0.2.5/32")),
 		Dst:     traffic.NewAddressSet(netip.MustParsePrefix("198.51.100.9/32")),
-		Service: traffic.NewService(traffic.ProtocolTCP, traffic.AnyPort, traffic.Port(443)),
+		Service: traffic.NewService(traffic.ProtocolTCP, traffic.AnyPort(), traffic.Port(443)),
 	}
 	opErr, closeErr := cli.Open(t.Context(), func(ctx context.Context, s deploy.Session) error {
 		read := func(want query.Verdict) string {

@@ -33,7 +33,9 @@ type collectedMember struct {
 
 // collectBatch writes only the current live observations to the run directory.
 // Each worker owns its CLI options and its diagnostics until batch.Run returns.
-func (o *options) collectBatch(cmd *cobra.Command, configs configurationReader, devices []device.Device) error {
+func (o *options) collectBatch(cmd *cobra.Command, configs configurationReader, devices []device.Device) (stageErr error) {
+	stageStart := time.Now()
+	defer func() { o.stage(cmd.Context(), "collect", stageStart, stageErr) }()
 	ctx := cmd.Context()
 	expected := slices.Clone(devices)
 	for _, d := range o.expectedDevices {
@@ -41,7 +43,7 @@ func (o *options) collectBatch(cmd *cobra.Command, configs configurationReader, 
 			expected = append(expected, d)
 		}
 	}
-	scope, err := o.acquisitionScope(expected)
+	scope, err := o.acquisitionScope(cmd.Context(), expected)
 	if err != nil {
 		return err
 	}
@@ -81,19 +83,14 @@ func (o *options) collectBatch(cmd *cobra.Command, configs configurationReader, 
 		report.ID, err = environment.PublishBackup(persist, root, layout.EnvironmentName(o.fleetProfile()), "firemon", st.Root(), started, o.deps.Now())
 	}
 	if ctx.Err() == nil {
-		observations := make(map[string]readEvidence, len(scope.Targets))
+		observations := make(map[string]configuration.Observation, len(scope.Targets))
 		for _, r := range rep.Results {
 			if r.State == batch.StateSucceeded {
-				observations[r.Device.ID] = r.Value.observation
+				observations[r.Device.ID] = r.Value.observation.Observation
 			}
 		}
-		for i := range scope.Targets {
-			target := &scope.Targets[i]
-			row := observations[target.Device.ID]
-			target.HA, target.DeviceDNS = row.HA, row.DeviceDNS
-		}
 		profile := o.fleetProfile()
-		fixed, pinErr := (configuration.Archive{CacheDir: profile.CacheDir, Environment: profile.Name, Now: o.deps.Now}).SealCollection(ctx, configuration.ImportRequest{Directory: st.Root(), Scope: scope})
+		fixed, pinErr := (configuration.Archive{CacheDir: profile.CacheDir, Environment: profile.Name, Now: o.deps.Now}).SealCollection(ctx, configuration.ImportRequest{Directory: st.Root(), Scope: scope}, observations)
 		if pinErr != nil {
 			err = errors.Join(err, pinErr)
 		} else {
@@ -131,17 +128,16 @@ func (o *options) collectMember(ctx context.Context, configs configurationReader
 	} else {
 		row.observation = readEvidence{Device: d.ID, Environment: reader.profile.Name, Source: cache.SourceUnavailable}
 	}
-	if err = errors.Join(err, reader.readErr); err != nil {
+	if err != nil {
 		return row, err
-	}
-	if row.observation.Source != cache.SourceCollected || loaded.Raw == "" || row.observation.RecordedAt.IsZero() {
-		return row, failure.New(failure.CodeUnconfirmed, "未取得本次运行配置")
 	}
 	persist, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
-	row.file, err = backup.Save(persist, st, d, []byte(loaded.Raw), row.observation.RecordedAt, cache.SourceCollected)
+	obs := row.observation.Observation
+	obs.Text = loaded.Raw
+	row.file, err = obs.Save(persist, st, d, o.deps.Now())
 	if err != nil {
-		return row, failure.Wrap(failure.CodeStorage, "保存本次配置快照", err)
+		return row, err
 	}
 	if wantSummary && loaded.Firewall != nil {
 		model := summarize(loaded)

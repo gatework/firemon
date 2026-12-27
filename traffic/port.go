@@ -14,14 +14,14 @@ type PortRange struct {
 	High uint16 `json:"high"`
 }
 
-// AnyPort covers every port number.
-var AnyPort = PortRange{Low: 0, High: math.MaxUint16}
+// AnyPort returns a new range covering every port number.
+func AnyPort() PortRange { return PortRange{High: math.MaxUint16} }
 
 // Port returns the single-port range p..p.
 func Port(p uint16) PortRange { return PortRange{Low: p, High: p} }
 
 // IsAny reports whether r covers every port.
-func (r PortRange) IsAny() bool { return r == AnyPort }
+func (r PortRange) IsAny() bool { return r == AnyPort() }
 
 // String writes "80", "80-90" or "any".
 func (r PortRange) String() string {
@@ -50,7 +50,7 @@ func NewPortSet(ranges ...PortRange) PortSet {
 }
 
 // AllPorts returns the set of every port number.
-func AllPorts() PortSet { return NewPortSet(AnyPort) }
+func AllPorts() PortSet { return NewPortSet(AnyPort()) }
 
 // Union returns the ports in p or o.
 func (p PortSet) Union(o PortSet) PortSet { return PortSet{s: p.s.Union(o.s)} }

@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/gatework/firemon/internal/cli"
 )
 
 // TestBinary_Corpus exercises the process entry point, including source
@@ -115,10 +117,7 @@ func (p binaryProbe) json(t *testing.T, result any, report string, args ...strin
 		Generated string
 		Result    json.RawMessage
 	}
-	schema := "firemon." + report + ".v2"
-	if report == "search" || report == "order.verify" || strings.HasPrefix(report, "change.") {
-		schema = "firemon." + report + ".v4"
-	}
+	schema := cli.ResultSchema(report)
 	if json.Unmarshal(out, &doc) != nil || doc.Schema != schema || doc.Generated == "" || json.Unmarshal(doc.Result, result) != nil {
 		return -1
 	}

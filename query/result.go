@@ -168,6 +168,7 @@ type Path struct {
 	// the standard ports of an inferred target, or the individual group
 	// member when Application names a requested group.
 	AppFamily []string
+	guesses   []firemon.AppGuess
 	// AppInferred reports that the application was inferred from the
 	// standard ports of the service, a premise of the result.
 	AppInferred bool
@@ -180,7 +181,10 @@ type Path struct {
 	// Conditions hold for this path to be taken, when policy routes that
 	// cannot be decided offline split the traffic.
 	Conditions []Condition
-	// PolicyRoute names the policy route that chose the egress, if any.
+	// PolicyForwarded reports that policy forwarding selected the final
+	// egress, even when multiple rules made the same choice.
+	PolicyForwarded bool
+	// PolicyRoute names the selecting rule when its identity is known.
 	PolicyRoute string
 	// BypassPolicyRoute stopped policy routing in favor of ordinary routing.
 	BypassPolicyRoute string

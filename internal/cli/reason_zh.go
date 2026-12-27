@@ -37,6 +37,7 @@ var reasonRules = []reasonRule{
 	{re: regexp.MustCompile(`^NAT rules or paths cannot be evaluated completely$`), repl: "NAT 规则或路径存在无法求值的条件"},
 	{re: regexp.MustCompile(`^query: unknown virtual router "(.+)"$`), repl: "运行配置缺少虚拟路由器 $1"},
 	{re: regexp.MustCompile(`^the observed NAT mappings do not cover the requested translation$`), repl: "当前生效的映射未覆盖申请的地址和端口"},
+	{re: regexp.MustCompile(`^device time zone is unknown$`), repl: "设备时区未知，无法确认策略生效时段"},
 	{re: regexp.MustCompile(`^unknown schedule "(.+)"$`), repl: "运行配置缺少时间计划 $1"},
 	{re: regexp.MustCompile(`^the source (bidirectional NAT|NAT) spans multiple target routing tables$`), repl: "源 NAT 映射涉及目标设备的多个路由表"},
 	{re: regexp.MustCompile(`^NAT lists differ: a flow matching destination and source NAT rules is translated by both on StoneOS and by the first only on PAN-OS$`), repl: "源、目的 NAT 同时匹配时，StoneOS 分别执行两次转换，PAN-OS 只执行首条匹配规则"},

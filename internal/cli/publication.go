@@ -46,11 +46,11 @@ func (o *options) preparePublication(ctx context.Context, storeRoot string, plat
 		return nil, nil, err
 	}
 	if env != nil {
-		env.verifying = verifying
+		env.Verifying = verifying
 		// The same management IP may be reused in independent environments or views.
-		name = "env-" + string(evidence.DigestString(env.name()+"\x00"+env.key))
+		name = "env-" + string(evidence.DigestString(env.Name()+"\x00"+env.Key()))
 	}
-	name, prior, err := o.publicationMember(name, target, platform.Vendor, snaps)
+	name, prior, err := o.publicationMember(ctx, name, target, platform.Vendor, snaps)
 	if err != nil {
 		return nil, nil, &usageError{err}
 	}
@@ -63,10 +63,10 @@ func (o *options) preparePublication(ctx context.Context, storeRoot string, plat
 		s.member.WriteReview = string(review.Digest())
 	}
 	if env != nil {
-		s.member.Environment, s.member.Member, s.member.View = env.name(), env.member.ID, env.member.Labels["view"]
-		pub.Environment = env.name()
+		s.member.Environment, s.member.Member, s.member.View = env.Name(), env.Member().ID, env.Member().Labels["view"]
+		pub.Environment = env.Name()
 		pub.Archive = func(ctx context.Context, _ *firemon.Firewall, raw string, at time.Time, persistence deploy.Phase) error {
-			return env.publish(ctx, raw, at, persistence)
+			return env.Publish(ctx, raw, at, persistence)
 		}
 	}
 	return pub, s.close, nil
@@ -104,7 +104,7 @@ func (s *snapshotPublication) begin(ctx context.Context, fw *firemon.Firewall, r
 	if s.environment == nil {
 		return nil
 	}
-	if err := s.environment.begin(ctx, at); err != nil {
+	if err := s.environment.Begin(ctx, at); err != nil {
 		// No write can have reached the device while Begin is failing.
 		restoreCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
@@ -138,7 +138,7 @@ func (s *snapshotPublication) checkIndex(ctx context.Context, fw *firemon.Firewa
 func (s *snapshotPublication) close() error {
 	var err error
 	if s.environment != nil {
-		err = s.environment.close()
+		err = s.environment.Close()
 	}
 	if s.lock != nil {
 		err = errors.Join(err, s.lock.Close())
@@ -148,15 +148,11 @@ func (s *snapshotPublication) close() error {
 
 // publicationMember resolves the name, then checks it against both the saved
 // identity and the inventory. A display name alone cannot bind a device.
-func (o *options) publicationMember(requested string, target device.Device, vendor firemon.Vendor, snaps []filestore.Snapshot) (string, *filestore.Snapshot, error) {
+func (o *options) publicationMember(ctx context.Context, requested string, target device.Device, vendor firemon.Vendor, snaps []filestore.Snapshot) (string, *filestore.Snapshot, error) {
 	host := target.Mgmt.String()
-	var roster []yamlfile.Firewall
-	if o.inventoryFile != "" {
-		file, err := yamlfile.Load(o.inventoryFile)
-		if err != nil {
-			return "", nil, inventoryError(err, o.inventoryFile)
-		}
-		roster = file.Firewalls
+	roster, err := o.topologyEntries(ctx)
+	if err != nil {
+		return "", nil, err
 	}
 	names := inventorySnapshotNames(roster, host)
 	if requested == "" && len(names) == 0 {

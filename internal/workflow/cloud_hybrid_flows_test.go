@@ -1,4 +1,4 @@
-package cli
+package workflow
 
 import (
 	"testing"
@@ -22,7 +22,7 @@ func TestHybridPartialLegsUseSamePackets(t *testing.T) {
 	physicalPermit := space("10.0.0.4", "80")
 	physicalDeny := space("10.0.0.4", "443")
 	permittedWire := space("192.0.2.45", "80")
-	h := hybridHandoff{
+	h := HybridHandoff{
 		path: &query.Path{
 			Original: original, Policy: original,
 			Decisions: []query.Decision{
@@ -41,7 +41,7 @@ func TestHybridPartialLegsUseSamePackets(t *testing.T) {
 	} {
 		t.Run(tc.cloud, func(t *testing.T) {
 			t.Parallel()
-			evaluate := h.evaluate("partial", func(s traffic.Space) (string, error) {
+			evaluate := h.Evaluate("partial", func(s traffic.Space) (string, error) {
 				if !s.Equal(permittedWire) {
 					t.Fatalf("cloud evaluated %s instead of %s", s, permittedWire)
 				}
@@ -65,11 +65,11 @@ func TestHybridUniformVerdictsDoNotUseCorrelationBudget(t *testing.T) {
 	path := &query.Path{Original: original, Policy: original, Verdict: query.VerdictAllowed}
 	for port := uint16(1); port <= 65; port++ {
 		part := original
-		part.Service = traffic.NewService(traffic.ProtocolTCP, traffic.AnyPort, traffic.Port(port))
+		part.Service = traffic.NewService(traffic.ProtocolTCP, traffic.AnyPort(), traffic.Port(port))
 		path.Decisions = append(path.Decisions, query.Decision{Space: traffic.NewRegion(part), Outcome: query.OutcomePermit})
 	}
-	h := hybridHandoff{path: path, translation: query.Translation{Original: original, Translated: original}}
-	evaluate := h.evaluate("allowed", func(traffic.Space) (string, error) {
+	h := HybridHandoff{path: path, translation: query.Translation{Original: original, Translated: original}}
+	evaluate := h.Evaluate("allowed", func(traffic.Space) (string, error) {
 		t.Fatal("uniform cloud verdict was reevaluated")
 		return "", nil
 	})

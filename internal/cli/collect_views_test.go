@@ -10,6 +10,7 @@ import (
 	"github.com/gatework/firemon/configuration"
 	"github.com/gatework/netops/cache"
 	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/evidence"
 	"github.com/gatework/netops/store/archive"
 )
 
@@ -23,7 +24,7 @@ func TestCollectionRetainsMultiSystemRawAndReportsAnalysisGap(t *testing.T) {
 	raw := "set vsys red address x ip-netmask 192.0.2.1/32\nset vsys blue address x ip-netmask 198.51.100.1/32\n"
 	now := time.Now().UTC()
 	reader := collectReadFunc(func(_ context.Context, d device.Device, mode cache.Mode) (archive.Observation, error) {
-		return archive.Observation{RecordedAt: now, Text: raw, Receipt: &cache.Receipt{Device: d, Source: cache.SourceCollected}}, nil
+		return liveConfig(d, now, raw), nil
 	})
 	if err := o.collectBatch(cmd, reader, []device.Device{d}); err != nil {
 		t.Fatal(err)
@@ -49,4 +50,8 @@ func TestCollectionRetainsMultiSystemRawAndReportsAnalysisGap(t *testing.T) {
 	if m.Raw != raw || len(m.Views) != 2 || m.Config != nil || !m.Evidence.CollectedAt.Equal(now) {
 		t.Fatalf("archive member %v %v", m.Device, m.Evidence)
 	}
+}
+
+func liveConfig(target device.Device, at time.Time, raw string) archive.Observation {
+	return archive.Observation{Text: raw, Digest: evidence.DigestString(raw), RecordedAt: at, Receipt: &cache.Receipt{Device: target, Source: cache.SourceCollected, Dimensions: []cache.DimensionReceipt{{Dimension: "configuration", Source: cache.SourceCollected, ObservedAt: at, Status: evidence.StatusComplete}}}}
 }

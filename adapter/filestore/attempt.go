@@ -8,6 +8,7 @@ import (
 
 	"github.com/gatework/netops/apply"
 	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/failure"
 	"github.com/gatework/netops/store"
 	"github.com/gatework/netops/store/journal"
 
@@ -117,11 +118,18 @@ func (l *attemptLog) Close() error { return l.at.Close() }
 
 func (l *attemptLog) ID() string { return l.at.ID }
 
+// memberWait bounds contention, independent of the caller's own deadline.
+// Only the physical member lock may be waited on. No command is retried.
+const memberWait = 30 * time.Second
+
 func (l *attemptLog) Lock(ctx context.Context) (string, func() error, error) {
 	active := l.active
-	lock, err := active.Lock(ctx, pendingPath(l.host), 30*time.Second)
+	lock, err := active.Lock(ctx, pendingPath(l.host), memberWait)
 	if err != nil {
-		return "", nil, err
+		return "", nil, memberLockError(ctx, err)
+	}
+	if err := ctx.Err(); err != nil {
+		return "", nil, errors.Join(memberLockError(ctx, err), lock.Close())
 	}
 	if active.Root() != l.history.files.Root() {
 		current := ReceiptHistory{files: active}
@@ -134,6 +142,18 @@ func (l *attemptLog) Lock(ctx context.Context) (string, func() error, error) {
 		return "", nil, errors.Join(err, lock.Close())
 	}
 	return id, lock.Close, nil
+}
+
+func memberLockError(ctx context.Context, err error) error {
+	code := failure.CodeStorage
+	switch {
+	case errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil:
+		// netops exhausted its own wait, not the caller's deadline.
+		code = failure.CodeBusy
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+		code = failure.Primary(err)
+	}
+	return failure.Wrap(code, "deploy", err).Because("member_lock")
 }
 
 func (l *attemptLog) Mark(ctx context.Context) error {

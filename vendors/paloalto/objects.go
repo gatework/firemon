@@ -2,6 +2,7 @@ package paloalto
 
 import (
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -36,11 +37,11 @@ func (s *state) address(p *path, st statement) {
 		}
 	case "description":
 		a.Description = p.scalar()
-	case "tag", "ip-wildcard":
-		if kind == "ip-wildcard" {
-			s.diagnose(st, "wildcard addresses are not supported")
-			a.Invalid = append(a.Invalid, "ip-wildcard "+p.scalar())
-		}
+	case "tag":
+		a.Tags = addTags(a.Tags, p.value())
+	case "ip-wildcard":
+		s.diagnose(st, "wildcard addresses are not supported")
+		a.Invalid = append(a.Invalid, "ip-wildcard "+p.scalar())
 	default:
 		s.diagnose(st, "unrecognized address attribute")
 	}
@@ -100,6 +101,7 @@ func (s *state) addressGroup(p *path, st statement) {
 	case "description":
 		g.Description = p.scalar()
 	case "tag":
+		g.Tags = addTags(g.Tags, p.value())
 	default:
 		s.diagnose(st, "unrecognized address-group attribute")
 	}
@@ -128,6 +130,7 @@ func (s *state) service(p *path, st statement) {
 	case "description":
 		svc.Description = p.scalar()
 	case "tag":
+		svc.Tags = addTags(svc.Tags, p.value())
 	default:
 		s.diagnose(st, "unrecognized service attribute")
 	}
@@ -170,7 +173,7 @@ func (s *servicePorts) read(p *path) bool {
 func (s *servicePorts) entries() []firemon.ServiceEntry {
 	src := s.src.Ranges()
 	if len(src) == 0 {
-		src = []traffic.PortRange{traffic.AnyPort}
+		src = []traffic.PortRange{traffic.AnyPort()}
 	}
 	var out []firemon.ServiceEntry
 	for _, d := range s.dst.Ranges() {
@@ -205,7 +208,10 @@ func (s *state) serviceGroup(p *path, st statement) {
 	switch p.next() {
 	case "members":
 		s.cfg.ServiceGroups[i].Members = append(s.cfg.ServiceGroups[i].Members, p.value()...)
+	case "description":
+		s.cfg.ServiceGroups[i].Description = p.scalar()
 	case "tag":
+		s.cfg.ServiceGroups[i].Tags = addTags(s.cfg.ServiceGroups[i].Tags, p.value())
 	default:
 		s.diagnose(st, "unrecognized service-group attribute")
 	}
@@ -229,6 +235,7 @@ func (s *state) schedule(p *path, st statement) {
 		sch.Description = p.scalar()
 		return
 	case "tag":
+		sch.Tags = addTags(sch.Tags, p.value())
 		return
 	case "schedule-type":
 		switch p.next() {
@@ -302,4 +309,11 @@ func clock(text string) (time.Duration, bool) {
 		return 0, false
 	}
 	return time.Duration(hh)*time.Hour + time.Duration(mm)*time.Minute, true
+}
+
+// Tags are a set, including across several set statements.
+func addTags(tags, values []string) []string {
+	tags = append(tags, values...)
+	slices.Sort(tags)
+	return slices.Compact(tags)
 }

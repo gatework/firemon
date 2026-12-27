@@ -37,10 +37,10 @@ func (Renderer) Render(plan *design.Plan) (design.Script, error) {
 			do, err = renderService(c.Service)
 			undo = []string{"delete service " + name(c.Service.Name)}
 		case design.AddAddressGroup:
-			do = []string{"set address-group " + name(c.Group.Name) + " static " + bracket(c.Group.Members)}
+			do, err = renderAddressGroup(c.Group)
 			undo = []string{"delete address-group " + name(c.Group.Name)}
 		case design.AddServiceGroup:
-			do = []string{"set service-group " + name(c.Group.Name) + " members " + bracket(c.Group.Members)}
+			do = renderServiceGroup(c.Group)
 			undo = []string{"delete service-group " + name(c.Group.Name)}
 		case design.ExtendRule:
 			do, undo, err = renderExtend(c)
@@ -86,15 +86,19 @@ func renderAddress(a firemon.Address) ([]string, error) {
 	case firemon.AddressKindUnset:
 		return nil, fmt.Errorf("paloalto: address %q has no value", a.Name)
 	}
-	return append([]string{line}, describe(p, a.Description)...), nil
+	return append([]string{line}, describe(p, a.Description, a.Tags)...), nil
 }
 
-// describe sets the description of the object at prefix, if any.
-func describe(prefix, description string) []string {
-	if description == "" {
-		return nil
+// describe writes the restorable metadata of a native definition.
+func describe(prefix, description string, tags []string) []string {
+	var out []string
+	if description != "" {
+		out = append(out, prefix+" description "+strconv.Quote(description))
 	}
-	return []string{prefix + " description " + strconv.Quote(description)}
+	if len(tags) > 0 {
+		out = append(out, prefix+" tag "+bracket(tags))
+	}
+	return out
 }
 
 func renderService(svc firemon.Service) ([]string, error) {
@@ -110,7 +114,7 @@ func renderService(svc firemon.Service) ([]string, error) {
 		}
 		src, dst = append(src, e.Src), append(dst, e.Dst)
 		match = match.Union(e.Set())
-		source = source.Union(traffic.NewService(proto, e.Src, traffic.AnyPort))
+		source = source.Union(traffic.NewService(proto, e.Src, traffic.AnyPort()))
 		destination = destination.Union(traffic.PortService(proto, e.Dst))
 	}
 	if !source.Intersect(destination).Equal(match) {
@@ -122,7 +126,7 @@ func renderService(svc firemon.Service) ([]string, error) {
 	if ports := traffic.NewPortSet(src...); !ports.IsAll() {
 		out = append(out, protocol+" source-port "+portListText(ports))
 	}
-	return append(out, describe(prefix, svc.Description)...), nil
+	return append(out, describe(prefix, svc.Description, svc.Tags)...), nil
 }
 
 func renderExtend(c design.ExtendRule) (do, undo []string, err error) {
@@ -241,9 +245,7 @@ func ruleOptions(p string, r firemon.SecurityRuleSpec) []string {
 	if r.NegateDestination {
 		out = append(out, p+"negate-destination yes")
 	}
-	if r.Description != "" {
-		out = append(out, p+"description "+strconv.Quote(r.Description))
-	}
+	out = append(out, describe(strings.TrimSuffix(p, " "), r.Description, r.Tags)...)
 	if r.Schedule != "" {
 		out = append(out, p+"schedule "+name(r.Schedule))
 	}
@@ -406,8 +408,9 @@ func renderNAT(c design.AddNAT) ([]string, error) {
 			out = append(out, p+"destination-translation translated-port "+strconv.Itoa(int(t.Port)))
 		}
 	}
-	if r.Description != "" {
-		out = append(out, p+"description "+strconv.Quote(r.Description))
+	out = append(out, describe(strings.TrimSuffix(p, " "), r.Description, r.Tags)...)
+	if r.Group != "" {
+		out = append(out, p+"group-tag "+name(r.Group))
 	}
 	if r.Disabled {
 		out = append(out, p+"disabled yes") // a rule carried over disabled must stay off

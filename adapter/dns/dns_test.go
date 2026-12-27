@@ -3,6 +3,7 @@ package dns_test
 import (
 	"context"
 	"errors"
+	"net"
 	"net/netip"
 	"sync"
 	"sync/atomic"
@@ -15,7 +16,10 @@ import (
 
 func TestResolver_Resolve(t *testing.T) {
 	t.Parallel()
-	r := dns.Resolver{Lookup: func(_ context.Context, _, host string) ([]netip.Addr, error) {
+	r := dns.Resolver{Lookup: func(_ context.Context, family, host string) ([]netip.Addr, error) {
+		if family == "ip6" {
+			return nil, &net.DNSError{IsNotFound: true}
+		}
 		if host == "a.example.com" {
 			return []netip.Addr{netip.MustParseAddr("192.0.2.1")}, nil
 		}
@@ -32,7 +36,10 @@ func TestResolverDistinctNamesAndPartialAnswers(t *testing.T) {
 	calls := make(map[string]int)
 	var mu sync.Mutex
 	ip := netip.MustParseAddr("192.0.2.1")
-	r := dns.Resolver{MaxNames: 3, Lookup: func(_ context.Context, _, host string) ([]netip.Addr, error) {
+	r := dns.Resolver{MaxNames: 3, Lookup: func(_ context.Context, family, host string) ([]netip.Addr, error) {
+		if family == "ip6" {
+			return nil, &net.DNSError{IsNotFound: true}
+		}
 		mu.Lock()
 		calls[host]++
 		mu.Unlock()

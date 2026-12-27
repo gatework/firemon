@@ -2,6 +2,7 @@ package aliyuncloudfw
 
 import (
 	"cmp"
+	"context"
 	"fmt"
 	"net/netip"
 	"slices"
@@ -83,7 +84,7 @@ func ports(r Rule, books map[string]Book) ([]firemon.ServiceEntry, bool) {
 	proto := strings.ToUpper(r.Proto)
 	if (proto == "ICMP" || proto == "ICMPV6") && r.DestPortGroup == "" && r.DestPort == "" && (r.DestPortType == "" || r.DestPortType == "port") {
 		p, _ := traffic.ParseProtocol(proto)
-		return []firemon.ServiceEntry{firemon.PortEntry(p, traffic.AnyPort)}, true
+		return []firemon.ServiceEntry{firemon.PortEntry(p, traffic.AnyPort())}, true
 	}
 	var values []string
 	switch strings.ToLower(r.DestPortType) {
@@ -296,24 +297,46 @@ func intentSpace(t Target, i Intent) (traffic.Space, error) {
 // Incomplete observations and unresolved application/domain matches are
 // explicitly reported. A port number cannot prove cloud application identity.
 func Query(s Snapshot, i Intent) (Decision, error) {
-	return QueryWith(s, i, func() (*firemon.Firewall, error) {
-		c, err := s.Config()
-		if err != nil {
-			return nil, err
+	return QueryContext(context.Background(), s, i)
+}
+
+// QueryContext binds and evaluates a single observation with cancellation.
+func QueryContext(ctx context.Context, s Snapshot, i Intent) (Decision, error) {
+	if err := ctx.Err(); err != nil {
+		return Decision{}, err
+	}
+	return NewEvaluator(s).Query(ctx, i, nil)
+}
+
+// Evaluator owns both the compiled policy and its observed protection scope.
+// Callers cannot supply a model for a different observation of the same table.
+type Evaluator struct {
+	scope      Snapshot
+	policy     *firemon.Firewall
+	compileErr error
+}
+
+// NewEvaluator binds a single snapshot. A configuration error is reported
+// only for traffic inside the observed protection scope.
+func NewEvaluator(s Snapshot) *Evaluator {
+	e := &Evaluator{scope: Snapshot{Target: s.Target, Complete: s.Complete, Protected: s.Protected, Protection: slices.Clone(s.Protection)}}
+	if s.Complete && s.Protected {
+		cfg, err := s.Config()
+		if err == nil {
+			e.policy, err = firemon.Compile(cfg)
 		}
-		return firemon.Compile(c)
-	})
+		e.compileErr = err
+	}
+	return e
 }
 
-// QueryWith uses the caller's compiled model bound to this snapshot's fingerprint.
-// The callback is skipped if the requested assets are outside protection.
-func QueryWith(s Snapshot, i Intent, compile func() (*firemon.Firewall, error)) (Decision, error) {
-	return QueryWithMatchTraffic(s, i, compile, nil)
-}
-
-// QueryWithMatchTraffic also reports the exact traffic decided by each
-// matched rule, excluding traffic already decided by earlier rules.
-func QueryWithMatchTraffic(s Snapshot, i Intent, compile func() (*firemon.Firewall, error), observe func(string, traffic.Region)) (Decision, error) {
+// Query reports only the traffic actually decided by each rule, excluding
+// earlier first matches. Cancellation never returns a settled decision.
+func (e *Evaluator) Query(ctx context.Context, i Intent, observe func(string, traffic.Region)) (Decision, error) {
+	if err := ctx.Err(); err != nil {
+		return Decision{}, err
+	}
+	s := e.scope
 	if err := s.Target.Validate(); err != nil {
 		return Decision{}, err
 	}
@@ -325,19 +348,16 @@ func QueryWithMatchTraffic(s Snapshot, i Intent, compile func() (*firemon.Firewa
 	if d.Reason = s.coverage(space); d.Reason != "" {
 		return d, nil
 	}
-	if compile == nil {
-		return d, fmt.Errorf("cloudfw: compiled policy provider required")
+	if e.compileErr != nil {
+		return d, e.compileErr
 	}
-	fw, err := compile()
-	if err != nil {
-		return d, err
-	}
-	if fw == nil || fw.Vendor() != firemon.VendorAliyunCloudFW || fw.Hostname() != s.Target.ID || fw.VirtualSystem() != s.Target.ResourceID {
-		return d, fmt.Errorf("cloudfw: compiled model target mismatch")
-	}
+	fw := e.policy
 	rem := traffic.NewRegion(space)
 	var allow, deny bool
 	for _, r := range fw.Rules() {
+		if err := ctx.Err(); err != nil {
+			return Decision{}, err
+		}
 		if r.Ignored() || !rem.Overlaps(r.Bound()) {
 			continue
 		}
@@ -365,6 +385,9 @@ func QueryWithMatchTraffic(s Snapshot, i Intent, compile func() (*firemon.Firewa
 		if rem.IsEmpty() {
 			break
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return Decision{}, err
 	}
 	if !rem.IsEmpty() {
 		d.Default = true

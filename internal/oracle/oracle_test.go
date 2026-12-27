@@ -401,7 +401,7 @@ func TestOracle_CompoundSpace(t *testing.T) {
 			{ID: "1", Action: firemon.ActionDeny, Window: window, Source: []firemon.AddressRef{firemon.NamedAddress("clients")},
 				ServiceEntries: []firemon.ServiceEntry{{Protocol: traffic.ProtocolTCP, Src: traffic.Port(3010), Dst: traffic.Port(443)}}},
 			{ID: "2", Action: firemon.ActionDeny, Source: []firemon.AddressRef{firemon.NamedAddress("incomplete")},
-				ServiceEntries: []firemon.ServiceEntry{{Protocol: traffic.ProtocolUDP, Src: traffic.AnyPort, Dst: traffic.Port(53)}}},
+				ServiceEntries: []firemon.ServiceEntry{{Protocol: traffic.ProtocolUDP, Src: traffic.AnyPort(), Dst: traffic.Port(53)}}},
 			{ID: "3", Action: firemon.ActionPermit, Source: []firemon.AddressRef{firemon.NamedAddress("clients")}},
 		},
 	})
@@ -457,5 +457,44 @@ func checkPartitionDecision(t *testing.T, fw *firemon.Firewall, path query.Path,
 	}
 	if matches != 1 {
 		t.Errorf("got %d regions for packet %+v at %v", matches, pkt, when)
+	}
+}
+
+func TestOracleApplicationDefaultWithExplicitServices(t *testing.T) {
+	t.Parallel()
+	entries := func(port uint16) []firemon.ServiceEntry {
+		return []firemon.ServiceEntry{firemon.PortEntry(traffic.ProtocolTCP, traffic.Port(port))}
+	}
+	cfg := &firemon.Config{
+		Vendor: firemon.VendorPaloAlto, Zones: []firemon.Zone{{Name: "in"}, {Name: "out"}},
+		Applications: firemon.ServiceBook{"ssh": entries(22)},
+		Services:     []firemon.Service{{Name: "https", Entries: entries(443)}},
+		Rules: []firemon.SecurityRuleSpec{
+			{ID: "first", Action: firemon.ActionDeny, DefaultPorts: true, Conditions: []firemon.Condition{firemon.ApplicationCondition("ssh")},
+				Services: []string{"https"}, ServiceEntries: entries(8443)},
+			{ID: "fallback", Action: firemon.ActionPermit},
+		},
+	}
+	for _, unresolved := range []bool{false, true} {
+		if unresolved {
+			cfg.Rules[0].Services = append(cfg.Rules[0].Services, "missing")
+		}
+		fw, err := firemon.Compile(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		engine := query.New(fw, query.Options{})
+		for _, port := range []uint16{22, 443, 8443, 12345} {
+			p := oracle.Packet{Src: netip.MustParseAddr("192.0.2.5"), Dst: netip.MustParseAddr("198.51.100.80"),
+				From: "in", To: "out", Protocol: traffic.ProtocolTCP, DstPort: port}
+			got := oracle.Decide(fw, p, at)
+			wantSettled := !unresolved && port == 12345
+			if got.Settled() != wantSettled || got.Action() != firemon.ActionPermit {
+				t.Errorf("port %d unresolved=%t: %+v", port, unresolved, got)
+			}
+			if msg, ok, skipped := compare(fw, engine, fw.Rules()[0], p); !ok || skipped {
+				t.Errorf("port %d unresolved=%t skipped=%t: %s", port, unresolved, skipped, msg)
+			}
+		}
 	}
 }

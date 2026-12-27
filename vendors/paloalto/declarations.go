@@ -82,6 +82,8 @@ func (s *state) recordShared(index map[firemon.ObjectRef]int, ports map[string]s
 	switch field := p.next(); field {
 	case "static", "members":
 		obj.Members = append(obj.Members, p.value()...)
+	case "tag":
+		obj.Tags = addTags(obj.Tags, p.value())
 	case "description":
 		obj.Description = p.scalar()
 	case "ip-netmask", "ip-range", "fqdn":

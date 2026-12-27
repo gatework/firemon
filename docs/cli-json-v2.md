@@ -2,12 +2,18 @@
 
 页面后端可以直接导入 Go 模块。支持离线输入的命令沿用相同的查询与设计代码。运行示例会创建临时 StoneOS 备份，核查拒绝规则、出站 PAT，生成设备审批包并回放变更和回退脚本。见[可执行示例](../configuration/example_test.go)。
 
-## 从 v0.27.0 迁移到模型 19 和 v4 输出
+## 从 v0.29.0 迁移到模型 20 和 v5 输出
 
-查询及批量使用 `firemon.search.v4`，规划、查看、执行、复核分别使用 `firemon.change.plan.v4`、`firemon.change.show.v4`、`firemon.change.apply.v4`、`firemon.change.verify.v4`，整单复核使用 `firemon.order.verify.v4`。CLI 和 operator 共用版本判断，失败响应也带有对应的 `schema`。其他命令继续使用各自的 v2 契约。先读信封，再按 `result.target_kind` 区分物理设备、云表和混合拓扑。批量返回工单列表。
+查询及批量使用 `firemon.search.v5`，规划、查看、执行、复核分别使用 `firemon.change.plan.v5`、`firemon.change.show.v5`、`firemon.change.apply.v5`、`firemon.change.verify.v5`，整单复核使用 `firemon.order.verify.v5`。CLI 和 operator 共用版本判断，失败响应也带有对应的 `schema`。审计、健康、收敛和清理方案使用各自的 v3 契约，其余命令继续使用 v2。先读信封，再按 `result.target_kind` 区分物理设备、云表和混合拓扑。批量返回工单列表。
+
+### 如何读取查询结论
+
+人用 CLI 的缺省模式为带前提推断。严格核查使用 `--strict`。面向 MCP 的查询缺省严格，仅显式传入 JSON 布尔值 `false` 才允许推断。两种调用都应先检查信封的 `status` 和 `issues`。缺少必填流量字段时可用 `issues[].field` 和 `reason` 指引补充输入。遇到未知版本或未知状态应暂停自动处理。
 
 | 读取位置 | 用法 |
 | --- | --- |
+| `evaluation_mode` | 物理查询为 `strict` 或 `inferred`。后者表示可推断，实际依赖的条件见 `premises` 和逐跳证据。云表按自身能力严格核查。混合查询分别检查 physical 与 cloud。CSV 逐行查看 report 或 error。 |
+| `score` 与 `score_reason` | 健康报告无法评分时返回 null 和原因，禁止换算成 0 分或 100 分。 |
 | `verdict` 与 `disposition` | 前者是当前策略的判断，后者决定工单是否需要变更或复核。已验证的拟议方案不会把当前拒绝改成放通。 |
 | `evaluated_at` | 物理策略查询和规划共用同一核查时刻。未传 `--at` 时也会返回，设备采集时间另看配置来源。 |
 | `targets[]` 与 `request` | 多目标时，以每个目标的 `service`、可选 `application` 配合共享请求参数求值。此时共享请求的 `service` 为 `none`。单目标继续读取 `request.service` 和 `request.applications`。 |
@@ -30,7 +36,7 @@ Go 输入从 `intake.Parse` 取得 `input.BaseScope()` 和 `input.Targets`。用
 
 批量模拟用 `Inventory.AppliedContext` 取得下一份库存，失败时保留原库存。单设备模拟可用 `Plan.ApplyVerifiedContext` 重放并取得验证后的配置。无变更的方案也可以通过回放，执行前仍要检查 `Plan.Ready()` 并通过下发流程核对授权和现场基线。
 
-升级前停止旧写入端，在旧版本核对未决执行并保留原始日志。NetOps v1 私有数据根新增 `v1` 目录。旧库保留给原版本查询，禁止新旧写入端共用存储。新版本重新采集或导入备份，在模型 19 下重新生成并审批待执行方案。详见 [NetOps v1 切换手册](https://github.com/gatework/netops/blob/v1.1.0/docs/v1.md)。
+升级前停止旧写入端，在旧版本核对未决执行并保留原始日志。NetOps v1 私有数据根新增 `v1` 目录。旧库保留给原版本查询，禁止新旧写入端共用存储。新版本重新采集或导入备份，在模型 20 下重新生成并审批待执行方案。详见 [NetOps v1 切换手册](https://github.com/gatework/netops/blob/v1.1.0/docs/v1.md)。
 
 ## 设备 DNS 与应用条件
 
@@ -108,7 +114,7 @@ Go 接口中，`access.ClusterAssessment` 取代 `access.Firewall`，JSON 仍用
 
 ## 历史迁移记录 · v1 到 v2
 
-下表供解读历史响应。当前查询、变更和整单复核按本文开头的 v4 契约读取 `schema` 和 `result`。审批包、工单和执行回执有独立的持久化格式。旧模型的审批可用 `change --show` 查看，执行前须用模型 19 重新生成并审批。
+下表供解读历史响应。当前查询、变更和整单复核按本文开头的 v5 契约读取 `schema` 和 `result`。审批包、工单和执行回执有独立的持久化格式。旧模型的审批可用 `change --show` 查看，执行前须用模型 20 重新生成并审批。
 
 | 用途 | v1 | v2 |
 | --- | --- | --- |

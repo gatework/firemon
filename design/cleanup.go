@@ -270,7 +270,11 @@ func reduce(cfg *firemon.Config, c ReduceRule) error {
 // removeUnused deletes an object only when nothing refers to it any more,
 // as the device does.
 func removeUnused(cfg *firemon.Config, o firemon.ObjectRef, del func() error) error {
-	if users := firemon.ReferencesOf(cfg).Users(o); len(users) > 0 {
+	refs := firemon.ReferencesOf(cfg)
+	if reason := refs.CleanupIssue(o); reason != "" {
+		return fmt.Errorf("%w: %s: %s", ErrPlanChanged, o, reason)
+	}
+	if users := refs.Users(o); len(users) > 0 {
 		return fmt.Errorf("%w: %s is used by %s %s", ErrInUse, o, users[0].Site, users[0].ID)
 	}
 	if err := del(); err != nil {

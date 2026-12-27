@@ -67,6 +67,8 @@ const fidelityItems = `set address web ip-netmask 192.0.2.0/24
 set address web-range ip-range 198.51.100.10-198.51.100.20
 set address api fqdn api.example.com
 set address-group web-farm static [ web web-range ]
+set address-group web-farm tag [ lab "web team" ]
+set address-group web-farm description "application servers"
 set address-group tagged dynamic filter 'prod'
 set service tcp-8080 protocol tcp port 8080-8081 source-port 1024-65535
 set service-group web-ports members [ tcp-8080 service-https ]
@@ -85,6 +87,7 @@ set rulebase security rules rich rule-type interzone
 set rulebase security rules rich description "ticket 42"
 set rulebase security rules rich schedule office
 set rulebase security rules rich group-tag web
+set rulebase security rules rich tag [ lab "web team" ]
 set rulebase security rules rich log-end yes
 set rulebase security rules rich disabled yes
 set rulebase security rules last from any
@@ -172,4 +175,54 @@ func sortByName(c *firemon.Config) {
 	slices.SortFunc(c.Services, func(a, b firemon.Service) int { return strings.Compare(a.Name, b.Name) })
 	slices.SortFunc(c.ServiceGroups, func(a, b firemon.ServiceGroup) int { return strings.Compare(a.Name, b.Name) })
 	slices.SortFunc(c.Schedules, func(a, b firemon.Schedule) int { return strings.Compare(a.Name, b.Name) })
+}
+
+func TestNativeTagsAffectIdentity(t *testing.T) {
+	t.Parallel()
+	const input = `set address server ip-netmask 192.0.2.2
+set shared address server ip-netmask 192.0.2.10
+set shared address server tag red
+set rulebase security rules permit action allow
+set rulebase security rules permit tag [ "web team" lab ]
+set rulebase nat rules mapping source server
+set rulebase nat rules mapping tag [ "web team" lab ]
+set rulebase nat rules mapping group-tag service
+`
+	cfg, fw := compileSet(t, input)
+	if !slices.Equal(cfg.Declarations.Shared[0].Tags, []string{"red"}) || !slices.Equal(cfg.NATRules[0].Tags, []string{"lab", "web team"}) || cfg.NATRules[0].Group != "service" || !slices.Equal(cfg.Rules[0].Tags, cfg.NATRules[0].Tags) {
+		t.Fatal("metadata unavailable")
+	}
+	for _, line := range []string{"server tag red", "permit tag", "mapping tag", "mapping group-tag service"} {
+		_, changed := compileSet(t, strings.Replace(input, line, line+" changed", 1))
+		if fw.Fingerprint() == changed.Fingerprint() {
+			t.Fatalf("change to %q was ignored", line)
+		}
+	}
+	_, same := compileSet(t, strings.ReplaceAll(input, `[ "web team" lab ]`, `[ lab "web team" lab ]`))
+	if fw.Fingerprint() != same.Fingerprint() {
+		t.Fatal("equivalent tag sets changed fingerprint")
+	}
+	script, err := (paloalto.Renderer{}).Render(&design.Plan{Changes: []design.Change{design.AddNAT{Rule: cfg.NATRules[0]}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := compileSet(t, strings.Join(script.Commands, "\n"))
+	if !slices.Equal(cfg.NATRules[0].Tags, got.NATRules[0].Tags) || cfg.NATRules[0].Group != got.NATRules[0].Group {
+		t.Fatal("NAT tags lost on readback")
+	}
+}
+
+func TestUnrestorableRuleMetadata(t *testing.T) {
+	t.Parallel()
+	cfg, _ := compileSet(t, `set rulebase security rules lab action allow
+set rulebase security rules lab disabled yes
+set rulebase security rules lab description "first
+second"`)
+	if !cfg.Rules[0].HasUnrenderedAttributes() {
+		t.Fatal("unrestorable metadata lost")
+	}
+	p := &design.Plan{Changes: []design.Change{design.DeleteRule{Rule: cfg.Rules[0]}}}
+	if _, err := (paloalto.Renderer{}).Render(p); err == nil {
+		t.Fatal("metadata loss on cleanup was accepted")
+	}
 }

@@ -143,7 +143,7 @@ func suffix(rest string) string {
 func (s *serviceSide) explicit(input string, p traffic.Protocol, ports string) {
 	dstText, srcText, hasSrc := strings.Cut(ports, "<-")
 	dst, err := parsePorts(dstText)
-	src := traffic.AnyPort
+	src := traffic.AnyPort()
 	if hasSrc && err == nil {
 		src, err = traffic.ParsePortRange(srcText)
 	}

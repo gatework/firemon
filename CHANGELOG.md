@@ -4,6 +4,13 @@ All notable changes are documented here, following [Keep a Changelog](https://ke
 
 ## [Unreleased]
 
+## v0.30.0（2026-12-26）
+
+- 策略模型升级至 20。旧模型待执行计划必须重建并重新审批。在途执行用原版本核对回执，保留旧库和原始配置，从备份重新导入或采集。
+- 核查改进了多跳策略路由、地址转换、应用和时间条件的判定，复用同一核查时刻的设备 DNS 证据。保留 PAN-OS 共享对象和动态组信息，收紧清理与回退复核。
+- 新采集与缓存共用观测校验，区分文件时间和采集时间。错误字段、日志和退出码采用统一约定，阶段日志写入 stderr。
+- 查询、变更与工单复核 JSON 升至 v5，审计、健康和收敛升至 v3。查询增加 evaluation_mode，健康度无法评分时给出原因。参阅 [接口迁移](docs/cli-json-v2.md) 和 [Go 调用方迁移](docs/adr/0024-observation-and-operation-contracts.md)。
+
 ## v0.29.0（2026-12-26）
 
 - 最低构建版本统一为 Go 1.27.0，CI 使用 Go 1.27.x。预编译包仅提供 macOS arm64 和 Linux amd64。

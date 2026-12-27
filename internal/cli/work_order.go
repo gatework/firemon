@@ -38,6 +38,7 @@ type orderMember struct {
 	Cluster          string              `json:"cluster"`
 	Device           inventory.Device    `json:"device"`
 	TimeZone         string              `json:"timezone,omitempty"`
+	TimeZoneFallback bool                `json:"time_zone_fallback,omitempty"`
 	ServiceOverrides firemon.ServiceBook `json:"service_overrides,omitempty"`
 	Source           planfile.Source     `json:"source,omitzero"`
 	Vendor           firemon.Vendor      `json:"vendor"`
@@ -130,7 +131,7 @@ func (o *options) orderMember(cmd *cobra.Command, t fleetCluster, artifact strin
 	if len(t.Devices) == 0 || !t.Devices[0].Evaluated {
 		return orderMember{}, fmt.Errorf("%s 缺少已评估的物理成员", t.Name)
 	}
-	member := orderMember{Cluster: t.Name, Device: t.Devices[0], Vendor: t.Platform.Vendor, TimeZone: t.Firewall.Location().String(), ServiceOverrides: t.Platform.ServiceOverrides, Expected: evidence.Digest(t.Firewall.Fingerprint())}
+	member := orderMember{Cluster: t.Name, Device: t.Devices[0], Vendor: t.Platform.Vendor, TimeZone: t.Firewall.Location().String(), TimeZoneFallback: t.Firewall.TimeZoneFallback(), ServiceOverrides: t.Platform.ServiceOverrides, Expected: evidence.Digest(t.Firewall.Fingerprint())}
 	if artifact != "" {
 		doc, err := loadOrderPlan(cmd.Context(), artifact)
 		if err != nil {

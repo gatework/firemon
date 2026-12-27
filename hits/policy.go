@@ -101,7 +101,7 @@ func uniqueRules(policy []*firemon.SecurityRule) map[string]*firemon.SecurityRul
 func policyInputs(fw *firemon.Firewall) firemon.Config {
 	c := fw.Config()
 	return firemon.Config{
-		Vendor: c.Vendor, Semantics: c.Semantics, TimeZone: fw.Location().String(),
+		Vendor: c.Vendor, Semantics: c.Semantics, TimeZone: fw.Location().String(), TimeZoneFallback: c.TimeZoneFallback,
 		Addresses: c.Addresses, AddressGroups: c.AddressGroups, Services: c.Services, ServiceGroups: c.ServiceGroups,
 		Schedules: c.Schedules, RuleGroups: c.RuleGroups, Applications: c.Applications, ApplicationGroups: c.ApplicationGroups,
 	}

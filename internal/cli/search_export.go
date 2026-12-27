@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"time"
 
 	"os"
 	"path/filepath"
@@ -42,7 +43,9 @@ func orderSegment(cluster string, results []ticketResult) (*planfile.PartialOrde
 
 // publishSearch seals every member and builds the order in a private staging
 // directory before making any handoff visible. Publish the order last.
-func (o *options) publishSearch(cmd *cobra.Command, dir string, results []ticketResult, build func(*options, string) error) error {
+func (o *options) publishSearch(cmd *cobra.Command, dir string, results []ticketResult, build func(*options, string) error) (stageErr error) {
+	started := time.Now()
+	defer func() { o.stage(cmd.Context(), "publish", started, stageErr) }()
 	if _, err := os.Lstat(dir); errors.Is(err, os.ErrNotExist) {
 		// Only an empty newly created directory can be removed.
 		defer func() { _ = os.Remove(dir) }()

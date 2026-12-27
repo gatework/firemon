@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"errors"
+	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -57,7 +58,10 @@ func TestBatchDNSBudgetAcrossTickets(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var calls atomic.Int32
 		var d searchDNS
-		d.resolver.Lookup = func(ctx context.Context, _, host string) ([]netip.Addr, error) {
+		d.resolver.Lookup = func(ctx context.Context, family, host string) ([]netip.Addr, error) {
+			if family == "ip6" {
+				return nil, &net.DNSError{IsNotFound: true}
+			}
 			calls.Add(1)
 			if host == "ok.test" {
 				time.Sleep(2 * time.Second)
@@ -90,7 +94,10 @@ func TestSearchPartialDNSPreservesSuccessfulTargets(t *testing.T) {
 	cmd := &cobra.Command{}
 	cmd.SetContext(t.Context())
 	o := &options{}
-	o.dns.resolver.Lookup = func(_ context.Context, _, host string) ([]netip.Addr, error) {
+	o.dns.resolver.Lookup = func(_ context.Context, family, host string) ([]netip.Addr, error) {
+		if family == "ip6" {
+			return nil, &net.DNSError{IsNotFound: true}
+		}
 		if host == "ok.test" {
 			return []netip.Addr{netip.MustParseAddr("203.0.113.8")}, nil
 		}

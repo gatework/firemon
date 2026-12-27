@@ -31,7 +31,7 @@ func renderCleanup(ch design.Change) (do, undo []string, ok bool, err error) {
 		undo, err = renderService(c.Service)
 	case design.DeleteServiceGroup:
 		do = []string{"delete service-group " + name(c.Group.Name)}
-		undo = []string{"set service-group " + name(c.Group.Name) + " members " + bracket(c.Group.Members)}
+		undo = renderServiceGroup(c.Group)
 	case design.DeleteSchedule:
 		do = []string{"delete schedule " + name(c.Schedule.Name)}
 		undo, err = renderSchedule(c.Schedule)
@@ -45,7 +45,15 @@ func renderCleanup(ch design.Change) (do, undo []string, ok bool, err error) {
 	default:
 		ok = false
 	}
+	if err == nil && ok {
+		err = verifyRestoration(ch, do, undo)
+	}
 	return do, undo, ok, err
+}
+
+func renderServiceGroup(g firemon.ServiceGroup) []string {
+	p := "set service-group " + name(g.Name)
+	return append([]string{p + " members " + bracket(g.Members)}, describe(p, g.Description, g.Tags)...)
 }
 
 func renderAddressGroup(g firemon.AddressGroup) ([]string, error) {
@@ -53,9 +61,9 @@ func renderAddressGroup(g firemon.AddressGroup) ([]string, error) {
 	case len(g.Entries) > 0:
 		return nil, fmt.Errorf("paloalto: address group %q has inline entries", g.Name)
 	case g.Filter != "":
-		return append([]string{"set address-group " + name(g.Name) + " dynamic filter " + quoteFilter(g.Filter)}, describe("set address-group "+name(g.Name), g.Description)...), nil
+		return append([]string{"set address-group " + name(g.Name) + " dynamic filter " + quoteFilter(g.Filter)}, describe("set address-group "+name(g.Name), g.Description, g.Tags)...), nil
 	}
-	return append([]string{"set address-group " + name(g.Name) + " static " + bracket(g.Members)}, describe("set address-group "+name(g.Name), g.Description)...), nil
+	return append([]string{"set address-group " + name(g.Name) + " static " + bracket(g.Members)}, describe("set address-group "+name(g.Name), g.Description, g.Tags)...), nil
 }
 
 // quoteFilter quotes a dynamic group filter expression.
@@ -70,6 +78,17 @@ func quoteFilter(s string) string {
 // periods. PAN-OS end times are inclusive to the minute; a schedule mixes
 // no kinds, and weekly periods share one time list per day.
 func renderSchedule(s firemon.Schedule) ([]string, error) {
+	lines, err := renderPeriods(s)
+	if err != nil {
+		return nil, err
+	}
+	if len(lines) == 0 {
+		return nil, fmt.Errorf("paloalto: schedule %q has no restorable period", s.Name)
+	}
+	return append(lines, describe("set schedule "+name(s.Name), s.Description, s.Tags)...), nil
+}
+
+func renderPeriods(s firemon.Schedule) ([]string, error) {
 	if s.Unsupported != "" {
 		return nil, fmt.Errorf("paloalto: schedule %q has an unsupported period", s.Name)
 	}

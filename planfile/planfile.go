@@ -109,6 +109,9 @@ func (r *recipe) replay(ctx context.Context, m model, at time.Time) (*design.Pla
 	if err := r.Eligible(m); err != nil {
 		return nil, err
 	}
+	if r.Binding != nil && r.Binding.TimeZoneFallback != m.fw.TimeZoneFallback() {
+		return nil, fmt.Errorf("%w: device time zone evidence changed", ErrReview)
+	}
 	if len(r.Findings) != 0 {
 		now := func() time.Time { return r.Analyzed }
 		report, err := converge.AnalyzeContext(ctx, m.fw, converge.Options{Now: now})

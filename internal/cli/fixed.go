@@ -75,6 +75,7 @@ func (o *options) loadFixed(ctx context.Context) (workflow.Loaded, bootstrap.Pla
 func fixedEvidence(set *snapshot.Set, m snapshot.Member, loaded workflow.Loaded) readEvidence {
 	row := readEvidence{identity: m.Device, Device: m.Device.ID, Environment: set.Manifest.Environment, View: m.Device.Labels["view"], Source: cache.SourceStored, ModelFingerprint: loaded.Firewall.Fingerprint()}
 	row.Digest, row.RecordedAt, row.Cached = m.Digest, m.ObservedAt, true
+	row.TimeBasis = m.TimeBasis
 	row.HA = loaded.Evidence.HA
 	return row
 }

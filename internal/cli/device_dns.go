@@ -9,7 +9,6 @@ import (
 	"io"
 	"net/netip"
 	"strings"
-	"time"
 
 	"github.com/spf13/cobra"
 
@@ -26,7 +25,7 @@ import (
 )
 
 type evidenceConfigurationReader interface {
-	ReadWithEvidence(ctx context.Context, member device.Device, command string, interpret func(string, string) firemon.HARole, dns *netconnector.DNSCapture) (archive.Observation, firemon.HARole, time.Time, error)
+	ReadWithEvidence(ctx context.Context, member device.Device, command string, interpret func(string, string) firemon.HARole, withDNS bool) (archive.Observation, netconnector.SessionEvidence, error)
 }
 
 func (o *options) validateDeviceDNS(cmd *cobra.Command) error {
@@ -102,11 +101,11 @@ func (o *options) attachDeviceDNS(loaded *workflow.Loaded, p bootstrap.Platform,
 // The environment marker points to the cache captured with this precise
 // configuration observation. A later read of identical bytes is a new event.
 func (p *environmentPublication) restoreDeviceDNS(ctx context.Context, row *readEvidence, loaded *workflow.Loaded) error {
-	marker, err := p.read(ctx)
+	marker, err := p.Read(ctx)
 	if err != nil || marker.DNS == "" || marker.Digest != row.Digest || !marker.At.Equal(row.RecordedAt) {
 		return err
 	}
-	data, _, err := disk.ReadFile(ctx, p.path()+".dns", 16<<20)
+	data, _, err := disk.ReadFile(ctx, p.Path()+".dns", 16<<20)
 	if err != nil {
 		return fmt.Errorf("读取已存设备 DNS: %w", err)
 	}
@@ -118,7 +117,7 @@ func (p *environmentPublication) restoreDeviceDNS(ctx context.Context, row *read
 		row.DNSIssue = "different_policy_view"
 		return nil
 	}
-	loaded.DeviceDNS, err = cache.Bind(p.member.Mgmt, loaded.Firewall)
+	loaded.DeviceDNS, err = cache.Bind(p.Member().Mgmt, loaded.Firewall)
 	if err != nil {
 		return fmt.Errorf("设备 DNS 证据与成员不匹配: %w", err)
 	}

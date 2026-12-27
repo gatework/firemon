@@ -103,6 +103,7 @@ func (s *SnapshotSet) restoreMember(ctx context.Context, st *store.Store, raw *s
 		if ref.DeviceID != row.Device.ID {
 			return snapshot.ErrCorrupt
 		}
+		m.HAIssue, m.DNSIssue = ref.HAIssue, ref.DNSIssue
 		m.Topology = ref.Topology
 		m.TopologyDeclared = ref.TopologyDeclared
 		if ref.HA.Valid() && row.Status == "available" && row.TimeBasis == "observation" && !ref.HA.ObservedAt.Before(row.ObservedAt) {
@@ -142,7 +143,7 @@ func (s *SnapshotSet) restoreMember(ctx context.Context, st *store.Store, raw *s
 // The historical model cannot be replayed by this version. Rebuild the
 // device from its raw bytes and archived parser inputs for current analysis.
 func rebuildMember(ctx context.Context, st *store.Store, m *Member, ref modelRef) (modelRef, error) {
-	target := Target{Device: m.Device, Topology: m.Topology, TimeZone: ref.TimeZone, Services: ref.Services}
+	target := Target{Device: m.Device, Topology: m.Topology, TimeZone: ref.TimeZone, PreferDeviceTimeZone: ref.TimeZoneFallback, Services: ref.Services}
 	digest := ref.Digest
 	if digest == "" && len(ref.Views) > 0 {
 		// All views were parsed with the same per-device service book.
@@ -221,7 +222,7 @@ func restoreModel(ctx context.Context, st *store.Store, m *Member, ref modelRef,
 	if err != nil {
 		return nil, err
 	}
-	if cfg.Vendor != v || cfg.TimeZone != ref.TimeZone {
+	if cfg.Vendor != v || cfg.TimeZone != ref.TimeZone || cfg.TimeZoneFallback != ref.TimeZoneFallback {
 		return nil, snapshot.ErrCorrupt
 	}
 	if !m.Platform.Vendor.Valid() {

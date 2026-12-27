@@ -57,6 +57,17 @@ func (e *search) policyRoute(ctx context.Context, pc natPiece, in hop) []routed 
 	return fold(append(done, work...))
 }
 
+// sameForwarding compares the actual decision independently of its policy
+// label. Each fold works on descendants of one NAT piece. Restricting that
+// piece changes packet coordinates but preserves the translation evidence.
+func sameForwarding(a, b routed) bool {
+	return a.out != nil && b.out != nil && a.action == b.action && a.natExit == b.natExit &&
+		a.out.vr == b.out.vr && a.out.iface == b.out.iface && a.out.zone == b.out.zone && a.out.nextHop == b.out.nextHop &&
+		a.piece.dstHit == b.piece.dstHit && a.piece.srcHit == b.piece.srcHit && a.piece.exempt == b.piece.exempt &&
+		a.piece.mapped == b.piece.mapped && a.piece.uncertainDestination == b.piece.uncertainDestination &&
+		slices.Equal(a.piece.uncertain, b.piece.uncertain) && slices.Equal(a.piece.skipped, b.piece.skipped)
+}
+
 // fold removes conditions that do not matter: where both branches of an
 // undecidable entry reach the same egress, the traffic takes it whether or
 // not the entry matches.
@@ -69,7 +80,7 @@ func fold(parts []routed) []routed {
 		}
 		for j := range parts {
 			b := parts[j]
-			if j == i || b.out == nil || b.out.iface != a.out.iface || b.out.zone != a.out.zone || b.out.nextHop != a.out.nextHop || len(b.conditions) != n ||
+			if j == i || len(b.conditions) != n || !sameForwarding(a, b) ||
 				!slices.Equal(b.conditions[:n-1], a.conditions[:n-1]) || b.conditions[n-1] != (Condition{PolicyRoute: a.conditions[n-1].PolicyRoute}) {
 				continue
 			}

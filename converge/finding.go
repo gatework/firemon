@@ -215,14 +215,16 @@ type Merge struct {
 type Finding struct {
 	// ID identifies the finding for selection, stable for one
 	// configuration: category and subject.
-	ID       string              `json:"id"`
-	Category Category            `json:"category"`
-	Tier     Tier                `json:"tier"`
-	Evidence Evidence            `json:"evidence"`
-	Rules    []string            `json:"rules,omitempty"`
-	Objects  []firemon.ObjectRef `json:"objects,omitempty"`
-	By       []string            `json:"by,omitempty"`
-	Reasons  []Reason            `json:"reasons,omitempty"`
-	Merge    *Merge              `json:"merge,omitempty"`
-	Detail   string              `json:"detail,omitempty"`
+	ID       string   `json:"id"`
+	Category Category `json:"category"`
+	Tier     Tier     `json:"tier"`
+	Evidence Evidence `json:"evidence"`
+	Rules    []string `json:"rules,omitempty"`
+	// RuleNumber identifies a single-rule finding when IDs repeat.
+	RuleNumber int                 `json:"rule_number,omitempty"`
+	Objects    []firemon.ObjectRef `json:"objects,omitempty"`
+	By         []string            `json:"by,omitempty"`
+	Reasons    []Reason            `json:"reasons,omitempty"`
+	Merge      *Merge              `json:"merge,omitempty"`
+	Detail     string              `json:"detail,omitempty"`
 }

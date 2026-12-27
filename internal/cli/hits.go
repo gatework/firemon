@@ -109,6 +109,8 @@ func (o *options) saveHits(cmd *cobra.Command, name, file string, verbose bool) 
 		baseline.Fingerprint = loaded.Firewall.Fingerprint()
 		baseline.ServiceBook = p.Services
 		baseline.TimeZone = loaded.Config.Location.String()
+		baseline.TimeZoneFallback = loaded.Config.TimeZoneFallback
+		baseline.VirtualSystem = loaded.Config.VirtualSystem
 	}
 	var snap hits.Snapshot
 	if file == "" {
@@ -232,11 +234,16 @@ func (o *options) collectHits(cmd *cobra.Command, baseline filestore.Snapshot) (
 	if _, err := filestore.BindHost(baseline.Host, o.device.host); err != nil {
 		return hits.Snapshot{}, err
 	}
-	p, err := o.hitPlatform(baseline)
+	reader := *o
+	if baseline.TimeZone != "" {
+		reader.timezone, reader.timezoneDefault = baseline.TimeZone, baseline.TimeZoneFallback
+		reader.book = ""
+	}
+	p, err := reader.hitPlatform(baseline)
 	if err != nil {
 		return hits.Snapshot{}, err
 	}
-	client, err := o.deviceClient(p, o.effectiveZone(baseline.TimeZone))
+	client, err := reader.deviceClient(p, reader.effectiveZone(baseline.TimeZone))
 	if err != nil {
 		return hits.Snapshot{}, err
 	}
@@ -258,10 +265,7 @@ func (o *options) hitPlatform(baseline filestore.Snapshot) (bootstrap.Platform, 
 	}
 	book := baseline.ServiceBook
 	if o.book != "" {
-		book, err = o.serviceBook()
-		if err != nil {
-			return bootstrap.Platform{}, err
-		}
+		book = o.bookInput
 	}
 	return platformFor(v, o.effectiveZone(baseline.TimeZone), book)
 }

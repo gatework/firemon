@@ -21,17 +21,21 @@ type addressSide struct {
 // destination side only.
 func parseAddresses(text string, field Field) addressSide {
 	side := addressSide{field: field}
-	tokens := fields(text)
-	for i := 0; i < len(tokens); i++ {
-		tok := tokens[i]
-		// "10.0.0.0 255.255.255.0": an address followed by a dotted mask.
-		if i+1 < len(tokens) && isIPv4(tok) && isMask(tokens[i+1]) {
-			n, _ := maskLength(tokens[i+1])
-			side.add(tok+" "+tokens[i+1], tok+"/"+strconv.Itoa(n), CodeMask)
-			i++
-			continue
+	// Preserve list boundaries. A mask belongs only to the preceding
+	// address within one item, never to the previous CSV/list entry.
+	for item := range strings.FieldsFuncSeq(text, listSeparator) {
+		tokens := strings.Fields(item)
+		for i := 0; i < len(tokens); i++ {
+			tok := tokens[i]
+			if i+1 < len(tokens) && isIPv4(tok) {
+				if n, ok := traffic.IPv4MaskBits(tokens[i+1]); ok {
+					side.add(tok+" "+tokens[i+1], tok+"/"+strconv.Itoa(n), CodeMask)
+					i++
+					continue
+				}
+			}
+			side.item(tok)
 		}
-		side.item(tok)
 	}
 	return side
 }
@@ -93,8 +97,7 @@ func (s *addressSide) merge(input string, set traffic.AddressSet, code Code) {
 
 func (s *addressSide) prefixItem(tok string) {
 	addr, bits, _ := strings.Cut(tok, "/")
-	if isMask(bits) { // "10.0.0.0/255.255.255.0"
-		n, _ := maskLength(bits)
+	if n, ok := traffic.IPv4MaskBits(bits); ok && isIPv4(addr) { // "10.0.0.0/255.255.255.0"
 		bits = strconv.Itoa(n)
 	}
 	p, err := netip.ParsePrefix(addr + "/" + bits)
@@ -158,27 +161,6 @@ func isAddr(s string) bool {
 func isIPv4(s string) bool {
 	a, err := netip.ParseAddr(s)
 	return err == nil && a.Is4()
-}
-
-func isMask(s string) bool {
-	_, ok := maskLength(s)
-	return ok
-}
-
-// maskLength converts a contiguous dotted IPv4 mask to a prefix length.
-func maskLength(s string) (int, bool) {
-	a, err := netip.ParseAddr(s)
-	if err != nil || !a.Is4() {
-		return 0, false
-	}
-	b := a.As4()
-	v := uint32(b[0])<<24 | uint32(b[1])<<16 | uint32(b[2])<<8 | uint32(b[3])
-	n := 0
-	for v&0x80000000 != 0 {
-		n++
-		v <<= 1
-	}
-	return n, v == 0
 }
 
 // looksLikeDomain accepts host names and wildcard domains with at least one

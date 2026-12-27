@@ -163,7 +163,7 @@ func TestArtifactOperations(t *testing.T) {
 	if out := call("objects", map[string]any{"device-config": "edge.conf", "vendor": "hillstone", "kind": "service"}); out["status"] != "ok" || out["schema"] != "firemon.objects.v2" {
 		t.Fatal(out)
 	}
-	for operation, schema := range map[string]string{"search.plan": "firemon.search.v4", "change.show_file": "firemon.change.show.v4"} {
+	for operation, schema := range map[string]string{"search.plan": "firemon.search.v5", "change.show_file": "firemon.change.show.v5"} {
 		if out := call(operation, nil); out["status"] != "invalid" || out["schema"] != schema {
 			t.Errorf("%s: %v", operation, out)
 		}
@@ -205,7 +205,7 @@ func TestArtifactOperations(t *testing.T) {
 		}
 	}
 	page := find(t, catalog, "change.apply")
-	if page.Effect != "operator_cli" || !slices.Equal(page.Route, []string{"firemon", "change", "--apply", "PLAN_DIGEST", "--confirm", "PLAN_DIGEST"}) {
+	if page.Effect != "operator_cli" || !slices.Equal(page.Route, []string{"firemon", "change", "--apply", "PLAN_DIGEST", "--confirm", "CONFIRM_DIGEST"}) {
 		t.Fatal(page)
 	}
 	if err = os.Symlink(filepath.Join(dir, ".."), filepath.Join(dir, "escape")); err != nil {

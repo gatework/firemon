@@ -1,5 +1,5 @@
 # firemon import boundaries (STANDARD.md ARC-1), enforced by archcheck in `make check`.
-# Direction: cmd -> internal/cli -> internal/bootstrap -> internal/workflow
+# Direction: cmd and operator -> internal/cli -> internal/workflow -> internal/bootstrap
 #            -> deploy/design/query -> firemon -> traffic; vendors and adapter point inward.
 declared:
   - ./operator
@@ -108,9 +108,24 @@ rules:
     packages: [./vendors/...]
     only_local: [., ./traffic, ./design, ./hits]
 
-  - name: vendors do not depend on each other
-    packages: [./vendors/hillstone]
-    deny: [./vendors/paloalto]
+  - name: the operator projects native commands
+    packages: [./operator]
+    only_local: [./internal/cli]
+
+  - name: bootstrap wires platform and storage
+    packages: [./internal/bootstrap]
+    only_local: [., ./adapter/filestore, ./adapter/netconnector, ./deploy, ./migrate, ./platform, ./vendors/paloalto]
+
+  - name: workflows own use cases without presentation
+    packages: [./internal/workflow]
+    only_local: [., ./access, ./adapter/aliyun, ./adapter/filestore, ./deploy, ./design, ./internal/bootstrap,
+                 ./inventory, ./planfile, ./query, ./traffic, ./vendors/aliyuncloudfw]
+
+  - name: presentation consumes workflows and domain services
+    packages: [./internal/cli]
+    only_local: [., ./access, ./adapter/..., ./audit, ./catalog, ./configuration, ./converge, ./deploy, ./design,
+                 ./health, ./hits, ./intake, ./internal/bootstrap, ./internal/workflow, ./inventory, ./migrate,
+                 ./planfile, ./platform, ./query, ./traffic, ./vendors/aliyuncloudfw]
 
   - name: the platform bundles the vendors for callers, the CLI and backends alike
     packages: [./platform]

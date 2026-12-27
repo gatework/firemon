@@ -28,7 +28,7 @@ func (o *options) openFirewallFleet(ctx context.Context, useTopology, primaryOnl
 		return nil, nil, err
 	}
 	devices := configs.Inventory().All()
-	entries, err := o.fleetTopology(devices, useTopology, primaryOnly)
+	entries, err := o.fleetTopology(ctx, devices, useTopology, primaryOnly)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -68,11 +68,11 @@ func (o *options) openFirewallFleet(ctx context.Context, useTopology, primaryOnl
 	return configs, targets, nil
 }
 
-func (o *options) fleetTopology(devices []device.Device, useTopology, primaryOnly bool) ([]yamlfile.Firewall, error) {
+func (o *options) fleetTopology(ctx context.Context, devices []device.Device, useTopology, primaryOnly bool) ([]yamlfile.Firewall, error) {
 	if !useTopology && !primaryOnly {
 		return nil, nil
 	}
-	entries, err := o.topologyEntries()
+	entries, err := o.topologyEntries(ctx)
 	if err != nil || len(entries) == 0 || !primaryOnly || o.read.Live {
 		return entries, err
 	}
@@ -203,8 +203,8 @@ func (o *options) policyMembers(entries []yamlfile.Firewall, devices []device.De
 }
 
 // checkPolicyTarget rejects a direct request addressed to a declared standby.
-func (o *options) checkPolicyTarget(target memberIdentity) error {
-	entries, err := o.topologyEntries()
+func (o *options) checkPolicyTarget(ctx context.Context, target memberIdentity) error {
+	entries, err := o.topologyEntries(ctx)
 	if err != nil || len(entries) == 0 {
 		return err
 	}

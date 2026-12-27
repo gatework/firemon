@@ -147,7 +147,7 @@ func (o *options) portableBinding(cmd *cobra.Command, doc *planfile.Document) (p
 	if b, ok := doc.Source(); ok {
 		return b, nil
 	}
-	b := planfile.Binding{Target: doc.Target(), TimeZone: cmp.Or(o.timezone, "UTC"), SSHPort: cmp.Or(o.device.port, 22)}
+	b := planfile.Binding{Target: doc.Target(), TimeZone: cmp.Or(o.timezone, "UTC"), TimeZoneFallback: o.timezoneDefault, SSHPort: cmp.Or(o.device.port, 22)}
 	layout := o.deps.layout()
 	profile, err := layout.ReadEnvironment(cmd.Context(), o.environmentName, "")
 	if err != nil || profile == nil {
@@ -251,19 +251,26 @@ func (o *options) issuePlan(cmd *cobra.Command, in intentFlags, root, path strin
 func (o *options) reportDecision(cmd *cobra.Command, plan *design.Plan, fw *firemon.Firewall, verbosity int) error {
 	var err error
 	if o.json {
-		err = o.writeReadResult(cmd, plan)
+		err = o.writeReadResult(cmd, struct {
+			*design.Plan
+			EvaluationMode string `json:"evaluation_mode"`
+		}{plan, evaluationMode(plan.Intent.Strict)})
 	} else {
 		out := &printer{w: cmd.OutOrStdout()}
 		printProposal(out, plan, fw, verbosity)
 		err = out.err
 	}
-	if plan.Status != design.StatusNoChange || !plan.Verified || len(plan.Unknown) != 0 || len(plan.Conflicts) != 0 {
-		return errors.Join(errUndecided, err)
+	if err != nil {
+		return err
 	}
-	return err
+	if plan.Status != design.StatusNoChange || !plan.Verified || len(plan.Unknown) != 0 || len(plan.Conflicts) != 0 {
+		return errUndecided
+	}
+	return nil
 }
 
 func (o *options) bindSource(cmd *cobra.Command, b *planfile.Binding, fw *firemon.Firewall, platform bootstrap.Platform) error {
+	b.TimeZoneFallback = fw.TimeZoneFallback()
 	b.TimeZone, b.ServiceOverrides, b.SSHPort = fw.Location().String(), platform.ServiceOverrides, cmp.Or(o.device.port, 22)
 	if b.Environment != "" {
 		layout := o.deps.layout()

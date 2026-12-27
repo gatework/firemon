@@ -3,6 +3,7 @@ package access_test
 import (
 	"net/netip"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -249,6 +250,51 @@ func TestBuild_CandidatesRankSafeExtensionsFirst(t *testing.T) {
 	for _, c := range f.Candidates[1:] {
 		if c.Extendable {
 			t.Errorf("candidate %s should carry a reason: %+v", c.RuleID, c)
+		}
+	}
+}
+
+func TestApplicationPremisesKeepMemberAndServiceProvenance(t *testing.T) {
+	t.Parallel()
+	deny := rule("limited", firemon.ActionDeny, "", "", "", "")
+	deny.Conditions = []firemon.Condition{firemon.ApplicationCondition("different")}
+	cfg := site(deny, rule("rest", firemon.ActionPermit, "", "", "", "")).Config()
+	entry := func(port uint16) []firemon.ServiceEntry {
+		return []firemon.ServiceEntry{firemon.PortEntry(traffic.ProtocolTCP, traffic.Port(port))}
+	}
+	var trace inventory.Trace
+	fws := make(map[string]*firemon.Firewall)
+	for _, member := range []string{"edge", "core"} {
+		cfg.Applications = firemon.ServiceBook{member + "-shell": entry(22), member + "-tls": entry(443)}
+		fw, err := firemon.Compile(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fws[member] = fw
+		service, err := traffic.ParseServiceSet("tcp/22,tcp/443,tcp/9999")
+		if err != nil {
+			t.Fatal(err)
+		}
+		q := query.Request{Src: traffic.NewAddressSet(prefix("10.1.0.9/32")), Dst: traffic.NewAddressSet(prefix("192.0.2.10/32")),
+			Service: service}
+		res, err := query.New(fw, query.Options{}).Query(q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		trace.Crossings = append(trace.Crossings, inventory.Crossing{Cluster: member, Firewall: member + "-active", Paths: res.Paths})
+	}
+	report := access.Build(nil, trace, fws, nil)
+	if len(report.Premises) != 6 {
+		t.Fatalf("expected separate port families and unidentified traffic on each firewall, got %+v", report.Premises)
+	}
+	for _, p := range report.Premises {
+		want := map[string]string{"tcp/22": "-SHELL", "tcp/443": "-TLS", "tcp/9999": ""}
+		suffix, ok := want[p.Service]
+		if !ok || p.Member != p.Cluster+"-active" || fws[p.Cluster] == nil || p.AppUnidentified != (suffix == "") {
+			t.Fatalf("incorrect provenance: %+v", p)
+		}
+		if suffix == "" && len(p.Applications) != 0 || suffix != "" && !slices.Equal(p.Applications, []string{strings.ToUpper(p.Cluster) + suffix}) {
+			t.Fatalf("wrong family: %+v", p)
 		}
 	}
 }

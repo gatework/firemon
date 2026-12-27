@@ -28,6 +28,7 @@ func OperationsForEnvironment(environment, artifactRoot string) []op.Operation {
 
 type task struct {
 	path, action, effect, flags, files, required, description string
+	permission, scope                                         string
 	fixed                                                     []string
 }
 
@@ -38,44 +39,44 @@ func tasks() []task {
 	const query = "src dst service application from-zone to-zone virtual-router strict at user url-category flow-page require-explicit "
 	const design = "description egress name nat nat-ip nat-port no-log schedule "
 	return []task{
-		{path: "search", effect: "read", flags: selectors + query, files: sources + " file device-dns-file", fixed: []string{"--no-design"}, description: "离线核查访问、规则和路径。提供源、目的、服务，或 CSV 工单 file。"},
-		{path: "search", action: "plan", effect: "plan", flags: selectors + query + design + "until", files: sources + " file device-dns-file", fixed: []string{"--offline"}, description: "设计单条访问或批量 CSV 工单，可导出已验证的变更及整单文件。"},
-		{path: "search", action: "live", effect: "collect", flags: "src dst service application from-zone to-zone virtual-router strict user url-category cloud-target require-explicit resolve device-dns", fixed: []string{"--live", "--no-design"}, required: "src dst service", description: "在所选环境中在线核查访问，支持实时解析域名。"},
-		{path: "objects", effect: "read", flags: deviceScope + "kind name address service vsys offset limit", files: "device-config predefined-service topology", fixed: []string{"--offline"}},
-		{path: "parse", effect: "read", flags: selectors + "dump", files: sources},
-		{path: "zones.suggest", effect: "read", flags: deviceScope, files: sources},
-		{path: "converge", effect: "read", flags: selectors + "cluster min-window", files: sources + " hits hits-dir"},
-		{path: "converge.plan", effect: "plan", flags: deviceScope + "finding cluster min-window", files: sources + " hits hits-dir", fixed: []string{"--offline"}},
-		{path: "hits.collect", effect: "collect", flags: "vendor timezone cloud-target ", files: "predefined-service"},
-		{path: "hits.collect", action: "cached", effect: "read", flags: "vendor timezone cloud-target ", files: "predefined-service cloud-snapshot", description: "查看所选环境已归档的策略计数。"},
-		{path: "cache.status", effect: "read", flags: "vendor"},
-		{path: "cache.import", effect: "collect", flags: "cloud-target vendor", files: "file topology", required: "file"},
-		{path: "cache.import", action: "preview", effect: "read", flags: "cloud-target vendor", files: "file topology", required: "file", fixed: []string{"--dry-run"}, description: "预览所选清单的备份或云观测导入结果。"},
-		{path: "nat", effect: "read", flags: selectors + "ip src dst service virtual-router", files: sources},
-		{path: "usage", effect: "read", flags: deviceScope + "addr include-any", files: sources},
-		{path: "audit", effect: "read", flags: selectors, files: sources},
-		{path: "health", effect: "read", flags: deviceScope + "cluster", files: sources},
-		{path: "hits.show", effect: "read", flags: "name", files: "hits-dir", required: "name"},
-		{path: "hits.import", effect: "collect", flags: deviceScope + "name", files: "file predefined-service", required: "file name"},
-		{path: "predefined-service", effect: "read", flags: deviceScope, files: sources},
-		{path: "collect", effect: "collect", flags: "parallel cloud-target vendor timezone device-dns", files: "predefined-service"},
-		{path: "block", effect: "plan", flags: selectors + "src dst service description name no-log", files: sources, fixed: []string{"--offline"}},
-		{path: "migrate", effect: "plan", flags: deviceScope + "to", files: sources + " mapping", required: "to", fixed: []string{"--offline"}},
-		{path: "migrate", action: "template", effect: "plan", flags: deviceScope + "to", files: sources, required: "to", fixed: []string{"--offline"}, description: "从源配置生成目标厂商迁移映射模板。"},
-		{path: "order.verify", effect: "read", flags: "timezone snapshot", files: "file predefined-service", required: "file"},
-		{path: "change", action: "plan", effect: "plan", flags: selectors + "src dst service application from-zone to-zone virtual-router require-explicit " + design, files: "plan-file cloud-snapshot predefined-service", fixed: []string{"--offline"}},
-		{path: "change", action: "show", effect: "read"},
-		{path: "change", action: "show_file", effect: "read", files: "file", required: "file", description: "离线审阅已导出的单设备审批文件或云方案。"},
-		{path: "change", action: "apply", effect: "operator_cli", description: "由运维人员核对计划摘要并执行已审批的设备或云变更。"},
-		{path: "change", action: "verify", effect: "verify", description: "用原执行回执回读复核所选环境的设备或云目标。"},
-		{path: "change", action: "cloud_review", effect: "plan", files: "plan-file reviewed-script", required: "plan-file reviewed-script", fixed: []string{"--plan", "--offline"}, description: "按原云方案约束离线复核已编辑脚本并生成新摘要。"},
-		{path: "change", action: "cloud_rollback", effect: "plan", flags: "rollback-of", required: "rollback-of", fixed: []string{"--plan", "--offline"}, description: "依据已执行的云方案摘要编制回退方案。"},
-		{path: "settings.show", effect: "read"},
-		{path: "settings.validate", effect: "read", files: "file"},
-		{path: "settings.import", effect: "operator_cli", description: "通过 CLI 安装或替换用户默认设置。"},
-		{path: "settings.import", action: "preview", effect: "read", files: "file", required: "file", fixed: []string{"--dry-run"}, description: "预览将工件中的设置安装为默认设置。"},
-		{path: "snapshot.list", effect: "read", flags: "cloud-target vendor", files: "topology"},
-		{path: "snapshot.show", effect: "read", flags: "cloud-target vendor", files: "topology"},
+		{path: "search", effect: "read", permission: "read", scope: "environment", flags: selectors + query, files: sources + " file device-dns-file", fixed: []string{"--no-design"}, description: "离线核查访问、规则和路径。提供源、目的、服务，或 CSV 工单 file。"},
+		{path: "search", action: "plan", effect: "plan", permission: "plan", scope: "environment", flags: selectors + query + design + "until", files: sources + " file device-dns-file", fixed: []string{"--offline"}, description: "设计单条访问或批量 CSV 工单，可导出已验证的变更及整单文件。"},
+		{path: "search", action: "live", effect: "collect", permission: "collect", scope: "environment", flags: "src dst service application from-zone to-zone virtual-router strict user url-category cloud-target require-explicit resolve device-dns", fixed: []string{"--live", "--no-design"}, required: "src dst service", description: "在所选环境中在线核查访问，支持实时解析域名。"},
+		{path: "objects", effect: "read", permission: "sensitive_read", scope: "environment", flags: deviceScope + "kind name address service vsys offset limit", files: "device-config predefined-service topology", fixed: []string{"--offline"}},
+		{path: "parse", effect: "read", permission: "sensitive_read", scope: "environment", flags: selectors + "dump", files: sources},
+		{path: "zones.suggest", effect: "read", permission: "read", scope: "environment", flags: deviceScope, files: sources},
+		{path: "converge", effect: "read", permission: "read", scope: "environment", flags: selectors + "cluster min-window", files: sources + " hits hits-dir"},
+		{path: "converge.plan", effect: "plan", permission: "plan", scope: "environment", flags: deviceScope + "finding cluster min-window", files: sources + " hits hits-dir", fixed: []string{"--offline"}},
+		{path: "hits.collect", effect: "collect", permission: "collect", scope: "environment", flags: "vendor timezone cloud-target ", files: "predefined-service"},
+		{path: "hits.collect", action: "cached", effect: "read", permission: "read", scope: "environment", flags: "vendor timezone cloud-target ", files: "predefined-service cloud-snapshot", description: "查看所选环境已归档的策略计数。"},
+		{path: "cache.status", effect: "read", permission: "read", scope: "environment", flags: "vendor"},
+		{path: "cache.import", effect: "collect", permission: "collect", scope: "environment", flags: "cloud-target vendor", files: "file topology", required: "file"},
+		{path: "cache.import", action: "preview", effect: "read", permission: "sensitive_read", scope: "environment", flags: "cloud-target vendor", files: "file topology", required: "file", fixed: []string{"--dry-run"}, description: "预览所选清单的备份或云观测导入结果。"},
+		{path: "nat", effect: "read", permission: "read", scope: "environment", flags: selectors + "ip src dst service virtual-router", files: sources},
+		{path: "usage", effect: "read", permission: "read", scope: "environment", flags: deviceScope + "addr include-any", files: sources},
+		{path: "audit", effect: "read", permission: "read", scope: "environment", flags: selectors, files: sources},
+		{path: "health", effect: "read", permission: "read", scope: "environment", flags: deviceScope + "cluster", files: sources},
+		{path: "hits.show", effect: "read", permission: "read", scope: "environment", flags: "name", files: "hits-dir", required: "name"},
+		{path: "hits.import", effect: "collect", permission: "collect", scope: "environment", flags: deviceScope + "name", files: "file predefined-service", required: "file name"},
+		{path: "predefined-service", effect: "read", permission: "read", scope: "environment", flags: deviceScope, files: sources},
+		{path: "collect", effect: "collect", permission: "collect", scope: "environment", flags: "parallel cloud-target vendor timezone device-dns", files: "predefined-service"},
+		{path: "block", effect: "plan", permission: "plan", scope: "environment", flags: selectors + "src dst service description name no-log", files: sources, fixed: []string{"--offline"}},
+		{path: "migrate", effect: "plan", permission: "plan", scope: "environment", flags: deviceScope + "to", files: sources + " mapping", required: "to", fixed: []string{"--offline"}},
+		{path: "migrate", action: "template", effect: "plan", permission: "plan+save", scope: "environment", flags: deviceScope + "to", files: sources, required: "to", fixed: []string{"--offline"}, description: "从源配置生成目标厂商迁移映射模板。"},
+		{path: "order.verify", effect: "read", permission: "sensitive_read", scope: "environment", flags: "timezone snapshot", files: "file predefined-service", required: "file"},
+		{path: "change", action: "plan", effect: "plan", permission: "plan", scope: "environment", flags: selectors + "src dst service application from-zone to-zone virtual-router require-explicit strict " + design, files: "plan-file cloud-snapshot predefined-service", fixed: []string{"--offline"}},
+		{path: "change", action: "show", effect: "read", permission: "sensitive_read", scope: "environment"},
+		{path: "change", action: "show_file", effect: "read", permission: "sensitive_read", scope: "environment", files: "file", required: "file", description: "离线审阅已导出的单设备审批文件或云方案。"},
+		{path: "change", action: "apply", effect: "operator_cli", permission: "operator_cli", scope: "environment", description: "由运维人员核对计划摘要并执行已审批的设备或云变更。"},
+		{path: "change", action: "verify", effect: "verify", permission: "verify", scope: "receipt", description: "用原执行回执回读复核所选环境的设备或云目标。"},
+		{path: "change", action: "cloud_review", effect: "plan", permission: "plan", scope: "environment", files: "plan-file reviewed-script", required: "plan-file reviewed-script", fixed: []string{"--plan", "--offline"}, description: "按原云方案约束离线复核已编辑脚本并生成新摘要。"},
+		{path: "change", action: "cloud_rollback", effect: "plan", permission: "plan", scope: "environment", flags: "rollback-of", required: "rollback-of", fixed: []string{"--plan", "--offline"}, description: "依据已执行的云方案摘要编制回退方案。"},
+		{path: "settings.show", effect: "read", permission: "sensitive_read", scope: "environment"},
+		{path: "settings.validate", effect: "read", permission: "sensitive_read", scope: "environment", files: "file"},
+		{path: "settings.import", effect: "operator_cli", permission: "operator_cli", scope: "environment", description: "通过 CLI 安装或替换用户默认设置。"},
+		{path: "settings.import", action: "preview", effect: "read", permission: "sensitive_read", scope: "environment", files: "file", required: "file", fixed: []string{"--dry-run"}, description: "预览将工件中的设置安装为默认设置。"},
+		{path: "snapshot.list", effect: "read", permission: "read", scope: "environment", flags: "cloud-target vendor", files: "topology"},
+		{path: "snapshot.show", effect: "read", permission: "sensitive_read", scope: "environment", flags: "cloud-target vendor", files: "topology"},
 	}
 }
 
@@ -89,6 +90,7 @@ type invocationKey struct{}
 func catalog(s scope) []op.Operation {
 	root := domain.OperatorCommands()
 	var routes []op.Route
+	var grants []op.AccessGroup
 	definitions := map[string]task{}
 	for _, t := range tasks() {
 		route := op.Route{Path: t.path, Action: t.action, Effect: t.effect, Flags: t.flags, Fixed: t.fixed}
@@ -110,6 +112,7 @@ func catalog(s scope) []op.Operation {
 			id += "." + t.action
 		}
 		definitions[id] = t
+		grants = append(grants, op.AccessGroup{Effect: t.effect, Permission: t.permission, Scope: t.scope, Names: strings.TrimPrefix(id, "firemon.")})
 	}
 	ops := op.Catalog(root, func(ctx context.Context, args []string, out, errOut io.Writer) int {
 		call, ok := ctx.Value(invocationKey{}).(*invocation)
@@ -125,6 +128,9 @@ func catalog(s scope) []op.Operation {
 			configure(&ops[i], t, cmd, s)
 		}
 		schema := operationSchema(ops[i].ID, t)
+		if t.effect != "operator_cli" {
+			ops[i].OutputSchema = outputSchema(t, schema)
+		}
 		invoke := ops[i].Invoke
 		ops[i].Invoke = func(ctx context.Context, args map[string]any) (map[string]any, error) {
 			doc, err := invoke(ctx, args)
@@ -135,7 +141,7 @@ func catalog(s scope) []op.Operation {
 		}
 	}
 	if s.bound {
-		return managedAccess(ops)
+		return op.DeclareAccess(ops, grants)
 	}
 	return ops
 }
@@ -165,7 +171,7 @@ func configure(item *op.Operation, t task, cmd *cobra.Command, s scope) {
 	}
 	fields, _ := item.InputSchema["properties"].(map[string]any)
 	if t.effect == "operator_cli" {
-		handoff(item, t, fields)
+		handoff(item, t, fields, s)
 		return
 	}
 	if s.bound {
@@ -204,19 +210,26 @@ func configure(item *op.Operation, t task, cmd *cobra.Command, s scope) {
 	}
 }
 
-func handoff(item *op.Operation, t task, fields map[string]any) {
+func handoff(item *op.Operation, t task, fields map[string]any, s scope) {
 	switch t.path {
 	case "change":
 		fields["reference"] = map[string]any{"type": "string", "pattern": "^[a-f0-9]{64}$", "x-gatework-cli-placeholder": "PLAN_DIGEST", "description": "已审阅的完整方案摘要"}
-		item.Route = []string{"firemon", "change", "--apply", "PLAN_DIGEST", "--confirm", "PLAN_DIGEST"}
-		item.Usage = "当前 CLI：firemon change --apply PLAN_DIGEST --confirm PLAN_DIGEST；v0.16.1：firemon change apply PLAN_DIGEST --confirm PLAN_DIGEST"
+		item.Route = []string{"firemon", "change", "--apply", "PLAN_DIGEST", "--confirm", "CONFIRM_DIGEST"}
+		item.Usage = "firemon change --apply PLAN_DIGEST --confirm CONFIRM_DIGEST [--confirm-scope CONFIRM_SCOPE_DIGEST]。请人工审阅并填写完整摘要，分段方案另行确认范围摘要。"
 	case "settings.import":
 		item.Route = []string{"firemon", "settings", "import", "FILE"}
 		item.Usage = "firemon settings import FILE [--replace]"
 	}
+	if s.bound {
+		delete(fields, "environment")
+		if s.environment != "" {
+			item.Route = append(item.Route, "--environment", s.environment)
+			item.Usage = strings.Replace(item.Usage, strings.Join(item.Route[:len(item.Route)-2], " "), strings.Join(item.Route, " "), 1)
+		}
+	}
 	opCopy := *item
-	item.Invoke = func(ctx context.Context, _ map[string]any) (map[string]any, error) {
-		return op.Handoff(opCopy), ctx.Err()
+	item.Invoke = func(ctx context.Context, args map[string]any) (map[string]any, error) {
+		return op.HandoffWithArguments(opCopy, args), ctx.Err()
 	}
 }
 func declare(item *op.Operation, t task, cmd *cobra.Command, fields map[string]any) map[string]string {
@@ -241,14 +254,14 @@ func declare(item *op.Operation, t task, cmd *cobra.Command, fields map[string]a
 		}
 		item.InputSchema["required"] = required
 	}
+	if fields["strict"] != nil {
+		fields["strict"] = map[string]any{"type": "boolean", "description": "严格判定保留不确定性。MCP 默认为 true。仅显式指定 false 时允许基于已记录前提推断。"}
+	}
 	if t.path == "search" && t.action != "live" {
 		item.InputSchema["oneOf"] = []any{map[string]any{"required": []string{"src", "dst", "service"}}, map[string]any{"required": []string{"file"}}}
 	}
 	if t.path == "change" && t.action == "plan" {
 		item.InputSchema["oneOf"] = []any{map[string]any{"required": []string{"src", "dst", "service"}}, map[string]any{"required": []string{"plan-file"}}}
-	}
-	if t.path == "search" || t.path == "health" {
-		fields["report-format"] = map[string]any{"type": "string", "enum": []string{"json", "text", "markdown"}}
 	}
 	if f := cmd.Flag("verbose"); f != nil && t.action != "cloud_review" && t.action != "cloud_rollback" {
 		value := map[string]any{"type": "integer", "minimum": 0, "maximum": 2}

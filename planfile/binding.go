@@ -14,6 +14,7 @@ type Binding struct {
 	Environment      string              `json:"environment,omitempty"`
 	Snapshot         string              `json:"snapshot,omitempty"`
 	SSHPort          int                 `json:"port"`
+	TimeZoneFallback bool                `json:"time_zone_fallback,omitempty"`
 	TimeZone         string              `json:"timezone"`
 	ServiceOverrides firemon.ServiceBook `json:"service_overrides,omitempty"`
 }

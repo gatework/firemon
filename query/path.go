@@ -249,6 +249,7 @@ func (e *Engine) routedPath(ctx context.Context, in, out hop, rt routed) Path {
 	}
 	if rt.out != nil {
 		p.RoutedEgress = true
+		p.PolicyForwarded = true
 		p.PolicyNextHop = rt.out.nextHop
 	}
 	return p

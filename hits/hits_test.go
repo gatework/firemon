@@ -229,3 +229,49 @@ func TestCountersForIndependentMemberPolicies(t *testing.T) {
 		t.Fatalf("overlapping predecessor changed the reviewed rule's effective traffic: %s", got)
 	}
 }
+
+func TestMergePreservesPolicyScope(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 11, 18, 0, 0, 0, 0, time.UTC)
+	scope, other := "vsys2", "vsys3"
+	a := hits.Snapshot{Firewall: "a", VirtualSystem: &scope, Taken: now, Since: now.Add(-60 * day), Counters: []hits.Counter{{Rule: "wide"}}}
+	b := a
+	b.Firewall = "b"
+	roster := []string{"a", "b"}
+	merged := hits.MergeAt(now, "lab", roster, a, b)
+	if merged.MatchesVirtualSystem(other) || merged.Judge("wide", 30*day) != hits.VerdictUnused {
+		t.Fatalf("scope lost on merge: %+v", merged)
+	}
+	b.VirtualSystem = &other
+	b.Counters = []hits.Counter{{Rule: "wide", Hits: 2}}
+	merged = hits.MergeAt(now, "lab", roster, a, b)
+	if !slices.Equal(merged.MissingMembers, []string{"b"}) || merged.Judge("wide", 30*day) != hits.VerdictUnknown {
+		t.Fatalf("conflicting namespace contributed: %+v", merged)
+	}
+	duplicate := a
+	duplicate.VirtualSystem = nil
+	if hits.MergeAt(now, "lab", roster[:1], duplicate, a).MatchesVirtualSystem(other) {
+		t.Fatal("unscoped duplicate erased the scope")
+	}
+}
+
+func TestMergeRejectsConflictingPhysicalMembers(t *testing.T) {
+	t.Parallel()
+	at := time.Unix(10_000_000, 0)
+	a := hits.Snapshot{Taken: at, Since: at.Add(-90 * day), Firewall: "primary", Host: "192.0.2.11", Counters: []hits.Counter{{Rule: "r"}}}
+	b := a
+	b.Firewall, b.Host = "standby", "::ffff:192.0.2.11"
+	merged := hits.MergeAt(at, "ha", []string{"primary", "standby"}, a, b)
+	if merged.Judge("r", 30*day) != hits.VerdictUnknown || !slices.Equal(merged.MissingMembers, []string{"standby"}) {
+		t.Fatalf("one host counted twice: %+v", merged)
+	}
+	b.Firewall, b.Host = "primary", "192.0.2.12"
+	merged = hits.MergeAt(at, "ha", []string{"primary"}, a, b)
+	if merged.Judge("r", 30*day) != hits.VerdictUnknown || len(merged.MissingMembers) != 1 {
+		t.Fatal("conflicting member identities accepted")
+	}
+	b.ExpectedMembers = []string{"standby"}
+	if merged = hits.MergeAt(at, "ha", []string{"primary"}, b); len(merged.MissingMembers) != 1 {
+		t.Fatal("foreign roster accepted")
+	}
+}

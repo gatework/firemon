@@ -91,12 +91,27 @@ func Decide(fw *firemon.Firewall, p Packet, at time.Time) Verdict {
 	return v
 }
 
-// offAppPorts reports whether every application in an application-default
-// rule has a known standard service that excludes this packet.
+// offAppPorts excludes a packet only when all explicit services and
+// every application's default ports are known and none contains it.
+// Test the point directly, independently of the engine's service union.
 func offAppPorts(fw *firemon.Firewall, r *firemon.SecurityRule, svc traffic.ServiceSet) bool {
 	apps := r.Applications()
 	if !r.DefaultPorts() || len(apps) == 0 {
 		return false
+	}
+	spec := r.Spec()
+	if len(spec.InvalidServices) != 0 {
+		return false
+	}
+	for _, name := range spec.Services {
+		if ports, known := fw.Service(name); !known || ports.ContainsSet(svc) {
+			return false
+		}
+	}
+	for _, entry := range spec.ServiceEntries {
+		if entry.Set().ContainsSet(svc) {
+			return false
+		}
 	}
 	for _, a := range apps {
 		ports, ok := fw.ApplicationPorts(a)

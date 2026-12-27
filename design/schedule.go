@@ -24,6 +24,9 @@ func (p *Planner) normalizeExpiry(intent *Intent, at time.Time) string {
 	if intent.Until.IsZero() {
 		return ""
 	}
+	if p.fw.TimeZoneFallback() {
+		return "the device time zone is not established"
+	}
 	if !at.Before(intent.Until) {
 		return "the requested access has expired"
 	}

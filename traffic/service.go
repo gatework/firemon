@@ -93,7 +93,7 @@ func ICMPRange(typ, codeLow, codeHigh uint8) PortRange {
 // ServiceRange is one rectangle of a service set: a protocol interval with a
 // source-port range and a destination-port range. For ICMP the destination
 // range encodes type<<8|code; for protocols without ports both ranges are
-// AnyPort.
+// [AnyPort].
 type ServiceRange struct {
 	ProtocolLow  Protocol
 	ProtocolHigh Protocol
@@ -125,7 +125,7 @@ func ProtocolService(p Protocol) ServiceSet {
 // PortService returns destination ports dst of protocol p from any source
 // port. For protocols without ports it returns ProtocolService(p).
 func PortService(p Protocol, dst PortRange) ServiceSet {
-	return NewService(p, AnyPort, dst)
+	return NewService(p, AnyPort(), dst)
 }
 
 // NewService returns protocol p restricted to source ports src and
@@ -135,7 +135,7 @@ func NewService(p Protocol, src, dst PortRange) ServiceSet {
 	switch {
 	case p.HasPorts():
 	case p.IsICMP():
-		src = AnyPort
+		src = AnyPort()
 	default:
 		return ProtocolService(p)
 	}
@@ -364,7 +364,7 @@ func parseServiceItem(item string) (ServiceSet, error) {
 		if err != nil {
 			return ServiceSet{}, err
 		}
-		src := AnyPort
+		src := AnyPort()
 		if hasSrc {
 			if src, err = ParsePortRange(srcText); err != nil {
 				return ServiceSet{}, err
@@ -411,7 +411,7 @@ func parseICMP(p Protocol, rest string) (ServiceSet, error) {
 func ParsePortRange(text string) (PortRange, error) {
 	text = strings.TrimSpace(text)
 	if strings.EqualFold(text, "any") {
-		return AnyPort, nil
+		return AnyPort(), nil
 	}
 	lo, hi, isRange := strings.Cut(text, "-")
 	low, err := strconv.ParseUint(strings.TrimSpace(lo), 10, 16)

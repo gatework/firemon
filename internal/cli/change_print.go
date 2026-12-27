@@ -19,18 +19,19 @@ func (o *options) printPlan(cmd *cobra.Command, d *planfile.Document, b planfile
 	if o.json {
 		return o.writeReadResult(cmd, struct {
 			planfile.Binding
-			Digest        evidence.Digest   `json:"digest"`
-			Vendor        firemon.Vendor    `json:"vendor"`
-			Baseline      evidence.Digest   `json:"baseline"`
-			Expected      evidence.Digest   `json:"expected"`
-			RequireActive bool              `json:"require_active"`
-			Verified      bool              `json:"verified"`
-			ModelVersion  int               `json:"model_version"`
-			Bypassed      []string          `json:"bypassed_denies,omitempty"`
-			ScopeDigest   evidence.Digest   `json:"scope_digest,omitempty"`
-			Segment       *planfile.Segment `json:"segment,omitempty"`
-			Script        change.Script     `json:"script"`
-		}{b, d.Digest(), d.Vendor(), d.Baseline(), d.Expected(), d.RequireActive(), d.CheckModel() == nil, d.ModelVersion(), d.BypassedDenies(), d.ScopeDigest(), d.Segment(), d.Script()})
+			EvaluationMode string            `json:"evaluation_mode"`
+			Digest         evidence.Digest   `json:"digest"`
+			Vendor         firemon.Vendor    `json:"vendor"`
+			Baseline       evidence.Digest   `json:"baseline"`
+			Expected       evidence.Digest   `json:"expected"`
+			RequireActive  bool              `json:"require_active"`
+			Verified       bool              `json:"verified"`
+			ModelVersion   int               `json:"model_version"`
+			Bypassed       []string          `json:"bypassed_denies,omitempty"`
+			ScopeDigest    evidence.Digest   `json:"scope_digest,omitempty"`
+			Segment        *planfile.Segment `json:"segment,omitempty"`
+			Script         change.Script     `json:"script"`
+		}{b, "strict", d.Digest(), d.Vendor(), d.Baseline(), d.Expected(), d.RequireActive(), d.CheckModel() == nil, d.ModelVersion(), d.BypassedDenies(), d.ScopeDigest(), d.Segment(), d.Script()})
 	}
 	return previewReview(cmd, false, verbosity, d)
 }

@@ -28,10 +28,13 @@ type dnsReader struct {
 	table string
 }
 
-func (r dnsReader) ReadWithEvidence(ctx context.Context, d device.Device, _ string, _ func(string, string) firemon.HARole, c *netconnector.DNSCapture) (archive.Observation, firemon.HARole, time.Time, error) {
+func (r dnsReader) ReadWithEvidence(ctx context.Context, d device.Device, _ string, _ func(string, string) firemon.HARole, withDNS bool) (archive.Observation, netconnector.SessionEvidence, error) {
 	obs, err := r.Read(ctx, d, cache.ModeLive)
-	c.Started, c.Received, c.Text = obs.RecordedAt, obs.RecordedAt.Add(time.Second), r.table
-	return obs, firemon.HARoleUnknown, time.Time{}, err
+	var probes netconnector.SessionEvidence
+	if withDNS {
+		probes.DNS = netconnector.DNSCapture{Started: obs.RecordedAt, Received: obs.RecordedAt.Add(time.Second), Text: r.table}
+	}
+	return obs, probes, err
 }
 
 func TestCollectionBindsOptionalDNSIntoSnapshot(t *testing.T) {
@@ -63,9 +66,9 @@ api.example.test (Objectname api):
 			o.json, o.deviceDNS = true, tc.enable
 			d := devices[0]
 			d.Platform = "palo_alto"
-			at := time.Now().UTC()
+			at := time.Now().UTC().Add(-2 * time.Second)
 			reader := dnsReader{table: tc.text, collectReadFunc: func(_ context.Context, d device.Device, _ cache.Mode) (archive.Observation, error) {
-				return archive.Observation{Text: raw, RecordedAt: at, Receipt: &cache.Receipt{Device: d, Source: cache.SourceCollected}}, nil
+				return liveConfig(d, at, raw), nil
 			}}
 			if err := o.collectBatch(cmd, reader, []device.Device{d}); err != nil {
 				t.Fatalf("collect: %v %s", err, diag.String())
@@ -153,13 +156,13 @@ func TestEnvironmentDNSBoundToObservation(t *testing.T) {
 		t.Fatal(err)
 	}
 	writer := newEnvironmentPublication(profile, d)
-	writer.dns = &firemon.DeviceDNS{ManagementIP: d.Mgmt, Fingerprint: loaded.Firewall.Fingerprint(), Records: []firemon.DeviceDNSRecord{{
+	writer.DNS = &firemon.DeviceDNS{ManagementIP: d.Mgmt, Fingerprint: loaded.Firewall.Fingerprint(), Records: []firemon.DeviceDNSRecord{{
 		Name: "api.example.test", Addresses: []netip.Addr{netip.MustParseAddr("192.0.2.17")}, ObservedAt: at, ExpiresAt: at.Add(time.Hour),
 	}}}
-	if _, err := writer.checkRead(ctx, obs, nil); err != nil {
+	if _, err := writer.CheckRead(ctx, obs, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := writer.close(); err != nil {
+	if err := writer.Close(); err != nil {
 		t.Fatal(err)
 	}
 	cached, err := a.Observe(ctx, d, "", cache.ModeOffline, time.Hour, nil)
@@ -167,17 +170,17 @@ func TestEnvironmentDNSBoundToObservation(t *testing.T) {
 		t.Fatal(err)
 	}
 	reader := newEnvironmentPublication(profile, d)
-	row := readEvidence{Observation: cached}
+	row := readEvidence{Observation: configuration.Observation{Observation: cached}}
 	if err := reader.restoreDeviceDNS(ctx, &row, &loaded); err != nil || len(loaded.DeviceDNS) != 1 {
 		t.Fatalf("lost cache: %v %v", err, loaded.DeviceDNS)
 	}
-	later := readEvidence{Observation: cached}
+	later := readEvidence{Observation: configuration.Observation{Observation: cached}}
 	later.RecordedAt = later.RecordedAt.Add(time.Second)
 	loaded.DeviceDNS = nil
 	if err := reader.restoreDeviceDNS(ctx, &later, &loaded); err != nil || len(loaded.DeviceDNS) != 0 {
 		t.Fatalf("reused earlier observation: %v", err)
 	}
-	if err := os.WriteFile(reader.path()+".dns", []byte("{}"), 0600); err != nil {
+	if err := os.WriteFile(reader.Path()+".dns", []byte("{}"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	if err := reader.restoreDeviceDNS(ctx, &row, &loaded); err == nil {

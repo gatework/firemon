@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -19,7 +20,6 @@ import (
 	nbootstrap "github.com/gatework/netops/bootstrap"
 
 	"github.com/gatework/firemon/adapter/filestore"
-	"github.com/gatework/firemon/adapter/netconnector"
 	"github.com/gatework/firemon/adapter/yamlfile"
 	ncli "github.com/gatework/netops/cli"
 	"github.com/gatework/netops/cli/settings"
@@ -35,6 +35,8 @@ import (
 
 // Deps are the process resources the commands use.
 type Deps struct {
+	// Logger receives redacted stage diagnostics. A nil logger disables them.
+	Logger *slog.Logger
 	// Program is the executable used for copyable follow-up commands.
 	Program             string
 	operatorEnvironment string
@@ -73,7 +75,13 @@ var (
 // Run executes the command line and returns the process exit code.
 func Run(ctx context.Context, args []string, deps Deps) (exitCode int) {
 	output := term.NewCommandOutput(deps.Stdout)
-	defer output.Finish(&exitCode)
+	started := time.Now()
+	defer func() {
+		output.Finish(&exitCode)
+		if deps.Logger != nil {
+			logOutcome(ctx, deps.Logger, started, exitCode)
+		}
+	}()
 	deps.Stdout = output
 	o := &options{deps: &deps}
 	root := o.root(ctx)
@@ -192,6 +200,7 @@ type options struct {
 	snapshotID      string
 	store           string
 	book            string
+	bookInput       firemon.ServiceBook
 	// inventoryFile holds the operator inventory.
 	inventoryFile  string
 	inlineTopology bool
@@ -228,6 +237,9 @@ func (o *options) root(ctx context.Context) *cobra.Command {
 	root.SetFlagErrorFunc(func(_ *cobra.Command, err error) error { return &usageError{err} })
 	//nolint:contextcheck // cobra hands the command context to resolveDefaults through cmd.Context()
 	root.PersistentPreRunE = func(cmd *cobra.Command, _ []string) error {
+		if err := o.bindOperation(cmd); err != nil {
+			return err
+		}
 		if cmd == root || cmd.Name() == "help" || cmd.Name() == "completion" || cmd.Parent() != nil && (cmd.Parent().Name() == "settings" || cmd.Parent().Name() == "completion") {
 			return nil
 		}
@@ -237,7 +249,10 @@ func (o *options) root(ctx context.Context) *cobra.Command {
 		if err := o.resolveFormat(cmd); err != nil {
 			return err
 		}
-		if err := o.resolveDefaults(cmd); err != nil {
+		start := time.Now()
+		err := o.resolveDefaults(cmd)
+		o.stage(cmd.Context(), "load", start, err)
+		if err != nil {
 			return err
 		}
 		return o.selectJournal(cmd)
@@ -296,12 +311,8 @@ func (o *options) sourcePlatform(ctx context.Context) (bootstrap.Platform, strin
 	if cfg.vendor.Valid() && v != cfg.vendor {
 		return bootstrap.Platform{}, "", &usageError{fmt.Errorf("--vendor %s 与配置中识别出的厂商 %s 不一致", v, cfg.vendor)}
 	}
-	book, err := o.serviceBook()
-	if err != nil {
-		return bootstrap.Platform{}, "", err
-	}
 	o.timezone = o.effectiveZone(cfg.zone)
-	p, err := platformFor(v, o.timezone, book)
+	p, err := platformFor(v, o.timezone, o.bookInput)
 	return p, cfg.text, err
 }
 
@@ -333,9 +344,6 @@ func (o *options) load(ctx context.Context) (workflow.Loaded, bootstrap.Platform
 	if err != nil {
 		return workflow.Loaded{}, p, err
 	}
-	src := workflow.Source{Platform: p, File: o.file, Host: o.device.host, Now: o.deps.Now}
-	var role inventory.HAObservation
-	var dns netconnector.DNSCapture
 	if o.file == "" {
 		if o.read.Offline {
 			return workflow.Loaded{}, p, &usageError{errors.New("--offline 需要配置备份、快照或环境缓存")}
@@ -344,22 +352,9 @@ func (o *options) load(ctx context.Context) (workflow.Loaded, bootstrap.Platform
 		if err != nil {
 			return workflow.Loaded{}, p, err
 		}
-		if o.deviceDNS && o.read.Live {
-			raw, role.Role, role.ObservedAt, err = client.RunningConfigWithEvidence(ctx, &dns)
-		} else if o.read.Live {
-			raw, role.Role, role.ObservedAt, err = client.RunningConfigWithRole(ctx)
-		} else {
-			raw, err = client.RunningConfig(ctx)
-		}
-		if err != nil && raw == "" {
-			return workflow.Loaded{}, p, err
-		}
+		return o.loadDirect(ctx, p, client)
 	}
+	src := workflow.Source{Platform: p, File: o.file, Host: o.device.host, Now: o.deps.Now}
 	loaded, err := o.parseSource(ctx, src, raw, o.timezone)
-	loaded.Evidence.HA = role
-	if err == nil && o.deviceDNS {
-		o.evidence = &readEvidence{Device: loaded.Host, HA: role, ModelFingerprint: loaded.Firewall.Fingerprint(), Source: "collected"}
-		o.attachDeviceDNS(&loaded, p, dns, o.evidence)
-	}
 	return loaded, p, err
 }

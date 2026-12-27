@@ -8,7 +8,6 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
-
 	"time"
 
 	"github.com/spf13/cobra"
@@ -33,17 +32,16 @@ const (
 // app identifies Firemon settings and the tool directory within each environment.
 const app = "firemon"
 
-// resolveDefaults fills the shared flags the command line left unset, in
-// order: environment, the inventory's store, the settings file, built-in
-// defaults. Everyday queries then need no flags at all. It also overlays
-// the credentials file beside the settings file under the process
-// environment, so FIREMON_PASSWORD may live in ~/.gatework/.env.
+// resolveDefaults binds the operator, command, process and file settings
+// before opening an environment or accessing a device. Pinned snapshots
+// carry their own parser inputs and never depend on the current service book.
 func (o *options) resolveDefaults(cmd *cobra.Command) error {
 	if o.noSettings && cmd.Flags().Changed("settings") {
 		return &usageError{fmt.Errorf("--settings 与 --no-settings 不能同时使用")}
 	}
 	if o.deps.Getenv == nil {
-		o.deps.Getenv = func(string) string { return "" }
+		environ := o.deps.Environ
+		o.deps.Getenv = func(name string) string { return environ[name] }
 	}
 	getenv := o.deps.Getenv
 	layout := o.deps.layout()
@@ -63,6 +61,12 @@ func (o *options) resolveDefaults(cmd *cobra.Command) error {
 	}
 	o.applySearchReadDefault(cmd)
 	physicalPinned := cmd.Flags().Lookup("snapshot") != nil && (o.snapshotID != "" || settings.Snapshot != "") && !o.cloudInput() && o.file == "" && !o.read.Live
+	if o.book != "" && (!physicalPinned || cmd.CommandPath() == "firemon order verify") {
+		o.bookInput, err = readServiceBook(cmd.Context(), o.book)
+		if err != nil {
+			return err
+		}
+	}
 	if !physicalPinned {
 		if local, err := o.localCloudDefaults(cmd, path, settings, getenv); local || err != nil {
 			return err
@@ -73,16 +77,7 @@ func (o *options) resolveDefaults(cmd *cobra.Command) error {
 		return o.applyFileDefaults(cmd, path, settings, getenv)
 	}
 	if cmd.Parent() != nil && (cmd.Parent().Name() == "snapshot" || cmd.Parent().Name() == "cache") {
-		if cmd.Parent().Name() == "snapshot" && (o.environmentName != "" || o.deps.operatorEnvironment != "") {
-			name := cmp.Or(o.environmentName, o.deps.operatorEnvironment)
-			o.profile = &nbootstrap.Environment{Name: name, CacheDir: filepath.Join(layout.EnvironmentDir(name), "cache")}
-			return nil
-		}
-		o.profile, err = o.readEnvironment(cmd.Context(), layout, settings.Environment)
-		if err == nil && cmd.CommandPath() == "firemon cache import" {
-			err = o.applyFileDefaults(cmd, path, settings, getenv)
-		}
-		return err
+		return o.resolveArchiveDefaults(cmd, layout, settings)
 	}
 	if cmd.CommandPath() == "firemon order verify" {
 		if err := o.resolveOrderInput(cmd, layout, settings); err != nil {
@@ -91,6 +86,23 @@ func (o *options) resolveDefaults(cmd *cobra.Command) error {
 		return o.applyFileDefaults(cmd, path, settings, getenv)
 	}
 	return o.resolveReadDefaults(cmd, layout, settings)
+}
+
+func (o *options) resolveArchiveDefaults(cmd *cobra.Command, layout nbootstrap.Env, settings yamlfile.Settings) error {
+	name := cmp.Or(o.environmentName, o.deps.operatorEnvironment)
+	if cmd.Parent().Name() == "snapshot" && name != "" {
+		o.profile = &nbootstrap.Environment{Name: name, CacheDir: filepath.Join(layout.EnvironmentDir(name), "cache")}
+		return nil
+	}
+	profile, err := o.readEnvironment(cmd.Context(), layout, settings.Environment)
+	if err != nil {
+		return err
+	}
+	o.profile = profile
+	if cmd.CommandPath() == "firemon cache import" {
+		return o.applyFileDefaults(cmd, o.settings, settings, o.deps.Getenv)
+	}
+	return nil
 }
 
 func (o *options) resolveReadDefaults(cmd *cobra.Command, layout nbootstrap.Env, settings yamlfile.Settings) error {
@@ -237,9 +249,9 @@ func (o *options) applyFileDefaults(cmd *cobra.Command, path string, settings ya
 	o.timezoneExplicit = flags.Changed("timezone")
 	if !o.timezoneExplicit {
 		o.timezone = cmp.Or(getenv(envTimezone), settings.Timezone)
-		// Nothing chosen: the configuration's own time zone, else local.
+		// A declared device time zone takes precedence over the UTC fallback.
 		o.timezoneDefault = o.timezone == ""
-		o.timezone = cmp.Or(o.timezone, "Local")
+		o.timezone = cmp.Or(o.timezone, "UTC")
 	}
 	if flags.Lookup("timezone") != nil {
 		if _, err := time.LoadLocation(o.timezone); err != nil || o.timezone == "" {

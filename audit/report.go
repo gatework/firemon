@@ -83,6 +83,8 @@ type Finding struct {
 	Kind Kind `json:"kind"`
 	// Rule is the rule ID, or empty for object findings.
 	Rule string `json:"rule,omitempty"`
+	// RuleNumber is the one-based position, even when rule IDs repeat.
+	RuleNumber int `json:"rule_number,omitempty"`
 	// Object is the object name for object findings, of kind ObjectKind.
 	Object     string             `json:"object,omitempty"`
 	ObjectKind firemon.ObjectKind `json:"object_kind,omitempty"`

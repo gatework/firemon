@@ -1,4 +1,4 @@
-package cli
+package workflow
 
 import (
 	"cmp"
@@ -23,32 +23,32 @@ type batchNAT struct {
 }
 
 type priorRule struct {
-	ticket ticket
+	ticket Ticket
 	change access.PlannedRule
 }
 
 type objectKey struct{ cluster, kind, name string }
 
 type batchHistory struct {
-	objects   map[objectKey]ticket
-	tickets   map[int]ticket
+	objects   map[objectKey]Ticket
+	tickets   map[int]Ticket
 	ancestors map[int][]int
 	rules     map[batchRule][]priorRule
-	nat       map[batchNAT]ticket
+	nat       map[batchNAT]Ticket
 }
 
 func newBatchHistory() batchHistory {
-	return batchHistory{objects: make(map[objectKey]ticket), tickets: make(map[int]ticket), ancestors: make(map[int][]int), rules: make(map[batchRule][]priorRule), nat: make(map[batchNAT]ticket)}
+	return batchHistory{objects: make(map[objectKey]Ticket), tickets: make(map[int]Ticket), ancestors: make(map[int][]int), rules: make(map[batchRule][]priorRule), nat: make(map[batchNAT]Ticket)}
 }
 
-// dependencies identifies simulated changes a ticket reads or extends.
+// dependencies identifies simulated changes a Ticket reads or extends.
 // A hit on the original part of an extended rule remains independent.
-func (h batchHistory) dependencies(a answer) ([]string, []int) {
-	needed := map[int]ticket{}
-	for _, crossing := range a.trace.Crossings {
+func (h batchHistory) dependencies(a access.Assessment) ([]string, []int) {
+	needed := map[int]Ticket{}
+	for _, crossing := range a.Trace.Crossings {
 		h.permitOrigins(crossing, needed)
 	}
-	for _, fw := range a.rep.Firewalls {
+	for _, fw := range a.Firewalls {
 		if fw.Plan.Ready() {
 			h.objectOrigins(fw.Cluster, fw.Plan.Changes, needed)
 		}
@@ -74,12 +74,12 @@ func (h batchHistory) dependencies(a answer) ([]string, []int) {
 	var labels []string
 	lines := slices.Sorted(maps.Keys(needed))
 	for _, line := range lines {
-		labels = append(labels, cmp.Or(needed[line].ID, fmt.Sprintf(ticketLineLabel, line)))
+		labels = append(labels, cmp.Or(needed[line].ID, fmt.Sprintf("第 %d 行", line)))
 	}
 	return labels, lines
 }
 
-func (h batchHistory) permitOrigins(c inventory.Crossing, needed map[int]ticket) {
+func (h batchHistory) permitOrigins(c inventory.Crossing, needed map[int]Ticket) {
 	for _, path := range c.Paths {
 		for _, d := range path.Decisions {
 			if d.Outcome != query.OutcomePermit || d.Rule == nil {
@@ -94,7 +94,7 @@ func (h batchHistory) permitOrigins(c inventory.Crossing, needed map[int]ticket)
 	}
 }
 
-func (h batchHistory) record(rep access.Assessment, t ticket, deps []int) {
+func (h batchHistory) record(rep access.Assessment, t Ticket, deps []int) {
 	h.tickets[t.Line] = t
 	h.ancestors[t.Line] = deps
 	for _, fw := range rep.Firewalls {
@@ -145,7 +145,7 @@ const (
 
 // objectOrigins follows references in the rendered changes, including groups
 // created this row which themselves use an earlier row's objects.
-func (h batchHistory) objectOrigins(cluster string, changes []design.Change, needed map[int]ticket) {
+func (h batchHistory) objectOrigins(cluster string, changes []design.Change, needed map[int]Ticket) {
 	use := func(kind string, names ...string) {
 		for _, name := range names {
 			if t, ok := h.objects[objectKey{cluster, kind, name}]; name != "" && ok {

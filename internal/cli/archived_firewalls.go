@@ -22,7 +22,7 @@ import (
 // archivedFirewallMembers reads a single NetOps backup for the members of the
 // configured FireMon topology. Other devices in that batch are outside the query.
 func (o *options) archivedFirewallMembers(cmd *cobra.Command) ([]backupMember, error) {
-	topology, err := o.topologyEntries()
+	topology, err := o.topologyEntries(cmd.Context())
 	if err != nil || len(topology) == 0 {
 		return nil, err
 	}
@@ -141,13 +141,14 @@ func (o *options) readArchivedFirewall(ctx context.Context, v *backup.Verificati
 	if err != nil {
 		return backupMember{}, row, err
 	}
-	row.Observation = archive.Observation{Cached: true, Digest: evidence.Digest(checked.Digest)}
+	row.TimeBasis = checked.TimeBasis
+	row.Observation.Observation = archive.Observation{Cached: true, Digest: evidence.Digest(checked.Digest)}
 	if checked.TimeBasis == "observation" {
 		row.RecordedAt = checked.CapturedAt
 	} else {
 		row.BatchGeneratedAt = checked.CapturedAt
 	}
-	obs := row.Observation
+	obs := row.Observation.Observation
 	obs.Text = body
 	loaded, p, err := reader.parseObservation(ctx, p, obs, &row)
 	m := backupMember{name: cmp.Or(d.Name, d.ID), host: reader.device.host, platform: p, view: d.Labels["view"], observation: checked.Digest}
