@@ -85,8 +85,8 @@ func (o *options) health(cmd *cobra.Command, f healthFlags) error {
 		counts := health.CountsOf(t.Firewall, review)
 		members, _ := physicalMembers(t.Devices, nil)
 		report.Devices[i] = healthResult{
-			Device: health.Device{Cluster: t.Name, Counts: counts, Score: health.Assess(counts)},
-			Label:  t.Label(), MemberCount: len(members), EvaluatedMember: t.Devices[0],
+			Cluster: t.Name, Counts: counts, Score: health.Assess(counts),
+			Label: t.Label(), MemberCount: len(members), EvaluatedMember: t.Devices[0],
 		}
 		return nil
 	}); err != nil {
