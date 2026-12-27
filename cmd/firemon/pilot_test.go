@@ -383,12 +383,9 @@ func checkProcessLogging(t *testing.T, bin string) {
 		var diag bytes.Buffer
 		cmd.Stderr = &diag
 		out, err := cmd.Output()
-		var doc struct {
-			Schema string
-			Issues []struct{ Field string }
-		}
+		var doc binaryDocument
 		exit, ok := errors.AsType[*exec.ExitError](err)
-		if !ok || json.Unmarshal(out, &doc) != nil || doc.Schema != "firemon.search.v5" {
+		if !ok || json.Unmarshal(out, &doc) != nil || !doc.matches("firemon.search", 5) {
 			t.Fatalf("%s: missing search error envelope, %v, %s, %s", level, err, out, &diag)
 		}
 		if level == "invalid-level" {

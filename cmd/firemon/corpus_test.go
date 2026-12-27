@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/gatework/firemon/internal/cli"
+	"github.com/gatework/netops/v2/term"
 )
 
 // TestBinary_Corpus exercises the process entry point, including source
@@ -109,16 +110,27 @@ func testBinary(t *testing.T) string {
 
 type binaryProbe struct{ bin, work string }
 
+type binaryDocument struct {
+	Schema        string
+	Operation     string
+	RequestID     string `json:"request_id"`
+	ResultVersion int    `json:"result_version"`
+	Generated     string
+	Result        json.RawMessage
+	Issues        []struct{ Field string }
+}
+
+func (d binaryDocument) matches(operation string, version int) bool {
+	return d.Schema == term.OperationSchema && d.Operation == operation && d.ResultVersion == version &&
+		d.Generated != "" && d.RequestID != ""
+}
+
 func (p binaryProbe) json(t *testing.T, result any, report string, args ...string) int {
 	t.Helper()
 	out, code := p.run(t, append(args, "--json")...)
-	var doc struct {
-		Schema    string
-		Generated string
-		Result    json.RawMessage
-	}
-	schema := cli.ResultSchema(report)
-	if json.Unmarshal(out, &doc) != nil || doc.Schema != schema || doc.Generated == "" || json.Unmarshal(doc.Result, result) != nil {
+	var doc binaryDocument
+	if json.Unmarshal(out, &doc) != nil || !doc.matches("firemon."+report, cli.ResultVersion(report)) ||
+		json.Unmarshal(doc.Result, result) != nil {
 		return -1
 	}
 	return code

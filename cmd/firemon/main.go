@@ -17,7 +17,7 @@ import (
 )
 
 func main() {
-	// Consume the level once at process startup. NetOps v1.3 reads it
+	// Consume the level once at process startup. RunProcess reads it
 	// before calling the command, which would both duplicate completion
 	// logs and bypass the JSON error envelope for a bad setting.
 	env := bootstrap.Environ(os.Environ())
