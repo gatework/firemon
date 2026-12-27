@@ -904,3 +904,88 @@ set rulebase security rules projected action deny
 		t.Fatalf("projection changed: %s -> %s", before.Match().Src, rule.Match().Src)
 	}
 }
+
+func TestEmptyScheduleMigration(t *testing.T) {
+	t.Parallel()
+	const config = `schedule "empty"
+  description "placeholder"
+exit
+schedule "work"
+  periodic daily 09:00:00 to 17:59:59
+exit
+rule id 1
+  action permit
+  src-zone "Any"
+  dst-zone "Any"
+  src-addr "Any"
+  dst-addr "Any"
+  service "Any"
+  schedule "work"
+exit
+`
+	for _, action := range []string{"", "permit", "deny"} {
+		text := config
+		if action != "" {
+			text += `rule id 2
+  action ` + action + `
+  src-zone "Any"
+  dst-zone "Any"
+  src-addr "Any"
+  dst-addr "Any"
+  service "Any"
+  schedule "empty"
+exit
+`
+		}
+		res, _, back := translate(t, firemon.VendorHillstone, firemon.VendorPaloAlto, text, migrate.Mapping{})
+		bad := item(res, migrate.ItemKindSchedule, "empty")
+		if bad.Fidelity != migrate.FidelityUntranslatable || len(bad.Target) != 0 || bad.Reason == "" || len(back.Config().Schedules) != 1 {
+			t.Fatalf("empty schedule must be accounted for but never emitted: %+v", bad)
+		}
+		if len(back.Rules()) == 0 || back.Rules()[0].Spec().Disabled || back.Rules()[0].Spec().Schedule == "" {
+			t.Fatal("unrelated scheduled rule lost")
+		}
+		if action == "" {
+			continue
+		}
+		r := item(res, migrate.ItemKindRule, "2")
+		if r.Fidelity != migrate.FidelityUntranslatable || !containsReview(res, migrate.ReviewSecurityRule, "2") || !res.NeedsReview() || slices.Contains(res.DisabledDenies, "2") != (action == "deny") {
+			t.Fatalf("unreported dependency on empty schedule: %+v", r)
+		}
+		for _, id := range r.Target {
+			if got, ok := back.Rule(id); !ok || !got.Spec().Disabled {
+				t.Fatal("dependent rule must remain disabled")
+			}
+		}
+	}
+}
+
+func TestMigrationOnlyClaimsRenderedInterfacesAndLogs(t *testing.T) {
+	t.Parallel()
+	const stone = `interface ethernet0/7
+exit
+rule id 1
+ action deny
+ src-addr "Any"
+ dst-addr "Any"
+ service "Any"
+ log policy-deny
+exit
+`
+	res, _, back := translate(t, firemon.VendorHillstone, firemon.VendorPaloAlto, stone, migrate.Mapping{})
+	unused := item(res, migrate.ItemKindInterface, "ethernet0/7")
+	if unused.Fidelity != migrate.FidelityUntranslatable || len(unused.Target) > 0 {
+		t.Fatalf("no command for unused interface: %+v", unused)
+	}
+	out := item(res, migrate.ItemKindRule, "1")
+	if out.Fidelity != migrate.FidelityApproximate || !containsReview(res, migrate.ReviewSecurityRule, "1") || len(out.Target) != 1 {
+		t.Fatalf("deny logging must be reviewed: %+v", out)
+	}
+	r, ok := back.Rule(out.Target[0])
+	if !ok || r.Action() != firemon.ActionDeny || !r.Spec().Log.End || r.Spec().Log.Deny || r.Spec().Disabled {
+		t.Fatal("deny lost logging or changed action")
+	}
+	if res.ReadbackIssue != "" {
+		t.Fatalf("translation plan does not describe the emitted commands: %s", res.ReadbackIssue)
+	}
+}

@@ -115,6 +115,17 @@ func (tr *translator) rule(src firemon.SecurityRuleSpec, compiled *firemon.Secur
 		Name: src.Name, Description: src.Description, From: tr.zones(src.From), To: tr.zones(src.To),
 		Action: src.Action, Disabled: src.Disabled, Log: src.Log,
 	}
+	if out.Log.Deny && !tr.caps.LogDeny {
+		out.Log.Deny = false
+		if out.Action == firemon.ActionDeny {
+			out.Log.End = true
+		}
+		res.approximate("native packet-deny logging cannot be reproduced; denials use session-end logging")
+	}
+	if out.Log.Forward != "" && !tr.caps.LogForwarding {
+		out.Log.Forward = ""
+		res.approximate("configure a target logging destination separately")
+	}
 	if tr.t.Semantics.NumericRuleIDs && out.Name == "" {
 		out.Name = src.ID
 	}

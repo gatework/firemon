@@ -361,6 +361,12 @@ func (tr *translator) schedule(s firemon.Schedule) (firemon.Schedule, string, Fi
 	if s.Unsupported != "" {
 		return firemon.Schedule{}, "unsupported period " + s.Unsupported, FidelityUntranslatable
 	}
+	// An empty schedule never matches. Dropping the reference on an active
+	// rule would turn that into a permanent match. Let ruleTime propagate
+	// the loss to every dependent rule before constructing the script.
+	if len(s.Windows) == 0 && len(s.Recurrences) == 0 {
+		return firemon.Schedule{}, "schedule has no active periods", FidelityUntranslatable
+	}
 	if !tr.caps.MonthlySchedules && slices.ContainsFunc(s.Recurrences, func(r firemon.Recurrence) bool { return len(r.MonthDays) != 0 }) {
 		return firemon.Schedule{}, "the target cannot select days of the month", FidelityUntranslatable
 	}

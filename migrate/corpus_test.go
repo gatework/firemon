@@ -1,14 +1,13 @@
 package migrate_test
 
 import (
-	"os"
-	"path/filepath"
+	"cmp"
 	"slices"
-	"strings"
 	"testing"
+	"time"
 
 	"github.com/gatework/firemon"
-	"github.com/gatework/firemon/internal/bootstrap"
+	"github.com/gatework/firemon/internal/corpus"
 	"github.com/gatework/firemon/migrate"
 	"github.com/gatework/firemon/traffic"
 )
@@ -17,64 +16,62 @@ import (
 // inventory and independently compares exact objects and rules. Output
 // contains aggregate counts only, including on failure.
 func TestCorpus(t *testing.T) {
-	dir := os.Getenv("FIREMON_CORPUS")
-	if dir == "" {
-		t.Skip("FIREMON_CORPUS not set")
-	}
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		t.Fatal("corpus directory failures=1")
-	}
+	t.Parallel()
 	stone, pan := platform(t, firemon.VendorHillstone), platform(t, firemon.VendorPaloAlto)
-	var totals migrationCounts
-	var failures int
-	for _, entry := range entries {
-		if filepath.Ext(entry.Name()) != ".txt" {
-			continue
-		}
-		raw, err := os.ReadFile(filepath.Join(dir, entry.Name()))
-		if err != nil {
-			failures++
-			continue
-		}
-		text := string(raw)
+	corpus.Check(t, func(f corpus.File, c map[string]int) bool {
 		from, to := stone, pan
-		switch {
-		case strings.Contains(text, "set rulebase security"):
+		if f.Platform == "paloalto" {
 			from, to = pan, stone
-		case !strings.Contains(text, "Version 5.5"):
-			continue
 		}
-		if !totals.checkPrivateArtifact(from, to, text) {
-			failures++
+		text := string(f.Data)
+		views, err := from.ParseViewsContext(t.Context(), text)
+		if err != nil || len(views) == 0 {
+			c["parse_errors"]++
+			return false
 		}
-	}
-	t.Logf("artifacts read back %d; source objects accounted %d/%d; exact object sets checked %d; exact rule matches checked %d; external constructs accounted %d/%d; exact/approximate/untranslatable items %d/%d/%d; mismatches %d; load/readback failures %d",
-		totals.artifacts, totals.objects-totals.missingObjects, totals.objects, totals.exactObjects, totals.exactRules,
-		totals.external-totals.missingExternal, totals.external, totals.exact, totals.approximate, totals.untranslatable, totals.mismatches, failures)
-	t.Logf("management ports excluded %d; exact routing-policy bindings checked %d; ordered forwarding entries checked across ingresses %d", totals.management, totals.bindings, totals.forwarding)
-	if totals.artifacts == 0 || totals.missingObjects+totals.missingExternal+totals.mismatches+failures != 0 {
-		t.Fail()
-	}
-}
-
-func (c *migrationCounts) checkPrivateArtifact(from, to bootstrap.Platform, text string) (ok bool) {
-	defer func() {
-		if recover() != nil {
-			ok = false // neither a panic value nor a parser error may quote a backup
+		c["views"] += len(views)
+		if len(views) > 1 || views[0].VirtualSystem != "" {
+			c["unsupported_scope"]++
+			return true
 		}
-	}()
-	a, err := readTranslation(from, to, text, migrate.Mapping{})
-	if err != nil {
-		return false
-	}
-	c.artifacts++
-	c.check(a.result, a.source, a.target)
-	return true
+		a, err := readTranslation(from, to, text, migrate.Mapping{})
+		if err != nil {
+			c["load_readback_failures"]++
+			return false
+		}
+		c["artifacts"]++
+		var n migrationCounts
+		n.check(a.result, a.source, a.target)
+		c["objects"] += n.objects
+		c["missing_objects"] += n.missingObjects
+		c["exact_objects"] += n.exactObjects
+		c["exact_rules"] += n.exactRules
+		c["external"] += n.external
+		c["missing_external"] += n.missingExternal
+		c["exact"] += n.exact
+		c["approximate"] += n.approximate
+		c["untranslatable"] += n.untranslatable
+		c["mismatches"] += n.mismatches
+		c["management"] += n.management
+		c["bindings"] += n.bindings
+		c["forwarding"] += n.forwarding
+		if a.result.NeedsReview() {
+			c["needs_review"]++
+		}
+		for _, r := range a.result.ReviewIssues {
+			if r.Code == migrate.ReviewReadback && r.Kind != migrate.ItemKindUnset {
+				c["readback_"+r.Kind.String()]++
+				c["readback_records"]++
+			} else {
+				c["review_"+string(r.Code)]++
+			}
+		}
+		return n.missingObjects+n.missingExternal+n.mismatches == 0
+	})
 }
 
 type migrationCounts struct {
-	artifacts, objects, missingObjects, exactObjects, exactRules              int
+	objects, missingObjects, exactObjects, exactRules                         int
 	external, missingExternal, exact, approximate, untranslatable, mismatches int
 	management, bindings, forwarding                                          int
 }
@@ -115,7 +112,7 @@ func (c *migrationCounts) check(res migrate.Result, src, back *firemon.Firewall)
 			c.missingObjects++
 			continue
 		}
-		if it.Fidelity != migrate.FidelityExact || key.kind == migrate.ItemKindSchedule {
+		if it.Fidelity != migrate.FidelityExact {
 			continue
 		}
 		c.exactObjects++
@@ -254,6 +251,9 @@ func exactCorpusObject(it migrate.Item, src, back *firemon.Firewall) bool {
 	if len(it.Target) != 1 {
 		return false
 	}
+	if it.Kind == migrate.ItemKindSchedule {
+		return sameSchedule(src.Config(), back.Config(), it.Source, it.Target[0])
+	}
 	if it.Kind == migrate.ItemKindAddress || it.Kind == migrate.ItemKindAddressGroup {
 		want, ok := src.Address(it.Source)
 		got, found := back.Address(it.Target[0])
@@ -268,11 +268,59 @@ func exactCorpusRule(it migrate.Item, source *firemon.SecurityRule, back *firemo
 	var union traffic.Region
 	for _, id := range it.Target {
 		r, found := back.Rule(id)
-		if !found || r.Action() != source.Action() || r.Spec().Disabled != source.Spec().Disabled {
+		if !found || r.Action() != source.Action() || r.Spec().Disabled != source.Spec().Disabled || r.Spec().Log != source.Spec().Log {
 			return false
 		}
 		union = union.Add(r.Match())
 	}
 	want := traffic.NewRegion(source.Match())
 	return want.SubtractRegion(union).IsEmpty() && union.SubtractRegion(want).IsEmpty()
+}
+
+// Exercise both sides of every absolute or recurring boundary using the
+// original instant and each model's own clock.
+func sameSchedule(src, dst *firemon.Config, name, target string) bool {
+	find := func(cfg *firemon.Config, id string) *firemon.Schedule {
+		for i := range cfg.Schedules {
+			if cfg.Schedules[i].Name == id {
+				return &cfg.Schedules[i]
+			}
+		}
+		return nil
+	}
+	a, b := find(src, name), find(dst, target)
+	if a == nil || b == nil || a.Unsupported != "" || b.Unsupported != "" {
+		return false
+	}
+	local := func(at time.Time, loc *time.Location) time.Time {
+		if loc == nil {
+			return at.UTC()
+		}
+		return at.In(loc)
+	}
+	same := func(at time.Time) bool {
+		for _, when := range []time.Time{at.Add(-time.Second), at, at.Add(time.Second)} {
+			if a.ActiveAt(local(when, src.Location)) != b.ActiveAt(local(when, dst.Location)) {
+				return false
+			}
+		}
+		return true
+	}
+	for i, s := range []*firemon.Schedule{a, b} {
+		loc := cmp.Or([]*time.Location{src.Location, dst.Location}[i], time.UTC)
+		for _, w := range s.Windows {
+			if !same(w.Start) || !same(w.End) {
+				return false
+			}
+		}
+		for _, r := range s.Recurrences {
+			for day := 1; day <= 31; day++ {
+				start := time.Date(2026, time.January, day, 0, 0, 0, 0, loc)
+				if !same(start.Add(r.Start)) || !same(start.Add(r.End)) {
+					return false
+				}
+			}
+		}
+	}
+	return true
 }

@@ -21,6 +21,7 @@ var at = time.Date(2026, 11, 18, 10, 30, 0, 0, time.UTC)
 type stats struct {
 	packets, agreed, skipped int
 	mismatches               []string
+	coverage                 corpusCounts
 }
 
 // crossCheck asks the engine and the oracle about boundary packets of
@@ -28,116 +29,54 @@ type stats struct {
 func crossCheck(fw *firemon.Firewall, maxMismatches int) stats {
 	engine := query.New(fw, query.Options{Now: func() time.Time { return at }})
 	zones := zoneNames(fw)
-	var st stats
+	st := stats{coverage: make(corpusCounts)}
 	for _, r := range fw.Rules() {
 		if r.Ignored() {
+			st.coverage["rules_ignored"]++
 			continue
 		}
-		for _, p := range boundaryPackets(r, zones) {
+		packets := boundaryPackets(r, zones)
+		if len(packets) == 0 {
+			st.coverage["rules_empty"]++
+			continue
+		}
+		st.coverage["rules_sampled"]++
+		reached := false
+		for _, p := range packets {
 			st.packets++
-			msg, ok, skipped := compare(fw, engine, r, p)
+			check := compare(fw, engine, r, p)
 			switch {
-			case skipped:
+			case check.skip != "":
 				st.skipped++
-			case ok:
+				st.coverage[check.skip]++
+			case check.failure == "":
 				st.agreed++
+				reached = reached || check.reached
+				if check.conflict {
+					st.coverage["conflicts"]++
+				}
+				if p.Src.Is4() {
+					st.coverage["agreed_ipv4"]++
+				} else {
+					st.coverage["agreed_ipv6"]++
+				}
+				switch {
+				case p.Protocol.IsICMP():
+					st.coverage["agreed_icmp"]++
+				case !p.Protocol.HasPorts():
+					st.coverage["agreed_portless"]++
+				}
 			case len(st.mismatches) < maxMismatches:
-				st.mismatches = append(st.mismatches, msg)
+				st.mismatches = append(st.mismatches, check.failure)
 			case maxMismatches > 0 && len(st.mismatches) == maxMismatches:
 				st.mismatches = append(st.mismatches, "...")
 			}
 		}
+		if reached {
+			st.coverage["rules_reached"]++
+		}
 	}
 	return st
-}
-
-// compare evaluates one packet both ways. Packets the engine translates
-// are compared as the policy sees them; packets it cannot pin to one
-// point after translation are skipped.
-func compare(fw *firemon.Firewall, engine *query.Engine, r *firemon.SecurityRule, p oracle.Packet) (msg string, ok, skipped bool) {
-	res, err := engine.Query(query.Request{
-		// The oracle models application rules as possible matches: compare
-		// with the strict engine (ADR 0017 inference is tested in query).
-		Src: host(p.Src), Dst: host(p.Dst), Service: p.Service(), FromZone: p.From, ToZone: p.To, At: at, Strict: true,
-	})
-	if err != nil {
-		return fmt.Sprintf("rule %s %v: engine error %v", r.ID(), p, err), false, false
-	}
-	if res.Incomplete || len(res.Paths) == 0 {
-		return "", false, true
-	}
-	var permit, unknown bool
-	deny := !res.Unrouted.IsEmpty()
-	for i := range res.Paths {
-		path := &res.Paths[i]
-		msg, ok, skip := comparePath(fw, r, p, path)
-		if skip {
-			skipped = true
-			continue
-		}
-		if !ok {
-			return msg, false, false
-		}
-		switch path.Decisions[0].Outcome {
-		case query.OutcomePermit:
-			permit = true
-		case query.OutcomeDeny, query.OutcomeDefault:
-			deny = true
-		case query.OutcomeUnknown, query.OutcomeUnset:
-			unknown = true
-		}
-	}
-	if skipped {
-		return "", false, true
-	}
-	expected := query.VerdictDenied
-	switch {
-	case unknown:
-		expected = query.VerdictIndeterminate
-	case permit && deny:
-		expected = query.VerdictPartial
-	case permit:
-		expected = query.VerdictAllowed
-	}
-	if res.Verdict != expected {
-		return fmt.Sprintf("packet %v: combined paths give %s, want %s", p, res.Verdict, expected), false, false
-	}
-	return "", true, false
-}
-
-// comparePath also checks alternate physical paths sharing a zone. A
-// packet is counted as agreed only when every possible path is comparable.
-func comparePath(fw *firemon.Firewall, r *firemon.SecurityRule, p oracle.Packet, path *query.Path) (msg string, ok, skipped bool) {
-	if len(path.NATUncertain) > 0 || len(path.Conditions) > 0 {
-		return "", false, true
-	}
-	policy, single := point(path.Policy, p)
-	if !single {
-		return "", false, true
-	}
-	// Translation can move the packet to other zones: the policy sees
-	// the path's.
-	policy.From, policy.To = path.From, path.To
-	if len(path.Decisions) != 1 {
-		return fmt.Sprintf("rule %s %v: %d decisions for one packet", r.ID(), p, len(path.Decisions)), false, false
-	}
-	d := path.Decisions[0]
-	want := oracle.Decide(fw, policy, at)
-	if d.Rule != want.Rule || !slices.Equal(ids(d.Possible), ids(want.Possible)) {
-		return fmt.Sprintf("rule %s packet %v: engine %s possible %v, oracle %s possible %v",
-			r.ID(), policy, name(d.Rule), ids(d.Possible), name(want.Rule), ids(want.Possible)), false, false
-	}
-	final := outcome(want)
-	if d.FallbackOutcome != final {
-		return fmt.Sprintf("packet %v: %s gives %s, want %s", policy, name(d.Rule), d.FallbackOutcome, final), false, false
-	}
-	if !want.Settled() {
-		final = query.OutcomeUnknown
-	}
-	if d.Outcome != final {
-		return fmt.Sprintf("packet %v: engine outcome %s, oracle %s (possible %v)", policy, d.Outcome, final, ids(want.Possible)), false, false
-	}
-	return "", true, false
 }
 
 // outcome is the engine outcome of an oracle decision.
@@ -152,34 +91,6 @@ func outcome(v oracle.Verdict) query.Outcome {
 	default:
 		return query.OutcomeUnknown
 	}
-}
-
-// point returns the packet as the policy sees it when the engine's policy
-// space is one point.
-func point(s traffic.Space, p oracle.Packet) (oracle.Packet, bool) {
-	src, ok1 := single(s.Src)
-	dst, ok2 := single(s.Dst)
-	if !ok1 || !ok2 {
-		return p, false
-	}
-	var svc []traffic.ServiceRange
-	for r := range s.Service.All() {
-		svc = append(svc, r)
-	}
-	if len(svc) != 1 || svc[0].ProtocolLow != svc[0].ProtocolHigh || svc[0].Dst.Low != svc[0].Dst.High || svc[0].Src.Low != svc[0].Src.High {
-		return p, false
-	}
-	p.Src, p.Dst = src, dst
-	p.Protocol, p.SrcPort, p.DstPort = svc[0].ProtocolLow, svc[0].Src.Low, svc[0].Dst.Low
-	return p, true
-}
-
-func single(s traffic.AddressSet) (netip.Addr, bool) {
-	rs := s.Ranges()
-	if len(rs) != 1 || rs[0].From() != rs[0].To() {
-		return netip.Addr{}, false
-	}
-	return rs[0].From(), true
 }
 
 func host(a netip.Addr) traffic.AddressSet {
@@ -210,133 +121,6 @@ func zoneNames(fw *firemon.Firewall) []string {
 	}
 	if len(out) == 0 {
 		out = []string{"z"}
-	}
-	return out
-}
-
-// boundaryPackets returns packets on and just outside the edges of a
-// rule's match: the first and last address of the first and last range of
-// each address dimension, their neighbours, and the edges of the first and
-// last service range. Each packet varies one dimension from a packet the
-// rule matches, in each zone pair the rule names first.
-func boundaryPackets(r *firemon.SecurityRule, zones []string) []oracle.Packet {
-	m, _ := r.Certain()
-	if m.IsEmpty() {
-		m = r.Bound()
-	}
-	if m.IsEmpty() {
-		return nil
-	}
-	from, to := r.Zones()
-	pairs := [][2]string{{first(from, zones[0]), first(to, zones[0])}}
-	if len(from) > 1 || len(to) > 1 {
-		pairs = append(pairs, [2]string{last(from, zones[len(zones)-1]), last(to, zones[len(zones)-1])})
-	}
-	if r.Scope() == firemon.ZoneScopeIntra {
-		pairs = [][2]string{{pairs[0][0], pairs[0][0]}}
-	}
-	srcs, dsts := edges(m.Src), edges(m.Dst)
-	svcs := serviceEdges(m.Service)
-	if len(srcs) == 0 || len(dsts) == 0 || len(svcs) == 0 {
-		return nil
-	}
-	base := oracle.Packet{Src: srcs[0], Dst: dsts[0], Protocol: svcs[0].proto, SrcPort: svcs[0].src, DstPort: svcs[0].dst}
-	var out []oracle.Packet
-	for _, z := range pairs {
-		b := base
-		b.From, b.To = z[0], z[1]
-		out = append(out, b)
-		for _, a := range srcs[1:] {
-			p := b
-			p.Src = a
-			out = append(out, p)
-		}
-		for _, a := range dsts[1:] {
-			p := b
-			p.Dst = a
-			out = append(out, p)
-		}
-		for _, s := range svcs[1:] {
-			p := b
-			p.Protocol, p.SrcPort, p.DstPort = s.proto, s.src, s.dst
-			out = append(out, p)
-		}
-	}
-	return out
-}
-
-func first(zs []string, fallback string) string {
-	if len(zs) == 0 {
-		return fallback
-	}
-	return zs[0]
-}
-
-func last(zs []string, fallback string) string {
-	if len(zs) == 0 {
-		return fallback
-	}
-	return zs[len(zs)-1]
-}
-
-// edges returns an inside address first, then the edges of the first and
-// last ranges and their outside neighbours of the same family.
-func edges(s traffic.AddressSet) []netip.Addr {
-	rs := s.Ranges()
-	if len(rs) == 0 {
-		return nil
-	}
-	out := []netip.Addr{rs[0].From()}
-	add := func(a netip.Addr) {
-		if a.IsValid() && !slices.Contains(out, a) {
-			out = append(out, a)
-		}
-	}
-	for _, r := range []int{0, len(rs) - 1} {
-		add(rs[r].To())
-		add(rs[r].From().Prev())
-		add(rs[r].To().Next())
-	}
-	return out
-}
-
-type svcPoint struct {
-	proto    traffic.Protocol
-	src, dst uint16
-}
-
-// serviceEdges returns a point inside the service first, then the port
-// edges of the first and last ranges and their outside neighbours.
-func serviceEdges(s traffic.ServiceSet) []svcPoint {
-	var rs []traffic.ServiceRange
-	for r := range s.All() {
-		rs = append(rs, r)
-	}
-	if len(rs) == 0 {
-		return nil
-	}
-	proto := func(r traffic.ServiceRange) traffic.Protocol {
-		if r.ProtocolLow <= traffic.ProtocolTCP && traffic.ProtocolTCP <= r.ProtocolHigh {
-			return traffic.ProtocolTCP
-		}
-		return r.ProtocolLow
-	}
-	f := rs[0]
-	out := []svcPoint{{proto(f), f.Src.Low, f.Dst.Low}}
-	add := func(p svcPoint) {
-		if !slices.Contains(out, p) {
-			out = append(out, p)
-		}
-	}
-	for _, r := range []traffic.ServiceRange{f, rs[len(rs)-1]} {
-		p := proto(r)
-		add(svcPoint{p, r.Src.Low, r.Dst.High})
-		if r.Dst.Low > 0 {
-			add(svcPoint{p, r.Src.Low, r.Dst.Low - 1})
-		}
-		if r.Dst.High < 65535 {
-			add(svcPoint{p, r.Src.Low, r.Dst.High + 1})
-		}
 	}
 	return out
 }
@@ -376,12 +160,25 @@ func TestOracle_Corpus(t *testing.T) {
 	t.Parallel()
 	checkCorpus(t, func(d device, c corpusCounts) bool {
 		r := crossCheck(d.fw, 0)
+		for key, n := range r.coverage {
+			c[key] += n
+		}
 		c["packets"] += r.packets
 		c["agreed"] += r.agreed
 		c["skipped"] += r.skipped
 		mismatches := r.packets - r.agreed - r.skipped
 		c["mismatches"] += mismatches
-		return r.agreed > 0 && mismatches == 0
+		switch {
+		case r.coverage["rules_sampled"]+r.coverage["rules_empty"] == 0:
+			c["oracle_not_applicable"]++
+			return true
+		case r.agreed == 0:
+			c["oracle_uncovered"]++
+			return false
+		case r.coverage["rules_reached"] == 0:
+			c["oracle_no_rule_reached"]++
+		}
+		return mismatches == 0
 	})
 }
 
@@ -493,8 +290,8 @@ func TestOracleApplicationDefaultWithExplicitServices(t *testing.T) {
 			if got.Settled() != wantSettled || got.Action() != firemon.ActionPermit {
 				t.Errorf("port %d unresolved=%t: %+v", port, unresolved, got)
 			}
-			if msg, ok, skipped := compare(fw, engine, fw.Rules()[0], p); !ok || skipped {
-				t.Errorf("port %d unresolved=%t skipped=%t: %s", port, unresolved, skipped, msg)
+			if got := compare(fw, engine, fw.Rules()[0], p); got.failure != "" || got.skip != "" {
+				t.Errorf("port %d unresolved=%t: %+v", port, unresolved, got)
 			}
 		}
 	}
@@ -526,8 +323,8 @@ func TestHillstoneMalformedMaskFirstMatch(t *testing.T) {
 			t.Fatalf("invalid first-match proof for %q: %+v", tc.operand, v)
 		}
 		engine := query.New(fw, query.Options{})
-		if msg, ok, skipped := compare(fw, engine, v.Possible[0], p); !ok || skipped {
-			t.Fatalf("not independently confirmed: skipped=%t, %s", skipped, msg)
+		if got := compare(fw, engine, v.Possible[0], p); got.failure != "" || got.skip != "" {
+			t.Fatalf("not independently confirmed: %+v", got)
 		}
 		for _, strict := range []bool{true, false} {
 			res, err := engine.QueryContext(t.Context(), query.Request{Src: host(p.Src), Dst: host(p.Dst), Service: p.Service(), FromZone: p.From, ToZone: p.To, At: at, Strict: strict})

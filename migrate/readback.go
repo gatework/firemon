@@ -21,31 +21,35 @@ type records struct {
 	err     error
 }
 
-// difference includes records with no corresponding source item. In particular
+// differences includes records with no corresponding source item. In particular
 // an extra route may forward a prefix that no source route ever mentioned.
-func (r *records) difference(other *records) string {
+func (r *records) differences(other *records) ([]ReviewIssue, string) {
 	if err := cmp.Or(r.err, other.err); err != nil {
-		return err.Error()
+		return nil, err.Error()
 	}
-	var diff []string
+	var diff []ReviewIssue
+	add := func(k recordKey, change string) {
+		diff = append(diff, ReviewIssue{Code: ReviewReadback, Kind: k.kind, Source: k.name, Reason: fmt.Sprintf("%s %s %q", change, k.kind, k.name)})
+	}
 	for k, expected := range r.entries {
 		actual, found := other.entries[k]
 		switch {
 		case !found:
-			diff = append(diff, fmt.Sprintf("missing %s %q", k.kind, k.name))
+			add(k, "missing")
 		case !slices.Equal(expected, actual):
-			diff = append(diff, fmt.Sprintf("changed %s %q", k.kind, k.name))
+			add(k, "changed")
 		}
 	}
 	for k := range other.entries {
 		if _, ok := r.entries[k]; !ok {
-			diff = append(diff, fmt.Sprintf("unexpected %s %q", k.kind, k.name))
+			add(k, "unexpected")
 		}
 	}
 	if len(diff) == 0 {
-		return ""
+		return nil, ""
 	}
-	return fmt.Sprintf("target command readback differs in %d records, first difference: %s", len(diff), slices.Min(diff))
+	slices.SortFunc(diff, func(a, b ReviewIssue) int { return cmp.Compare(a.Reason, b.Reason) })
+	return diff, fmt.Sprintf("target command readback differs in %d records, first difference: %s", len(diff), diff[0].Reason)
 }
 
 func (r *records) same(other *records, key recordKey) bool {

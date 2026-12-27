@@ -1,13 +1,12 @@
 package paloalto_test
 
 import (
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/gatework/firemon"
+	"github.com/gatework/firemon/internal/corpus"
 	"github.com/gatework/firemon/traffic"
 	"github.com/gatework/firemon/vendors/paloalto"
 )
@@ -16,53 +15,24 @@ import (
 // directory named by FIREMON_CORPUS and prints aggregate counts only (TST-3).
 func TestCorpus(t *testing.T) {
 	t.Parallel()
-	dir := os.Getenv("FIREMON_CORPUS")
-	if dir == "" {
-		t.Skip("FIREMON_CORPUS not set")
-	}
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		t.Fatal("corpus directory failures=1")
-	}
-	counts := map[string]int{"devices": 0, "failures": 0}
-	for _, entry := range entries {
-		if filepath.Ext(entry.Name()) != ".txt" {
-			continue
+	corpus.CheckPlatform(t, "paloalto", func(f corpus.File, counts map[string]int) bool {
+		text := string(f.Data)
+		views, err := paloalto.New(paloalto.Options{}).ParseViewsContext(t.Context(), text)
+		if err != nil || len(views) == 0 {
+			return false
 		}
-		raw, err := os.ReadFile(filepath.Join(dir, entry.Name()))
-		if err != nil {
-			counts["failures"]++
-			continue
+		ok := true
+		for _, cfg := range views {
+			counts["views"]++
+			if !checkCorpusConfig(text, cfg, counts) {
+				ok = false
+			}
 		}
-		text := string(raw)
-		if !strings.Contains(text, "\nset rulebase security rules ") {
-			continue
-		}
-		counts["devices"]++
-		if !checkCorpusConfig(text, counts) {
-			counts["failures"]++
-		}
-	}
-	t.Logf("corpus %v", counts)
-	if counts["failures"] != 0 {
-		t.Fail()
-	} else if counts["devices"] == 0 {
-		t.Skip("no matching firewall configuration")
-	}
+		return ok
+	})
 }
 
-// A panic value or parser error can quote the configuration. Only the
-// success flag and aggregate model counts cross the private check boundary.
-func checkCorpusConfig(text string, counts map[string]int) (ok bool) {
-	defer func() {
-		if recover() != nil {
-			ok = false
-		}
-	}()
-	cfg, err := paloalto.New(paloalto.Options{}).Parse(text)
-	if err != nil {
-		return false
-	}
+func checkCorpusConfig(text string, cfg *firemon.Config, counts map[string]int) bool {
 	fw, err := firemon.Compile(cfg)
 	if err != nil {
 		return false
@@ -82,7 +52,7 @@ func checkCorpusConfig(text string, counts map[string]int) (ok bool) {
 	counts["static"] += len(cfg.StaticMappings)
 	counts["diagnostics"] += len(cfg.Diagnostics)
 	counts["issues"] += len(fw.Issues())
-	return len(cfg.Rules) == distinctRules(text) && checkServicePorts(cfg, fw, counts)
+	return len(cfg.Rules) == distinctRules(text, cfg.VirtualSystem) && checkServicePorts(cfg, fw, counts)
 }
 
 // Reconstruct each declared TCP/UDP/SCTP service from the original port
@@ -140,11 +110,29 @@ func checkServicePorts(cfg *firemon.Config, fw *firemon.Firewall, counts map[str
 }
 
 // distinctRules counts security rule names independently of the parser.
-func distinctRules(text string) int {
+func distinctRules(text, view string) int {
 	seen := map[string]bool{}
 	for line := range strings.Lines(text) {
+		scope := "vsys1"
+		if parts, ok := strings.CutPrefix(line, "set vsys "); ok {
+			name, tail, found := strings.Cut(parts, " ")
+			if !found {
+				continue
+			}
+			scope = strings.Trim(name, "\"")
+			line = "set " + tail
+		}
+		if scope == "vsys1" {
+			scope = ""
+		}
+		if scope != view {
+			continue
+		}
 		rest, ok := strings.CutPrefix(line, "set rulebase security rules ")
 		if !ok {
+			continue
+		}
+		if strings.TrimSpace(rest) == "" {
 			continue
 		}
 		name := strings.Fields(rest)[0]

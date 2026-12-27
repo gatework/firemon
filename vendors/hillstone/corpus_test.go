@@ -3,12 +3,11 @@ package hillstone_test
 import (
 	"net"
 	"net/netip"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/gatework/firemon"
+	"github.com/gatework/firemon/internal/corpus"
 	"github.com/gatework/firemon/traffic"
 	"github.com/gatework/firemon/vendors/hillstone"
 )
@@ -17,53 +16,18 @@ import (
 // named by FIREMON_CORPUS and prints aggregate counts only (TST-3).
 func TestCorpus(t *testing.T) {
 	t.Parallel()
-	dir := os.Getenv("FIREMON_CORPUS")
-	if dir == "" {
-		t.Skip("FIREMON_CORPUS not set")
-	}
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		t.Fatal("corpus directory failures=1")
-	}
-	counts := map[string]int{"devices": 0, "failures": 0}
-	for _, entry := range entries {
-		if filepath.Ext(entry.Name()) != ".txt" {
-			continue
-		}
-		raw, err := os.ReadFile(filepath.Join(dir, entry.Name()))
+	corpus.CheckPlatform(t, "hillstone", func(f corpus.File, counts map[string]int) bool {
+		text := string(f.Data)
+		cfg, err := hillstone.New(hillstone.Options{}).ParseContext(t.Context(), text)
 		if err != nil {
-			counts["failures"]++
-			continue
+			return false
 		}
-		text := string(raw)
-		if !strings.Contains(text[:min(len(text), 4096)], "\nVersion 5.") {
-			continue
-		}
-		counts["devices"]++
-		if !checkCorpusConfig(text, counts) {
-			counts["failures"]++
-		}
-	}
-	t.Logf("corpus %v", counts)
-	if counts["failures"] != 0 {
-		t.Fail()
-	} else if counts["devices"] == 0 {
-		t.Skip("no matching firewall configuration")
-	}
+		counts["views"]++
+		return checkCorpusConfig(text, cfg, counts)
+	})
 }
 
-// A panic value or parser error can quote the configuration. Only the
-// success flag and aggregate model counts cross the private check boundary.
-func checkCorpusConfig(text string, counts map[string]int) (ok bool) {
-	defer func() {
-		if recover() != nil {
-			ok = false
-		}
-	}()
-	cfg, err := hillstone.New(hillstone.Options{}).Parse(text)
-	if err != nil {
-		return false
-	}
+func checkCorpusConfig(text string, cfg *firemon.Config, counts map[string]int) bool {
 	fw, err := firemon.Compile(cfg)
 	if err != nil {
 		return false
@@ -83,7 +47,7 @@ func checkCorpusConfig(text string, counts map[string]int) (ok bool) {
 	counts["static"] += len(cfg.StaticMappings)
 	counts["diagnostics"] += len(cfg.Diagnostics)
 	counts["issues"] += len(fw.Issues())
-	return len(cfg.Rules) == strings.Count(text, "\nrule id ")-strings.Count(text, "aggregate-type") && checkAddressExclusions(cfg, fw, counts)
+	return len(cfg.Rules) == strings.Count("\n"+text, "\nrule id ")-strings.Count(text, "aggregate-type") && checkAddressExclusions(cfg, fw, counts)
 }
 
 // Check the excluded addresses against each expanded object, including

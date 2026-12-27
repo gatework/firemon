@@ -1,7 +1,7 @@
 STANDARDS_DIR ?=
 include standard.mk
 
-.PHONY: build fuzz corpus pilot
+.PHONY: build fuzz corpus corpus-json pilot
 
 CHECK_EXTRA += fuzz pilot
 build: FIREMON_BIN ?= $(CURDIR)/bin/firemon
@@ -26,12 +26,13 @@ fuzz:
 # exercise a particular artifact; otherwise the test builds a temporary CLI.
 pilot:
 	@bin="$(FIREMON_BIN)"; case "$$bin" in /*|'') ;; *) bin="$(CURDIR)/$$bin";; esac; \
-	FIREMON_BIN="$$bin" $(GO) test -tags=integration -count=1 -run '^TestBinaryPilot$$' ./cmd/firemon
+	FIREMON_BIN="$$bin" $(GO) test -tags=integration -count=1 -run '^Test(BinaryPilot|SyntheticReplay)$$' ./cmd/firemon
 
 # Parses the private configuration corpus named by FIREMON_CORPUS (TST-3)
 # and proves the core algorithms on it: the query engine against the
 # first-match oracle, and design, convergence and migration closed loops.
 corpus:
-	@test -n "$(FIREMON_CORPUS)" || { echo "set FIREMON_CORPUS to a directory of device configurations"; exit 1; }
-	@bin="$(FIREMON_BIN)"; case "$$bin" in /*|'') ;; *) bin="$(CURDIR)/$$bin";; esac; \
-	FIREMON_BIN="$$bin" $(GO) test -v -count=1 -timeout 40m -run Corpus ./cmd/firemon ./vendors/... ./migrate ./internal/oracle
+	@$(GO) run ./tools/corpus
+
+corpus-json:
+	@$(GO) run ./tools/corpus -json
