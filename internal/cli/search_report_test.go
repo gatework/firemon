@@ -50,13 +50,12 @@ func TestFullMatchCannotCertifyUnverifiedChanges(t *testing.T) {
 func TestPagedViewsKeepWholeTicketDisposition(t *testing.T) {
 	t.Parallel()
 	selected := access.Flow{Src: "10.0.0.8", Dst: "192.0.2.20", Service: "tcp/443", Status: access.FlowAllowed}
-	missing := access.Scope{Src: "10.0.0.9", Dst: "192.0.2.30", Service: "tcp/443", ReviewIssue: access.ReviewIssue{Code: access.UnlocatedPath}}
-	r := searchReport{Assessment: access.Assessment{
+	missing := access.Scope{Src: "10.0.0.9", Dst: "192.0.2.30", Service: "tcp/443", Code: access.UnlocatedPath}
+	r := searchReport{
 		Flows:         []access.Flow{selected, {Src: missing.Src, Dst: missing.Dst, Service: missing.Service, Status: access.FlowUnlocated}},
 		FlowMatrix:    &access.FlowMatrix{Page: 2, Pages: 2, Pairs: 12, First: 12, Items: []access.Flow{selected}},
 		PendingScopes: []access.Scope{missing},
-		Disposition:   access.ReviewRequired, NeedsReview: true,
-	}, ReviewReason: issueText(missing.ReviewIssue)}
+		Disposition:   access.ReviewRequired, NeedsReview: true, ReviewReason: issueText(missing.ReviewIssue)}
 	for _, markdown := range []bool{false, true} {
 		for _, access := range []bool{false, true} {
 			var out strings.Builder
@@ -80,11 +79,10 @@ func TestPagedViewsKeepWholeTicketDisposition(t *testing.T) {
 
 func TestDetailedEmptyFlowPage(t *testing.T) {
 	t.Parallel()
-	r := searchReport{Assessment: access.Assessment{
+	r := searchReport{
 		FlowMatrix:  &access.FlowMatrix{Page: 2, Pages: 1, Pairs: 1},
 		Firewalls:   []access.ClusterAssessment{{EvaluatedMember: inventory.Device{Name: "edge"}, Status: access.StatusBlocked, Blocked: []access.Hit{{RuleID: "id", Traffic: "OFF_PAGE_ACCESS_ROW"}}, FlowCounts: access.FlowCounts{NeedChange: 1}}},
-		Disposition: access.ReviewRequired, NeedsReview: true,
-	}}
+		Disposition: access.ReviewRequired, NeedsReview: true}
 	for _, render := range []func(io.Writer, searchReport, reportView) error{printReport, printMarkdown} {
 		var out strings.Builder
 		if err := render(&out, r, reportView{detail: true}); err != nil {
@@ -192,10 +190,9 @@ func TestDomainBriefShowsPolicyAndPreservesPendingVerdict(t *testing.T) {
 		Rules:     []access.RuleDetail{{RuleID: "31", Name: "allowed domains", Action: firemon.ActionPermit, RuleNumber: 2, ConfigLines: []string{"rule id 31", "  action permit", "  dst-addr approved", "exit"}, ObjectLines: []string{"address approved", "  host *.example.test", "exit"}, Destination: []access.Object{{Name: "approved"}}}},
 		Permitted: []access.Hit{{RuleID: "31"}}, Paths: []access.Path{{Domain: domain, From: "inside", To: "outside", DomainMatches: []access.DomainMatch{{RuleID: "31", Patterns: []string{"*.example.test"}}}, ConditionalHits: []access.PathHit{{RuleID: "31", Earlier: []string{"25"}}}}},
 	}
-	rep := searchReport{ReviewReason: reason, Assessment: access.Assessment{Disposition: access.ReviewRequired, NeedsReview: true,
+	rep := searchReport{ReviewReason: reason, Disposition: access.ReviewRequired, NeedsReview: true,
 		Flows: []access.Flow{flow}, ZonesNeeded: []string{"bridge"}, Firewalls: []access.ClusterAssessment{edge},
-		PendingScopes: []access.Scope{{Src: flow.Src, Dst: domain, Domain: domain, Service: flow.Service, ReviewIssue: access.ReviewIssue{Code: access.BridgeZones, Detail: "bridge"}}},
-	}}
+		PendingScopes: []access.Scope{{Src: flow.Src, Dst: domain, Domain: domain, Service: flow.Service, Code: access.BridgeZones, Detail: "bridge"}}}
 	for _, markdown := range []bool{false, true} {
 		var out strings.Builder
 		if err := printBrief(&out, rep, reportView{markdown: markdown}); err != nil {

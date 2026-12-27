@@ -95,7 +95,7 @@ func TestMatchedRequestBeforeTwoTranslations(t *testing.T) {
 	path := query.Path{From: "wan", To: "lan", Original: incoming, Policy: policy, Translated: policy, Verdict: query.VerdictAllowed,
 		Decisions: []query.Decision{{Rule: web, Outcome: query.OutcomePermit, Space: traffic.NewRegion(policy)}}}
 	tr := inventory.Trace{Crossings: []inventory.Crossing{{Cluster: "core", Firewall: "core", Paths: []query.Path{path},
-		Upstream: []inventory.Upstream{{Cluster: "edge", Translation: query.Translation{Original: client, Translated: incoming}}}}}}
+		Upstream: []inventory.Upstream{{Cluster: "edge", Original: client, Translated: incoming}}}}}
 	fws := map[string]*firemon.Firewall{"core": fw}
 	r := access.Build(nil, tr, fws, nil).WithFlowMatrix(tr, fws, requestItems(t, "198.51.100.1", "198.51.100.2", "198.51.100.3"), []traffic.AddressSet{client.Dst}, client.Service, 0)
 	got := r.Firewalls[0].Rules[0].MatchedRequests

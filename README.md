@@ -2,7 +2,7 @@
 
 Firewall policy automation for Hillstone StoneOS and Palo Alto PAN-OS: parse a running configuration, answer "is this traffic allowed and by which rule", design the smallest verified change that permits a request, render it as device commands, and deploy it safely.
 
-Module `github.com/gatework/firemon`, Go 1.26 or later.
+Module `github.com/gatework/firemon`, Go 1.27 or later.
 
 For operators and product owners, the Chinese [capability inventory and roadmap](docs/product-roadmap.md) tracks policy search, NAT investigation, change design, and the evidence required to pilot each capability.
 

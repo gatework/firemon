@@ -195,7 +195,7 @@ func (w *pathWalk) withdrawEstimates(ctx context.Context, c Crossing, at gateway
 				return err
 			}
 			updated.Upstream = peer.Upstream
-			updated.Upstream = append(updated.Upstream, Upstream{Cluster: c.Cluster, Domain: p.Domain, Translation: query.Translation{Original: local}})
+			updated.Upstream = append(updated.Upstream, Upstream{Cluster: c.Cluster, Domain: p.Domain, Original: local})
 			*peer = updated
 		}
 	}

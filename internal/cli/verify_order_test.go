@@ -126,7 +126,7 @@ func TestOrderAcceptsFreshCollectionAfterLocalPublicationFailure(t *testing.T) {
 	// failure only when the saved receipt belongs to that same physical write.
 	digest := evidence.DigestOf([]byte("review"))
 	fingerprint := evidence.DigestOf([]byte("configuration"))
-	m := memberCheck{orderMember: orderMember{Source: planfile.Source{Environment: "lab", Member: "edge"}, Device: inventory.Device{Host: "192.0.2.1"}, File: "plan.json", Vendor: firemon.VendorHillstone, Expected: fingerprint},
+	m := memberCheck{Source: planfile.Source{Environment: "lab", Member: "edge"}, Device: inventory.Device{Host: "192.0.2.1"}, File: "plan.json", Vendor: firemon.VendorHillstone, Expected: fingerprint,
 		Receipt: &deploy.Receipt{Environment: "lab", ObservedAt: r.ObservedAt, Readback: deploy.Confirmed, Archive: deploy.Failed, Writes: deploy.Confirmed, Persistence: deploy.Confirmed, ReviewDigest: digest}}
 	snap := filestore.Snapshot{Environment: "lab", Member: "edge", Host: m.Device.Host, Vendor: m.Vendor, CollectedAt: r.ObservedAt, Fingerprint: string(fingerprint), WriteReview: string(digest), Persistence: string(deploy.Unconfirmed)}
 	m.checkObservation(snap, nil, r.ObservedAt, r.ObservedAt)
@@ -175,7 +175,7 @@ func TestOrderRechecksPublishedPortOnBothVendors(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			m := memberCheck{orderMember: orderMember{Vendor: vendor}, observation: filestore.Snapshot{Firewall: fw}}
+			m := memberCheck{Vendor: vendor, observation: filestore.Snapshot{Firewall: fw}}
 			var in design.Intent
 			if err := json.Unmarshal([]byte(`{"src":"203.0.113.1","dst":"172.16.0.10","service":"tcp/8080","nat":{"mode":"destination","address":"198.51.100.80","port":80}}`), &in); err != nil {
 				t.Fatal(err)
@@ -253,7 +253,7 @@ func TestOrderRecognizesExactPublishedSessionReadback(t *testing.T) {
 			t.Parallel()
 			s, r := base, receipt
 			tc.change(&s, &r)
-			m := memberCheck{orderMember: orderMember{Vendor: s.Vendor, Device: inventory.Device{Host: s.Host}, Digest: review, Expected: expected, Source: planfile.Source{Environment: s.Environment, Member: s.Member}}, Receipt: &r}
+			m := memberCheck{Vendor: s.Vendor, Device: inventory.Device{Host: s.Host}, Digest: review, Expected: expected, Source: planfile.Source{Environment: s.Environment, Member: s.Member}, Receipt: &r}
 			m.checkObservation(s, nil, at.Add(-time.Minute), at.Add(time.Minute))
 			if (len(m.Issues) == 0) != tc.want {
 				t.Fatalf("issues %v, want accepted %t", m.Issues, tc.want)
