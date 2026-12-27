@@ -171,6 +171,10 @@ func issueText(issue access.ReviewIssue) string {
 			message = "归档缺少核查所需的历史拓扑和解析上下文"
 		case "historical_model_version_unavailable":
 			message = "已用当前模型重新解析归档原文，历史模型的判定仍需复核"
+		case "observation_source_unavailable":
+			message = "归档缺少配置来源，请重新采集或导入带来源的备份"
+		case "identity_unavailable":
+			message = "未确认采集设备身份，请核对目标设备并重新采集"
 		case "expected_roster_unavailable":
 			message = "归档缺少应核查的设备清单"
 		default:

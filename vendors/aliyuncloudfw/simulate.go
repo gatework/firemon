@@ -71,7 +71,7 @@ func (s Snapshot) Fingerprint() (string, error) {
 	s.StrictEIPs = sorted(s.StrictEIPs)
 	s.Protection = slices.Clone(s.Protection)
 	slices.SortFunc(s.Protection, func(a, b Protection) int {
-		return cmp.Or(cmp.Compare(a.Region, b.Region), cmp.Compare(a.ResourceID, b.ResourceID), cmp.Compare(a.Address, b.Address), cmp.Compare(a.Status, b.Status))
+		return cmp.Or(cmp.Compare(a.Region, b.Region), cmp.Compare(a.ParentID, b.ParentID), cmp.Compare(a.ResourceID, b.ResourceID), cmp.Compare(a.Address, b.Address), cmp.Compare(a.Status, b.Status))
 	})
 	s.NATMappings = slices.Clone(s.NATMappings)
 	slices.SortFunc(s.NATMappings, func(a, b NATMapping) int { return cmp.Or(cmp.Compare(a.Kind, b.Kind), cmp.Compare(a.ID, b.ID)) })

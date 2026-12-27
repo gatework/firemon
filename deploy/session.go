@@ -43,6 +43,8 @@ type readSession struct {
 	readVersion     bool
 	candidateBody   []change.Command
 	candidateIssue  string
+	commitAttempted bool
+	commitConfirmed bool
 	transaction     CandidateTransaction
 	raw, normalized *firemon.Firewall
 }
@@ -74,6 +76,14 @@ func (s *readSession) Write(ctx context.Context, cmd change.Command) error {
 		return errors.New("deploy: unexpected candidate transaction boundary")
 	}
 	err := s.transaction.Commit(ctx)
+	// Freeze the evidence from this submission. A nil result alone proves
+	// neither that the device acknowledged the commit nor that it was unsent.
+	candidate, attempted, confirmed := s.CommitState()
+	s.commitConfirmed = candidate && attempted && confirmed
+	s.commitAttempted = attempted || confirmed || !candidate || err == nil
+	if err == nil && !s.commitConfirmed {
+		err = failure.New(failure.CodeUnconfirmed, "deploy: candidate submission").Because("missing_commit_evidence")
+	}
 	s.candidateIssue = failure.Reason(err)
 	return err
 }
@@ -99,6 +109,9 @@ func (s *readSession) lockCandidate(ctx context.Context) error {
 	}
 	if tx == nil {
 		return failure.New(failure.CodeProtocol, "deploy: acquire candidate isolation").Because("missing_candidate_transaction")
+	}
+	if candidate, attempted, confirmed := s.CommitState(); !candidate || attempted || confirmed {
+		return failure.New(failure.CodeProtocol, "deploy: acquire candidate isolation").Because("invalid_initial_commit_state")
 	}
 	if err := tx.CheckClean(ctx); err != nil {
 		return fmt.Errorf("deploy: checking candidate under device lock: %w", err)

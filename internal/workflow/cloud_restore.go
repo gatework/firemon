@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"time"
 
 	v "github.com/gatework/firemon/vendors/aliyuncloudfw"
 )
@@ -33,13 +32,9 @@ func (r *cloudRun) verifyRestoration(ctx context.Context, pending string) error 
 	if err := r.matchesPrefix(prefix); err != nil {
 		return err
 	}
-	start := time.Now().UTC()
-	live, err := r.api.Collect(ctx, baseline.Target)
+	live, err := collectLiveCloud(ctx, baseline.Target, r.api.Collect)
 	if err != nil {
 		return err
-	}
-	if live.ObservedAt.Before(start) || live.ObservedAt.After(time.Now().UTC()) {
-		return errors.New("cloud rollback: observation outside verification interval")
 	}
 	if err := checkRestoredState(baseline, prefix, live); err != nil {
 		return err

@@ -61,7 +61,11 @@ func scheduledRules(fw *firemon.Firewall) []*firemon.SecurityRule {
 // sameDecisions compares the decisions of rule r's traffic before and
 // after on every zone pair r applies to.
 func sameDecisions(ctx context.Context, before, after *query.Engine, r *firemon.SecurityRule, zones []string, at time.Time) error {
-	for _, pair := range pairsOf(r, zones) {
+	pairs := pairsOf(r, zones)
+	if len(pairs) == 0 {
+		return fmt.Errorf("%w: no applicable zone pair for rule %s", ErrPolicyChanged, r.ID())
+	}
+	for _, pair := range pairs {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -185,28 +189,31 @@ func pairsOf(r *firemon.SecurityRule, zones []string) []zonePair {
 	return out
 }
 
-// zoneNames returns the zones with interfaces, or every zone when none
-// has: traffic only enters and leaves through interfaces.
+// Interface bindings may name zones without a standalone declaration.
+// Include those names in the proof even when the zone list is partial.
 func zoneNames(cfg *firemon.Config) []string {
-	bound := map[string]bool{}
-	for _, i := range cfg.Interfaces {
-		bound[i.Zone] = true
-	}
-	var out, all []string
-	for _, z := range cfg.Zones {
-		all = append(all, z.Name)
-		if bound[z.Name] {
-			out = append(out, z.Name)
+	var zones []string
+	seen := make(map[string]bool)
+	add := func(zone string) {
+		if zone != "" && !seen[zone] {
+			zones = append(zones, zone)
+			seen[zone] = true
 		}
 	}
-	switch {
-	case len(out) > 0:
-		return out
-	case len(all) > 0:
-		return all
-	default:
+	for _, in := range cfg.Interfaces {
+		if !in.Management {
+			add(in.Zone)
+		}
+	}
+	if len(zones) == 0 {
+		for _, z := range cfg.Zones {
+			add(z.Name)
+		}
+	}
+	if len(zones) == 0 {
 		return []string{""}
 	}
+	return zones
 }
 
 // withinRegion reports a ⊆ b. A change that leaves a decision alone

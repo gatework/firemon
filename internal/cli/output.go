@@ -31,10 +31,18 @@ func ResultVersion(path string) int {
 	return 2
 }
 
-// Bind schemas before argument validation so failures also identify the wire contract.
-func bindResultSchemas(cmd *cobra.Command) {
+// BindResultSchema identifies the parsed action even when startup fails
+// before Cobra dispatches the command.
+func BindResultSchema(cmd *cobra.Command) {
 	path := strings.TrimPrefix(strings.ReplaceAll(cmd.CommandPath(), " ", "."), "firemon.")
+	if action := changeAction(cmd); action != "" {
+		path += "." + action
+	}
 	ncli.SetResultSchema(cmd, ResultSchema(path))
+}
+
+func bindResultSchemas(cmd *cobra.Command) {
+	BindResultSchema(cmd)
 	for _, child := range cmd.Commands() {
 		bindResultSchemas(child)
 	}

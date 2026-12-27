@@ -365,12 +365,9 @@ func (r *cloudRun) collectBaseline(ctx context.Context) (v.Snapshot, error) {
 // collect runs under the account lock. A failed proof or an intermediate
 // prefix remains available by ID but cannot be selected as the latest policy.
 func (r *cloudRun) collect(ctx context.Context, check func(v.Snapshot) error) (v.Snapshot, error) {
-	s, err := r.api.Collect(ctx, r.order.Baseline.Target)
+	s, err := collectLiveCloud(ctx, r.order.Baseline.Target, r.api.Collect)
 	if err != nil {
 		return s, err
-	}
-	if s.Target != r.order.Baseline.Target {
-		return v.Snapshot{}, errors.New("cloud readback: target mismatch")
 	}
 	proofErr := check(s)
 	partial := len(r.result.Steps) > 0 && len(r.result.Steps) < len(r.script.Operations)

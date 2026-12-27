@@ -129,7 +129,7 @@ func rulePremise(cluster string, p *query.Path, r *firemon.SecurityRule) Premise
 		}
 		pr.Criteria = append(pr.Criteria, names...)
 	}
-	if r.Scheduled() {
+	if p.AssumedSchedule(r) {
 		pr.Kinds = append(pr.Kinds, PremiseSchedule)
 		if spec.Schedule != "" {
 			pr.Criteria = append(pr.Criteria, spec.Schedule)

@@ -32,6 +32,13 @@ func (p *Path) AssumedSelectors(r *firemon.SecurityRule) (users, categories []st
 	return users, categories
 }
 
+// AssumedSchedule reports whether the evaluation instant kept this
+// conditional rule inactive. A rule with an active schedule can still
+// be conditional on user, URL category or domain alone.
+func (p *Path) AssumedSchedule(r *firemon.SecurityRule) bool {
+	return slices.Contains(p.offSchedule, r)
+}
+
 // conditionView checks supplied users and URL categories in both modes.
 // Only an absent criterion can become a premise. An explicit category
 // takes precedence over an application inferred from ports (ADR 0017).

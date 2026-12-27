@@ -55,7 +55,8 @@ func entry(kind, value string) (firemon.AddressEntry, bool) {
 			return firemon.PrefixEntry(p), true
 		}
 		a, err := netip.ParseAddr(value)
-		return firemon.HostEntry(a), err == nil
+		host := firemon.HostEntry(a)
+		return host, err == nil && host.Prefix.IsValid()
 	case "ip-range":
 		from, to, ok := strings.Cut(value, "-")
 		a, err1 := netip.ParseAddr(from)

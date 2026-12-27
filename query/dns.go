@@ -101,19 +101,23 @@ func (ev *evaluator) recordDNS(r *firemon.SecurityRule, bound traffic.Space, act
 		return
 	}
 	hit := ev.reaches(bound)
-	if len(src) != 0 {
-		candidate := bound
-		candidate.Src = traffic.AnyAddress()
-		if ev.reaches(candidate) {
-			ev.recordAnswers(r, src, "source", hit, active)
-		}
+	withoutSrc, withoutDst := bound, bound
+	withoutSrc.Src, withoutDst.Dst = traffic.AnyAddress(), traffic.AnyAddress()
+	srcRelevant := len(src) > 0 && (hit || ev.reaches(withoutSrc))
+	dstRelevant := len(dst) > 0 && (hit || ev.reaches(withoutDst))
+	if !srcRelevant && !dstRelevant && len(src) > 0 && len(dst) > 0 {
+		// If both DNS selectors exclude the packet, relaxing only one
+		// still misses. Preserve both observations when the service and
+		// the earlier first-match decisions leave a candidate.
+		withoutSrc.Dst = traffic.AnyAddress()
+		srcRelevant = ev.reaches(withoutSrc)
+		dstRelevant = srcRelevant
 	}
-	if len(dst) != 0 {
-		candidate := bound
-		candidate.Dst = traffic.AnyAddress()
-		if ev.reaches(candidate) {
-			ev.recordAnswers(r, dst, "destination", hit, active)
-		}
+	if srcRelevant {
+		ev.recordAnswers(r, src, "source", hit, active)
+	}
+	if dstRelevant {
+		ev.recordAnswers(r, dst, "destination", hit, active)
 	}
 }
 

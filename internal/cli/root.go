@@ -110,9 +110,7 @@ func Run(ctx context.Context, args []string, deps Deps) (exitCode int) {
 			err = errors.Join(err, writeResult(cmd, nil, []any{read.freshness}))
 		}
 	}
-	if action := changeAction(cmd); action != "" {
-		ncli.SetResultSchema(cmd, ResultSchema("change."+action))
-	}
+	BindResultSchema(cmd)
 	ncli.ConfigureFailure(output, cmd, args, err)
 	code := ncli.ExitCode(err)
 	switch {

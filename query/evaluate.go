@@ -102,7 +102,8 @@ func (e *Engine) apply(ev *evaluator, r *firemon.SecurityRule, at time.Time) {
 		if applies != appliesNo && e.offSchedule(r, at) {
 			// Inactive now, active at other times: the result holds at the
 			// instant evaluated, which is a premise.
-			if v := e.ruleView(r, p); !v.skip {
+			if v := e.ruleView(r, p); (!v.skip || v.assumed) && ev.reaches(v.bound) {
+				p.offSchedule = append(p.offSchedule, r)
 				ev.assume(r, v.bound)
 			}
 		}

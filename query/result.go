@@ -207,6 +207,7 @@ type Path struct {
 	// URL category are matched against.
 	users, urlCategories []string
 	strict               bool
+	offSchedule          []*firemon.SecurityRule // assumptions caused by actual inactivity
 	Decisions            []Decision
 	Verdict              Verdict
 	// Incomplete reports that the evaluation budget was exhausted.

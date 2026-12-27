@@ -46,7 +46,7 @@ func cloudFlowEvaluator(intent cloud.Intent, evaluate cloudEvaluator) cloudFlowE
 }
 
 func cloudPart(intent cloud.Intent, part traffic.Space) cloud.Intent {
-	intent.Source, intent.Destination, intent.Service = part.Src.String(), part.Dst.String(), part.Service.String()
+	intent.Source, intent.Destination, intent.Service = part.Src.String(), part.Dst.String(), explicitProtocols(part.Service.String())
 	return intent
 }
 
@@ -89,7 +89,7 @@ func (f cloudFlow) targets(req intake.Request) []cloudFlow {
 	rows := make([]cloudFlow, 0, len(req.Targets))
 	for _, t := range req.Targets {
 		row := f
-		row.Service, row.Applications = t.Service.String(), nil
+		row.Service, row.Applications = explicitProtocols(t.Service.String()), nil
 		if t.Application != "" {
 			row.Applications = []string{t.Application}
 		}
@@ -100,7 +100,7 @@ func (f cloudFlow) targets(req intake.Request) []cloudFlow {
 
 func cloudFlowAt(req intake.Request, all traffic.Space, n int, m *cloudFlows, verdict string, evaluate cloudFlowEvaluatorFunc) (cloudFlow, error) {
 	src, dstIndex := req.SrcItems[n/m.Destinations], n%m.Destinations
-	item := cloudFlow{Source: src.String(), Service: req.Service.String(), Applications: req.Applications, Verdict: verdict}
+	item := cloudFlow{Source: src.String(), Service: explicitProtocols(req.Service.String()), Applications: req.Applications, Verdict: verdict}
 	if dstIndex >= len(req.DstItems) {
 		item.Destination = req.DstDomains[dstIndex-len(req.DstItems)]
 		return item, nil
@@ -132,7 +132,7 @@ func cloudRequestScope(req intake.Request, verdict string) cloudFlow {
 	}
 	destinations = append(destinations, req.DstDomains...)
 	return cloudFlow{Source: req.Src.String(), Destination: strings.Join(destinations, "、"),
-		Service: req.Service.String(), Applications: req.Applications, Verdict: verdict}
+		Service: explicitProtocols(req.Service.String()), Applications: req.Applications, Verdict: verdict}
 }
 
 func (f cloudFlow) serviceLabel() string {

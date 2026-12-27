@@ -257,3 +257,33 @@ func Example() {
 	fmt.Println(review.Target().Mgmt, plan.Verified, err)
 	// Output: 192.0.2.1 true <nil>
 }
+
+func TestDecodeRejectsConflictingObservationSources(t *testing.T) {
+	t.Parallel()
+	at := time.Date(2026, time.November, 26, 3, 0, 0, 0, time.UTC)
+	ip := netip.MustParseAddr("192.0.2.5")
+	target := device.Device{ID: firemon.ManagementID(ip), Mgmt: ip, Platform: "hillstone"}
+	body, err := json.Marshal(map[string]any{
+		"model": firemon.ModelVersion, "vendor": "hillstone", "expected": evidence.DigestString("result"),
+		"steps":   []design.Step{{At: at}},
+		"binding": planfile.Binding{Target: target, Environment: "lab", SSHPort: 22, TimeZone: "UTC"},
+		"source":  planfile.Source{Snapshot: "unrelated"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := change.Envelope{Schema: change.SchemaVersion, Kind: "firemon.policy", Change: body, Meta: change.Meta{ID: "mixed", Created: at},
+		Target: target, Script: change.Script{Commands: change.Commands("rule id 9")}, Baseline: evidence.DigestString("baseline")}
+	unsigned, err := json.Marshal(e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.Digest = evidence.DigestOf(unsigned)
+	wire, err := json.Marshal(e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := planfile.Decode(wire); !errors.Is(err, planfile.ErrReview) {
+		t.Fatalf("decoded review with competing publication destinations: %v", err)
+	}
+}

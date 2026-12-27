@@ -309,11 +309,9 @@ func (p *progress) Write(ctx context.Context, record apply.Record) error {
 		}
 		return p.store.SaveReceipt(ctx, *r)
 	}
-	candidate, attempted, committed := p.session.CommitState()
-	r.CandidateBatch = candidate
 	switch {
-	case candidate:
-		phase, err := p.candidatePhase(ctx, record, attempted, committed)
+	case r.CandidateBatch:
+		phase, err := p.candidatePhase(ctx, record)
 		r.Writes, r.Persistence = phase, phase
 		if err != nil {
 			return err
@@ -369,11 +367,11 @@ func (p *progress) Write(ctx context.Context, record apply.Record) error {
 
 // Before journaling the intent to submit the local batch, recheck the running
 // configuration and live HA role under the candidate lock.
-func (p *progress) candidatePhase(ctx context.Context, record apply.Record, attempted, committed bool) (Phase, error) {
+func (p *progress) candidatePhase(ctx context.Context, record apply.Record) (Phase, error) {
 	switch {
-	case attempted && committed:
+	case p.transport.commitConfirmed:
 		return Confirmed, nil
-	case attempted:
+	case p.transport.commitAttempted:
 		return Unconfirmed, nil
 	case record.Pending == nil || *record.Pending != len(record.Commands)-1:
 		return Skipped, nil

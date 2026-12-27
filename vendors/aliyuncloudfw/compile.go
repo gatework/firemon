@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/gatework/firemon"
+	"github.com/gatework/firemon/intake"
 	"github.com/gatework/firemon/traffic"
 )
 
@@ -108,14 +109,20 @@ func ports(r Rule, books map[string]Book) ([]firemon.ServiceEntry, bool) {
 		if err != nil || v == "" || (p.Low == 0 && p.High == 0) {
 			return nil, false
 		}
-		if proto == "ANY" && p.IsAny() {
-			return []firemon.ServiceEntry{{AnyProtocol: true}}, true
+		if proto == "ANY" {
+			if !p.IsAny() {
+				return nil, false
+			}
+			continue
 		}
 		if proto != "TCP" && proto != "UDP" {
 			return nil, false
 		}
 		pr, _ := traffic.ParseProtocol(proto)
 		entries = append(entries, firemon.PortEntry(pr, p))
+	}
+	if proto == "ANY" {
+		return []firemon.ServiceEntry{{AnyProtocol: true}}, true
 	}
 	return entries, len(entries) > 0
 }
@@ -208,14 +215,8 @@ func (s Snapshot) coverage(space traffic.Space) string {
 		return "缺少目标防火墙已开启且流量受保护的证据"
 	}
 	if s.Target.Boundary != "internet" {
-		status := "opened"
-		if s.Target.Boundary == "nat" {
-			status = "normal"
-		}
-		if !slices.ContainsFunc(s.Protection, func(p Protection) bool {
-			return p.Region == s.Target.Region && p.ResourceID != "" && p.Status == status
-		}) {
-			return "缺少此边界实例已开启防护的回执"
+		if !s.instanceProtected() {
+			return "缺少此边界实例一致的防护开启回执"
 		}
 		return ""
 	}
@@ -227,6 +228,55 @@ func (s Snapshot) coverage(space traffic.Space) string {
 		return "请求的公网地址未被已开启防护的资产完整覆盖"
 	}
 	return ""
+}
+
+// Appliance ACLs use the firewall ID, whereas a CEN group can span
+// firewalls and NAT observations identify a single proxy, not the gateway.
+// A transit route record alone cannot stand in for its firewall.
+func (s Snapshot) instanceProtected() bool {
+	t := s.Target
+	if len(s.Protection) == 0 {
+		return false
+	}
+	for _, p := range s.Protection {
+		if p.Region != t.Region || p.ResourceID == "" {
+			return false
+		}
+		if t.Boundary == "nat" && (p.ParentID != t.ResourceID || p.ResourceID != s.Protection[0].ResourceID || p.Status != "normal") {
+			return false
+		}
+	}
+	return t.Boundary == "nat" || s.vpcProtected()
+}
+
+func (s Snapshot) vpcProtected() bool {
+	group := strings.HasPrefix(s.Target.ResourceID, "cen-")
+	firewalls := make(map[string]bool)
+	diversions := make(map[string]bool)
+	for _, p := range s.Protection {
+		direct := !group && p.ParentID == "" && p.ResourceID == s.Target.ResourceID
+		if direct || group && p.ParentID == s.Target.ResourceID {
+			if p.Status != "opened" {
+				return false
+			}
+			firewalls[p.ResourceID] = true
+			continue
+		}
+		// A transit firewall can have both disabled and enabled routes.
+		// Preserve the collector's requirement of at least one active route.
+		diversions[p.ParentID] = diversions[p.ParentID] || p.Status == "opened"
+	}
+	for id, active := range diversions {
+		if !active || !firewalls[id] {
+			return false
+		}
+	}
+	for id := range firewalls {
+		if strings.HasPrefix(id, "vfw-tr-") && !diversions[id] {
+			return false
+		}
+	}
+	return len(firewalls) > 0
 }
 
 // ProtectedInternetAddresses returns the observed EIPs covered by this
@@ -256,6 +306,17 @@ func (s Snapshot) ProtectedInternetAddresses() traffic.AddressSet {
 	return traffic.NewAddressSet(open...).Subtract(traffic.NewAddressSet(other...))
 }
 
+// Services uses the same grammar as policy requests. Bare ports default
+// to TCP or inherit the preceding transport. Use ip/N for an IP protocol.
+func (i Intent) Services() (traffic.ServiceSet, error) {
+	for item := range strings.SplitSeq(i.Service, ",") {
+		if strings.TrimSpace(item) == "" {
+			return traffic.ServiceSet{}, fmt.Errorf("%w: empty cloud service item", traffic.ErrInvalidService)
+		}
+	}
+	return intake.ParseService(i.Service)
+}
+
 func intentSpace(t Target, i Intent) (traffic.Space, error) {
 	family := traffic.AnyIPv4()
 	if t.IPVersion == "6" {
@@ -282,11 +343,7 @@ func intentSpace(t Target, i Intent) (traffic.Space, error) {
 	if err != nil {
 		return traffic.Space{}, err
 	}
-	service := i.Service
-	if _, err := traffic.ParsePortRange(service); err == nil && !strings.EqualFold(service, "any") {
-		service = "tcp/" + service
-	}
-	svc, err := traffic.ParseServiceSet(service)
+	svc, err := i.Services()
 	if err != nil {
 		return traffic.Space{}, err
 	}

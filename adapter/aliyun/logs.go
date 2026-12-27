@@ -139,15 +139,22 @@ func (c *Client) logPages(ctx context.Context, args fields, t vendor.Target, f L
 }
 
 func matchingLog(r fields, t vendor.Target, f LogFilter) (Log, bool) {
+	// An omitted or malformed field is not evidence for an explicit zero.
+	port, portErr := strconv.ParseUint(value(r, "DstPort"), 10, 16)
+	start, startErr := strconv.ParseInt(value(r, "StartTime"), 10, 64)
+	end, endErr := strconv.ParseInt(value(r, "EndTime"), 10, 64)
+	if portErr != nil || startErr != nil || endErr != nil {
+		return Log{}, false
+	}
 	l := Log{
 		RuleID:      value(r, "RuleId"),
 		Source:      value(r, "SrcIP"),
 		Destination: value(r, "DstIP"),
 		Protocol:    strings.ToLower(value(r, "IpProtocol")),
 		Direction:   value(r, "Direction"),
-		Port:        int(num(r, "DstPort")),
-		Start:       time.Unix(num(r, "StartTime"), 0).UTC(),
-		End:         time.Unix(num(r, "EndTime"), 0).UTC(),
+		Port:        int(port),
+		Start:       time.Unix(start, 0).UTC(),
+		End:         time.Unix(end, 0).UTC(),
 	}
 	if value(r, "RuleSource") != "3" || l.RuleID != f.RuleID || l.Source != f.Source || l.Destination != f.Destination || l.Protocol != strings.ToLower(f.Protocol) || l.Port != f.Port {
 		return Log{}, false

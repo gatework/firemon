@@ -682,3 +682,35 @@ set rulebase security rules pass action allow
 		})
 	}
 }
+
+func TestIncompleteAddressNeverSettlesAccess(t *testing.T) {
+	t.Parallel()
+	const zones = "set zone trust network layer3 ethernet1/1\nset zone dmz network layer3 ethernet1/2\n"
+	const deny = "set rulebase security rules first destination suspect\nset rulebase security rules first action deny\nset rulebase security rules fallback action allow\n"
+	const negated = "set rulebase security rules first destination suspect\nset rulebase security rules first negate-destination yes\nset rulebase security rules first action allow\n"
+	sources, _ := traffic.ParseAddressSet("10.0.0.9")
+	targets, _ := traffic.ParseAddressSet("192.0.2.5")
+	for _, declaration := range []string{
+		"set address suspect description missing",
+		"set address suspect tag review",
+		"set address suspect future-type something",
+		"set address suspect ip-netmask 2001:db8::5%ethernet1",
+		"set shared address suspect ip-netmask 192.0.2.5\nset address suspect description incomplete-local",
+	} {
+		for _, rules := range []string{deny, negated} {
+			_, fw := compileSet(t, zones+declaration+"\n"+rules)
+			engine := query.New(fw, query.Options{})
+			for _, strict := range []bool{true, false} {
+				got, err := engine.QueryContext(t.Context(), query.Request{FromZone: "trust", ToZone: "dmz", Src: sources, Dst: targets,
+					Service: traffic.PortService(traffic.ProtocolTCP, traffic.Port(443)), Strict: strict})
+				if err != nil || got.Verdict != query.VerdictIndeterminate || len(got.Paths) != 1 || len(got.Paths[0].Decisions) != 1 || len(got.Paths[0].Decisions[0].Possible) != 1 {
+					t.Fatalf("declaration %q strict=%t: got %+v, err %v", declaration, strict, got, err)
+				}
+			}
+		}
+	}
+	_, fw := compileSet(t, zones+"set address suspect description before-value\nset address suspect ip-netmask 192.0.2.5\n"+deny)
+	if value, ok := fw.Address("suspect"); !ok || !value.Equal(targets) {
+		t.Fatalf("complete declaration: %s, %t", value, ok)
+	}
+}

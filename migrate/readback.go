@@ -73,6 +73,14 @@ func (r *records) add(kind ItemKind, name string, value any) {
 	}
 }
 
+// A resolved set normalizes the syntax, but cannot prove that the object
+// retained its description or tags used by dynamic groups.
+type resolvedObject struct {
+	Values      string
+	Description string
+	Tags        []string
+}
+
 // targetRecords compares normalized, compiled matches so equivalent target
 // syntax (an inline address and an address object) has the same meaning.
 // Unresolved definitions retain their declarative representation.
@@ -92,32 +100,32 @@ func targetRecords(cfg *firemon.Config, fw *firemon.Firewall) *records {
 		route.Name = "" // some platforms generate names for unnamed routes
 		r.add(ItemKindRoute, route.VirtualRouter+" "+route.Destination.String(), route)
 	}
-	address := func(name string, raw any) {
+	address := func(name, description string, tags []string, raw any) {
 		if set, ok := fw.Address(name); ok {
-			raw = set.String()
+			raw = resolvedObject{set.String(), description, slices.Sorted(slices.Values(tags))}
 		}
 		r.add(ItemKindAddress, name, raw)
 	}
 	for _, a := range cfg.Addresses {
 		// The parser may supply built-in addresses even without a command.
 		if !a.Predefined {
-			address(a.Name, a)
+			address(a.Name, a.Description, a.Tags, a)
 		}
 	}
 	for _, g := range cfg.AddressGroups {
-		address(g.Name, g)
+		address(g.Name, g.Description, g.Tags, g)
 	}
-	service := func(name string, raw any) {
+	service := func(name, description string, tags []string, raw any) {
 		if set, ok := fw.Service(name); ok {
-			raw = set.String()
+			raw = resolvedObject{set.String(), description, slices.Sorted(slices.Values(tags))}
 		}
 		r.add(ItemKindService, name, raw)
 	}
 	for _, s := range cfg.Services {
-		service(s.Name, s)
+		service(s.Name, s.Description, s.Tags, s)
 	}
 	for _, g := range cfg.ServiceGroups {
-		service(g.Name, g)
+		service(g.Name, g.Description, g.Tags, g)
 	}
 	schedules := make(map[string]firemon.Schedule, len(cfg.Schedules))
 	for _, s := range cfg.Schedules {

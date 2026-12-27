@@ -55,6 +55,16 @@ func (tr *translator) verifyCommands(ctx context.Context, res *Result, expected 
 		return
 	}
 	res.ReadbackFingerprint = out.Fingerprint()
+	if expected.VirtualSystem() != out.VirtualSystem() {
+		unverified(res, "target commands selected a different virtual system")
+		return
+	}
+	// Migrations generate local definitions. An inherited or shadowed
+	// declaration is outside that scope even when its current set is equal.
+	if d := back.Declarations; d != nil && (len(d.Shared) != 0 || len(d.Unrestorable) != 0) {
+		unverified(res, "target commands introduced shared or unrestorable definitions")
+		return
+	}
 	diagnostics := 0
 	for _, d := range back.Diagnostics {
 		if d.Impact != firemon.DiagnosticInformational {

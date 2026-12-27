@@ -17,6 +17,7 @@ import (
 func TestCloudSnapshotIdentitiesAndPublicationOrder(t *testing.T) {
 	root, _, plan := cloudScenario(t)
 	older := plan.Baseline
+	older.ObservedAt = older.ObservedAt.Add(-2 * time.Minute)
 	newer := older
 	newer.ObservedAt = older.ObservedAt.Add(time.Minute)
 	ctx := t.Context()
@@ -252,5 +253,33 @@ func TestCloudSharedBookInvalidatesOtherTables(t *testing.T) {
 	}
 	if _, err := LoadCloudSnapshot(ctx, root, other.Target); err == nil {
 		t.Fatal("trusted cache predating shared object change")
+	}
+}
+
+func TestFutureImportDoesNotShadowCurrentPolicy(t *testing.T) {
+	ctx := t.Context()
+	root, api, p := cloudScenario(t)
+	future := p.Baseline
+	future.ObservedAt = future.ObservedAt.Add(time.Hour)
+	if _, err := StoreCloudSnapshot(ctx, root, future); err != nil {
+		t.Fatal(err)
+	}
+	refs, err := CloudSnapshots(ctx, root, future.Target)
+	if err != nil || len(refs) != 1 || !refs[0].FixedOnly {
+		t.Fatalf("clock skew not recorded at import: %+v err=%v", refs, err)
+	}
+	if _, err := LoadFixedCloudSnapshot(ctx, root, future.Target, refs[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadCloudSnapshot(ctx, root, future.Target); err == nil {
+		t.Fatal("future observation selected as latest")
+	}
+	current, err := CollectCloudSnapshot(ctx, root, future.Target, api.Collect)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := LoadCloudSnapshot(ctx, root, future.Target)
+	if err != nil || !got.ObservedAt.Equal(current.ObservedAt) {
+		t.Fatalf("current observation shadowed: got %v, err=%v", got.ObservedAt, err)
 	}
 }

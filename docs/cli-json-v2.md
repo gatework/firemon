@@ -2,6 +2,14 @@
 
 页面后端可以直接导入 Go 模块。支持离线输入的命令沿用相同的查询与设计代码。运行示例会创建临时 StoneOS 备份，核查拒绝规则、出站 PAT，生成设备审批包并回放变更和回退脚本。见[可执行示例](../configuration/example_test.go)。
 
+## 从 v0.32.0 迁移到模型 21
+
+策略模型与机器输出版本分别管理。模型 21 重建物理配置解释，旧审批只能追溯，待执行的方案和整单需重新生成并审批。按[升级清单](review-model-21.md)处理旧缓存与云端证据。
+
+- 启动阶段的配置错误保留已解析的变更动作。例如 `change --plan --json` 返回 `operation=firemon.change.plan`、`result_version=5`、`status=invalid` 和 `issues`。
+- 新增归档证据缺口 `observation_source_unavailable` 和 `identity_unavailable`。前者表示带观测时间的历史记录未保留来源，后者表示采集身份未能确认。保留原始证据，重新采集或从带来源和身份依据的备份重新导入。
+- 云端 `snapshot list` 的 `fixed_only=true` 表示入库时刻早于观测时刻。此记录只供按 ID 追溯。关联资源新增 `protection[].parent_id`，见[云端操作指南](aliyun-cloudfw.md)。
+
 ## 从 v0.29.0 迁移到模型 20 和 v5 输出
 
 CLI 与 MCP 统一返回 `schema=gatework.operation.v2`。用 `request_id` 关联单次请求，用 `operation` 和整数 `result_version` 选择解码器。失败响应也保留操作标识和版本。设备来源从 `evidence` 读取。
@@ -116,7 +124,7 @@ Go 接口中，`access.ClusterAssessment` 取代 `access.Firewall`，JSON 仍用
 
 ## 历史迁移记录 · v1 到 v2
 
-下表供解读历史响应。当前查询、变更和整单复核按本文开头的 `operation` 和 `result_version` 读取 `result`。导入带信封的计数结果只接受成功的新版 `firemon.hits.collect`、`firemon.hits.collect.cached`、`firemon.hits.import` 或 `firemon.hits.show`，要求版本 2 和匹配的成员证据。审批包、工单和执行回执有独立的持久化格式。旧模型的审批可用 `change --show` 查看，执行前须用模型 20 重新生成并审批。
+下表供解读历史响应。当前查询、变更和整单复核按本文开头的 `operation` 和 `result_version` 读取 `result`。导入带信封的计数结果只接受成功的新版 `firemon.hits.collect`、`firemon.hits.collect.cached`、`firemon.hits.import` 或 `firemon.hits.show`，要求版本 2 和匹配的成员证据。审批包、工单和执行回执有独立的持久化格式。旧模型的审批可用 `change --show` 查看，执行前须用当前模型重新生成并审批。
 
 | 用途 | v1 | v2 |
 | --- | --- | --- |

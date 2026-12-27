@@ -474,3 +474,49 @@ func TestCloudDriftAtDispatch(t *testing.T) {
 		}
 	})
 }
+
+type skewedCloud struct {
+	*simulatedCloud
+	skew       time.Duration
+	afterWrite bool
+}
+
+func (s skewedCloud) Collect(ctx context.Context, t v.Target) (v.Snapshot, error) {
+	snap, err := s.simulatedCloud.Collect(ctx, t)
+	if !s.afterWrite || s.writes > 0 {
+		snap.ObservedAt = snap.ObservedAt.Add(s.skew)
+	}
+	return snap, err
+}
+
+func TestCloudLiveObservationWindow(t *testing.T) {
+	for _, skew := range []time.Duration{-time.Hour, time.Hour} {
+		t.Run(skew.String(), func(t *testing.T) {
+			ctx := t.Context()
+			root, api, p := cloudScenario(t)
+			bad := skewedCloud{simulatedCloud: api, skew: skew}
+			if _, err := CollectCloudSnapshot(ctx, root, p.Baseline.Target, bad.Collect); err == nil {
+				t.Error("published out-of-window live observation")
+			}
+			if _, err := RunCloud(ctx, root, p.Digest, "apply", p.Digest, bad); err == nil || api.writes != 0 {
+				t.Fatalf("accepted invalid preflight: writes=%d err=%v", api.writes, err)
+			}
+		})
+		t.Run("readback/"+skew.String(), func(t *testing.T) {
+			ctx := t.Context()
+			root, api, p := cloudScenario(t)
+			bad := skewedCloud{simulatedCloud: api, skew: skew, afterWrite: true}
+			r, err := RunCloud(ctx, root, p.Digest, "apply", p.Digest, bad)
+			if err == nil || r.Status != "pending" || api.writes != 1 {
+				t.Fatalf("unproven readback: status=%q writes=%d err=%v", r.Status, api.writes, err)
+			}
+			if _, err := RunCloud(ctx, root, p.Digest, "apply", p.Digest, api); err == nil || api.writes != 1 {
+				t.Fatalf("retried pending change: writes=%d err=%v", api.writes, err)
+			}
+			verified, err := RunCloud(ctx, root, r.ID, "verify", "", api)
+			if err != nil || verified.Status != "confirmed" || api.writes != 1 {
+				t.Fatalf("fresh verification: status=%q writes=%d err=%v", verified.Status, api.writes, err)
+			}
+		})
+	}
+}

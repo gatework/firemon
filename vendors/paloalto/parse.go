@@ -401,6 +401,14 @@ func (s *state) deviceConfig(p *path, st statement) {
 
 // finish resolves deferred references and assembles the configuration.
 func (s *state) finish() *firemon.Config {
+	// A local declaration can shadow a complete shared address. Tags and
+	// descriptions may precede its value, but cannot establish an empty set.
+	for i := range s.cfg.Addresses {
+		a := &s.cfg.Addresses[i]
+		if len(a.Entries) == 0 && len(a.Invalid) == 0 {
+			a.Invalid = []string{"missing address value"}
+		}
+	}
 	for i := range s.cfg.Services {
 		svc := &s.cfg.Services[i]
 		ports := s.servicePorts[svc.Name]

@@ -10,7 +10,6 @@ import (
 
 	"github.com/gatework/firemon/intake"
 	"github.com/gatework/firemon/internal/workflow"
-
 	"github.com/gatework/firemon/traffic"
 	cloud "github.com/gatework/firemon/vendors/aliyuncloudfw"
 )
@@ -95,7 +94,7 @@ func (o *options) hybridSearch(cmd *cobra.Command, f checkFlags) error {
 
 func (o *options) assessHybrid(cmd *cobra.Command, f checkFlags, s cloud.Snapshot, r *hybridAccess, h workflow.HybridHandoff) (cloudFlowEvaluatorFunc, error) {
 	wire := h.Translation().Translated
-	r.Handoff = fmt.Sprintf("%s → %s %s", wire.Src.String(), wire.Dst.String(), wire.Service.String())
+	r.Handoff = fmt.Sprintf("%s → %s %s", wire.Src.String(), wire.Dst.String(), explicitProtocols(wire.Service.String()))
 	explicit, _ := cmd.Flags().GetBool("require-explicit")
 	intent := cloudPart(cloud.Intent{Action: "accept", RequireExplicit: explicit, OverrideDeny: f.overrideDeny, Description: f.description}, wire)
 	evaluate := o.cloudEvaluator(cmd.Context(), s)

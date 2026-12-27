@@ -86,12 +86,16 @@ func (c *Client) vpcCoverage(ctx context.Context, s *vendor.Snapshot) error {
 	if err != nil {
 		return err
 	}
+	var parent string
+	if strings.HasPrefix(t.ResourceID, "cen-") {
+		parent = t.ResourceID
+	}
 	s.Protected = len(firewalls) > 0
 	for _, fw := range firewalls {
 		id, status := value(fw, "VpcFirewallId"), value(fw, "FirewallSwitchStatus")
-		s.Protection = append(s.Protection, vendor.Protection{ResourceID: id, Region: t.Region, Status: status})
+		s.Protection = append(s.Protection, vendor.Protection{ParentID: parent, ResourceID: id, Region: t.Region, Status: status})
 		for _, cidr := range stringsAt(fw, "LocalVpc.DefendCidrList") {
-			s.Protection = append(s.Protection, vendor.Protection{ResourceID: id, Region: t.Region, Status: status, Address: cidr})
+			s.Protection = append(s.Protection, vendor.Protection{ParentID: parent, ResourceID: id, Region: t.Region, Status: status, Address: cidr})
 		}
 		if value(fw, "FirewallId") != "" {
 			ok, e := c.trDiversion(ctx, id, s)
@@ -157,8 +161,12 @@ func (c *Client) transitFirewalls(ctx context.Context, t vendor.Target, args fie
 	if err != nil {
 		return nil, err
 	}
+	identity := "FirewallId"
+	if strings.HasPrefix(t.ResourceID, "cen-") {
+		identity = "CenId"
+	}
 	for _, r := range rows {
-		if value(r, "RegionNo") != t.Region || (value(r, "CenId") != t.ResourceID && value(r, "FirewallId") != t.ResourceID) {
+		if value(r, "RegionNo") != t.Region || value(r, identity) != t.ResourceID {
 			return nil, errors.New("transit router outside target scope")
 		}
 		if uid := value(r, "OwnerId"); uid != "" && uid != t.AccountID {
@@ -177,8 +185,10 @@ func (c *Client) trDiversion(ctx context.Context, id string, s *vendor.Snapshot)
 	}
 	enabled := false
 	for _, r := range rows {
+		// The provider returns policy IDs only. Bind them to the FirewallId
+		// in this request, already checked against the selected group.
 		status := value(r, "PolicyStatus")
-		s.Protection = append(s.Protection, vendor.Protection{ResourceID: value(r, "TrFirewallRoutePolicyId"), Status: status, Region: s.Target.Region})
+		s.Protection = append(s.Protection, vendor.Protection{ParentID: id, ResourceID: value(r, "TrFirewallRoutePolicyId"), Status: status, Region: s.Target.Region})
 		if status == "opened" {
 			enabled = true
 		}
@@ -218,14 +228,14 @@ func (c *Client) natCoverage(ctx context.Context, s *vendor.Snapshot) error {
 	}
 	s.EngineMode = strictMode(value(r, "StrictMode"))
 	s.Protected = value(r, "ProxyStatus") == "normal"
-	s.Protection = []vendor.Protection{{ResourceID: value(r, "ProxyId"), Region: t.Region, Status: value(r, "ProxyStatus")}}
+	s.Protection = []vendor.Protection{{ParentID: t.ResourceID, ResourceID: value(r, "ProxyId"), Region: t.Region, Status: value(r, "ProxyStatus")}}
 	s.NATMappings, err = c.mappings(ctx, t)
 	if err != nil {
 		return err
 	}
 	for _, m := range s.NATMappings {
 		if m.Kind == "snat" && m.Source != "" && strings.EqualFold(m.Status, "Available") {
-			s.Protection = append(s.Protection, vendor.Protection{ResourceID: value(r, "ProxyId"), Region: t.Region, Status: value(r, "ProxyStatus"), Address: m.Source})
+			s.Protection = append(s.Protection, vendor.Protection{ParentID: t.ResourceID, ResourceID: value(r, "ProxyId"), Region: t.Region, Status: value(r, "ProxyStatus"), Address: m.Source})
 		}
 	}
 	return nil

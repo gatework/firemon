@@ -16,6 +16,7 @@ import (
 	"github.com/gatework/firemon/adapter/yamlfile"
 	"github.com/gatework/firemon/inventory"
 	"github.com/gatework/firemon/platform"
+	"github.com/gatework/netops/v2/cache"
 	"github.com/gatework/netops/v2/config"
 	"github.com/gatework/netops/v2/device"
 	"github.com/gatework/netops/v2/evidence"
@@ -245,13 +246,7 @@ func (b *importBatch) add(ctx context.Context, verify *backup.Verification, t Ta
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	row := snapshot.Member{Device: t.Device, Status: string(r.Status), Reason: r.Reason}
-	switch {
-	case !r.Host.IsValid():
-		row.Status, row.Reason = "missing", "not_in_source"
-	case !r.Matches(t.Device):
-		row.Status, row.Reason = "identity_conflict", "identity_conflict"
-	}
+	row := importMember(t.Device, r)
 	raw, r, err := readImportSource(ctx, verify, &row, t.Device.Mgmt, r, b.set.Origin == "collect")
 	if err != nil {
 		return err
@@ -263,7 +258,7 @@ func (b *importBatch) add(ctx context.Context, verify *backup.Verification, t Ta
 	}
 	if row.Status == "available" && b.set.Origin == "collect" {
 		obs.Text = raw
-		if !obs.RecordedAt.Equal(row.ObservedAt) || obs.Validate(t.Device, b.now) != nil {
+		if !obs.confirms(t.Device, r, b.now) {
 			row = snapshot.Member{Device: t.Device, Status: "invalid", Reason: "unconfirmed_collection"}
 			raw = ""
 		}
@@ -300,11 +295,34 @@ func (b *importBatch) add(ctx context.Context, verify *backup.Verification, t Ta
 			receipt.TimeBasis = r.TimeBasis
 		}
 	}
+	receipt.SessionIdentity = row.Identity
 	b.manifest.Members = append(b.manifest.Members, row)
 	b.manifest.Interpretation.Members = append(b.manifest.Interpretation.Members, ref)
 	b.set.append(m, ref.Issue)
 	b.receipts = append(b.receipts, receipt)
 	return nil
+}
+
+// A pinned copy is not a live session proof. Preserve adverse evidence and
+// the original source as part of the immutable NetOps manifest.
+func importMember(d device.Device, r backup.Record) snapshot.Member {
+	row := snapshot.Member{Device: d, Status: string(r.Status), Reason: r.Reason}
+	if r.SessionIdentity == cache.IdentityMismatch || r.SessionIdentity == cache.IdentityUnavailable {
+		row.Identity = r.SessionIdentity
+	}
+	switch {
+	case !r.Host.IsValid():
+		row.Status, row.Reason = "missing", "not_in_source"
+	case !r.Matches(d):
+		row.Status, row.Reason = "identity_conflict", "identity_conflict"
+	case r.Status == backup.StatusAvailable:
+		if r.Source != "" && !r.Source.Available() {
+			row.Status, row.Reason = "invalid", "invalid_receipt"
+		} else {
+			row.Source = r.Source
+		}
+	}
+	return row
 }
 
 func readImportSource(ctx context.Context, verify *backup.Verification, row *snapshot.Member, host netip.Addr, r backup.Record, collected bool) (string, backup.Record, error) {
@@ -318,7 +336,7 @@ func readImportSource(ctx context.Context, verify *backup.Verification, row *sna
 		if err != nil || r.Status != backup.StatusAvailable || len(raw) == 0 || !utf8.ValidString(raw) {
 			row.Status, row.Reason = "invalid", cmp.Or(r.Reason, "file_unreadable")
 			raw = ""
-		} else if collected && (r.TimeBasis != "observation" || r.Source != "collected" || r.Digest == "" || r.CapturedAt.IsZero()) {
+		} else if collected && (r.TimeBasis != "observation" || r.Source != cache.SourceCollected || r.Digest == "" || r.CapturedAt.IsZero()) {
 			row.Status, row.Reason = "invalid", "unconfirmed_collection"
 			raw = ""
 		} else {
@@ -341,8 +359,15 @@ func (b *importBatch) saveModel(ctx context.Context, cfg *firemon.Config, book f
 }
 
 func (s *SnapshotSet) append(m Member, issue string) {
-	if issue == "" && m.Status != "available" {
-		issue = cmp.Or(m.Reason, m.Status)
+	if issue == "" {
+		switch {
+		case m.Status != "available":
+			issue = cmp.Or(m.Reason, m.Status)
+		case m.Identity == cache.IdentityUnavailable:
+			issue = "identity_unavailable"
+		case m.TimeBasis == "observation" && m.Source == "":
+			issue = "observation_source_unavailable"
+		}
 	}
 	if issue != "" {
 		s.Gaps = append(s.Gaps, Gap{ClusterID: m.Topology.Membership().ClusterName(), Member: m.Device.ID, Reason: issue})
@@ -355,6 +380,9 @@ func (s *SnapshotSet) append(m Member, issue string) {
 // caller editing labels, a timestamp or the time basis cannot promote bytes
 // under another cache key.
 type observationIdentity struct {
+	parsed      bool
+	source      cache.Source
+	session     cache.IdentityStatus
 	environment string
 	key         string
 	digest      evidence.Digest
@@ -362,7 +390,10 @@ type observationIdentity struct {
 }
 
 func (m *Member) identity(environment string) observationIdentity {
-	return observationIdentity{environment: environment, key: store.DeviceKey(m.Device, m.Device.Labels["view"]), digest: m.Digest, at: m.ObservedAt.UTC()}
+	return observationIdentity{
+		environment: environment, key: store.DeviceKey(m.Device, m.Device.Labels["view"]),
+		parsed: len(m.Views) > 0, source: m.Source, session: m.Identity, digest: m.Digest, at: m.ObservedAt.UTC(),
+	}
 }
 
 func (s *SnapshotSet) bindEvidence() {
@@ -387,6 +418,8 @@ func (s *SnapshotSet) bindEvidence() {
 
 // UpdateCache merges the pinned raw configurations by their recorded time,
 // preserving newer observations already held by the shared NetOps live cache.
+// Reused and fallback bytes, adverse identity evidence and older manifests
+// without a source remain available for historical analysis only.
 func (a Archive) UpdateCache(ctx context.Context, s *SnapshotSet, preview bool) (int, error) {
 	if err := a.check(); err != nil {
 		return 0, err
@@ -408,6 +441,12 @@ func (a Archive) UpdateCache(ctx context.Context, s *SnapshotSet, preview bool) 
 		}
 		if m.verified != m.identity(s.Environment) || evidence.DigestString(m.Raw) != m.Digest {
 			return updated, snapshot.ErrCorrupt
+		}
+		// A vendor conflict or failed parse leaves raw evidence for inspection,
+		// but cannot replace a usable configuration. Multi-view exports have
+		// independently parsed views even when no single policy is selectable.
+		if !m.verified.parsed || m.Identity != "" || m.Source != cache.SourceCollected && m.Source != cache.SourceStored {
+			continue
 		}
 		item := config.Backup{Device: m.verified.key, Text: m.Raw, At: m.ObservedAt, Source: "backup"}
 		changed, err := archive.Import(ctx, a.storage().Configurations, item, preview)

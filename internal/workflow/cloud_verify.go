@@ -244,11 +244,7 @@ func (r *cloudRun) logFilter(ctx context.Context, live v.Snapshot) (aliyun.LogFi
 		}
 		*addr.out = ip.String()
 	}
-	service := intent.Service
-	if _, err := traffic.ParsePortRange(service); err == nil {
-		service = "tcp/" + service
-	}
-	ss, err := traffic.ParseServiceSet(service)
+	ss, err := intent.Services()
 	if err != nil {
 		return f, "", false
 	}

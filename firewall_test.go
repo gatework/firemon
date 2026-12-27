@@ -264,3 +264,14 @@ func TestConditionKindsImmutable(t *testing.T) {
 		t.Fatal("caller mutated global query criteria")
 	}
 }
+
+func TestHostEntryDoesNotDiscardScope(t *testing.T) {
+	t.Parallel()
+	ip := netip.MustParseAddr("2001:db8::5%ethernet1")
+	if set, ok := firemon.HostEntry(ip).Set(); ok || !set.IsEmpty() {
+		t.Fatalf("scoped address became a global policy host: %s", set)
+	}
+	if set, ok := firemon.HostEntry(ip.WithZone("")).Set(); !ok || !set.Contains(ip.WithZone("")) {
+		t.Fatalf("unscoped host was lost: %s", set)
+	}
+}

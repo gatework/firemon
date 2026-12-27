@@ -5,16 +5,16 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-
-	"github.com/gatework/netops/v2/bootstrap"
-	"github.com/gatework/netops/v2/store/disk"
+	"time"
 
 	"github.com/gatework/netops/v2/batch"
+	"github.com/gatework/netops/v2/bootstrap"
 	"github.com/gatework/netops/v2/cache"
 	"github.com/gatework/netops/v2/device"
 	"github.com/gatework/netops/v2/failure"
 	"github.com/gatework/netops/v2/store"
 	"github.com/gatework/netops/v2/store/backup"
+	"github.com/gatework/netops/v2/store/disk"
 )
 
 // Reader returns the configuration and optional probes of one session.
@@ -82,7 +82,7 @@ func Collect(ctx context.Context, a Archive, req CollectionRequest, reader Reade
 	if err := backup.Begin(ctx, st, devices); err != nil {
 		return nil, err
 	}
-	rep, err := batch.Run(ctx, devices, batch.Options[collectedMember]{Workers: req.Parallel, Task: func(ctx context.Context, d device.Device) (collectedMember, error) {
+	rep, runErr := batch.Run(ctx, devices, batch.Options[collectedMember]{Workers: req.Parallel, Task: func(ctx context.Context, d device.Device) (collectedMember, error) {
 		obs, err := reader.Read(ctx, d, cache.ModeLive)
 		if err != nil {
 			return collectedMember{}, err
@@ -91,9 +91,13 @@ func Collect(ctx context.Context, a Archive, req CollectionRequest, reader Reade
 		obs.Text = ""
 		return collectedMember{receipt: row, observation: obs}, err
 	}})
-	if err != nil {
-		return nil, err
+	if runErr != nil && (len(rep.Results) == 0 || req.BackupRoot == "") {
+		return nil, runErr
 	}
+	return a.finishCollection(ctx, st, req.Scope, rep, runErr)
+}
+
+func (a Archive) finishCollection(ctx context.Context, st *store.Store, scope Scope, rep batch.Report[collectedMember], runErr error) (*SnapshotSet, error) {
 	rows := make([]backup.FileReceipt, 0, len(rep.Results))
 	observations := make(map[string]Observation, len(rep.Results))
 	for _, r := range rep.Results {
@@ -105,10 +109,14 @@ func Collect(ctx context.Context, a Archive, req CollectionRequest, reader Reade
 		}
 		rows = append(rows, row)
 	}
-	if err := backup.Finish(ctx, st, rows); err != nil {
+	// A retained batch must account for failed and unstarted members even
+	// after cancellation. Only the terminal receipt outlives the request.
+	persist, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	if err := errors.Join(runErr, backup.Finish(persist, st, rows)); err != nil {
 		return nil, err
 	}
-	return a.SealCollection(ctx, ImportRequest{Directory: st.Root(), Scope: req.Scope}, observations)
+	return a.SealCollection(ctx, ImportRequest{Directory: st.Root(), Scope: scope}, observations)
 }
 
 // SealCollection publishes a completed NetOps collection with its original
