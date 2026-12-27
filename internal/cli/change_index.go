@@ -6,11 +6,11 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"path/filepath"
 	"time"
 
 	"github.com/spf13/cobra"
 
+	"github.com/gatework/firemon/adapter/filestore"
 	"github.com/gatework/netops/v2/store/environment"
 )
 
@@ -24,18 +24,18 @@ func (o *options) indexChange(cmd *cobra.Command, boundEnvironment, journal, pla
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(cmd.Context()), 10*time.Second)
 	defer cancel()
 	name := cmp.Or(o.environmentName, boundEnvironment, layout.EnvironmentName(o.profile))
-	path, err := environment.Path(layout.DataRoot(), name)
+	path, err := environment.Path(layout.DatabaseTarget(name), name)
 	if err != nil {
 		return err
 	}
-	journal, err = filepath.Abs(journal)
+	journal, err = (filestore.JournalEnvironment{Layout: layout, Name: name}).Reference(journal)
 	if err != nil {
 		return fmt.Errorf("change journal: %w", err)
 	}
 	if err := saveJournal(ctx, path, name, journal, plan, attempt); err != nil {
 		return err
 	}
-	return environment.IndexChange(ctx, layout.DataRoot(), name, "firemon", plan, attempt, status)
+	return environment.IndexChange(ctx, layout.DatabaseTarget(name), name, "firemon", plan, attempt, status)
 }
 
 func saveJournal(ctx context.Context, path, name, journal, plan, attempt string) error {

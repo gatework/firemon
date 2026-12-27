@@ -19,6 +19,19 @@ import (
 // one. A runtime collection never supplies firewall policies.
 func latestNetOpsBackup(ctx context.Context, layout nbootstrap.Env) (string, error) {
 	layout.App = "netops"
+	if layout.Managed() {
+		batches := layout.Paths("").Batches()
+		if err := layout.CheckPath(batches); err != nil {
+			return "", err
+		}
+		// The reader selects the latest completed backup attempt, even if
+		// it failed. A stale latest link must never mask that outcome.
+		batch, err := backup.LatestAttempt(ctx, batches)
+		if errors.Is(err, fs.ErrNotExist) {
+			return "", nil
+		}
+		return batch, err
+	}
 	root := layout.CollectionDir()
 	if root == "" {
 		return "", nil

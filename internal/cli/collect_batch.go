@@ -48,7 +48,12 @@ func (o *options) collectBatch(cmd *cobra.Command, configs configurationReader, 
 		return err
 	}
 	started := o.deps.Now()
-	st, err := store.NewBatch(o.collectDir, started)
+	layout := o.deps.layout()
+	batches := o.collectDir
+	if layout.Managed() {
+		batches = layout.Paths(o.environmentName).Batches()
+	}
+	st, err := store.NewBatch(batches, started)
 	if err != nil {
 		return err
 	}
@@ -78,29 +83,18 @@ func (o *options) collectBatch(cmd *cobra.Command, configs configurationReader, 
 	if err := backup.Finish(persist, st, report.files); err != nil {
 		return errors.Join(runErr, progress.Err(), fmt.Errorf("保存快照清单 %s：%w", term.SingleLine(st.Root()), err))
 	}
-	layout := o.deps.layout()
-	if root := layout.DataRoot(); root != "" {
+	if root := layout.DatabaseTarget(layout.EnvironmentName(o.fleetProfile())); root != "" {
 		report.ID, err = environment.PublishBackup(persist, root, layout.EnvironmentName(o.fleetProfile()), "firemon", st.Root(), started, o.deps.Now())
 	}
 	if ctx.Err() == nil {
-		observations := make(map[string]configuration.Observation, len(scope.Targets))
-		for _, r := range rep.Results {
-			if r.State == batch.StateSucceeded {
-				observations[r.Device.ID] = r.Value.observation.Observation
-			}
+		err = errors.Join(err, o.sealBatch(ctx, scope, rep, report))
+	}
+	if layout.Managed() {
+		if err == nil && runErr == nil && ctx.Err() == nil && !rep.Failed() {
+			err = store.PublishBatchLink(persist, layout.Paths(o.environmentName).Collections(), store.LatestDir("."), st.Root())
 		}
-		profile := o.fleetProfile()
-		fixed, pinErr := (configuration.Archive{CacheDir: profile.CacheDir, Environment: profile.Name, Now: o.deps.Now}).SealCollection(ctx, configuration.ImportRequest{Directory: st.Root(), Scope: scope}, observations)
-		if pinErr != nil {
-			err = errors.Join(err, pinErr)
-		} else {
-			report.Snapshot = fixed.ID
-			report.Gaps = fixed.Gaps
-			for _, gap := range fixed.Inventory.CoverageGaps() {
-				if gap.Reason == inventory.UnconfirmedHARole {
-					report.Gaps = append(report.Gaps, gap)
-				}
-			}
+		if cmd.Flags().Changed("output") {
+			err = errors.Join(err, report.export(persist, o.collectDir, started, devices))
 		}
 	}
 	outputErr := report.print(cmd, o.json)
@@ -110,6 +104,62 @@ func (o *options) collectBatch(cmd *cobra.Command, configs configurationReader, 
 	if rep.Failed() {
 		return errCollectIncomplete
 	}
+	return nil
+}
+
+func (o *options) sealBatch(ctx context.Context, scope configuration.Scope, rep batch.Report[collectedMember], report *collectionReport) error {
+	observations := make(map[string]configuration.Observation, len(scope.Targets))
+	for _, r := range rep.Results {
+		if r.State == batch.StateSucceeded {
+			observations[r.Device.ID] = r.Value.observation.Observation
+		}
+	}
+	profile := o.fleetProfile()
+	archive := configuration.NewArchive(*profile)
+	archive.Now = o.deps.Now
+	fixed, err := archive.SealCollection(ctx, configuration.ImportRequest{Directory: report.Path, Scope: scope}, observations)
+	if err != nil {
+		return err
+	}
+	report.Snapshot = fixed.ID
+	report.Gaps = fixed.Gaps
+	for _, gap := range fixed.Inventory.CoverageGaps() {
+		if gap.Reason == inventory.UnconfirmedHARole {
+			report.Gaps = append(report.Gaps, gap)
+		}
+	}
+	return nil
+}
+
+// export copies verified members only. The database and latest view always
+// reference the managed batch, even if the export fails or is later removed.
+func (r *collectionReport) export(ctx context.Context, destination string, started time.Time, devices []device.Device) error {
+	dst, err := store.NewBatch(destination, started)
+	if err != nil {
+		return err
+	}
+	if err := backup.Begin(ctx, dst, devices); err != nil {
+		return err
+	}
+	for _, row := range r.files {
+		if row.Status != "backed_up" {
+			continue
+		}
+		if row.Identity == nil {
+			return backup.ErrIntegrity
+		}
+		body, err := backup.ReadTarget(ctx, r.Path, *row.Identity, row.Digest)
+		if err != nil {
+			return err
+		}
+		if _, err := dst.Write(ctx, row.File, []byte(body)); err != nil {
+			return err
+		}
+	}
+	if err := backup.Finish(ctx, dst, r.files); err != nil {
+		return err
+	}
+	r.Path = dst.Root()
 	return nil
 }
 

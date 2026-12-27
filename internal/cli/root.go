@@ -78,7 +78,7 @@ func Run(ctx context.Context, args []string, deps Deps) (exitCode int) {
 	started := time.Now()
 	defer func() {
 		output.Finish(&exitCode)
-		if deps.Logger != nil {
+		if deps.Logger != nil && !deps.layout().Managed() {
 			logOutcome(ctx, deps.Logger, started, exitCode)
 		}
 	}()
@@ -229,7 +229,7 @@ func (o *options) root(ctx context.Context) *cobra.Command {
 	root.SetVersionTemplate("firemon {{.Version}}\n")
 	f := root.PersistentFlags()
 	f.StringVar(&o.settings, "settings", "", "工具运行设置 YAML 文件")
-	f.BoolVar(&o.noSettings, "no-settings", false, "跳过自动发现的设置与凭据文件")
+	f.BoolVar(&o.noSettings, "no-settings", false, "仅跳过可选模块设置，保留环境配置与凭据")
 	root.MarkFlagsMutuallyExclusive("settings", "no-settings")
 	f.StringVar(&o.read.Environment, "environment", "", "设备环境")
 	f.BoolVar(&o.json, "json", false, "输出 JSON")
@@ -258,7 +258,9 @@ func (o *options) root(ctx context.Context) *cobra.Command {
 		return o.selectJournal(cmd)
 	}
 	root.SetContext(ctx)
-	settingsCmd := settings.Command(deps.layout(), settings.WithSnapshotIDs(func(body []byte) error { _, err := yamlfile.ParseSettings(body); return err }, "snapshot"))
+	settingsCmd := settings.Command(deps.layout(), settings.WithSnapshotIDs(func(body []byte) error {
+		return ValidateDocument(deps.layout(), nbootstrap.SettingsFile{Body: body})
+	}, "snapshot"))
 	if deps.operatorEnvironment != "" {
 		show, _, _ := settingsCmd.Find([]string{"show"})
 		show.RunE = o.showOperatorSettings

@@ -55,6 +55,11 @@ func (o *options) resolveDefaults(cmd *cobra.Command) error {
 	if err != nil {
 		return &usageError{err}
 	}
+	if layout.Managed() {
+		if err := o.checkManagedPaths(cmd, layout, settings); err != nil {
+			return &usageError{err}
+		}
+	}
 	settings = o.operatorSettings(settings)
 	if err := o.selectStorage(cmd, layout, settings.Environment); err != nil {
 		return err
@@ -91,7 +96,11 @@ func (o *options) resolveDefaults(cmd *cobra.Command) error {
 func (o *options) resolveArchiveDefaults(cmd *cobra.Command, layout nbootstrap.Env, settings yamlfile.Settings) error {
 	name := cmp.Or(o.environmentName, o.deps.operatorEnvironment)
 	if cmd.Parent().Name() == "snapshot" && name != "" {
-		o.profile = &nbootstrap.Environment{Name: name, CacheDir: filepath.Join(layout.EnvironmentDir(name), "cache")}
+		profile, err := layout.StorageProfile(name)
+		if err != nil {
+			return err
+		}
+		o.profile = &profile
 		return nil
 	}
 	profile, err := o.readEnvironment(cmd.Context(), layout, settings.Environment)
@@ -122,7 +131,7 @@ func (o *options) resolveReadDefaults(cmd *cobra.Command, layout nbootstrap.Env,
 	if resolve, _ := cmd.Flags().GetBool("resolve"); resolve && (pinned || o.read.Offline || localFleet) {
 		return &usageError{fmt.Errorf("--resolve 与离线或固定输入冲突")}
 	}
-	if (!o.noSettings || envFile != "") && !o.read.Offline && !pinned && !localFleet && o.fleetProfile() == nil {
+	if (!layout.SkipCredentialDiscovery(o.noSettings) || envFile != "") && !o.read.Offline && !pinned && !localFleet && o.fleetProfile() == nil {
 		if err := o.overlayCredentials(cmd.Context(), cmp.Or(path, layout.ConfigPath()), envFile, getenv); err != nil {
 			return &usageError{err}
 		}
@@ -143,6 +152,9 @@ func (o *options) selectStorage(cmd *cobra.Command, layout nbootstrap.Env, confi
 		o.environmentName = name
 	}
 	o.toolDir = layout.ToolDir(name)
+	if layout.Managed() {
+		o.toolDir = layout.Paths(name).Cache()
+	}
 	if o.toolDir == "" {
 		return &usageError{errors.New("无法解析 Firemon 的环境数据目录，请检查环境名和数据根目录")}
 	}
@@ -154,6 +166,10 @@ func (o *options) applyCollectDefaults(cmd *cobra.Command, settings yamlfile.Set
 		o.collectParallel = settings.Parallel
 	}
 	if !cmd.Flags().Changed("output") {
+		if layout := o.deps.layout(); layout.Managed() {
+			o.collectDir = layout.Paths(o.environmentName).Batches()
+			return
+		}
 		root := nbootstrap.ResolvePath(settings.Snapshots, filepath.Dir(o.settings), home)
 		o.collectDir = cmp.Or(root, filepath.Join(o.toolDir, "snapshots"))
 	}
@@ -186,8 +202,11 @@ func (o *options) resolveSnapshot(cmd *cobra.Command, layout nbootstrap.Env, set
 			return err
 		}
 		env := cmp.Or(o.environmentName, "default")
-		cacheDir := filepath.Join(layout.EnvironmentDir(env), "cache")
-		set, err := snapshot.OpenSet(cmd.Context(), cacheDir, o.snapshotID)
+		profile, err := layout.StorageProfile(env)
+		if err != nil {
+			return err
+		}
+		set, err := snapshot.OpenSetAt(cmd.Context(), profile.Storage().Snapshots, o.snapshotID)
 		if errors.Is(err, os.ErrNotExist) {
 			return &usageError{fmt.Errorf("环境 %s 中找不到固定快照 %s", env, o.snapshotID)}
 		}
@@ -200,7 +219,7 @@ func (o *options) resolveSnapshot(cmd *cobra.Command, layout nbootstrap.Env, set
 		if set.Manifest.Kind != "configuration" {
 			return &usageError{fmt.Errorf("firemon 需要配置备份快照")}
 		}
-		pinned, err := (configuration.Archive{CacheDir: cacheDir, Environment: env}).OpenSnapshotSet(cmd.Context(), o.snapshotID)
+		pinned, err := configuration.NewArchive(profile).OpenSnapshotSet(cmd.Context(), o.snapshotID)
 		if err != nil {
 			return err
 		}
@@ -222,7 +241,7 @@ func (o *options) applyFileDefaults(cmd *cobra.Command, path string, settings ya
 		}
 		o.topology = &o.pinned.Topology
 		o.inventoryFile = ""
-		o.store = cmp.Or(o.hitsDirectory, filepath.Join(o.toolDir, "hits"))
+		o.store = o.hitsRoot()
 		// A pinned member carries its effective book and schedule location.
 		o.timezoneExplicit = cmd.Flags().Changed("timezone")
 		if !o.timezoneExplicit {
@@ -258,7 +277,7 @@ func (o *options) applyFileDefaults(cmd *cobra.Command, path string, settings ya
 			return &usageError{fmt.Errorf("时区 %q 无效，请用 --timezone 指定 IANA 名称", o.timezone)}
 		}
 	}
-	o.store = cmp.Or(o.hitsDirectory, filepath.Join(o.toolDir, "hits"))
+	o.store = o.hitsRoot()
 	return nil
 }
 
@@ -271,7 +290,7 @@ func (o *options) resolveEnvironment(cmd *cobra.Command, layout nbootstrap.Env, 
 		return &usageError{fmt.Errorf("--live 与固定输入冲突")}
 	}
 	namedHits := cmd.Parent() != nil && cmd.Parent().Name() == "hits" && cmd.Flags().Changed("name")
-	if !namedHits && !pinned && !list && (!o.noSettings || o.read.Environment != "") {
+	if !namedHits && !pinned && !list && (layout.Managed() || !o.noSettings || o.read.Environment != "") {
 		if err := o.readProfile(cmd, layout, settings); err != nil {
 			return err
 		}
@@ -318,6 +337,9 @@ func (o *options) readProfile(cmd *cobra.Command, layout nbootstrap.Env, setting
 	if err := o.applyFileDefaults(cmd, o.settings, settings, o.deps.Getenv); err != nil {
 		return err
 	}
+	if layout.Managed() {
+		return nil
+	}
 	return o.discoverFleetEnvironment(cmd, layout)
 }
 
@@ -354,14 +376,14 @@ func (o *options) overlayCredentials(ctx context.Context, settingsPath, envFile 
 		return nil
 	}
 	layout := o.deps.layout()
-	file, err := layout.LoadCredentials(ctx, settingsPath, envFile, o.noSettings)
+	file, err := layout.LoadCredentials(ctx, settingsPath, envFile, layout.SkipCredentialDiscovery(o.noSettings))
 	if err != nil || len(file) == 0 {
 		return err
 	}
 	o.deps.Environ = file
 	if _, pinned := nbootstrap.PinnedCredentials(ctx); pinned {
 		// Preserve deployment layout and select all connection credentials from the pinned file.
-		for _, key := range []string{"HOME", "GATEWORK_ENVIRONMENT", "GATEWORK_CONFIG_HOME", "GATEWORK_DATA_HOME", "GATEWORK_LEASES_DIR", "GATEWORK_COLLECTIONS_DIR", envConfig} {
+		for _, key := range []string{"HOME", "GATEWORK_HOME", "GATEWORK_MODULE", "GATEWORK_ENVIRONMENT", "GATEWORK_CONFIG_HOME", "GATEWORK_DATA_HOME", "GATEWORK_LEASES_DIR", "GATEWORK_COLLECTIONS_DIR", envConfig} {
 			if v := getenv(key); v != "" {
 				file[key] = v
 			}
@@ -383,7 +405,7 @@ func (d *Deps) layout() nbootstrap.Env {
 		if environ == nil {
 			environ = map[string]string{}
 		}
-		for _, key := range []string{envConfig, "GATEWORK_ENVIRONMENT", "GATEWORK_CONFIG_HOME", "GATEWORK_DATA_HOME", "GATEWORK_LEASES_DIR", "GATEWORK_COLLECTIONS_DIR"} {
+		for _, key := range []string{envConfig, "GATEWORK_HOME", "GATEWORK_MODULE", "GATEWORK_ENVIRONMENT", "GATEWORK_CONFIG_HOME", "GATEWORK_DATA_HOME", "GATEWORK_LEASES_DIR", "GATEWORK_COLLECTIONS_DIR"} {
 			if value := d.Getenv(key); value != "" {
 				environ[key] = value
 			}

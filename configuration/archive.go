@@ -410,7 +410,7 @@ func (a Archive) UpdateCache(ctx context.Context, s *SnapshotSet, preview bool) 
 			return updated, snapshot.ErrCorrupt
 		}
 		item := config.Backup{Device: m.verified.key, Text: m.Raw, At: m.ObservedAt, Source: "backup"}
-		changed, err := archive.Import(ctx, filepath.Join(a.CacheDir, "configurations"), item, preview)
+		changed, err := archive.Import(ctx, a.storage().Configurations, item, preview)
 		if err != nil {
 			failures = append(failures, err)
 		} else if changed {

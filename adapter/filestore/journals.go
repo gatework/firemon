@@ -17,7 +17,7 @@ import (
 )
 
 // Journals identifies one environment's write root and all known evidence
-// roots. Paths are absolute and already include the NetOps version directory.
+// roots. Paths are absolute in memory. Managed bindings are environment-relative.
 type Journals struct {
 	root, active string
 	history      []string
@@ -48,7 +48,7 @@ type journalBinding struct {
 }
 
 // JournalEnvironment resolves SDK and CLI operations against the same environment.
-// Requested roots must be resolved with bootstrap.VersionedDir exactly once.
+// Managed environments permit one journal root; SDK paths retain legacy semantics.
 type JournalEnvironment struct {
 	Layout bootstrap.Env
 	Name   string
@@ -74,6 +74,9 @@ func (e JournalEnvironment) Bind(ctx context.Context, requested string) (out Jou
 	if err != nil {
 		return out, err
 	}
+	if e.Layout.Managed() && requested != "" && requested != dir {
+		return Journals{}, ErrHistoricalJournal
+	}
 	files, err := store.Open(dir)
 	if err != nil {
 		return out, err
@@ -86,10 +89,40 @@ func (e JournalEnvironment) Bind(ctx context.Context, requested string) (out Jou
 	return e.resolve(ctx, dir, files, requested, "", true)
 }
 
+// Reference returns the stable environment-relative identity used in both
+// the binding and SQL index. Legacy SDK roots keep their absolute identity.
+func (e JournalEnvironment) Reference(path string) (string, error) {
+	if !e.Layout.Managed() {
+		absolute, err := filepath.Abs(path)
+		if err != nil {
+			return "", fmt.Errorf("filestore: journal path: %w", err)
+		}
+		return absolute, nil
+	}
+	dir, err := e.directory()
+	if err != nil {
+		return "", err
+	}
+	if dir != path {
+		return "", ErrHistoricalJournal
+	}
+	relative, err := filepath.Rel(e.Layout.EnvironmentDir(e.Name), dir)
+	if err != nil || !filepath.IsLocal(relative) {
+		return "", ErrHistoricalJournal
+	}
+	return filepath.ToSlash(relative), nil
+}
+
 func (e JournalEnvironment) directory() (string, error) {
 	layout := e.Layout
 	layout.App = "firemon"
 	dir := layout.ToolDir(e.Name)
+	if layout.Managed() {
+		dir = layout.Paths(e.Name).Changes()
+		if err := bootstrap.CheckManagedPath(layout.DataRoot(), dir); err != nil {
+			return "", err
+		}
+	}
 	if dir == "" {
 		return "", errors.New("filestore: environment data directory required")
 	}
@@ -101,6 +134,9 @@ func (e JournalEnvironment) directory() (string, error) {
 }
 
 func (e JournalEnvironment) resolve(ctx context.Context, dir string, files *store.Store, requested, ref string, bind bool) (Journals, error) {
+	if e.Layout.Managed() {
+		return e.resolveManaged(ctx, dir, files, requested, ref, bind)
+	}
 	var b journalBinding
 	if files != nil {
 		err := files.ReadJSON(ctx, bindingFile, 1<<20, &b)
@@ -172,7 +208,7 @@ func journalRoots(def string, roots []string) ([]string, error) {
 // Older versions indexed external roots alone. Include every one, even
 // when the current invocation names a new approval or the default root.
 func (e JournalEnvironment) index(ctx context.Context, ref string) ([]string, string, error) {
-	path, err := environment.Path(e.Layout.DataRoot(), e.Name)
+	path, err := environment.Path(e.Layout.DatabaseTarget(e.Name), e.Name)
 	if err != nil {
 		return nil, "", err
 	}
@@ -197,7 +233,17 @@ func (e JournalEnvironment) index(ctx context.Context, ref string) ([]string, st
 			if err := rows.Scan(&path, &found); err != nil {
 				return fmt.Errorf("filestore: journal reference: %w", err)
 			}
-			if !filepath.IsAbs(path) {
+			if e.Layout.Managed() {
+				dir, err := e.directory()
+				if err != nil {
+					return err
+				}
+				want, err := e.Reference(dir)
+				if err != nil || path != want {
+					return errors.New("filestore: unexpected managed journal reference")
+				}
+				path = dir
+			} else if !filepath.IsAbs(path) {
 				return errors.New("filestore: invalid indexed journal path")
 			}
 			if found {
@@ -268,4 +314,41 @@ func (s Journals) saveBinding(ctx context.Context, files *store.Store, previous 
 	}
 	_, err := files.WriteJSON(ctx, bindingFile, journalBinding{Active: s.active, History: s.history})
 	return err
+}
+
+// There is no automatic discovery of alternate roots in a managed environment.
+// An existing index without the corresponding binding signals lost evidence.
+func (e JournalEnvironment) resolveManaged(ctx context.Context, dir string, files *store.Store, requested, ref string, bind bool) (Journals, error) {
+	if requested != "" && requested != dir {
+		return Journals{}, ErrHistoricalJournal
+	}
+	relative, err := e.Reference(dir)
+	if err != nil {
+		return Journals{}, err
+	}
+	var binding journalBinding
+	found := false
+	if files != nil {
+		err = files.ReadJSON(ctx, bindingFile, 1<<20, &binding)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			return Journals{}, err
+		}
+		found = err == nil
+		if found && (binding.Active != relative || len(binding.History) != 0) {
+			return Journals{}, errors.New("filestore: invalid managed journal binding")
+		}
+	}
+	indexed, _, err := e.index(ctx, ref)
+	if err != nil {
+		return Journals{}, err
+	}
+	if !found && len(indexed) != 0 {
+		return Journals{}, errors.New("filestore: missing managed journal binding")
+	}
+	if !found && bind {
+		if _, err = files.WriteJSON(ctx, bindingFile, journalBinding{Active: relative}); err != nil {
+			return Journals{}, err
+		}
+	}
+	return Journals{active: dir, root: dir, environment: e, bound: bind}, nil
 }

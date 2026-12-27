@@ -4,9 +4,12 @@ package main
 
 import (
 	"context"
-	"fmt"
 	"os"
+	"strings"
+
 	"time"
+
+	"github.com/spf13/cobra"
 
 	"golang.org/x/term"
 
@@ -17,21 +20,17 @@ import (
 )
 
 func main() {
-	// Consume the level once at process startup. RunProcess reads it
-	// before calling the command, which would both duplicate completion
-	// logs and bypass the JSON error envelope for a bad setting.
-	env := bootstrap.Environ(os.Environ())
-	if env["GATEWORK_LOG_LEVEL"] != "" {
-		if err := os.Unsetenv("GATEWORK_LOG_LEVEL"); err != nil {
-			fmt.Fprintln(os.Stderr, "firemon: 无法初始化日志环境")
-			os.Exit(cli.ExitError)
-		}
-	}
-	os.Exit(ncli.RunProcess(func(ctx context.Context) int {
+	os.Exit(ncli.RunAppProcess("firemon", cli.StartupCommands, bindStartupSchema, func(ctx context.Context) int {
+		env := bootstrap.Environ(os.Environ())
 		return cli.Run(ctx, os.Args[1:], cli.Deps{
 			Program: os.Args[0], Interactive: term.IsTerminal(int(os.Stdin.Fd())),
 			Environ: env, Getenv: func(name string) string { return env[name] },
 			Stdin: os.Stdin, Stdout: os.Stdout, Stderr: os.Stderr, Now: time.Now,
 		})
 	}))
+}
+
+func bindStartupSchema(cmd *cobra.Command) {
+	path := strings.TrimPrefix(strings.ReplaceAll(cmd.CommandPath(), " ", "."), "firemon.")
+	ncli.SetResultSchema(cmd, cli.ResultSchema(path))
 }

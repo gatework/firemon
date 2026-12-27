@@ -74,7 +74,7 @@ func newHitsCmd(o *options) *cobra.Command {
 		Example: "  firemon hits --show edge-a -v",
 		Args:    snapshotArgs(&name),
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			snap, err := filestore.ReadLatestHits(cmd.Context(), o.store, name, netconnector.PrivateFiles{})
+			snap, err := o.counterArchive().ReadLatest(cmd.Context(), name)
 			if err != nil {
 				return err
 			}
@@ -90,7 +90,7 @@ func newHitsCmd(o *options) *cobra.Command {
 }
 
 func (o *options) saveHits(cmd *cobra.Command, name, file string, verbose bool) error {
-	store, err := bootstrap.OpenHitStore(o.store)
+	store, err := o.counterArchive().Open()
 	if err != nil {
 		return err
 	}

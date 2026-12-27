@@ -26,7 +26,7 @@ Firemon 的工作单元是一笔访问需求、一台物理设备和该设备的
 
 ## 访问工单复核
 
-每个环境只绑定一个可写日志根。`--journal` 可在首次绑定时选择自定义根，之后仅用于定位原记录。旧目录只允许查看和复核原执行。`window_expired` 代表只确认历史写入，原授权时间已过。没有新的确认不能执行已过期的变更。切换之前，保留所有旧目录及其索引，核对未决执行。未曾登记、离线或已遗失的日志无法靠扫描恢复。禁止通过删除绑定或更换数据根解除未决状态。
+每个环境只绑定一个可写变更目录。用 `--environment lab` 选择执行所属的环境，旧目录只用原工具只读查看。`window_expired` 代表只确认历史写入，原授权时间已过。没有新的确认不能执行已过期的变更。切换之前，保留所有旧目录及其索引，核对未决执行。未曾登记、离线或已遗失的日志无法靠扫描恢复。禁止通过删除绑定或更换数据根解除未决状态。
 
 导出的单设备文件若带 `segment`，须用 `change --show FILE --json` 逐项核对 `verified`、`pending`、`review_issue` 和依赖行。经单独授权后，在通常的执行参数上追加 `--confirm-scope SCOPE_DIGEST`。设备变更成功后整单仍需重查。没有完整的 `.order` 时，不得将该次执行作为整单已完成的证据。详见[迁移与操作示例](cli-json-v2.md)。
 
@@ -36,20 +36,27 @@ Firemon 的工作单元是一笔访问需求、一台物理设备和该设备的
 2. 变更后按设备采集运行配置，或导入带采集回执的配置备份。用 `firemon order --verify FILE --environment lab --json` 复核最新本地采集，也可显式传入 `--snapshot ID` 复核固定输入。整单复核只读取本地证据。
 3. 输出逐项列出设备回执、观测指纹、每一跳的策略判定与 NAT。已变更的成员需要对应审批的写入、回读和持久化回执。StoneOS 的保存或 PAN-OS 的提交未确认时，即使运行配置已经吻合，工单仍返回 4。HA 对端、文件修改时间、工单之前的观测或尚未复核的前序行均不能代替相应证据。所有行及其依赖通过才返回 0。
 
-从 v0.14.0 或 v0.15.0 升级时，将 `firemon verify --order FILE` 改为 `firemon order --verify FILE`。当前输出契约名为 `firemon.order.verify.v5`，成员回执、持久化、逐跳策略、NAT 和依赖等审计字段沿用原格式。用 `--journal DIR` 指向原执行目录，读取其中的回执和 `observations/`。早于模型 20 的物理工单和成员方案须从已核实的配置原文重新导出并审阅。旧执行回执保留原审批摘要，用于追溯该次执行。新的审批需核对其自身的写入、回读和保存或提交证据。
+从 v0.14.0 或 v0.15.0 升级时，将 `firemon verify --order FILE` 改为 `firemon order --verify FILE`。当前输出契约名为 `firemon.order.verify.v5`，成员回执、持久化、逐跳策略、NAT 和依赖等审计字段沿用原格式。用 `--environment lab` 读取当前环境的回执和观测。早于模型 20 的物理工单和成员方案须从已核实的配置原文重新导出并审阅。旧执行回执保留原审批摘要，用于追溯该次执行。新的审批需核对其自身的写入、回读和保存或提交证据。
 
 ## 按环境迁移 Firemon 数据
 
-默认数据根目录是 `~/.local/share/gatework`，设置根目录是 `~/.gatework`。可用 `GATEWORK_DATA_HOME`、`GATEWORK_CONFIG_HOME` 指向迁移副本，结合 `GATEWORK_ENVIRONMENT=lab` 在独立目录中复核。保留原文件。
+目录版本 3 默认使用 `~/.gatework`，可将 `GATEWORK_HOME` 指向一个全新的绝对路径。已使用旧版目录时，停止旧任务，核对未决执行，保留原工具与原数据供只读查看。仅预览和转换配置，重新采集并重建缓存。请移除旧版 `--journal`、`--hits-dir`、`snapshots` 和模块级 `environment`。服务凭据单独交付，默认不随配置搬迁。
 
-| 旧位置（相对于数据根目录） | 新位置 | 核对内容 |
-| --- | --- | --- |
-| `firemon/deploy/` | `environments/lab/tools/firemon/deploy/` | 整个审批、执行、待复核标记及补充回执目录。用 `change --show DIGEST`、`change --show ATTEMPT` 复核原记录。 |
-| `firemon/hits/` | `environments/lab/tools/firemon/hits/` | 已知环境的物理成员、规则身份、计数和观测窗口。可用 `hits --show NAME` 核对。 |
-| `cache/lab/configurations/`、`cache/lab/firemon/publications/` | `environments/lab/cache/` 下的同名子目录 | 一并保留环境的配置观测、待复核写入和持久化标记。 |
-| `cache/lab/snapshots/` | `environments/lab/snapshots/` | 按原 ID 复制整套不可变快照，用 `snapshot --show ID` 核对清单与成员内容。 |
+根目录的 `gatework.yml` 保存公共设置，`shared/leases/` 统一管理设备租约。下表以 `environments/lab/` 为基准。
 
-先确认历史资料的环境归属。归属未明的记录保存在迁移源副本，可以显式指定 `--journal DIR` 或 `--hits-dir DIR` 检查。设备变更租约位于共享数据根目录的 `leases/`。HA 拓扑等设置中引用的文件按声明它们的 YAML 所在目录解析。
+| 用途 | 路径 |
+| --- | --- |
+| 环境和业务配置 | `config/environment.yml`、`config/firemon.yml` |
+| 设备凭据 | `secrets/devices.env` |
+| 环境索引 | `data/environment.sqlite` |
+| 变更回执、审批、配置发布标记 | `data/changes/firemon/`，其中 `publications/` 记录发布状态 |
+| 命中计数 | `data/observations/firemon/hits/<成员>/` |
+| 采集批次与成功指针 | `data/collections/firemon/batches/`、`data/collections/firemon/latest` |
+| 共享配置证据与固定快照 | `data/configurations/shared/`、`data/snapshots/shared/` |
+| 可重建缓存 | `cache/shared/`、`cache/firemon/` |
+| 诊断日志 | 默认 stderr，显式开启后另写 `logs/firemon/` 的轮转 JSONL |
+
+`collect --output DIR` 在托管批次之外导出副本。用 `--plan-out` 导出的工单和成员计划请成套保存。搬迁新布局时先停止所有写入，整套保留环境数据库和相对目录结构，单独恢复凭据，再复核变更绑定与未决状态。请勿通过清除缓存或替换日志来处理未决执行。
 
 ## 策略查询
 
@@ -155,7 +162,7 @@ firemon change --verify "$ATTEMPT"
 对于可判定的访问申请，包括所有成员已经放通的申请，`search --plan-out DIR` 生成一份以内容摘要命名的 `.order` 文件。保留原文件名及同目录内它引用的成员方案。复核时使用执行 `change --apply` 所用的回执目录。单笔查询的 JSON 字段 `work_order` 和 CSV 每行的 `report.work_order` 给出路径。这些字段位于统一 JSON 文档的 `result` 内。查询返回 4 时，可先复核本次导出的成员方案，补齐待确认条件并重新查询后再生成完整工单。
 
 ```sh
-firemon order --verify "$order" --journal "$journal"
+firemon order --verify "$order" --environment lab
 ```
 
 `order --verify` 只读本地资料。每个参与变更的物理成员都要有同一方案的写入、回读、保存或提交回执，以及与预期指纹一致的运行配置快照。对于此前已放通的成员，工单只记录核验目标。导出后用 `collect` 取得同一物理成员及配置视图的新观测，再运行 `order --verify FILE`。在线 `change --verify` 回读到漂移时会发布实际配置，后续离线查询和整单复核可见该变化。设备已经确认保存或提交，但当时本地快照写入失败时，可重新采集同一成员，用新观测复核；历史回执保留当时的失败记录。它按原工单送达各跳的地址、服务、区域和已选的 NAT 地址复核访问，逐行核对 CSV 依赖。退出 0 可按这些成员的观测结单。退出 4 时从成员区查看缺失回执、部分写入、快照过期或指纹漂移，再看受影响的流量和前序工单行。在每条工单的 `tickets[].checks[].paths` 中可以核对到达报文（`arrival`）、策略实际匹配的报文（`policy_packet`）和首条决定规则（`decisions`）。端口发布时可直接对照外部端口与后端端口。查看同一份 `.order` 可重复取得当前证据。HA 备用成员的配置、现场会话及后续拓扑变化需独立复核。

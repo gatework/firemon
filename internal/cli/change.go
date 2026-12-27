@@ -72,7 +72,7 @@ func newChangeCmd(o *options) *cobra.Command {
 	flags.StringVar(&f.show, "show", "", "离线审阅方案摘要、审批文件或执行记录 REF")
 	flags.StringVar(&f.apply, "apply", "", "执行指定摘要的方案，须用 --confirm 确认完整方案摘要")
 	flags.StringVar(&f.verify, "verify", "", "按原下发执行 ID 回读复核；旧版云回执可使用原方案摘要")
-	flags.String("journal", "", "环境固定写入目录，历史目录仅供查看和复核")
+	flags.String("journal", "", "旧版参数，改用 --environment 选择执行环境")
 	flags.StringVar(&f.planFile, "plan-file", "", "规划或执行时核对已导出的单设备 JSON 审批文件")
 	flags.String("confirm-scope", "", "单独确认已验证的分段范围摘要，整单仍待复核")
 	flags.StringVar(&f.confirm, "confirm", "", "确认已审阅的完整方案摘要")

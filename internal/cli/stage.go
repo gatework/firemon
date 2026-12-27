@@ -19,6 +19,9 @@ import (
 // Bind a single operation before loading settings. Values from command
 // arguments and error messages never become log attributes.
 func (o *options) bindOperation(cmd *cobra.Command) error {
+	if o.deps.Logger == nil && o.deps.layout().Managed() {
+		o.deps.Logger = ncli.OperationLogger(cmd.Context())
+	}
 	if level := o.deps.Environ["GATEWORK_LOG_LEVEL"]; o.deps.Logger == nil && level != "" && level != "off" {
 		logger, err := bootstrap.OperationLogger(o.deps.Stderr, level)
 		if err != nil {

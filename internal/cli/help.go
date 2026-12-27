@@ -16,6 +16,16 @@ import (
 	"github.com/gatework/netops/v2/term"
 )
 
+// StartupCommands includes the action flags that the native CLI accepts.
+// It is used only for parsing startup errors and help, never for execution.
+func StartupCommands() *cobra.Command {
+	root := OperatorCommands()
+	ncli.Configure(root)
+	bindFullHelp(root)
+	bindActionMenus(root)
+	return root
+}
+
 func executeCLI(ctx context.Context, root *cobra.Command, args []string, program string) (*cobra.Command, error) {
 	root.InitDefaultHelpCmd()
 	help, _, _ := root.Find([]string{"help"})

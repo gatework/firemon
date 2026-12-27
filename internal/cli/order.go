@@ -31,7 +31,7 @@ func newOrderCmd(o *options) *cobra.Command {
 	group := &cobra.Command{Use: "order", Short: "复核整张访问工单及参与设备的证据"}
 	cmd := &cobra.Command{
 		Use: "verify FILE", Short: "按原请求、物理成员回执与本地运行配置复核整单",
-		Long:    "读取 search --plan-out 导出的 .order 或 .cloudplan。云工单检查已保存的控制面回读与实际流量证据。逐跳核对访问、NAT、前序依赖以及设备写入、回读和保存或提交回执。可指定变更后采集的配置快照。全部核实返回 0，证据待核实返回 4。\n旧版物理工单须按当前模型从配置原文重新导出并审阅。用 --journal DIR 指定原执行目录。",
+		Long:    "读取 search --plan-out 导出的 .order 或 .cloudplan。云工单检查已保存的控制面回读与实际流量证据。逐跳核对访问、NAT、前序依赖以及设备写入、回读和保存或提交回执。可指定变更后采集的配置快照。全部核实返回 0，证据待核实返回 4。\n旧版物理工单须按当前模型从配置原文重新导出并审阅。用 --environment 指定原执行环境。",
 		Example: "  firemon order --verify ./plans/ORDER.order --environment lab --snapshot ID --json",
 		Args:    usageArgs(cobra.ExactArgs(1)),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -41,7 +41,7 @@ func newOrderCmd(o *options) *cobra.Command {
 			return o.verifyOrder(cmd, args[0])
 		},
 	}
-	cmd.Flags().String("journal", "", "执行时使用的本地回执目录")
+	cmd.Flags().String("journal", "", "旧版参数，改用 --environment 选择执行环境")
 	group.AddCommand(cmd)
 	return group
 }
@@ -121,7 +121,7 @@ func (o *options) orderEvidence(ctx context.Context, journal string) (s orderEvi
 	if err != nil {
 		return s, err
 	}
-	s.archive, err = archive.OpenExisting(filepath.Join(o.profile.CacheDir, "configurations"))
+	s.archive, err = archive.OpenExisting(o.profile.Storage().Configurations)
 	if errors.Is(err, os.ErrNotExist) {
 		err = nil
 	}
@@ -373,7 +373,7 @@ func (s orderEvidence) environmentObservation(ctx context.Context, o *options, e
 		snapshot.PendingSince = marker.At
 		return snapshot, env.Pending()
 	}
-	a, err := archive.OpenExisting(filepath.Join(env.CacheDir(), "configurations"))
+	a, err := archive.OpenExisting(env.ConfigurationsDir())
 	if err != nil {
 		return snapshot, err
 	}

@@ -128,8 +128,9 @@ type Files interface {
 // Store is a snapshot directory. Readers see one published collection;
 // writers serialize publication per device across processes.
 type Store struct {
-	root  string
-	files Files
+	memberCounters bool
+	root           string
+	files          Files
 }
 
 // New opens root, creating it with private permissions when missing.

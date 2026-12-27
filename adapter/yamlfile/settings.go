@@ -13,7 +13,7 @@ import (
 )
 
 // Settings are the operator's defaults, read from the user configuration
-// file (~/.gatework/firemon.yml by default), so that everyday
+// file (config/firemon.yml in the selected environment), so that everyday
 // commands need no repeated flags.
 type Settings struct {
 	File        `yaml:",inline"`
