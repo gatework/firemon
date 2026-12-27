@@ -10,8 +10,8 @@ import (
 	"time"
 
 	"github.com/gatework/net-connector/connectortest"
-	"github.com/gatework/netops/credential"
-	"github.com/gatework/netops/secret"
+	"github.com/gatework/netops/v2/credential"
+	"github.com/gatework/netops/v2/secret"
 
 	"github.com/gatework/firemon"
 	"github.com/gatework/firemon/adapter/netconnector"

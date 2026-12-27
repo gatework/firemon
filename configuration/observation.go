@@ -8,13 +8,13 @@ import (
 
 	"github.com/gatework/firemon"
 	"github.com/gatework/firemon/inventory"
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/store"
-	"github.com/gatework/netops/store/archive"
-	"github.com/gatework/netops/store/backup"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/store"
+	"github.com/gatework/netops/v2/store/archive"
+	"github.com/gatework/netops/v2/store/backup"
 )
 
 // Observation joins the NetOps configuration receipt to optional probes on

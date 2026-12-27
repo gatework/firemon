@@ -32,18 +32,14 @@ set vsys red rulebase security rules allow action allow
 		scope      catalog.Scope
 	}{{"22", "red", catalog.ScopeShared}, {"2222", "blue", catalog.ScopeLocal}, {"443", "", ""}} {
 		code, out, diag := run(t, "", append(slices.Clone(args), "--service", tc.port)...)
-		var doc struct {
-			Schema string
-			Result struct {
-				catalog.Page
-				GroupMembers []catalog.Expansion `json:"group_members"`
-				ReferencedBy []catalog.Reference `json:"referenced_by"`
-			}
+		var got struct {
+			catalog.Page
+			GroupMembers []catalog.Expansion `json:"group_members"`
+			ReferencedBy []catalog.Reference `json:"referenced_by"`
 		}
-		if err := json.Unmarshal([]byte(out), &doc); err != nil || code != cli.ExitOK || doc.Schema != "firemon.objects.v2" {
+		if err := json.Unmarshal(resultJSON(t, "objects", out), &got); err != nil || code != cli.ExitOK {
 			t.Fatalf("%s: %d %s %s", tc.port, code, out, diag)
 		}
-		got := doc.Result
 		if tc.vsys == "" {
 			if got.Objects == nil || got.Total != 0 {
 				t.Fatalf("empty page: %+v", got)

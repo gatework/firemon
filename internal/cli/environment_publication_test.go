@@ -12,12 +12,12 @@ import (
 
 	"github.com/gatework/firemon/internal/workflow"
 
-	"github.com/gatework/netops/bootstrap"
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/config"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/store/archive"
+	"github.com/gatework/netops/v2/bootstrap"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/config"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/store/archive"
 
 	"github.com/gatework/firemon"
 	"github.com/gatework/firemon/adapter/filestore"

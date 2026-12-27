@@ -7,10 +7,10 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/store"
-	"github.com/gatework/netops/store/journal"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/store"
+	"github.com/gatework/netops/v2/store/journal"
 )
 
 // ErrCloudVerificationSource identifies an operand that does not name a

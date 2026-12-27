@@ -10,10 +10,10 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/gatework/netops/bootstrap"
-	ncli "github.com/gatework/netops/cli"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/term"
+	"github.com/gatework/netops/v2/bootstrap"
+	ncli "github.com/gatework/netops/v2/cli"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/term"
 )
 
 // Bind a single operation before loading settings. Values from command

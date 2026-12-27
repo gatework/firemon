@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"net/netip"
 
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/evidence"
 
 	"github.com/gatework/firemon/access"
 	"github.com/gatework/firemon/design"

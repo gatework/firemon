@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/bootstrap"
-	"github.com/gatework/netops/store/environment"
+	"github.com/gatework/netops/v2/bootstrap"
+	"github.com/gatework/netops/v2/store/environment"
 
 	"github.com/gatework/firemon/adapter/aliyun"
 	"github.com/gatework/firemon/internal/cli"

@@ -290,7 +290,7 @@ func TestHealthUnscorablePolicy(t *testing.T) {
 		code, out, msg := run(t, "", append(args, "--json")...)
 		var report healthScopeReport
 		if code != cli.ExitUndecided || json.Unmarshal(resultJSON(t, "health", out), &report) != nil ||
-			len(report.Devices) != 1 || report.Devices[0].Score != nil || report.Devices[0].ScoreReason != tc.reason || len(report.Priorities) != 0 || !strings.Contains(out, `"score": null`) {
+			len(report.Devices) != 1 || report.Devices[0].Score != nil || report.Devices[0].ScoreReason != tc.reason || len(report.Priorities) != 0 || !hasField(t, out, "score", nil) {
 			t.Errorf("invalid unscorable report: exit %d %s %s", code, out, msg)
 		}
 		for _, format := range []string{"text", "markdown"} {

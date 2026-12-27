@@ -7,7 +7,7 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/gatework/netops/bootstrap"
+	"github.com/gatework/netops/v2/bootstrap"
 
 	"github.com/gatework/firemon/adapter/filestore"
 )

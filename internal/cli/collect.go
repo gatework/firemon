@@ -7,8 +7,8 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/gatework/netops/batch"
-	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/v2/batch"
+	"github.com/gatework/netops/v2/device"
 )
 
 func newCollectCmd(o *options) *cobra.Command {

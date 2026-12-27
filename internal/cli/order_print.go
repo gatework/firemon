@@ -10,7 +10,7 @@ import (
 
 	"github.com/gatework/firemon/access"
 	"github.com/gatework/firemon/design"
-	"github.com/gatework/netops/term"
+	"github.com/gatework/netops/v2/term"
 )
 
 func (r orderCheck) print(cmd *cobra.Command) error {

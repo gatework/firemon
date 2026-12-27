@@ -8,7 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/gatework/netops/store/disk"
+	"github.com/gatework/netops/v2/store/disk"
 )
 
 type scriptFile struct{ path, body string }

@@ -9,7 +9,7 @@ import (
 
 	"go.yaml.in/yaml/v3"
 
-	nboot "github.com/gatework/netops/bootstrap"
+	nboot "github.com/gatework/netops/v2/bootstrap"
 )
 
 // TopologyEnvironment finds the shared device inventory used by standalone swtele.

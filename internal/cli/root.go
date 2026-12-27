@@ -13,18 +13,18 @@ import (
 	"github.com/gatework/firemon/configuration"
 	"github.com/gatework/firemon/intake"
 	"github.com/gatework/firemon/inventory"
-	"github.com/gatework/netops/cli/cachecmd"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/store/snapshot"
+	"github.com/gatework/netops/v2/cli/cachecmd"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/store/snapshot"
 
-	nbootstrap "github.com/gatework/netops/bootstrap"
+	nbootstrap "github.com/gatework/netops/v2/bootstrap"
 
 	"github.com/gatework/firemon/adapter/filestore"
 	"github.com/gatework/firemon/adapter/yamlfile"
-	ncli "github.com/gatework/netops/cli"
-	"github.com/gatework/netops/cli/settings"
+	ncli "github.com/gatework/netops/v2/cli"
+	"github.com/gatework/netops/v2/cli/settings"
 
-	"github.com/gatework/netops/term"
+	"github.com/gatework/netops/v2/term"
 
 	"github.com/spf13/cobra"
 

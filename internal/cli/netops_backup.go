@@ -9,10 +9,10 @@ import (
 	"os"
 	"path/filepath"
 
-	nbootstrap "github.com/gatework/netops/bootstrap"
-	"github.com/gatework/netops/store"
-	"github.com/gatework/netops/store/backup"
-	"github.com/gatework/netops/store/disk"
+	nbootstrap "github.com/gatework/netops/v2/bootstrap"
+	"github.com/gatework/netops/v2/store"
+	"github.com/gatework/netops/v2/store/backup"
+	"github.com/gatework/netops/v2/store/disk"
 )
 
 // latestNetOpsBackup reads one terminal backup attempt, including a failed

@@ -12,8 +12,8 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/store/disk"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/store/disk"
 
 	"github.com/gatework/firemon"
 	"github.com/gatework/firemon/planfile"

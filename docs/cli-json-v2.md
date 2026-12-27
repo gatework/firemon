@@ -4,7 +4,9 @@
 
 ## 从 v0.29.0 迁移到模型 20 和 v5 输出
 
-查询及批量使用 `firemon.search.v5`，规划、查看、执行、复核分别使用 `firemon.change.plan.v5`、`firemon.change.show.v5`、`firemon.change.apply.v5`、`firemon.change.verify.v5`，整单复核使用 `firemon.order.verify.v5`。CLI 和 operator 共用版本判断，失败响应也带有对应的 `schema`。审计、健康、收敛和清理方案使用各自的 v3 契约，其余命令继续使用 v2。先读信封，再按 `result.target_kind` 区分物理设备、云表和混合拓扑。批量返回工单列表。
+CLI 与 MCP 统一返回 `schema=gatework.operation.v2`。用 `request_id` 关联单次请求，用 `operation` 和整数 `result_version` 选择解码器。失败响应也保留操作标识和版本。设备来源从 `evidence` 读取。
+
+`firemon.search`、`firemon.change.plan`、`firemon.change.show`、`firemon.change.apply`、`firemon.change.verify`、`firemon.order.verify` 的 CLI 结果版本为 5。审计、健康、收敛和清理方案为 3，其余 CLI 业务命令为 2。MCP 操作保留自己的名字，例如 `firemon.search.plan` 也返回版本 5。只返回人工操作指引的工具使用版本 1。先读信封，再按 `result.target_kind` 区分物理设备、云表和混合拓扑。批量返回工单列表。
 
 ### 如何读取查询结论
 
@@ -36,7 +38,7 @@ Go 输入从 `intake.Parse` 取得 `input.BaseScope()` 和 `input.Targets`。用
 
 批量模拟用 `Inventory.AppliedContext` 取得下一份库存，失败时保留原库存。单设备模拟可用 `Plan.ApplyVerifiedContext` 重放并取得验证后的配置。无变更的方案也可以通过回放，执行前仍要检查 `Plan.Ready()` 并通过下发流程核对授权和现场基线。
 
-升级前停止旧写入端，在旧版本核对未决执行并保留原始日志。NetOps v1 私有数据根新增 `v1` 目录。旧库保留给原版本查询，禁止新旧写入端共用存储。新版本重新采集或导入备份，在模型 20 下重新生成并审批待执行方案。详见 [NetOps v1 切换手册](https://github.com/gatework/netops/blob/v1.1.0/docs/v1.md)。
+升级前停止旧写入端，在旧版本核对未决执行并保留原始日志。NetOps v2 使用私有数据根下的 `v2` 目录。旧库保留给原版本查询，禁止新旧写入端共用存储。新版本重新采集或导入备份，在模型 20 下重新生成并审批待执行方案。详见 [NetOps v2 切换手册](https://github.com/gatework/netops/blob/HEAD/docs/v2.md)。
 
 ## 设备 DNS 与应用条件
 
@@ -48,7 +50,7 @@ firemon search --environment lab --snapshot "$ID" --src 10.0.0.10 --dst 172.16.0
 firemon search --environment lab --live --device-dns --src 10.0.0.10 --dst 172.16.0.10 --service 443 --strict --no-design
 ```
 
-`ID` 取本次采集的 `snapshot_id`。仅显式启用时，在读取配置的会话内额外执行 `show dns-proxy fqdn all`。现有设备回执可能缺少剩余 TTL，`freshness[].device_dns_issue` 表示该次采集无法提供证据。普通查询仅复用匹配的历史观测。运行配置变化、成员切换、时间超出有效期或证据冲突都会阻止复用。按 `--at` 做历史核查时，应选择相应快照。
+`ID` 取本次采集的 `snapshot_id`。仅显式启用时，在读取配置的会话内额外执行 `show dns-proxy fqdn all`。现有设备回执可能缺少剩余 TTL，`evidence[].device_dns_issue` 表示该次采集无法提供证据。普通查询仅复用匹配的历史观测。运行配置变化、成员切换、时间超出有效期或证据冲突都会阻止复用。按 `--at` 做历史核查时，应选择相应快照。
 
 离线证据使用 `search --device-dns-file cache.json`。配合 `--device-config` 时必须给出对应的 `--host`。用查询结果 `firewalls[].evaluated_member.evidence.fingerprint` 核对同一份配置的模型指纹。示例中需替换指纹、地址与实际取证时间。默认虚拟系统在模型中使用空字符串。
 
@@ -114,7 +116,7 @@ Go 接口中，`access.ClusterAssessment` 取代 `access.Firewall`，JSON 仍用
 
 ## 历史迁移记录 · v1 到 v2
 
-下表供解读历史响应。当前查询、变更和整单复核按本文开头的 v5 契约读取 `schema` 和 `result`。审批包、工单和执行回执有独立的持久化格式。旧模型的审批可用 `change --show` 查看，执行前须用模型 20 重新生成并审批。
+下表供解读历史响应。当前查询、变更和整单复核按本文开头的 `operation` 和 `result_version` 读取 `result`。导入带信封的计数结果只接受成功的新版 `firemon.hits.collect`、`firemon.hits.collect.cached`、`firemon.hits.import` 或 `firemon.hits.show`，要求版本 2 和匹配的成员证据。审批包、工单和执行回执有独立的持久化格式。旧模型的审批可用 `change --show` 查看，执行前须用模型 20 重新生成并审批。
 
 | 用途 | v1 | v2 |
 | --- | --- | --- |

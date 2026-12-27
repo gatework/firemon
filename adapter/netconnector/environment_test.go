@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/v2/device"
 
 	"github.com/gatework/firemon"
 	"github.com/gatework/firemon/adapter/netconnector"

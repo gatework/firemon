@@ -11,7 +11,7 @@ import (
 
 	"go.yaml.in/yaml/v3"
 
-	nboot "github.com/gatework/netops/bootstrap"
+	nboot "github.com/gatework/netops/v2/bootstrap"
 )
 
 // SoleDeviceEnvironment finds the one named inventory profile when no default was selected.

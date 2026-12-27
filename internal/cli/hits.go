@@ -9,11 +9,11 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/capture"
-	ncli "github.com/gatework/netops/cli"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/inventory"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/capture"
+	ncli "github.com/gatework/netops/v2/cli"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/inventory"
 
 	"github.com/gatework/firemon/adapter/filestore"
 	"github.com/gatework/firemon/adapter/netconnector"

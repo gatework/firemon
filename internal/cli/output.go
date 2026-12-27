@@ -7,22 +7,28 @@ import (
 
 	"github.com/spf13/cobra"
 
-	ncli "github.com/gatework/netops/cli"
-	"github.com/gatework/netops/term"
+	ncli "github.com/gatework/netops/v2/cli"
+	"github.com/gatework/netops/v2/term"
 )
 
 // ResultSchema maps a dotted command path to its contract, including failures.
 func ResultSchema(path string) string {
-	if path == "firemon" {
-		return "firemon.v2"
+	id := path
+	if path != "firemon" {
+		id = "firemon." + path
 	}
-	version := ".v2"
+	return fmt.Sprintf("%s.v%d", id, ResultVersion(path))
+}
+
+// ResultVersion is shared by the CLI and linked operations, including aliases.
+func ResultVersion(path string) int {
 	if path == "search" || path == "order.verify" || path == "change" || strings.HasPrefix(path, "change.") {
-		version = ".v5"
-	} else if path == "audit" || path == "health" || path == "converge" || path == "converge.plan" {
-		version = ".v3"
+		return 5
 	}
-	return "firemon." + path + version
+	if path == "audit" || path == "health" || path == "converge" || path == "converge.plan" {
+		return 3
+	}
+	return 2
 }
 
 // Bind schemas before argument validation so failures also identify the wire contract.

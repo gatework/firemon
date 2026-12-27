@@ -13,9 +13,9 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/gatework/firemon/configuration"
-	nbootstrap "github.com/gatework/netops/bootstrap"
-	ncli "github.com/gatework/netops/cli"
-	"github.com/gatework/netops/store/snapshot"
+	nbootstrap "github.com/gatework/netops/v2/bootstrap"
+	ncli "github.com/gatework/netops/v2/cli"
+	"github.com/gatework/netops/v2/store/snapshot"
 
 	"github.com/gatework/firemon/adapter/yamlfile"
 	"github.com/gatework/firemon/internal/bootstrap"

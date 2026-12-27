@@ -14,9 +14,10 @@ import (
 
 	"go.yaml.in/yaml/v3"
 
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/inventory"
-	"github.com/gatework/netops/store/backup"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/inventory"
+	"github.com/gatework/netops/v2/store/backup"
+	"github.com/gatework/netops/v2/term"
 )
 
 const fixtureDeviceConfig = "<fixture-config>"
@@ -135,29 +136,60 @@ func runConfigFixture(t *testing.T, settings map[string]string, stdin string, ar
 func resultJSON(t *testing.T, command, output string) json.RawMessage {
 	t.Helper()
 	var doc struct {
-		Schema      string
-		Generated   time.Time
-		Result      json.RawMessage
-		Status      string
-		Evidence    json.RawMessage
-		Issues      []json.RawMessage
-		NextActions []json.RawMessage `json:"next_actions"`
+		Schema        string
+		Operation     string
+		RequestID     string `json:"request_id"`
+		ResultVersion int    `json:"result_version"`
+		Generated     time.Time
+		Result        json.RawMessage
+		Status        string
+		Evidence      json.RawMessage
+		Issues        []json.RawMessage
+		NextActions   []json.RawMessage `json:"next_actions"`
 	}
-	if err := json.Unmarshal([]byte(output), &doc); err != nil || doc.Schema != expectedSchema(command) || doc.Generated.IsZero() || len(doc.Result) == 0 {
+	if err := json.Unmarshal([]byte(output), &doc); err != nil || doc.Schema != term.OperationSchema || doc.Operation != "firemon."+command ||
+		doc.RequestID == "" || doc.ResultVersion != expectedVersion(command) || doc.Generated.IsZero() || len(doc.Result) == 0 {
 		t.Fatalf("invalid %s document: %v: %s", command, err, output)
 	}
-	if doc.Status == "" || doc.Status == "unreported" || doc.Evidence == nil || doc.Issues == nil || doc.NextActions == nil {
+	if !slices.Contains(term.Statuses(), doc.Status) || doc.Evidence == nil || doc.Issues == nil || doc.NextActions == nil {
 		t.Fatalf("incomplete operation outcome: %s", output)
 	}
 	return doc.Result
 }
 
-func expectedSchema(command string) string {
+func expectedVersion(command string) int {
 	if command == "search" || command == "order.verify" || strings.HasPrefix(command, "change.") || command == "change" {
-		return "firemon." + command + ".v5"
+		return 5
 	}
 	if command == "audit" || command == "health" || command == "converge" || command == "converge.plan" {
-		return "firemon." + command + ".v3"
+		return 3
 	}
-	return "firemon." + command + ".v2"
+	return 2
+}
+
+// hasField looks for a scalar in nested machine output, independent of JSON whitespace.
+func hasField(t *testing.T, body, key string, want any) bool {
+	t.Helper()
+	var root any
+	if err := json.Unmarshal([]byte(body), &root); err != nil {
+		t.Fatal(err)
+	}
+	var match func(any) bool
+	match = func(value any) bool {
+		switch node := value.(type) {
+		case map[string]any:
+			if value, ok := node[key]; ok && value == want {
+				return true
+			}
+			for _, child := range node {
+				if match(child) {
+					return true
+				}
+			}
+		case []any:
+			return slices.ContainsFunc(node, match)
+		}
+		return false
+	}
+	return match(root)
 }

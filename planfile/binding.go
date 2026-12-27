@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 
 	"github.com/gatework/firemon"
-	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/v2/device"
 )
 
 // Binding identifies the acquisition and inventory context of a reviewed physical target.

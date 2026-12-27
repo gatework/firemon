@@ -8,7 +8,7 @@ import (
 
 	"go4.org/netipx"
 
-	"github.com/gatework/netops/set/ipset"
+	"github.com/gatework/netops/v2/set/ipset"
 )
 
 // netipx stays in tests as an independent oracle for both families.

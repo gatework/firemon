@@ -10,8 +10,8 @@ import (
 
 	"golang.org/x/term"
 
-	"github.com/gatework/netops/bootstrap"
-	ncli "github.com/gatework/netops/cli"
+	"github.com/gatework/netops/v2/bootstrap"
+	ncli "github.com/gatework/netops/v2/cli"
 
 	"github.com/gatework/firemon/internal/cli"
 )

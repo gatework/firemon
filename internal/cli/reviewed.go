@@ -11,11 +11,11 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/gatework/netops/change"
-	"github.com/gatework/netops/device"
-	roster "github.com/gatework/netops/inventory"
-	"github.com/gatework/netops/store/disk"
-	"github.com/gatework/netops/term"
+	"github.com/gatework/netops/v2/change"
+	"github.com/gatework/netops/v2/device"
+	roster "github.com/gatework/netops/v2/inventory"
+	"github.com/gatework/netops/v2/store/disk"
+	"github.com/gatework/netops/v2/term"
 
 	"github.com/gatework/firemon"
 	"github.com/gatework/firemon/adapter/netconnector"

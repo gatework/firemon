@@ -15,11 +15,12 @@ import (
 
 	"github.com/gatework/firemon/internal/cli"
 	"github.com/gatework/firemon/operator"
-	"github.com/gatework/netops/bootstrap"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/inventory"
-	netop "github.com/gatework/netops/operator"
-	"github.com/gatework/netops/store/snapshot"
+	"github.com/gatework/netops/v2/bootstrap"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/inventory"
+	netop "github.com/gatework/netops/v2/operator"
+	"github.com/gatework/netops/v2/store/snapshot"
+	"github.com/gatework/netops/v2/term"
 )
 
 func TestSnapshotsInSharedEnvironment(t *testing.T) {
@@ -142,12 +143,22 @@ func TestArtifactOperations(t *testing.T) {
 		t.Fatal(err)
 	}
 	catalog := operator.OperationsForEnvironment("", dir)
+	registry, err := netop.NewRegistry(catalog)
+	if err != nil {
+		t.Fatal(err)
+	}
 	call := func(id string, args map[string]any) map[string]any {
 		t.Helper()
 		op := find(t, catalog, id)
 		doc, err := op.Invoke(t.Context(), args)
 		if err != nil {
 			t.Fatal(err)
+		}
+		if req, _ := doc["request_id"].(string); req == "" || doc["schema"] != term.OperationSchema || doc["operation"] != op.ID {
+			t.Fatalf("%s: invalid operation document: %v", id, doc)
+		}
+		if err := registry.ValidateResult(op.ID, doc); err != nil {
+			t.Fatalf("%s: %v", id, err)
 		}
 		return doc
 	}
@@ -160,11 +171,11 @@ func TestArtifactOperations(t *testing.T) {
 	if out := call("parse", map[string]any{"device-config": "edge.conf", "vendor": "hillstone"}); out["status"] != "ok" {
 		t.Fatal(out)
 	}
-	if out := call("objects", map[string]any{"device-config": "edge.conf", "vendor": "hillstone", "kind": "service"}); out["status"] != "ok" || out["schema"] != "firemon.objects.v2" {
+	if out := call("objects", map[string]any{"device-config": "edge.conf", "vendor": "hillstone", "kind": "service"}); out["status"] != "ok" || out["result_version"] != json.Number("2") {
 		t.Fatal(out)
 	}
-	for operation, schema := range map[string]string{"search.plan": "firemon.search.v5", "change.show_file": "firemon.change.show.v5"} {
-		if out := call(operation, nil); out["status"] != "invalid" || out["schema"] != schema {
+	for _, operation := range []string{"search.plan", "change.show_file"} {
+		if out := call(operation, nil); out["status"] != "invalid" || out["result_version"] != 5 {
 			t.Errorf("%s: %v", operation, out)
 		}
 	}
@@ -207,6 +218,9 @@ func TestArtifactOperations(t *testing.T) {
 	page := find(t, catalog, "change.apply")
 	if page.Effect != "operator_cli" || !slices.Equal(page.Route, []string{"firemon", "change", "--apply", "PLAN_DIGEST", "--confirm", "CONFIRM_DIGEST"}) {
 		t.Fatal(page)
+	}
+	if out := call("change.apply", nil); out["status"] != "requires_operator" || out["result_version"] != 1 {
+		t.Fatal(out)
 	}
 	if err = os.Symlink(filepath.Join(dir, ".."), filepath.Join(dir, "escape")); err != nil {
 		t.Fatal(err)

@@ -17,8 +17,8 @@ import (
 	"github.com/gatework/firemon/intake"
 	"github.com/gatework/firemon/inventory"
 	"github.com/gatework/firemon/planfile"
-	"github.com/gatework/netops/change"
-	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/v2/change"
+	"github.com/gatework/netops/v2/device"
 )
 
 // An application imports a known physical member, reopens the approved inputs,

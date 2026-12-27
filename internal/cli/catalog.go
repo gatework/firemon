@@ -13,9 +13,9 @@ import (
 	"github.com/gatework/firemon/catalog"
 	"github.com/gatework/firemon/intake"
 	"github.com/gatework/firemon/traffic"
-	"github.com/gatework/netops/config"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/v2/config"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/failure"
 )
 
 // The config menu owns the operator-facing --objects action.

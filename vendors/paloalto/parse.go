@@ -10,7 +10,7 @@ import (
 	"time"
 
 	"github.com/gatework/firemon"
-	"github.com/gatework/netops/parse"
+	"github.com/gatework/netops/v2/parse"
 )
 
 // DefaultVirtualRouter is the PAN-OS virtual router present on every device.

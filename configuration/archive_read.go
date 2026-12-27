@@ -11,9 +11,9 @@ import (
 	"github.com/gatework/firemon/adapter/filestore"
 	"github.com/gatework/firemon/adapter/yamlfile"
 	"github.com/gatework/firemon/platform"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/store"
-	"github.com/gatework/netops/store/snapshot"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/store"
+	"github.com/gatework/netops/v2/store/snapshot"
 )
 
 // OpenSnapshotSet reads only immutable evidence from this environment. Older

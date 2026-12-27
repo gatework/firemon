@@ -15,8 +15,8 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 
-	nboot "github.com/gatework/netops/bootstrap"
-	"github.com/gatework/netops/store/disk"
+	nboot "github.com/gatework/netops/v2/bootstrap"
+	"github.com/gatework/netops/v2/store/disk"
 
 	"github.com/gatework/firemon/adapter/aliyun"
 	"github.com/gatework/firemon/adapter/yamlfile"

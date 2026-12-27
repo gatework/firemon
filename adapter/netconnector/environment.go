@@ -9,13 +9,13 @@ import (
 	"github.com/gatework/firemon"
 	"github.com/gatework/firemon/platform"
 	ncboot "github.com/gatework/net-connector/bootstrap"
-	nboot "github.com/gatework/netops/bootstrap"
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/collection"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/ops"
-	"github.com/gatework/netops/store/archive"
-	"github.com/gatework/netops/store/recording"
+	nboot "github.com/gatework/netops/v2/bootstrap"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/collection"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/ops"
+	"github.com/gatework/netops/v2/store/archive"
+	"github.com/gatework/netops/v2/store/recording"
 )
 
 // RoleConfigurations reads managed firewall configurations and live HA evidence.

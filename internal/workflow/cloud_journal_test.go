@@ -6,8 +6,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/gatework/netops/bootstrap"
-	"github.com/gatework/netops/store"
+	"github.com/gatework/netops/v2/bootstrap"
+	"github.com/gatework/netops/v2/store"
 
 	"github.com/gatework/firemon/adapter/filestore"
 )

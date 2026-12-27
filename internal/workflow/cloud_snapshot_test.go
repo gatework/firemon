@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/store"
+	"github.com/gatework/netops/v2/store"
 
 	v "github.com/gatework/firemon/vendors/aliyuncloudfw"
 )

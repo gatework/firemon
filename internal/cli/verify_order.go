@@ -20,8 +20,8 @@ import (
 	"github.com/gatework/firemon/planfile"
 	"github.com/gatework/firemon/platform"
 	"github.com/gatework/firemon/query"
-	"github.com/gatework/netops/apply"
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/apply"
+	"github.com/gatework/netops/v2/evidence"
 )
 
 type memberCheck struct {

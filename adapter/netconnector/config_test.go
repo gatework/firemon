@@ -6,10 +6,10 @@ import (
 	"testing"
 
 	"github.com/gatework/firemon"
-	"github.com/gatework/netops/bootstrap"
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/change"
-	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/v2/bootstrap"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/change"
+	"github.com/gatework/netops/v2/device"
 )
 
 type configProbe struct {

@@ -12,13 +12,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/bootstrap"
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/store/archive"
-	"github.com/gatework/netops/store/snapshot"
+	"github.com/gatework/netops/v2/bootstrap"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/store/archive"
+	"github.com/gatework/netops/v2/store/snapshot"
 
 	"github.com/gatework/firemon/internal/cli"
 	"github.com/gatework/firemon/vendors/hillstone"
@@ -325,9 +325,8 @@ func checkEvidence(t *testing.T, args []string, want int, source cache.Source, f
 	if command == "hits" {
 		command += "." + args[1]
 	}
+	result := resultJSON(t, command, out)
 	var doc struct {
-		Schema    string
-		Result    json.RawMessage
 		Freshness []struct {
 			Skipped string
 			Attempt json.RawMessage
@@ -335,7 +334,7 @@ func checkEvidence(t *testing.T, args []string, want int, source cache.Source, f
 			Failure failure.Code
 		}
 	}
-	if code != want || json.Unmarshal([]byte(out), &doc) != nil || len(doc.Freshness) != 1 || doc.Schema != expectedSchema(command) || doc.Freshness[0].Receipt.Source != source || (doc.Freshness[0].Failure != "") != failed || (string(doc.Result) == "null") != (want == cli.ExitError) {
+	if code != want || json.Unmarshal([]byte(out), &doc) != nil || len(doc.Freshness) != 1 || doc.Freshness[0].Receipt.Source != source || (doc.Freshness[0].Failure != "") != failed || (string(result) == "null") != (want == cli.ExitError) {
 		t.Fatalf("%v: code=%d stdout=%s stderr=%s", args, code, out, diag)
 	}
 	if source == cache.SourceFallback && doc.Freshness[0].Skipped == "" && len(doc.Freshness[0].Attempt) == 0 {

@@ -9,7 +9,7 @@ import (
 
 	"github.com/gatework/firemon"
 	"github.com/gatework/firemon/traffic"
-	"github.com/gatework/netops/parse"
+	"github.com/gatework/netops/v2/parse"
 )
 
 // zone parses: zone "NAME" [l2|tap]

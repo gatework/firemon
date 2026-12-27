@@ -8,11 +8,11 @@ import (
 	"io/fs"
 	"strings"
 
-	"github.com/gatework/netops/store"
+	"github.com/gatework/netops/v2/store"
 
 	"github.com/spf13/cobra"
 
-	"github.com/gatework/netops/store/disk"
+	"github.com/gatework/netops/v2/store/disk"
 
 	"github.com/gatework/firemon/intake"
 	"github.com/gatework/firemon/internal/workflow"

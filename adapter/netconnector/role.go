@@ -9,10 +9,10 @@ import (
 	"github.com/gatework/firemon/platform"
 	"github.com/gatework/net-connector/connector"
 	"github.com/gatework/net-connector/driver"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/ops"
-	"github.com/gatework/netops/store/archive"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/ops"
+	"github.com/gatework/netops/v2/store/archive"
 )
 
 type roleSource interface {

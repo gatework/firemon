@@ -19,8 +19,8 @@ import (
 	"github.com/gatework/firemon/adapter/yamlfile"
 	"github.com/gatework/firemon/inventory"
 	"github.com/gatework/firemon/platform"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/store/snapshot"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/store/snapshot"
 )
 
 // Archive uses the same environment cache directory as the NetOps configuration

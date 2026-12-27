@@ -11,12 +11,12 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/gatework/netops/change"
-	ncli "github.com/gatework/netops/cli"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/inventory"
-	"github.com/gatework/netops/store"
+	"github.com/gatework/netops/v2/change"
+	ncli "github.com/gatework/netops/v2/cli"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/inventory"
+	"github.com/gatework/netops/v2/store"
 
 	"github.com/gatework/firemon"
 	"github.com/gatework/firemon/adapter/filestore"

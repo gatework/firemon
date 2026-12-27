@@ -12,8 +12,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gatework/netops/change"
-	"github.com/gatework/netops/parse"
+	"github.com/gatework/netops/v2/change"
+	"github.com/gatework/netops/v2/parse"
 
 	"github.com/gatework/firemon"
 	"github.com/gatework/firemon/design"

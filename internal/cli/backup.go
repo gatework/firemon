@@ -18,11 +18,11 @@ import (
 	"github.com/gatework/firemon/internal/bootstrap"
 	"github.com/gatework/firemon/internal/workflow"
 	"github.com/gatework/firemon/inventory"
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/config"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/parse"
-	"github.com/gatework/netops/store/disk"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/config"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/parse"
+	"github.com/gatework/netops/v2/store/disk"
 )
 
 // backupAddress reads the management address from a <name>-<IP>.txt backup label.

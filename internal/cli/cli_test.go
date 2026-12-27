@@ -15,7 +15,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 
 	"github.com/gatework/firemon/internal/cli"
-	"github.com/gatework/netops/bootstrap"
+	"github.com/gatework/netops/v2/bootstrap"
 )
 
 const (
@@ -66,7 +66,7 @@ func TestInspectRedactsRawDiagnostics(t *testing.T) {
 			if code != cli.ExitOK || strings.Contains(out, marker) != tc.raw || strings.Contains(diag, marker) {
 				t.Fatalf("exit %d, expected raw text only on explicit dump", code)
 			}
-			if tc.name == "summary" && !strings.Contains(out, `"line": 2`) {
+			if tc.name == "summary" && !hasField(t, out, "line", float64(2)) {
 				t.Fatal("redacted diagnostics lost their line number")
 			}
 		})
@@ -326,7 +326,7 @@ func TestRun_CollectThenQuerySnapshot(t *testing.T) {
 	}
 	code, out, errOut = runEnv(t, env, "", "search", "--json", "--snapshot", id,
 		"--src", "10.0.0.5", "--dst", "203.0.113.208", "--service", "udp/53")
-	if code != cli.ExitFindings || !strings.Contains(out, `"snapshot_id": "`+id+`"`) || !strings.Contains(out, `"recorded_at":`) || !strings.Contains(out, `"fingerprint":`) {
+	if code != cli.ExitFindings || !hasField(t, out, "snapshot_id", id) || !strings.Contains(out, `"recorded_at":`) || !strings.Contains(out, `"fingerprint":`) {
 		t.Fatalf("snapshot evidence: %d\n%s%s", code, out, errOut)
 	}
 	code, _, _ = runEnv(t, env, "", "change", "--apply", id, "--snapshot", id)
@@ -400,8 +400,8 @@ func TestRun_ServiceBook(t *testing.T) {
 	for _, source := range [][]string{{"--snapshot", id}, nil} {
 		args := slices.Concat(search, source, []string{"--select", "id=edge", "--service", "ticket", "--predefined-service", book})
 		code, out, diag := call(args...)
-		if code != cli.ExitOK || !strings.Contains(string(resultJSON(t, "search", out)), `"status": "full-match"`) ||
-			!strings.Contains(out, `"result": "tcp/8443"`) || !strings.Contains(out, id) {
+		if code != cli.ExitOK || !hasField(t, string(resultJSON(t, "search", out)), "status", "full-match") ||
+			!hasField(t, out, "result", "tcp/8443") || !strings.Contains(out, id) {
 			t.Fatalf("fixed evidence %v: %d %s%s", source, code, out, diag)
 		}
 	}
@@ -430,7 +430,7 @@ func TestRun_ServiceBook(t *testing.T) {
 		t.Fatal(err)
 	}
 	code, out, diag = call(append(slices.Clone(search), "--select", "id=edge", "--predefined-service", book, "--service", "ticket")...)
-	if code != cli.ExitOK || !strings.Contains(out, `"result": "tcp/8443"`) || !strings.Contains(out, id) {
+	if code != cli.ExitOK || !hasField(t, out, "result", "tcp/8443") || !strings.Contains(out, id) {
 		t.Fatalf("changed book affected fixed evidence: %d %s%s", code, out, diag)
 	}
 	code, out, diag = call("change", "--show", plan.Digest, "--journal", journal, "--json")
@@ -452,7 +452,7 @@ func TestRun_ServiceBook(t *testing.T) {
 	}
 	base := []string{"--snapshot", updated}
 	code, out, diag = call(slices.Concat(search, base, []string{"--select", "id=edge", "--service", "service-https"})...)
-	if code != cli.ExitFindings || !strings.Contains(out, `"result": "tcp/8443"`) {
+	if code != cli.ExitFindings || !hasField(t, out, "result", "tcp/8443") {
 		t.Fatalf("single member's unambiguous name: %d %s%s", code, out, diag)
 	}
 	for _, args := range [][]string{
@@ -465,7 +465,7 @@ func TestRun_ServiceBook(t *testing.T) {
 		}
 	}
 	code, out, diag = call(slices.Concat(search, base, []string{"--service", "tcp/443"})...)
-	if code != cli.ExitOK || !strings.Contains(string(resultJSON(t, "search", out)), `"status": "full-match"`) {
+	if code != cli.ExitOK || !hasField(t, string(resultJSON(t, "search", out)), "status", "full-match") {
 		t.Fatalf("explicit port with conflicting books: %d %s%s", code, out, diag)
 	}
 	csv := filepath.Join(dir, "tickets.csv")
