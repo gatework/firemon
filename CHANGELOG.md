@@ -4,6 +4,10 @@ All notable changes are documented here, following [Keep a Changelog](https://ke
 
 ## [Unreleased]
 
+## v0.34.1（2026-12-27）
+
+- 将语料复验临时文件限制在模块运行目录，增加目录归属回归，升级共享依赖。保持现有策略判定与审批范围。
+
 ## v0.34.0（2026-12-27）
 
 - 修复空时间计划中断整份配置迁移的问题。引用空计划的规则保持禁用并进入复核，其他规则可继续翻译。
