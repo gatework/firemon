@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/gatework/netops/v2/bootstrap"
 )
 
 func TestBatchInput(t *testing.T) {
@@ -127,5 +129,30 @@ func TestBatchPairing(t *testing.T) {
 	c, _ := makeBatch("deny", a)
 	if c["paired_views"] != 0 || c["ambiguous_views"] != 1 {
 		t.Fatal("ambiguous identity paired")
+	}
+}
+
+func TestManagedBuildDir(t *testing.T) {
+	t.Parallel()
+	env := bootstrap.Env{App: "firemon", Environ: map[string]string{"GATEWORK_HOME": t.TempDir(), "GATEWORK_ENVIRONMENT": "lab"}}
+	if _, err := buildDir(env); err == nil {
+		t.Fatal("unprovisioned installation fell back to system temp")
+	}
+	dir := env.TempDir("lab")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path, err := buildDir(env)
+	if err != nil || filepath.Dir(path) != dir {
+		t.Fatal(path, err)
+	}
+	if err = os.Rename(dir, dir+"-saved"); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Symlink(t.TempDir(), dir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := buildDir(env); err == nil {
+		t.Fatal("symlink accepted")
 	}
 }

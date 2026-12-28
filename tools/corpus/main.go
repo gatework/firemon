@@ -13,6 +13,8 @@ import (
 	"os/signal"
 	"path/filepath"
 	"time"
+
+	"github.com/gatework/netops/v2/bootstrap"
 )
 
 type report struct {
@@ -45,13 +47,15 @@ func run(ctx context.Context, machine bool, out io.Writer) bool {
 		fmt.Fprintln(os.Stderr, "set FIREMON_CORPUS or FIREMON_CORPUS_LIST to a valid input")
 		return false
 	}
-	scratch, err := os.MkdirTemp("", "firemon-corpus-*")
-	if err != nil {
-		return false
-	}
-	defer os.RemoveAll(scratch)
 	bin := os.Getenv("FIREMON_BIN")
 	if bin == "" {
+		home, _ := os.UserHomeDir()
+		scratch, err := buildDir(bootstrap.Env{App: "firemon", Home: home, Environ: bootstrap.Environ(os.Environ())})
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "cannot create private build directory")
+			return false
+		}
+		defer os.RemoveAll(scratch)
 		bin = filepath.Join(scratch, "firemon")
 		if exec.CommandContext(ctx, "go", "build", "-o", bin, "./cmd/firemon").Run() != nil {
 			fmt.Fprintln(os.Stderr, "cannot build CLI")
@@ -141,4 +145,23 @@ func directories(single, list string) ([]string, error) {
 		dirs[i] = a
 	}
 	return dirs, nil
+}
+
+// Offline replay can run without an installation. In a managed environment
+// build only inside its provisioned run directory, never a fallback location.
+func buildDir(env bootstrap.Env) (string, error) {
+	dir := env.TempDir("")
+	if env.Managed() {
+		layout, err := bootstrap.ResolveLayout(env)
+		if err != nil {
+			return "", err
+		}
+		if dir == "" {
+			return "", os.ErrInvalid
+		}
+		if err := bootstrap.CheckManagedPath(layout.Root(), dir); err != nil {
+			return "", err
+		}
+	}
+	return os.MkdirTemp(dir, "firemon-corpus-*")
 }
