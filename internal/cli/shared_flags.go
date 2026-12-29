@@ -5,6 +5,8 @@ import (
 
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
+
+	ncli "github.com/gatework/netops/v2/cli"
 )
 
 // bindOperationFlags exposes evidence and report choices at their consuming command.
@@ -28,6 +30,14 @@ func (o *options) bindOperationFlags(root *cobra.Command) {
 			c.PersistentFlags().StringVar(&o.hitsDirectory, "hits-dir", "", "旧版参数，改用 --environment 选择计数归档所属环境")
 		case "search", "health":
 			c.Flags().StringVar(&o.format, "format", "text", "报告格式（text、markdown、json）")
+			ncli.SetChoices(c.Flags().Lookup("format"), formatText, formatMarkdown, formatJSON)
+			if c.Name() == "search" {
+				ncli.SetFlagContract(c.Flags().Lookup("explain"), ncli.FlagContract{
+					Effect:    "offline_read",
+					Requires:  []string{"src", "dst", "service"},
+					Exclusive: []string{"live", "file", "resolve", "plan-out", "cloud-target", "cloud-snapshot"},
+				})
+			}
 		}
 	}
 }

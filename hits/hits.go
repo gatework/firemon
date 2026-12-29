@@ -21,6 +21,8 @@ type Counter struct {
 	// Reset is when the counter was last reset or the rule last changed,
 	// whichever is later; zero when unknown.
 	Reset time.Time `json:"reset,omitzero"`
+	// ResetConflict prevents an inconsistent reset from falling back to Since.
+	ResetConflict bool `json:"reset_conflict,omitempty"`
 }
 
 // Snapshot is the counters of one firewall read at one instant.
@@ -268,6 +270,10 @@ func latestObservations(at time.Time, snaps []Snapshot) (map[string]Snapshot, ma
 			// Conflicting observations for one physical member at the
 			// same instant establish use only. Indexed keeps its largest
 			// positive count for a rule instead of counting aliases twice.
+			if !old.Since.Equal(s.Since) {
+				old.Since = time.Time{}
+			}
+			old.LatestTaken = latest(old.LatestTaken, s.LatestTaken)
 			old.Counters = append(slices.Clone(old.Counters), s.Counters...)
 			old.Counters = slices.DeleteFunc(old.Counters, func(c Counter) bool { return c.Hits == 0 })
 			old.RosterIncomplete = old.RosterIncomplete || s.RosterIncomplete
@@ -295,6 +301,7 @@ func (x *memberCounters) add(s Snapshot) {
 		if index.at[c.Rule] != i {
 			continue
 		}
+		c = index.counterAt(i)
 		m := x.byRule[c.Rule]
 		if m == nil {
 			m = &ruleTotal{counter: Counter{Rule: c.Rule}}
@@ -307,7 +314,11 @@ func (x *memberCounters) add(s Snapshot) {
 		total := &m.counter
 		total.Hits += min(c.Hits, math.MaxUint64-total.Hits)
 		total.LastHit = latest(total.LastHit, c.LastHit)
-		total.Reset = latest(total.Reset, latest(s.Since, c.Reset))
+		if total.ResetConflict || c.ResetConflict {
+			total.ResetConflict, total.Reset = true, time.Time{}
+		} else {
+			total.Reset = latest(total.Reset, latest(s.Since, c.Reset))
+		}
 		if !c.FirstHit.IsZero() && (total.FirstHit.IsZero() || c.FirstHit.Before(total.FirstHit)) {
 			total.FirstHit = c.FirstHit
 		}
@@ -325,11 +336,13 @@ func latest(a, b time.Time) time.Time {
 type Index struct {
 	snap Snapshot
 	at   map[string]int
+	ties map[int]Counter
 }
 
 // Indexed returns an index of the snapshot's counters.
 func (s Snapshot) Indexed() Index {
 	at := make(map[string]int, len(s.Counters))
+	var ties map[int]Counter
 	for i, c := range s.Counters {
 		if c.Rule == "" {
 			at[c.Rule] = -1
@@ -342,12 +355,37 @@ func (s Snapshot) Indexed() Index {
 		case c.Hits > 0 && (previous < 0 || c.Hits > s.Counters[previous].Hits):
 			// Repeated rows for one physical member establish at most
 			// the largest observed count. They are not independent.
+			delete(ties, previous)
 			at[c.Rule] = i
+		case c.Hits > 0 && c.Hits == s.Counters[previous].Hits:
+			// Store only tied maxima, preserving the raw rows. A larger
+			// count later in the input supersedes all earlier ties.
+			if ties == nil {
+				ties = make(map[int]Counter)
+			}
+			merged, ok := ties[previous]
+			if !ok {
+				merged = s.Counters[previous]
+			}
+			agreeTimes(&merged, c)
+			ties[previous] = merged
 		case previous >= 0 && s.Counters[previous].Hits == 0:
 			at[c.Rule] = -1 // no unique zero observation
 		}
 	}
-	return Index{snap: s, at: at}
+	return Index{snap: s, at: at, ties: ties}
+}
+
+func agreeTimes(dst *Counter, c Counter) {
+	if !dst.FirstHit.Equal(c.FirstHit) {
+		dst.FirstHit = time.Time{}
+	}
+	if !dst.LastHit.Equal(c.LastHit) {
+		dst.LastHit = time.Time{}
+	}
+	if dst.ResetConflict || c.ResetConflict || !dst.Reset.Equal(c.Reset) {
+		dst.ResetConflict, dst.Reset = true, time.Time{}
+	}
 }
 
 // Counter returns the counter of a rule.
@@ -356,7 +394,7 @@ func (x Index) Counter(rule string) (Counter, bool) {
 	if !ok || i < 0 {
 		return Counter{}, false
 	}
-	return x.snap.Counters[i], true
+	return x.counterAt(i), true
 }
 
 // Judge is Snapshot.Judge through the index.
@@ -374,6 +412,13 @@ func (x Index) Judge(rule string, minWindow time.Duration) Verdict {
 	}
 }
 
+func (x Index) counterAt(i int) Counter {
+	if c, ok := x.ties[i]; ok {
+		return c
+	}
+	return x.snap.Counters[i]
+}
+
 // matchesMember rules out counter collections previously merged under a
 // different identity or policy namespace.
 func (s Snapshot) matchesMember(member string, out Snapshot) bool {
@@ -388,6 +433,9 @@ func (s Snapshot) sameOrigin(other Snapshot) bool {
 
 // window is how long counter c has observed as of the snapshot.
 func (s Snapshot) window(c Counter) time.Duration {
+	if c.ResetConflict {
+		return 0
+	}
 	start := latest(s.Since, c.Reset)
 	if start.IsZero() || !s.Taken.After(start) {
 		return 0

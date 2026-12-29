@@ -208,12 +208,14 @@ func (d *Deployer) execute(ctx context.Context, req Request, p *checkedPlan) (Re
 		stage = apply.StagePrecheck
 	}
 	step.session = nil
+	publicationErr := step.publish(ctx, closeErr)
+	opErr = errors.Join(opErr, step.checkpointErr)
 	r.ReportUnconfirmed = r.ReportUnconfirmed || closeErr != nil
 	r.Interrupted = failure.Cancelled(opErr)
 	r.Settled = true
 	r.Record, err = attempt.Finalize(ctx, stage, opErr, closeErr)
 	r.ReportUnconfirmed = r.ReportUnconfirmed || r.Record.Unconfirmed
-	return r, errors.Join(err, step.publicationErr)
+	return r, errors.Join(err, publicationErr)
 }
 
 func (d *Deployer) runSession(ctx context.Context, req Request, step *progress, attempt *apply.Attempt[*firemon.Firewall]) (runErr error) {
@@ -271,8 +273,8 @@ func (d *Deployer) runSession(ctx context.Context, req Request, step *progress, 
 	}
 	// The verified running state is observed independently of a startup
 	// save or the local journal checkpoint. Publish it even if either failed.
-	step.publicationErr = step.publish(ctx, r.Persistence)
-	return errors.Join(err, step.checkpointErr)
+	step.stagePublication(r.Persistence)
+	return err
 }
 
 func (p *progress) recordResult(rec apply.Record) {

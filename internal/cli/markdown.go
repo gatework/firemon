@@ -20,6 +20,7 @@ func printMarkdown(w io.Writer, result searchReport, v reportView) error {
 	p := &printer{w: w}
 	labels := deviceLabels(rep)
 	p.f("**结论**：%s\n", mdText(v.summary(result)))
+	printDecisionDetails(p, result, true)
 	for _, line := range publicationLines(rep.Flows) {
 		p.f("\n%s\n", mdText(line))
 	}

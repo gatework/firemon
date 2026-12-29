@@ -258,7 +258,7 @@ func (h *attemptHistory) verify(ctx context.Context, d *Deployer, req Request, o
 	}
 	h.resolved = true
 	if r.Observation == "baseline" {
-		return ErrNotApplied
+		return failure.Wrap(failure.CodeUnconfirmed, "verify", ErrNotApplied)
 	}
 	return nil
 }

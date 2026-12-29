@@ -1,6 +1,7 @@
 package workflow
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,7 +13,6 @@ import (
 
 	"github.com/gatework/netops/v2/bootstrap"
 	"github.com/gatework/netops/v2/cache"
-	"github.com/gatework/netops/v2/config"
 	"github.com/gatework/netops/v2/device"
 	"github.com/gatework/netops/v2/evidence"
 	"github.com/gatework/netops/v2/store"
@@ -133,7 +133,8 @@ func (p *EnvironmentPublication) Close() error {
 }
 
 // Publish records a post-change observation and its persistence.
-func (p *EnvironmentPublication) Publish(ctx context.Context, raw string, observedAt time.Time, persistence deploy.Phase) error {
+func (p *EnvironmentPublication) Publish(ctx context.Context, readback archive.ReadResult, persistence deploy.Phase) error {
+	raw, observedAt := readback.Text, readback.ObservedAt
 	prior, err := p.Read(ctx)
 	if err != nil {
 		return err
@@ -147,8 +148,15 @@ func (p *EnvironmentPublication) Publish(ctx context.Context, raw string, observ
 		// A read of an older plan's expected bytes cannot settle another write's save.
 		persistence = deploy.Unconfirmed
 	}
-	entry := config.Backup{Device: p.key, Text: raw, At: observedAt, Source: "post-change"}
-	if _, err := archive.Import(ctx, root, entry, false); err != nil {
+	// This is a live readback, not a file import. Only a verified session
+	// may advance an already identity-bound configuration head.
+	a, err := archive.Open(root)
+	if err != nil {
+		return err
+	}
+	_, err = a.ObserveVerified(ctx, p.member, p.member.Labels["view"], cache.ModeLive, cmp.Or(p.profile.ConfigTTL, bootstrap.DefaultConfigTTL),
+		func(context.Context) (archive.ReadResult, error) { return readback, nil })
+	if err != nil {
 		return err
 	}
 	return p.confirm(ctx, EnvironmentRevision{At: observedAt.UTC(), Digest: digest, Persistence: persistence, Review: prior.Review})

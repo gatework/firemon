@@ -3,14 +3,19 @@ package cli
 import (
 	"cmp"
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
 	"slices"
+	"strings"
 	"time"
 
+	"github.com/gatework/netops/v2/cache"
 	"github.com/gatework/netops/v2/device"
 	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/ops"
+	"github.com/gatework/netops/v2/store/archive"
 
 	"github.com/gatework/firemon"
 	"github.com/gatework/firemon/adapter/filestore"
@@ -22,9 +27,44 @@ import (
 	"github.com/gatework/firemon/planfile"
 )
 
+type changePublication struct {
+	*deploy.Publication
+	environment *environmentPublication
+	readback    archive.ReadResult
+}
+
+// bind keeps the witness with the session that actually supplied these bytes.
+// The management address alone cannot authorize a verified publication.
+func (p *changePublication) bind(open deploy.Opener) deploy.Opener {
+	if p.environment == nil {
+		return open
+	}
+	return func(ctx context.Context, run func(context.Context, deploy.Session) error) (error, error) {
+		return open(ctx, func(ctx context.Context, s deploy.Session) error {
+			member, target := p.environment.Member(), s.Device()
+			reporter, ok := s.(ops.IdentityReporter)
+			if !ok || reporter.Identity() != cache.IdentityMatched || member.Mgmt.Unmap() != target.Mgmt.Unmap() ||
+				member.ID != target.ID || member.Platform != target.Platform || !strings.EqualFold(member.Name, target.Name) {
+				return errors.New("设备会话身份与已审阅的环境成员不符")
+			}
+			err := run(ctx, s)
+			_, raw, at := s.Readback()
+			p.readback = archive.ReadResult{Text: raw, ObservedAt: at, Identity: reporter.Identity(), CollectionID: rand.Text()}
+			return err
+		})
+	}
+}
+
+func (p *changePublication) publishReadback(ctx context.Context, _ *firemon.Firewall, raw string, at time.Time, persistence deploy.Phase) error {
+	if p.readback.Text != raw || !p.readback.ObservedAt.Equal(at) {
+		return errors.New("归档内容与本次设备回读不符")
+	}
+	return p.environment.Publish(ctx, p.readback, persistence)
+}
+
 // preparePublication resolves local destinations before the device can be
 // modified. The device lease and the observation lock cover all physical writes.
-func (o *options) preparePublication(ctx context.Context, storeRoot string, platform bootstrap.Platform, review deploy.Review, verifying bool) (*deploy.Publication, func() error, error) {
+func (o *options) preparePublication(ctx context.Context, storeRoot string, platform bootstrap.Platform, review deploy.Review, verifying bool) (*changePublication, func() error, error) {
 	target, err := netconnector.Target(platform.Vendor, o.device.host)
 	if err != nil {
 		return nil, nil, err
@@ -58,16 +98,14 @@ func (o *options) preparePublication(ctx context.Context, storeRoot string, plat
 		store: store, prior: prior, environment: env,
 		member: filestore.Snapshot{Device: name, Vendor: platform.Vendor, Host: target.Mgmt.String(), ServiceBook: platform.Services},
 	}
-	pub := &deploy.Publication{Name: name, Begin: s.begin, Snapshot: s.publish, Index: s.checkIndex}
+	pub := &changePublication{Publication: &deploy.Publication{Name: name, Begin: s.begin, Snapshot: s.publish, Index: s.checkIndex}, environment: env}
 	if review != nil {
 		s.member.WriteReview = string(review.Digest())
 	}
 	if env != nil {
 		s.member.Environment, s.member.Member, s.member.View = env.Name(), env.Member().ID, env.Member().Labels["view"]
 		pub.Environment = env.Name()
-		pub.Archive = func(ctx context.Context, _ *firemon.Firewall, raw string, at time.Time, persistence deploy.Phase) error {
-			return env.Publish(ctx, raw, at, persistence)
-		}
+		pub.Archive = pub.publishReadback
 	}
 	return pub, s.close, nil
 }

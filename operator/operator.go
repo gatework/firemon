@@ -40,7 +40,7 @@ func tasks() []task {
 	const query = "src dst service application from-zone to-zone virtual-router strict at user url-category flow-page require-explicit "
 	const design = "description egress name nat nat-ip nat-port no-log schedule "
 	return []task{
-		{path: "search", effect: "read", permission: "read", scope: "environment", flags: selectors + query, files: sources + " file device-dns-file", fixed: []string{"--no-design"}, description: "离线核查访问、规则和路径。提供源、目的、服务，或 CSV 工单 file。"},
+		{path: "search", effect: "read", permission: "read", scope: "environment", flags: selectors + query + "explain", files: sources + " file device-dns-file", fixed: []string{"--no-design"}, description: "离线核查访问、规则和路径。提供源、目的、服务，或 CSV 工单 file。单条物理设备查询可用 explain 展示前提与首命中。"},
 		{path: "search", action: "plan", effect: "plan", permission: "plan", scope: "environment", flags: selectors + query + design + "until", files: sources + " file device-dns-file", fixed: []string{"--offline"}, description: "设计单条访问或批量 CSV 工单，可导出已验证的变更及整单文件。"},
 		{path: "search", action: "live", effect: "collect", permission: "collect", scope: "environment", flags: "src dst service application from-zone to-zone virtual-router strict user url-category cloud-target require-explicit resolve device-dns", fixed: []string{"--live", "--no-design"}, required: "src dst service", description: "在所选环境中在线核查访问，支持实时解析域名。"},
 		{path: "objects", effect: "read", permission: "sensitive_read", scope: "environment", flags: deviceScope + "kind name address service vsys offset limit", files: "device-config predefined-service topology", fixed: []string{"--offline"}},
@@ -165,6 +165,18 @@ func configure(item *op.Operation, t task, cmd *cobra.Command, s scope) {
 	if s.bound {
 		delete(fields, "environment")
 	}
+	// Actions backed by artifacts have a different native spelling. Use
+	// the same fixed switches and file mapping as the invocation renderer.
+	switch item.ID {
+	case "firemon.change.show_file":
+		item.Route = []string{"firemon", "change", "--" + fileFlag(t, "file"), "FILE"}
+	case "firemon.change.cloud_review":
+		item.Route = append([]string{"firemon", "change"}, t.fixed...)
+		item.Route = append(item.Route, "--plan-file", "PLAN_FILE", "--"+fileFlag(t, "reviewed-script"), "REVIEWED_SCRIPT")
+	case "firemon.change.cloud_rollback":
+		item.Route = append([]string{"firemon", "change"}, t.fixed...)
+		item.Route = append(item.Route, "--rollback-of", "PLAN_DIGEST")
+	}
 	fileFlags := declare(item, t, cmd, fields)
 	invoke := item.Invoke
 	item.Invoke = func(ctx context.Context, in map[string]any) (map[string]any, error) {
@@ -247,6 +259,16 @@ func declare(item *op.Operation, t task, cmd *cobra.Command, fields map[string]a
 	}
 	if t.path == "search" && t.action != "live" {
 		item.InputSchema["oneOf"] = []any{map[string]any{"required": []string{"src", "dst", "service"}}, map[string]any{"required": []string{"file"}}}
+	}
+	if fields["explain"] != nil {
+		var incompatible []any
+		for _, field := range []string{"file", "cloud-target", "cloud-snapshot"} {
+			incompatible = append(incompatible, map[string]any{"required": []string{field}})
+		}
+		item.InputSchema["not"] = map[string]any{
+			"required": []string{"explain"}, "properties": map[string]any{"explain": map[string]any{"const": true}},
+			"anyOf": incompatible,
+		}
 	}
 	if t.path == "change" && t.action == "plan" {
 		item.InputSchema["oneOf"] = []any{map[string]any{"required": []string{"src", "dst", "service"}}, map[string]any{"required": []string{"plan-file"}}}

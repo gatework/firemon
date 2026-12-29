@@ -292,8 +292,8 @@ type progress struct {
 	publication *Publication
 	begun       bool
 	// Local destination failures must not change the physical write outcome.
-	publicationErr error
-	checkpointErr  error
+	pending       *pendingPublication
+	checkpointErr error
 }
 
 func (p *progress) Write(ctx context.Context, record apply.Record) error {
@@ -440,12 +440,28 @@ func (p *progress) save(ctx context.Context, target device.Device, requireActive
 	return nil
 }
 
-func (p *progress) publish(ctx context.Context, persistence Phase) error {
-	if p.publication == nil {
+// Capture the immutable readback while the connection is borrowed. Shared
+// evidence becomes eligible for publication only after the session closes.
+type pendingPublication struct {
+	fw          *firemon.Firewall
+	raw         string
+	at          time.Time
+	persistence Phase
+}
+
+func (p *progress) stagePublication(persistence Phase) {
+	if p.publication != nil {
+		fw, raw, at := p.session.Readback()
+		p.pending = &pendingPublication{fw, raw, at, persistence}
+	}
+}
+
+func (p *progress) publish(ctx context.Context, closeErr error) error {
+	if p.pending == nil {
 		return nil
 	}
 	r := p.receipt
-	fw, raw, at := p.session.Readback()
+	fw, raw, at, persistence := p.pending.fw, p.pending.raw, p.pending.at, p.pending.persistence
 	write := func(phase *Phase, cause error, publish func(context.Context, *firemon.Firewall, string, time.Time, Phase) error) error {
 		if publish == nil {
 			return nil
@@ -456,7 +472,14 @@ func (p *progress) publish(ctx context.Context, persistence Phase) error {
 		}
 		pctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), apply.DefaultPersistTimeout)
 		defer cancel()
-		err := publish(pctx, fw, raw, at, persistence)
+		var err error
+		if errors.Is(cause, ErrArchive) && closeErr != nil {
+			// An interrupted session may retain local diagnostic evidence,
+			// but it must not replace the shared verified configuration.
+			err = closeErr
+		} else {
+			err = publish(pctx, fw, raw, at, persistence)
+		}
 		if err != nil {
 			*phase = Failed
 			err = fmt.Errorf("%w: %w", cause, err)

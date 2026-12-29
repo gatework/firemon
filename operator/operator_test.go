@@ -174,12 +174,22 @@ func TestArtifactOperations(t *testing.T) {
 	if out := call("objects", map[string]any{"device-config": "edge.conf", "vendor": "hillstone", "kind": "service"}); out["status"] != "ok" || out["result_version"] != json.Number("2") {
 		t.Fatal(out)
 	}
+	for _, id := range []string{"search", "search.plan", "search.live"} {
+		item := find(t, catalog, id)
+		fields, _ := item.InputSchema["properties"].(map[string]any)
+		if (fields["explain"] != nil) != (id == "search") {
+			t.Errorf("%s explain availability", id)
+		}
+	}
 	for _, mode := range []string{"strict", "inferred"} {
 		out := call("search", map[string]any{
-			"device-config": "edge.conf", "vendor": "hillstone", "strict": mode == "strict",
+			"device-config": "edge.conf", "vendor": "hillstone", "strict": mode == "strict", "explain": true,
 			"src": "10.0.0.5", "dst": "203.0.113.208", "service": "udp/53",
 		})
 		result, _ := out["result"].(map[string]any)
+		if rows, ok := result["decision_details"].([]any); !ok || len(rows) == 0 {
+			t.Fatalf("missing policy decisions: %v", result)
+		}
 		if result["evaluation_mode"] != mode {
 			t.Errorf("operator search lost mode %s, got %v", mode, result["evaluation_mode"])
 		}
@@ -297,6 +307,26 @@ func TestManagedPolicyAccess(t *testing.T) {
 			}
 		} else if review != nil || execute != nil {
 			t.Errorf("%s unexpectedly exposes deployment", tc.id)
+		}
+	}
+}
+
+func TestFileAndCloudRoutes(t *testing.T) {
+	t.Parallel()
+	want := map[string][]string{
+		"firemon.change.show_file":      {"--show", "FILE"},
+		"firemon.change.cloud_review":   {"--plan", "--offline", "--plan-file", "PLAN_FILE", "--script", "REVIEWED_SCRIPT"},
+		"firemon.change.cloud_rollback": {"--plan", "--offline", "--rollback-of", "PLAN_DIGEST"},
+	}
+	for _, catalog := range [][]netop.Operation{operator.Operations(), operator.OperationsForEnvironment("lab", t.TempDir())} {
+		for id, flags := range want {
+			i := slices.IndexFunc(catalog, func(o netop.Operation) bool { return o.ID == id })
+			if i < 0 {
+				t.Fatalf("missing %s", id)
+			}
+			if got := catalog[i].Route; !slices.Equal(got, append([]string{"firemon", "change"}, flags...)) {
+				t.Errorf("%s route = %q", id, got)
+			}
 		}
 	}
 }

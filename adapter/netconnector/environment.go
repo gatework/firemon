@@ -9,6 +9,7 @@ import (
 	"github.com/gatework/firemon"
 	"github.com/gatework/firemon/platform"
 	ncboot "github.com/gatework/net-connector/bootstrap"
+	"github.com/gatework/netops/v2/admission"
 	nboot "github.com/gatework/netops/v2/bootstrap"
 	"github.com/gatework/netops/v2/cache"
 	"github.com/gatework/netops/v2/collection"
@@ -99,5 +100,40 @@ func FirewallVendor(key string) (firemon.Vendor, bool) {
 
 func environmentPort(env nboot.Env, profile nboot.Environment) ops.Dialer {
 	target := recording.Target{Root: env.DataRoot(), Home: env.Home, Module: "firemon", Environment: profile.Name}
-	return ncboot.EnvironmentPort(env, profile, ncboot.WithRecorderProvider(target.Recorder))
+	return readPort{dialer: ncboot.EnvironmentPort(env, profile, ncboot.WithRecorderProvider(target.Recorder)), profile: profile}
+}
+
+// readPort is used only by managed configuration and counter reads. Cache
+// hits never open a session. Reviewed changes use the separate deployment port.
+type readPort struct {
+	dialer  ops.Dialer
+	profile nboot.Environment
+}
+
+func (p readPort) CheckCredentials(ctx context.Context, d device.Device) error {
+	if err := collection.ValidateTargets(ctx, []device.Device{d}); err != nil {
+		return err
+	}
+	return p.dialer.CheckCredentials(ctx, d)
+}
+
+func (p readPort) Open(ctx context.Context, d device.Device, run func(context.Context, ops.Session) error) (opErr, closeErr error) {
+	if err := collection.ValidateTargets(ctx, []device.Device{d}); err != nil {
+		return err, nil
+	}
+	if _, bound := admission.Current(ctx); bound || p.profile.Paths.Dir == "" {
+		return p.dialer.Open(ctx, d, run)
+	}
+	// A direct search or counter lookup has no surrounding collect batch.
+	ctx, finish, err := nboot.BeginCollection(ctx, &p.profile, "firemon", "", 1)
+	if err != nil {
+		return err, nil
+	}
+	defer finish()
+	return p.dialer.Open(ctx, d, run)
+}
+
+// LocalCollection applies the foreground read-only pool after fleet selection.
+func LocalCollection(ctx context.Context, workers int) (context.Context, error) {
+	return ncboot.LocalCollection(ctx, workers)
 }

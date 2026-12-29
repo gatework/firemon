@@ -3,6 +3,7 @@
 #            -> deploy/design/query -> firemon -> traffic; vendors and adapter point inward.
 declared:
   - ./operator
+  - ./command
   - .
   - ./traffic
   - ./query
@@ -182,9 +183,13 @@ rules:
 
   - name: commands only wire the cli package
     packages: [./cmd/...]
-    only_local: [./internal/cli]
+    only_local: [./command]
 
   - name: only the cloud adapter imports the official cloud clients
     packages: [./...]
     except: [./adapter/aliyun]
     deny: [github.com/alibabacloud-go/cloudfw-20171207/v12/..., github.com/alibabacloud-go/vpc-20160428/v7/...]
+
+  - name: native and unified commands share one entry point
+    packages: [./command]
+    only_local: [./internal/cli]

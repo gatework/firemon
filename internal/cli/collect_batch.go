@@ -9,6 +9,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gatework/firemon/adapter/netconnector"
+	nboot "github.com/gatework/netops/v2/bootstrap"
+	"github.com/gatework/netops/v2/collection"
+	"github.com/gatework/netops/v2/operator"
+
 	"github.com/spf13/cobra"
 
 	"github.com/gatework/firemon/configuration"
@@ -31,19 +36,70 @@ type collectedMember struct {
 	diagnostics string
 }
 
-// collectBatch writes only the current live observations to the run directory.
-// Each worker owns its CLI options and its diagnostics until batch.Run returns.
-func (o *options) collectBatch(cmd *cobra.Command, configs configurationReader, devices []device.Device) (stageErr error) {
-	stageStart := time.Now()
-	defer func() { o.stage(cmd.Context(), "collect", stageStart, stageErr) }()
+func (o *options) admitCollection(cmd *cobra.Command, targets int) (context.Context, *nboot.ResolvedCollection, func(), error) {
 	ctx := cmd.Context()
+	profile := o.fleetProfile()
+	if profile == nil || profile.Paths.Dir == "" {
+		return ctx, nil, func() {}, nil
+	}
+	policy, err := o.collectionPolicy(cmd, targets)
+	if err != nil {
+		return ctx, nil, nil, err
+	}
+	o.collectParallel = policy.Parallel
+	limited, finish, err := nboot.BeginCollection(ctx, profile, "firemon", "firemon", o.collectParallel)
+	if err != nil {
+		return ctx, nil, nil, err
+	}
+	if o.deps.Environ["GATEWORK_SERVICE_LIMITS"] != "1" {
+		limited, err = netconnector.LocalCollection(limited, o.collectParallel)
+		if err != nil {
+			finish()
+			return ctx, nil, nil, err
+		}
+	}
+	return limited, &policy, finish, nil
+}
+
+func (o *options) collectionPolicy(cmd *cobra.Command, targets int) (nboot.ResolvedCollection, error) {
+	explicit := 0
+	if cmd.Flags().Changed("parallel") {
+		explicit = o.collectParallel
+	}
+	policy, err := o.fleetProfile().ResolveCollection("firemon", explicit)
+	if err != nil {
+		return policy, err
+	}
+	policy.Limit(operator.LimitParallel(cmd.Context(), policy.Parallel, policy.ModuleParallel), "caller")
+	policy.Limit(targets, "targets")
+	return policy, nil
+}
+
+func (o *options) collectionTargets(devices []device.Device) []device.Device {
 	expected := slices.Clone(devices)
 	for _, d := range o.expectedDevices {
 		if !slices.ContainsFunc(expected, func(member device.Device) bool { return member.Mgmt == d.Mgmt }) {
 			expected = append(expected, d)
 		}
 	}
-	scope, err := o.acquisitionScope(cmd.Context(), expected)
+	return expected
+}
+
+// collectBatch writes only the current live observations to the run directory.
+// Each worker owns its CLI options and its diagnostics until batch.Run returns.
+func (o *options) collectBatch(cmd *cobra.Command, configs configurationReader, devices []device.Device) (stageErr error) {
+	stageStart := time.Now()
+	defer func() { o.stage(cmd.Context(), "collect", stageStart, stageErr) }()
+	ctx := cmd.Context()
+	if err := collection.ValidateTargets(ctx, devices); err != nil {
+		return err
+	}
+	ctx, concurrency, finish, err := o.admitCollection(cmd, len(devices))
+	if err != nil {
+		return err
+	}
+	defer finish()
+	scope, err := o.acquisitionScope(ctx, o.collectionTargets(devices))
 	if err != nil {
 		return err
 	}
@@ -61,17 +117,7 @@ func (o *options) collectBatch(cmd *cobra.Command, configs configurationReader, 
 		return err
 	}
 	progress := term.NewBatchProgress(ctx, cmd.ErrOrStderr(), o.deps.Environ["TERM"] == "dumb")
-	progress.Begin("采集快照", len(devices))
-	rep, runErr := batch.Run(ctx, devices, batch.Options[collectedMember]{
-		Workers: o.collectParallel,
-		Events: batch.Events[collectedMember]{
-			Started:  func(d device.Device) { progress.Start(d.Mgmt) },
-			Finished: func(r batch.Result[collectedMember]) { progress.Finish(r.Device.Mgmt, r.State == batch.StateSucceeded) },
-		},
-		Task: func(ctx context.Context, d device.Device) (collectedMember, error) {
-			return o.collectMember(ctx, configs, d, st, o.json && len(devices) == 1)
-		},
-	})
+	rep, runErr := o.readMembers(ctx, configs, devices, st, progress)
 	progress.Close()
 	if len(rep.Results) == 0 {
 		return errors.Join(runErr, progress.Err())
@@ -84,7 +130,7 @@ func (o *options) collectBatch(cmd *cobra.Command, configs configurationReader, 
 		return errors.Join(runErr, progress.Err(), fmt.Errorf("保存快照清单 %s：%w", term.SingleLine(st.Root()), err))
 	}
 	if root := layout.DatabaseTarget(layout.EnvironmentName(o.fleetProfile())); root != "" {
-		report.ID, err = environment.PublishBackup(persist, root, layout.EnvironmentName(o.fleetProfile()), "firemon", st.Root(), started, o.deps.Now())
+		report.ID, err = environment.PublishBackup(netconnector.VersionContext(persist), root, layout.EnvironmentName(o.fleetProfile()), "firemon", st.Root(), started, o.deps.Now())
 	}
 	if ctx.Err() == nil {
 		err = errors.Join(err, o.sealBatch(ctx, scope, rep, report))
@@ -97,6 +143,8 @@ func (o *options) collectBatch(cmd *cobra.Command, configs configurationReader, 
 			err = errors.Join(err, report.export(persist, o.collectDir, started, devices))
 		}
 	}
+	concurrency.Observe(ctx)
+	report.Concurrency = concurrency
 	outputErr := report.print(cmd, o.json)
 	if err := errors.Join(err, runErr, outputErr, progress.Err()); err != nil {
 		return err
@@ -105,6 +153,20 @@ func (o *options) collectBatch(cmd *cobra.Command, configs configurationReader, 
 		return errCollectIncomplete
 	}
 	return nil
+}
+
+func (o *options) readMembers(ctx context.Context, configs configurationReader, devices []device.Device, st *store.Store, progress *term.BatchProgress) (batch.Report[collectedMember], error) {
+	progress.Begin("采集快照", len(devices))
+	return batch.Run(ctx, devices, batch.Options[collectedMember]{
+		Workers: o.collectParallel,
+		Events: batch.Events[collectedMember]{
+			Started:  func(d device.Device) { progress.Start(d.Mgmt) },
+			Finished: func(r batch.Result[collectedMember]) { progress.Finish(r.Device.Mgmt, r.State == batch.StateSucceeded) },
+		},
+		Task: func(ctx context.Context, d device.Device) (collectedMember, error) {
+			return o.collectMember(ctx, configs, d, st, o.json && len(devices) == 1)
+		},
+	})
 }
 
 func (o *options) sealBatch(ctx context.Context, scope configuration.Scope, rep batch.Report[collectedMember], report *collectionReport) error {
@@ -199,6 +261,7 @@ func (o *options) collectMember(ctx context.Context, configs configurationReader
 // The single-device JSON result retains the ordinary configuration summary.
 type collectionReport struct {
 	*summary
+	Concurrency *nboot.ResolvedCollection `json:"concurrency,omitempty"`
 
 	Gaps      []configuration.Gap `json:"gaps,omitempty"`
 	ID        string              `json:"collection_id,omitempty"`

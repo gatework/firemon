@@ -18,6 +18,7 @@ func printBrief(w io.Writer, result searchReport, v reportView) error {
 	} else {
 		p.f("结论：%s\n", summary)
 	}
+	printDecisionDetails(p, result, v.markdown)
 	deviceProse(p, v.markdown, func(out *printer) {
 		if singleDomain {
 			f := result.Flows[0]

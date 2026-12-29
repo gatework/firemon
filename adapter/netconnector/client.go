@@ -376,6 +376,9 @@ func (s *session) Write(ctx context.Context, cmd change.Command) error {
 // Device returns the target to which this connection was opened.
 func (s *session) Device() device.Device { return s.s.Device() }
 
+// Identity is the authenticated host-name check on this exact session.
+func (s *session) Identity() cache.IdentityStatus { return s.s.Identity() }
+
 // Role observes the HA state on the same session that will write.
 func (s *session) Role(ctx context.Context) (firemon.HARole, error) {
 	state := s.s.State()

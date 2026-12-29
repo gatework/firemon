@@ -19,6 +19,10 @@ type firewallTarget struct {
 
 // openFirewallFleet resolves every target before a credential or SSH session is opened.
 func (o *options) openFirewallFleet(ctx context.Context, useTopology, primaryOnly bool) (configurationReader, []firewallTarget, error) {
+	return o.resolveFirewallFleet(ctx, useTopology, primaryOnly, false)
+}
+
+func (o *options) resolveFirewallFleet(ctx context.Context, useTopology, primaryOnly, preview bool) (configurationReader, []firewallTarget, error) {
 	sel, filter, err := o.firewallSelection()
 	if err != nil {
 		return nil, nil, err
@@ -59,7 +63,7 @@ func (o *options) openFirewallFleet(ctx context.Context, useTopology, primaryOnl
 			targets = append(targets, firewallTarget{device: d, name: name})
 		}
 	}
-	if len(targets) == 0 && len(o.policyGaps) == 0 {
+	if !preview && len(targets) == 0 && len(o.policyGaps) == 0 {
 		return nil, nil, &usageError{fmt.Errorf("设备清单中没有符合选择条件的防火墙，请核对 --select、--exclude 和设备平台")}
 	}
 	if err := o.rememberRoster(targets, devices); err != nil {

@@ -8,6 +8,7 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 
+	ncli "github.com/gatework/netops/v2/cli"
 	"github.com/gatework/netops/v2/term"
 )
 
@@ -53,6 +54,10 @@ func bindActionMenus(root *cobra.Command) map[*cobra.Command]*actionMenu {
 	menus := make(map[*cobra.Command]*actionMenu, len(actionMenus))
 	for name, actions := range actionMenus {
 		group, _, _ := root.Find([]string{name})
+		if group.Annotations == nil {
+			group.Annotations = make(map[string]string)
+		}
+		group.Annotations["gatework.dev/dispatch"] = "true"
 		menu := &actionMenu{}
 		menus[group] = menu
 		for _, a := range actions {
@@ -75,6 +80,13 @@ func bindActionMenus(root *cobra.Command) map[*cobra.Command]*actionMenu {
 			} else {
 				group.Flags().String(op.flag, "", op.command.Short)
 			}
+			var conflicts []string
+			for _, other := range actions {
+				if other.flag != op.flag {
+					conflicts = append(conflicts, other.flag)
+				}
+			}
+			ncli.SetFlagContract(group.Flag(op.flag), ncli.FlagContract{Exclusive: conflicts})
 			op.flags.VisitAll(func(f *pflag.Flag) {
 				if f.Name != op.input && group.Flag(f.Name) == nil {
 					group.Flags().AddFlag(f)
@@ -139,6 +151,18 @@ func (r *actionRequest) validateSelector() error {
 	return nil
 }
 
+// Keep only presentation options when translating an action to group help.
+// No operational flag should reach a handler from this branch.
+func (r *actionRequest) helpArgs(group string) []string {
+	args := []string{group, "--" + r.help}
+	for _, arg := range r.flags {
+		if name := arg.flag.Name; name == "json" || name == "format" {
+			args = append(args, "--"+name+"="+arg.value)
+		}
+	}
+	return args
+}
+
 // Resolve the action before loading settings. Only its own handler parses and
 // sets option values, including repeated flags and shorthand counts.
 func (m *actionMenu) resolve(group *cobra.Command, args []string) (*operation, []string, error) {
@@ -157,7 +181,7 @@ func (m *actionMenu) resolve(group *cobra.Command, args []string) (*operation, [
 		return nil, nil, &usageError{fmt.Errorf("多余的位置参数 %q，请用 %s --help 查看用法", extra, group.CommandPath())}
 	}
 	if request.help != "" {
-		return request.operation, []string{group.Name(), "--" + request.help}, nil
+		return request.operation, request.helpArgs(group.Name()), nil
 	}
 	op := request.operation
 	if op == nil {
