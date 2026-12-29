@@ -44,6 +44,7 @@ func printReport(w io.Writer, result searchReport, v reportView) error {
 	for _, line := range publicationLines(rep.Flows) {
 		p.f("%s\n", line)
 	}
+	printDecisionDetails(p, result, false)
 	printPremises(p, rep, deviceLabels(rep), v.verbose)
 	if v.verbose && len(rep.Notes) > 0 {
 		p.f("\n输入说明：\n")

@@ -82,6 +82,7 @@ func newChangeCmd(o *options) *cobra.Command {
 	f.intent.register(cmd)
 	o.read.Bind(cmd)
 	cmd.MarkFlagsMutuallyExclusive("plan", "show", "apply", "verify")
+	ncli.DescribeChangeActions(cmd, nil, []string{"confirm"})
 	return cmd
 }
 
@@ -310,7 +311,7 @@ func (o *options) runChange(cmd *cobra.Command, p *filestore.StoredPlan, root, s
 			return nil, guard, nil, err
 		}
 		closePublication = closeFn
-		return client.OpenTarget(p.Target), guard, publication, nil
+		return publication.bind(client.OpenTarget(p.Target)), guard, publication.Publication, nil
 	}
 	if source == "" {
 		if err := o.bindJournal(cmd); err != nil {

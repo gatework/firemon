@@ -30,7 +30,7 @@ type checkFlags struct {
 	name, description              string
 	plan, resolve                  bool
 	verbosity, flowPage            int
-	noDesign                       bool
+	noDesign, explain              bool
 	vr, at, schedule               string
 	evaluatedAt                    time.Time
 	noLog                          bool
@@ -42,6 +42,9 @@ type checkFlags struct {
 }
 
 func (f *checkFlags) queryOnlyFlag() string {
+	if f.explain {
+		return "--explain"
+	}
 	if f.at != "" {
 		return "--at"
 	}
@@ -71,6 +74,9 @@ func newCheckCmd(o *options) *cobra.Command {
 			if err := o.validateDeviceDNS(cmd); err != nil {
 				return err
 			}
+			if f.explain && (o.cloudInput() || o.read.Live || f.resolve || f.file != "" || cmd.Flags().Changed("offline") && !o.read.Offline) {
+				return explainUsage()
+			}
 			return f.validateSearch(cmd)
 		},
 		RunE: func(cmd *cobra.Command, _ []string) error { return o.runSearch(cmd, f) },
@@ -92,6 +98,7 @@ func newCheckCmd(o *options) *cobra.Command {
 	fl.BoolVar(&f.noLog, "no-log", false, "新建策略不开启日志（默认记录会话开始和结束）")
 	fl.StringVar(&f.name, "name", "", "新建策略名称，例如工单号（默认按日期和序号生成）")
 	fl.StringVar(&f.description, "description", "", "新建策略描述（默认由策略名生成）")
+	fl.BoolVar(&f.explain, "explain", false, "仅离线核对单条物理防火墙工单，逐段展示判定前提、策略流量和首命中，不设计变更")
 	fl.BoolVar(&f.noDesign, "no-design", false, "业务查询，逐项显示源、目的、服务和当前策略的通断结论")
 	fl.BoolVar(&f.resolve, "resolve", false, fmt.Sprintf("在线设备或环境查询时解析域名。一次命令共用 %d 个不同域名和 %s 解析预算，缺少回答的域名待确认", dns.DefaultMaxNames, dns.DefaultTotalTimeout))
 	fl.BoolVar(&f.strict, "strict", false, "按严格模式核查；对无法判定的匹配条件保留可能命中，不采用默认推断")
@@ -176,6 +183,7 @@ func (f *checkFlags) validateSearch(cmd *cobra.Command) error {
 		}
 		f.evaluatedAt, f.noDesign = at, true
 	}
+	f.noDesign = f.noDesign || f.explain
 	f.plan = !f.noDesign
 	if !f.plan {
 		for _, flag := range []string{"plan-out", "name", "description", "no-log", "schedule", "until", "override-deny", "nat", "nat-ip", "nat-port", "egress"} {
@@ -187,7 +195,14 @@ func (f *checkFlags) validateSearch(cmd *cobra.Command) error {
 	return nil
 }
 
+func explainUsage() error {
+	return &usageError{ncli.WithIssue(errors.New("--explain 只适用于离线单条物理设备查询，请移除在线、云策略或批量参数"), "explain", "unsupported")}
+}
+
 func (o *options) runSearch(cmd *cobra.Command, f checkFlags) error {
+	if f.explain && (o.cloudInput() || o.read.Live) {
+		return explainUsage()
+	}
 	if o.cloudInput() && o.file != "" {
 		return o.hybridSearch(cmd, f)
 	}
@@ -223,6 +238,12 @@ func (o *options) check(cmd *cobra.Command, f checkFlags) error {
 	a, err := o.answer(cmd, f, inv, platforms, fws, inputs)
 	if err != nil {
 		return err
+	}
+	if f.explain {
+		a.rep.DecisionDetails, a.rep.DetailsTruncated, err = access.Explain(cmd.Context(), a.trace, fws)
+		if err != nil {
+			return err
+		}
 	}
 	if f.planOut != "" {
 		row := ticket{Line: 1, ID: f.name, Src: f.src, Dst: f.dst, Service: f.service, Application: f.application, FromZone: f.fromZone, ToZone: f.toZone, Until: f.until, Description: f.description}

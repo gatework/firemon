@@ -42,6 +42,9 @@ func (o *options) discoverCloudSearch(cmd *cobra.Command, f checkFlags) (bool, e
 	if len(inv.CloudTargets) == 0 {
 		return false, nil
 	}
+	if f.explain {
+		return true, explainUsage()
+	}
 	if f.file != "" {
 		return true, o.discoveryReview(cmd, f, nil, []string{"批量申请可能跨越不同云策略表，需要逐单核对经过的网络边界。"})
 	}

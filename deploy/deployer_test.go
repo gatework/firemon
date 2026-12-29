@@ -234,8 +234,14 @@ func TestDeployer_PersistsCloseFailure(t *testing.T) {
 		return err, closeErr
 	}
 	d := deploy.New(open, deploy.Options{Guard: testGuard(t), Writer: fixed(commands), Journal: j, Now: func() time.Time { return now }})
-	receipt, err := d.Deploy(t.Context(), deploy.Request{Plan: p, Device: labDevice, Review: review, Confirm: review.Digest()})
-	if !errors.Is(err, closeErr) || !receipt.ReportUnconfirmed || receipt.Record.Status != apply.StatusUncertain {
+	pub := &deploy.Publication{Name: "edge", Environment: "lab",
+		Archive: func(context.Context, *firemon.Firewall, string, time.Time, deploy.Phase) error {
+			t.Fatal("close failure replaced verified shared evidence")
+			return nil
+		},
+	}
+	receipt, err := d.Deploy(t.Context(), deploy.Request{Plan: p, Device: labDevice, Review: review, Confirm: review.Digest(), Publication: pub})
+	if !errors.Is(err, closeErr) || receipt.Archive != deploy.Failed || !receipt.ReportUnconfirmed || receipt.Record.Status != apply.StatusUncertain {
 		t.Fatalf("receipt = %+v, error = %v", receipt, err)
 	}
 	last := j.records[len(j.records)-1]

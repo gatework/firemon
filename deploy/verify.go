@@ -36,12 +36,16 @@ func verify(ctx context.Context, open Opener, guard Guard, journal apply.Journal
 			return err
 		}
 		opErr := ctx.Err()
+		step := progress{receipt: &r, plan: p, publication: req.Publication}
 		var closeErr error
 		if opErr == nil {
 			opErr, closeErr = open(ctx, func(ctx context.Context, s Session) error {
-				return observe(ctx, s, attempt, req, v, &r, now)
+				step.session = s
+				return observe(ctx, attempt, req, v, &step, now)
 			})
 		}
+		step.session = nil
+		opErr = errors.Join(opErr, step.publish(ctx, closeErr))
 		r.Record, closeErr = attempt.Finalize(ctx, apply.StageVerify, opErr, closeErr)
 		r.Record.Observed = v.observed
 		r.Settled = true
@@ -53,10 +57,11 @@ func verify(ctx context.Context, open Opener, guard Guard, journal apply.Journal
 }
 
 // observe records the fresh fingerprint even for an unexpected result.
-func observe(ctx context.Context, s Session, attempt *apply.Attempt[*firemon.Firewall], req Request, v *observationPlan, r *Receipt, now func() time.Time) error {
+func observe(ctx context.Context, attempt *apply.Attempt[*firemon.Firewall], req Request, v *observationPlan, step *progress, now func() time.Time) error {
+	s, r := step.session, step.receipt
 	p := v.checkedPlan
 	v.check = func(fw *firemon.Firewall) (change.Readiness, error) {
-		if err := (&progress{session: s, receipt: r}).active(ctx, req.Device, p.requireActive || fw.HAEnabled()); err != nil {
+		if err := step.active(ctx, req.Device, p.requireActive || fw.HAEnabled()); err != nil {
 			return 0, err
 		}
 		v.observed = evidence.Digest(fw.Fingerprint())
@@ -107,8 +112,7 @@ func observe(ctx context.Context, s Session, attempt *apply.Attempt[*firemon.Fir
 			}
 		}
 		p.observed = fw
-		step := progress{session: s, receipt: r, plan: p, publication: pub}
-		return errors.Join(err, step.publish(pctx, persistence))
+		step.stagePublication(persistence)
 	}
 	return err
 }

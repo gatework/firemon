@@ -127,7 +127,7 @@ func prepareLab(home string) (string, error) {
 	if err := os.MkdirAll(profiles, 0700); err != nil {
 		return "", err
 	}
-	return profiles, os.WriteFile(filepath.Join(root, "gatework.yml"), []byte("layout_version: 3\n"), 0600)
+	return profiles, os.WriteFile(filepath.Join(root, "gatework.yml"), []byte("layout_version: 4\n"), 0600)
 }
 
 // Both file and snapshot probes use the same bytes. Neither the original

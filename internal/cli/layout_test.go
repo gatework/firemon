@@ -29,7 +29,7 @@ func managedLayout(t *testing.T) bootstrap.Env {
 	if err := os.MkdirAll(env.ConfigDir(), 0700); err != nil {
 		t.Fatal(err)
 	}
-	for path, body := range map[string]string{filepath.Join(root, "gatework.yml"): "layout_version: 3\n", filepath.Join(env.ConfigDir(), "environment.yml"): "runtime_ttl: 10m\n"} {
+	for path, body := range map[string]string{filepath.Join(root, "gatework.yml"): "layout_version: 4\n", filepath.Join(env.ConfigDir(), "environment.yml"): "freshness: {runtime: 10m}\n"} {
 		if err := os.WriteFile(path, []byte(body), 0600); err != nil {
 			t.Fatal(err)
 		}

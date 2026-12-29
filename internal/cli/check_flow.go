@@ -468,3 +468,30 @@ func printRejected(p *printer, f access.ClusterAssessment, planned []access.Plan
 		p.f("    未选择修改已有策略：没有只差一个维度、且扩展后不放通需求外流量的策略\n")
 	}
 }
+
+func printDecisionDetails(p *printer, result searchReport, markdown bool) {
+	if len(result.DecisionDetails) == 0 && !result.DetailsTruncated {
+		return
+	}
+	deviceProse(p, markdown, func(out *printer) {
+		out.f("\n逐段核对（策略所见流量，首命中以更早的待核规则均未匹配为前提）\n")
+		for _, d := range result.DecisionDetails {
+			out.f("  %s 路径 %d %s → %s  %s  %s\n", d.Member, d.Path, d.From, d.To, trafficText(d.Traffic), outcomeMark(d.Outcome))
+			out.f("    首命中 %s\n", deciderText([]access.RuleDecision{d.FirstMatch}))
+			for _, pr := range d.Premises {
+				pr.Traffic = d.Traffic
+				pr.Decisions = []access.RuleDecision{d.FirstMatch}
+				out.f("    前提 %s\n", premiseText(pr, nil, false))
+			}
+			for _, r := range d.Possible {
+				out.f("    更早规则待核 #%d %s\n", r.RuleNumber, r.RuleID)
+			}
+			if d.Incomplete || d.PathConflict {
+				out.f("    证据不完整或路径冲突，请复核路径与设备配置\n")
+			}
+		}
+		if result.DetailsTruncated {
+			out.f("明细超出上限，请缩小源、目的或服务后重查。\n")
+		}
+	})
+}

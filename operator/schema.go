@@ -23,11 +23,20 @@ func outputSchema(t task) map[string]any {
 	var schema shape
 	switch t.path {
 	case "search":
-		device := object("target_kind evaluation_mode request verdict disposition needs_review firewalls", shape{
+		deviceFields := shape{
 			"target_kind": shape{"const": "device"}, "evaluation_mode": mode, "request": scalar("object"),
 			"verdict": text, "disposition": text, "needs_review": flag, "firewalls": list(scalar("object")),
 			"premises": list(scalar("object")), "coverage_gaps": list(scalar("object")),
-		})
+		}
+		if t.action == "" {
+			deviceFields["decision_details"] = list(object("cluster member path traffic first_match outcome", shape{
+				"cluster": text, "member": text, "path": scalar("integer"), "traffic": text, "outcome": text,
+				"first_match": object("outcome", shape{"rule_id": text, "rule_number": scalar("integer"), "outcome": text}),
+				"premises":    list(scalar("object")), "possible": list(scalar("object")), "incomplete": flag, "path_conflict": flag,
+			}))
+			deviceFields["decision_details_truncated"] = flag
+		}
+		device := object("target_kind evaluation_mode request verdict disposition needs_review firewalls", deviceFields)
 		cloud := object("target_kind evaluation_mode decision baseline", shape{
 			"target_kind": shape{"const": "cloud"}, "evaluation_mode": mode, "decision": object("verdict", shape{"verdict": text}), "baseline": text,
 		})

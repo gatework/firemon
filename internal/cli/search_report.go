@@ -10,9 +10,11 @@ import (
 // A verified design may settle an indeterminate policy verdict.
 type searchReport struct {
 	access.Assessment
-	EvaluationMode string `json:"evaluation_mode"`
-	WorkOrder      string `json:"work_order,omitempty"`
-	ReviewReason   string `json:"review_reason,omitempty"`
+	DecisionDetails  []access.DecisionDetail `json:"decision_details,omitempty"`
+	DetailsTruncated bool                    `json:"decision_details_truncated,omitempty"`
+	EvaluationMode   string                  `json:"evaluation_mode"`
+	WorkOrder        string                  `json:"work_order,omitempty"`
+	ReviewReason     string                  `json:"review_reason,omitempty"`
 }
 
 func evaluationMode(strict bool) string {

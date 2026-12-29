@@ -328,6 +328,7 @@ func (o *options) resolveEnvironment(cmd *cobra.Command, layout nbootstrap.Env, 
 func (o *options) readProfile(cmd *cobra.Command, layout nbootstrap.Env, settings yamlfile.Settings) error {
 	var err error
 	o.profile, err = o.readEnvironment(cmd.Context(), layout, settings.Environment)
+	o.profile = o.profile.WithModuleParallel("firemon", settings.Parallel)
 	if err != nil {
 		return &usageError{err}
 	}

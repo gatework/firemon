@@ -275,3 +275,60 @@ func TestMergeRejectsConflictingPhysicalMembers(t *testing.T) {
 		t.Fatal("foreign roster accepted")
 	}
 }
+
+func TestConflictingMaximaDoNotInventTimes(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	s := hits.Snapshot{Firewall: "f", Taken: now, Since: now.Add(-90 * day), Counters: []hits.Counter{
+		{Rule: "a", Hits: 7, FirstHit: now.Add(-3 * day), LastHit: now.Add(-day), Reset: now.Add(-20 * day)},
+		{Rule: "a", Hits: 7, FirstHit: now.Add(-3 * day), LastHit: now.Add(-2 * day), Reset: now.Add(-21 * day)},
+	}}
+	for range 2 {
+		for _, x := range []hits.Snapshot{s, hits.MergeAt(now, "f", []string{"f"}, s)} {
+			c, ok := x.Counter("a")
+			if !ok || c.Hits != 7 || c.FirstHit.IsZero() || !c.LastHit.IsZero() || !c.Reset.IsZero() || x.Window("a") != 0 || x.Judge("a", day) != hits.VerdictUsed {
+				t.Errorf("%+v window=%s", c, x.Window("a"))
+			}
+		}
+		slices.Reverse(s.Counters)
+	}
+}
+
+func BenchmarkIndexTiedEvidence(b *testing.B) {
+	now := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	s := hits.Snapshot{Taken: now, Counters: make([]hits.Counter, 4096)}
+	for i := range s.Counters {
+		s.Counters[i] = hits.Counter{Rule: "rule", Hits: 7, LastHit: now.Add(-time.Duration(i) * time.Second)}
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		c, ok := s.Indexed().Counter("rule")
+		if !ok || c.Hits != 7 || !c.LastHit.IsZero() {
+			b.Fatal(c)
+		}
+	}
+}
+
+func TestTiedAliasResetsSurviveEncoding(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	a := hits.Snapshot{Firewall: "a", Taken: now, Since: now.Add(-day), Counters: []hits.Counter{{Rule: "x", Hits: 4, Reset: now.Add(-time.Hour)}}}
+	b := a
+	b.Counters = []hits.Counter{{Rule: "x", Hits: 4, Reset: now.Add(-2 * time.Hour)}}
+	for _, order := range [][]hits.Snapshot{{a, b}, {b, a}} {
+		merged := hits.MergeAt(now, "ha", []string{"a"}, order...)
+		raw, err := json.Marshal(merged)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s, err := hits.Decode(bytes.NewReader(raw), time.Time{}, time.Time{})
+		if err != nil || s.Window("x") != 0 || s.Judge("x", day) != hits.VerdictUsed {
+			t.Fatal(string(raw), err)
+		}
+	}
+	s := a
+	s.Counters = append(slices.Concat(a.Counters, b.Counters), hits.Counter{Rule: "x", Hits: 7, Reset: now.Add(-time.Hour)})
+	if s.Window("x") != time.Hour || a.Counters[0].Reset.IsZero() || b.Counters[0].Reset.IsZero() {
+		t.Fatal("a lower count invalidated the maximum or modified original evidence")
+	}
+}

@@ -1,6 +1,8 @@
 package access_test
 
 import (
+	"context"
+	"errors"
 	"net/netip"
 	"slices"
 	"strings"
@@ -210,6 +212,16 @@ func TestPremiseKeepsNativeIdentifiersWithCommas(t *testing.T) {
 		rule("web,alternate", firemon.ActionDeny, "", "", "", "192.0.2.10/32"),
 		rule("alternate", firemon.ActionDeny, "", "", "", "192.0.2.11/32"))
 	r := build(t, fw, "10.1.0.9", "192.0.2.8/30", "tcp/443", false)
+	rows, truncated, err := access.Explain(t.Context(), r.Trace, nil)
+	if err != nil || truncated || len(rows) != 3 {
+		t.Fatalf("rows: %+v %v", rows, err)
+	}
+	for _, row := range rows {
+		want := map[string]string{"web,alternate": "192.0.2.10", "alternate": "192.0.2.11", "": "192.0.2.8"}
+		if len(row.Premises) != 1 || row.Premises[0].RuleID != "ops" || !strings.Contains(row.Traffic, want[row.FirstMatch.RuleID]) || row.Member != "fw" || row.From != "lan" || row.To != "wan" {
+			t.Errorf("lost rule binding: %+v", row)
+		}
+	}
 	i := slices.IndexFunc(r.Premises, func(p access.Premise) bool { return p.RuleID == "ops" })
 	if i < 0 {
 		t.Fatal("missing user premise")
@@ -325,4 +337,20 @@ func TestPremiseOnlyReportsInactiveSchedule(t *testing.T) {
 	check(query.VerdictAllowed, access.PremiseUser, access.PremiseSchedule)
 	q.At = now.Add(2 * time.Hour)
 	check(query.VerdictAllowed)
+}
+
+func TestExplainBudgetAndCancellation(t *testing.T) {
+	t.Parallel()
+	r := build(t, site(rule("allow", firemon.ActionPermit, "", "", "", "")), "10.1.0.9", "192.0.2.10", "tcp/443", false)
+	p := &r.Trace.Crossings[0].Paths[0]
+	p.Decisions = slices.Repeat(p.Decisions, 65)
+	rows, truncated, err := access.Explain(t.Context(), r.Trace, nil)
+	if err != nil || !truncated || len(rows) != 64 || rows[0].FirstMatch.RuleID != "allow" {
+		t.Fatalf("truncated=%v, rows=%d, err=%v", truncated, len(rows), err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, _, err := access.Explain(ctx, r.Trace, nil); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
 }

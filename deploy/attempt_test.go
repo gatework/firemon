@@ -117,6 +117,10 @@ func TestPersistedAttemptsReconcileOnlyOriginalWrite(t *testing.T) {
 	if !errors.Is(err, deploy.ErrNotApplied) || baseline.Observation != "baseline" || len(d.writes) != writes || d.saves != saves {
 		t.Fatal(baseline, err)
 	}
+	saved, loadErr := workflow.ShowAttempt(t.Context(), root, baseline.ID)
+	if loadErr != nil || saved.Failure != failure.CodeUnconfirmed || failure.Primary(err) != saved.Failure {
+		t.Fatalf("verified baseline: stored failure=%q, load=%v, result=%v", saved.Failure, loadErr, err)
+	}
 	d.saveErr = nil
 	retry, err := run("")
 	if err != nil || retry.Previous || retry.ID == failed.ID || retry.Persistence != deploy.Confirmed || refreshes != 5 {

@@ -377,7 +377,7 @@ func checkProcessLogging(t *testing.T, bin string) {
 	t.Helper()
 	for _, level := range []string{"debug", "invalid-level"} {
 		dir := t.TempDir()
-		if err := os.WriteFile(filepath.Join(initLab(t, dir), "environment.yml"), []byte("runtime_ttl: 10m\n"), 0600); err != nil {
+		if err := os.WriteFile(filepath.Join(initLab(t, dir), "environment.yml"), []byte("freshness: {runtime: 10m}\n"), 0600); err != nil {
 			t.Fatal(err)
 		}
 		cmd := exec.CommandContext(t.Context(), bin, "search", "--no-settings", "--json",

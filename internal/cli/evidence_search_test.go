@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -198,6 +199,49 @@ set rulebase security rules restricted-access action deny
 		if err := json.Unmarshal(resultJSON(t, "search", out), &r); err != nil || code != cli.ExitUndecided ||
 			r.Disposition != access.ReviewRequired || strings.Contains(out, "before restricted-access") {
 			t.Errorf("%v: unknown identity approved: %d %+v %v %s", flags, code, r, err, diag)
+		}
+	}
+}
+
+func TestExplainSearchLocalAndModePreserving(t *testing.T) {
+	t.Parallel()
+	cfg := evidenceConfig(t, `set rulebase security rules ops from trust
+set rulebase security rules ops to untrust
+set rulebase security rules ops source any
+set rulebase security rules ops destination any
+set rulebase security rules ops application any
+set rulebase security rules ops service any
+set rulebase security rules ops source-user [ ops ]
+set rulebase security rules ops action allow
+`)
+	base := []string{"search", "--device-config", cfg, "--vendor", "paloalto", "--src", "10.0.0.3", "--dst", "192.0.2.7", "--service", "443", "--json", "--no-design"}
+	for _, mode := range [][]string{nil, {"--strict"}} {
+		args := slices.Concat(base, mode)
+		before, plain, _ := run(t, "", args...)
+		code, out, diag := run(t, "", append(args, "--explain")...)
+		if code != before || strings.Contains(plain, "decision_details") {
+			t.Fatalf("explain changed status %d => %d %s", before, code, diag)
+		}
+		var doc struct {
+			Details []struct {
+				Traffic  string
+				Outcome  string
+				Premises []json.RawMessage
+				Possible []json.RawMessage
+			} `json:"decision_details"`
+		}
+		if err := json.Unmarshal(resultJSON(t, "search", out), &doc); err != nil || len(doc.Details) != 1 {
+			t.Fatalf("explain output %s %v", out, err)
+		}
+		d := doc.Details[0]
+		if !strings.Contains(d.Traffic, "192.0.2.7") || len(mode) == 0 && (len(d.Premises) == 0 || d.Outcome != "default-deny") || len(mode) > 0 && (len(d.Possible) == 0 || d.Outcome != "unknown") {
+			t.Fatalf("%v: %+v", mode, d)
+		}
+	}
+	for _, flag := range []string{"--live", "--resolve", "--plan-out=invalid", "--cloud-target=cloud"} {
+		code, _, _ := run(t, "", append(base, "--explain", flag)...)
+		if code != 2 {
+			t.Errorf("accepted %s, exit %d", flag, code)
 		}
 	}
 }

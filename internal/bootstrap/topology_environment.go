@@ -5,7 +5,6 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
-	"time"
 
 	"go.yaml.in/yaml/v3"
 
@@ -48,6 +47,6 @@ func TopologyEnvironment(ctx context.Context, layout nboot.Env) (nboot.Environme
 		return profile, err
 	}
 	profile.Inventory = nboot.ResolvePath(settings.Inventory, base, layout.Home)
-	profile.ConfigTTL, profile.SSH = 24*time.Hour, ssh
+	profile.ConfigTTL, profile.SSH = nboot.DefaultConfigTTL, ssh
 	return profile, nil
 }

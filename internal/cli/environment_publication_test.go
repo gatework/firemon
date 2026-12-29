@@ -28,8 +28,20 @@ func TestEnvironmentPublicationAfterPhysicalWrite(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	at := time.Now().UTC().Add(-time.Hour)
-	member := device.Device{ID: "edge", Mgmt: netip.MustParseAddr("192.0.2.1"), Platform: "hillstone", Labels: map[string]string{"view": "dc"}}
+	member := device.Device{ID: "edge", Name: "edge", Mgmt: netip.MustParseAddr("192.0.2.1"), Platform: "hillstone", Labels: map[string]string{"view": "dc"}}
 	profile := &bootstrap.Environment{Name: "lab", CacheDir: t.TempDir()}
+	witness := func(text, id string, taken time.Time) archive.ReadResult {
+		return archive.ReadResult{Text: text, Identity: cache.IdentityMatched, CollectionID: id, ObservedAt: taken}
+	}
+	a, err := archive.Open(profile.Storage().Configurations)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.ObserveVerified(ctx, member, "dc", cache.ModeLive, time.Hour, func(context.Context) (archive.ReadResult, error) {
+		return witness("original", "before", at.Add(-time.Minute)), nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 	writer := newEnvironmentPublication(profile, member)
 	reader := newEnvironmentPublication(profile, member)
 	if err := writer.Begin(ctx, at); err != nil {
@@ -43,18 +55,18 @@ func TestEnvironmentPublicationAfterPhysicalWrite(t *testing.T) {
 	}
 	readback := "verified readback"
 	observed := at.Add(time.Second)
-	if err := writer.Publish(ctx, readback, observed, deploy.Unconfirmed); err != nil {
+	if err := writer.Publish(ctx, witness(readback, "apply", observed), deploy.Unconfirmed); err != nil {
 		t.Fatal(err)
 	}
 	if err := writer.Close(); err != nil {
 		t.Fatal(err)
 	}
-	a, err := archive.OpenExisting(filepath.Join(profile.CacheDir, "configurations"))
+	a, err = archive.OpenExisting(filepath.Join(profile.CacheDir, "configurations"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	obs, err := a.Observe(ctx, member, "dc", cache.ModeOffline, time.Hour, nil)
-	if err != nil || obs.Text != readback {
+	if err != nil || obs.Text != readback || obs.Proof() == nil || obs.Proof().CollectionID != "apply" || obs.Proof().Identity != cache.IdentityMatched {
 		t.Fatalf("readback missing from member's view: %q %v", obs.Text, err)
 	}
 	if phase, err := reader.CheckRead(ctx, obs, nil); phase != deploy.Unconfirmed || err != nil {
@@ -71,24 +83,29 @@ func TestEnvironmentPublicationAfterPhysicalWrite(t *testing.T) {
 		t.Fatal("published to another view", err)
 	}
 
-	// A newer independent import may win in the archive during a deployment.
-	// An import timestamp does not prove the state after our physical writes.
+	// An import cannot displace a verified live head. A concurrent verified
+	// observation may win but cannot settle the still-pending publication.
 	began := at.Add(2 * time.Second)
 	if err := writer.Begin(ctx, began); err != nil {
 		t.Fatal(err)
 	}
 	competing := at.Add(time.Minute)
-	if _, err := archive.Import(ctx, filepath.Join(profile.CacheDir, "configurations"), config.Backup{Device: writer.Key(), Text: "from-file", At: competing}, false); err != nil {
+	if changed, err := archive.Import(ctx, filepath.Join(profile.CacheDir, "configurations"), config.Backup{Device: writer.Key(), Text: "from-file", At: competing}, false); err != nil || changed {
+		t.Fatal("import displaced verified readback", err)
+	}
+	if _, err := a.ObserveVerified(ctx, member, "dc", cache.ModeLive, time.Hour, func(context.Context) (archive.ReadResult, error) {
+		return witness("concurrent", "parallel", competing), nil
+	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := writer.Publish(ctx, readback, began.Add(time.Second), deploy.Confirmed); err == nil {
+	if err := writer.Publish(ctx, witness(readback, "superseded", began.Add(time.Second)), deploy.Confirmed); err == nil {
 		t.Fatal("claimed publication of superseded readback")
 	}
 	if err := writer.Close(); err != nil {
 		t.Fatal(err)
 	}
 	obs, err = a.Observe(ctx, member, "dc", cache.ModeOffline, time.Hour, nil)
-	if err != nil || obs.Text != "from-file" {
+	if err != nil || obs.Text != "concurrent" {
 		t.Fatal("changed newer archive entry", err)
 	}
 	if err := reader.BeforeRead(ctx, cache.ModeOffline); !errors.Is(err, filestore.ErrPending) {
@@ -101,7 +118,7 @@ func TestEnvironmentPublicationAfterPhysicalWrite(t *testing.T) {
 	if _, err := reader.CheckRead(ctx, obs, nil); !errors.Is(err, filestore.ErrPending) {
 		t.Fatal("new cache timestamp cleared the marker", err)
 	}
-	current := archive.ReadResult{Text: "live after change", ObservedAt: competing.Add(time.Second)}
+	current := witness("live after change", "recovered", competing.Add(time.Second))
 	obs, err = a.ObserveSession(ctx, member, "dc", cache.ModeLive, time.Hour, func(context.Context) (archive.ReadResult, error) {
 		return current, nil
 	})
@@ -235,5 +252,41 @@ func TestOrderFollowsCollectedMemberBytes(t *testing.T) {
 	}
 	if _, err = (orderEvidence{}).environmentObservation(ctx, o, source, m.orderMember); !errors.Is(err, filestore.ErrPending) {
 		t.Fatalf("older marker masked newer physical read: %v", err)
+	}
+}
+
+type publicationSession struct {
+	deploy.Session
+	member device.Device
+	status cache.IdentityStatus
+}
+
+func (s publicationSession) Device() device.Device          { return s.member }
+func (s publicationSession) Identity() cache.IdentityStatus { return s.status }
+func (s publicationSession) Readback() (*firemon.Firewall, string, time.Time) {
+	return nil, "simulated", time.Unix(1, 0)
+}
+
+func TestChangePublicationRejectsUnboundSessionsBeforeWriting(t *testing.T) {
+	t.Parallel()
+	member := device.Device{ID: "edge", Name: "edge", Mgmt: netip.MustParseAddr("192.0.2.1"), Platform: "hillstone"}
+	other := member
+	other.ID = "another-device"
+	for _, session := range []publicationSession{
+		{member: member, status: cache.IdentityUnavailable},
+		{member: member, status: cache.IdentityMismatch},
+		{member: other, status: cache.IdentityMatched},
+	} {
+		p := changePublication{environment: newEnvironmentPublication(&bootstrap.Environment{Name: "lab"}, member)}
+		open := p.bind(func(ctx context.Context, run func(context.Context, deploy.Session) error) (error, error) {
+			return run(ctx, session), nil
+		})
+		opErr, closeErr := open(t.Context(), func(context.Context, deploy.Session) error {
+			t.Fatal("opened writer without a matching inventory member and identity")
+			return nil
+		})
+		if opErr == nil || closeErr != nil || p.readback.CollectionID != "" {
+			t.Errorf("device %s, identity %s: op=%v, close=%v, published=%t", session.member.ID, session.status, opErr, closeErr, p.readback.CollectionID != "")
+		}
 	}
 }

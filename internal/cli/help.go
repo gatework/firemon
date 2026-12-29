@@ -86,7 +86,12 @@ func executeCLI(ctx context.Context, root *cobra.Command, args []string, program
 			helpErr = fmt.Errorf("%w: 未知帮助主题 %s %s", ncli.ErrUsage, c.CommandPath(), term.SingleLine(c.Flags().Arg(0)))
 			return
 		}
+		if handled, err := ncli.WriteMachineHelp(c); handled {
+			helpErr = err
+			return
+		}
 		printCommandHelp(out, c, menus[c], selected, term.ShellCommand([]string{cmp.Or(program, root.Name())}), fullHelp || c.Flags().Changed("help-all"))
+		fmt.Fprintf(out, "\n命令目录  %s commands --json\n项目主页  %s\n", c.Root().Name(), ncli.ProjectURL)
 	})
 	cmd, err := root.ExecuteContextC(ctx)
 	if writeErr := out.Err(); writeErr != nil {
