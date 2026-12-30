@@ -22,6 +22,7 @@ import (
 	"github.com/gatework/netops/v2/batch"
 	"github.com/gatework/netops/v2/cache"
 	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
 	"github.com/gatework/netops/v2/failure"
 	"github.com/gatework/netops/v2/store"
 	"github.com/gatework/netops/v2/store/backup"
@@ -184,6 +185,7 @@ func (o *options) sealBatch(ctx context.Context, scope configuration.Scope, rep 
 		return err
 	}
 	report.Snapshot = fixed.ID
+	evidence.Published(ctx, "firemon", "snapshot_id", fixed.ID)
 	report.Gaps = fixed.Gaps
 	for _, gap := range fixed.Inventory.CoverageGaps() {
 		if gap.Reason == inventory.UnconfirmedHARole {

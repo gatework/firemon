@@ -79,6 +79,24 @@ Quote service lists containing a comma in CSV. An explicit application in the ni
 
 Use `collect --device-dns` or `search --live --device-dns` to request a read-only FQDN cache observation. Without an explicit probe, search uses saved device evidence. A missing remaining lifetime leaves the cache unavailable. To supply a complete observation offline, use `--device-dns-file FILE`. See the [migration guide](docs/cli-json-v2.md) and [approval rules](docs/adr/0023-verified-scopes.md).
 
+### Offline shift review
+
+Use `firemon patrol --environment lab --detail` or MCP `firemon_patrol` to inspect saved physical configuration evidence. The review reports broad permits, ineffective rules, unlogged permits and parsing issues separately. An optional environment file `config/firemon/patrol.yml` can hold up to 64 single IPv4 flows using one TCP or UDP destination port each.
+
+```yaml
+targets:
+  - name: billing
+    src: 192.0.2.10
+    dst: 198.51.100.20
+    service: tcp/443
+    expected: allow
+    severity: high
+```
+
+Use `allow` or `deny`. Only a proven full permit or explicit deny across the evaluated path settles a flow. Missing permits, partial coverage and ambiguous ownership stay unknown. Both snapshots use the same review time for policy schedules. No DNS, cloud or device query runs. MCP reports ordinal labels instead of cluster and flow names. Without targets, the report still shows policy evidence and flags the missing list.
+
+`firemon patrol --changes --json` uses matching regular collection receipts. To compare manually, pass `--before ID --after ID` with two physical snapshot IDs. The latest complete observations must be fresh, every member clock must advance, and the model, membership and HA primary must agree. A local import can illustrate a saved policy, with its missing device time called out. It cannot prove recovery. Without a verified pair, the latest local observation is displayed with changes pending review.
+
 ### Operations
 
 ```sh

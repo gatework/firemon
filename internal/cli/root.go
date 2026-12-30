@@ -15,6 +15,7 @@ import (
 	"github.com/gatework/firemon/inventory"
 	"github.com/gatework/netops/v2/cli/cachecmd"
 	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/patrol"
 	"github.com/gatework/netops/v2/store/snapshot"
 
 	nbootstrap "github.com/gatework/netops/v2/bootstrap"
@@ -109,6 +110,9 @@ func Run(ctx context.Context, args []string, deps Deps) (exitCode int) {
 		if jsonOutput || format == "json" || dump {
 			err = errors.Join(err, writeResult(cmd, nil, []any{read.freshness}))
 		}
+	}
+	if code, ok := patrol.ExitCode(err); ok {
+		return code
 	}
 	BindResultSchema(cmd)
 	ncli.ConfigureFailure(output, cmd, args, err)
@@ -235,6 +239,12 @@ func (o *options) root(ctx context.Context) *cobra.Command {
 	root.SetFlagErrorFunc(func(_ *cobra.Command, err error) error { return &usageError{err} })
 	//nolint:contextcheck // cobra hands the command context to resolveDefaults through cmd.Context()
 	root.PersistentPreRunE = func(cmd *cobra.Command, _ []string) error {
+		if cmd.Name() == "patrol" {
+			if o.settings != "" || o.noSettings {
+				return &usageError{errors.New("patrol 只读环境内的 config/firemon/patrol.yml，不接受设置覆盖")}
+			}
+			return o.resolveFormat(cmd)
+		}
 		if err := o.bindOperation(cmd); err != nil {
 			return err
 		}
@@ -274,11 +284,12 @@ func (o *options) root(ctx context.Context) *cobra.Command {
 	root.AddCommand(newCacheCmd(o, cachecmd.Command), newCacheCmd(o, cachecmd.Snapshots), newCheckCmd(o), newNATCmd(o), newBlockCmd(o), newChangeCmd(o), newOrderCmd(o), newCollectCmd(o), newHitsCmd(o), newConvergeCmd(o), newHealthCmd(o), newZonesCmd(o), newAuditCmd(o), newMigrateCmd(o), newParseCmd(o), newServicesCmd(o), newUsageCmd(o), newObjectsCmd(o)) //nolint:contextcheck // cobra hands the context to RunE through cmd.Context()
 	o.bindOperationFlags(root)
 	o.bindCloudCommands(root) //nolint:contextcheck // Registered Cobra callbacks consume the execution context from cmd.Context().
+	root.AddCommand(patrol.Command("firemon", ReadPatrol, deps.layout()))
 	ncli.ApplySections(root,
 		ncli.Section{ID: "baseline", Title: "配置与设备基线", Commands: []string{"cache", "collect", "config", "parse", "settings", "snapshot"}},
 		ncli.Section{ID: "access", Title: "访问核查与路径定位", Commands: []string{"search", "nat", "usage", "zones", "predefined-service"}},
 		ncli.Section{ID: "change", Title: "变更设计与复核", Commands: []string{"block", "change", "migrate", "order"}},
-		ncli.Section{ID: "audit", Title: "审计、收敛与命中分析", Commands: []string{"audit", "converge", "health", "hits"}},
+		ncli.Section{ID: "audit", Title: "审计、收敛与命中分析", Commands: []string{"patrol", "audit", "converge", "health", "hits"}},
 	)
 	return root
 }

@@ -4,6 +4,10 @@ All notable changes are documented here, following [Keep a Changelog](https://ke
 
 ## [Unreleased]
 
+## v0.36.0（2026-12-29）
+
+- 新增 firemon patrol，检查快照覆盖、HA 和可选关键流。配置判定与实际通信分开呈现，只有导入时间时保留缺证提示。
+
 ## v0.35.0（2026-12-28）
 
 - 新增 `firemon search --offline --strict --explain`，按单条物理访问请求展示判定前提、实际流量和首命中。保留未知条件和解释截断标记，解释模式不生成变更。
