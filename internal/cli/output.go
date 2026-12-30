@@ -22,6 +22,9 @@ func ResultSchema(path string) string {
 
 // ResultVersion is shared by the CLI and linked operations, including aliases.
 func ResultVersion(path string) int {
+	if path == "patrol" {
+		return 1
+	}
 	if path == "search" || path == "order.verify" || path == "change" || strings.HasPrefix(path, "change.") {
 		return 5
 	}
