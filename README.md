@@ -91,11 +91,21 @@ targets:
     service: tcp/443
     expected: allow
     severity: high
+    # vr: trust-vr
+    # from_zone: trust
+    # to_zone: dmz
+    # at: "2026-06-01T09:00:00Z"
 ```
+
+Optional `vr`, `from_zone` and `to_zone` constrain the routing and policy context. Optional `at` fixes the RFC 3339 time used for both policy evaluations. These settings never change the observation clocks. The same addresses in different contexts remain separate watches.
 
 Use `allow` or `deny`. Only a proven full permit or explicit deny across the evaluated path settles a flow. Missing permits, partial coverage and ambiguous ownership stay unknown. Both snapshots use the same review time for policy schedules. No DNS, cloud or device query runs. MCP reports ordinal labels instead of cluster and flow names. Without targets, the report still shows policy evidence and flags the missing list.
 
 `firemon patrol --changes --json` uses matching regular collection receipts. To compare manually, pass `--before ID --after ID` with two physical snapshot IDs. The latest complete observations must be fresh, every member clock must advance, and the model, membership and HA primary must agree. A local import can illustrate a saved policy, with its missing device time called out. It cannot prove recovery. Without a verified pair, the latest local observation is displayed with changes pending review.
+
+A change of affected rules can leave the total unchanged. Both `firemon patrol --changes` and `firemon review` align findings within a member and virtual system by rule identity and compare the compiled policy. Ambiguous identities and changed conditions require review. A configuration verdict alone cannot establish service recovery.
+
+A fixed `firemon review` action carries `--basis` alongside the snapshot pair and `--subject-key`. Keep these arguments together to reuse the original evaluation instant for both snapshots. The result reports `evaluated_at` separately from the observation time. A successful check sets `decision_mode` to `matched_conditions`. A changed basis requires review. Omitting the basis evaluates both snapshots under current conditions (`current_conditions`), respecting an explicit watch `at` time. Authorization and evidence freshness always use the current request. Even a single scheduled receipt must match the physical snapshot, member count and observation window before a current finding is shown.
 
 ### Operations
 

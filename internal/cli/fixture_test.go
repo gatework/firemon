@@ -158,7 +158,7 @@ func resultJSON(t *testing.T, command, output string) json.RawMessage {
 }
 
 func expectedVersion(command string) int {
-	if command == "patrol" {
+	if command == "patrol" || command == "review" {
 		return 1
 	}
 	if command == "search" || command == "order.verify" || strings.HasPrefix(command, "change.") || command == "change" {
