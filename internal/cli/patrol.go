@@ -11,8 +11,6 @@ import (
 
 	"github.com/gatework/firemon/access"
 	"github.com/gatework/firemon/configuration"
-	"github.com/gatework/firemon/converge"
-	"github.com/gatework/firemon/health"
 	"github.com/gatework/firemon/query"
 	"github.com/gatework/firemon/traffic"
 	"github.com/gatework/netops/v2/assess"
@@ -27,6 +25,10 @@ type flowWatch struct {
 	Src      string `yaml:"src"`
 	Dst      string `yaml:"dst"`
 	Service  string `yaml:"service"`
+	VR       string `yaml:"vr"`
+	FromZone string `yaml:"from_zone"`
+	ToZone   string `yaml:"to_zone"`
+	At       string `yaml:"at"`
 	Expected string `yaml:"expected"`
 	Severity string `yaml:"severity"`
 }
@@ -41,23 +43,42 @@ func (w flowWatch) request(at time.Time) (query.Request, error) {
 	if se != nil || de != nil || !src.Is4() || !dst.Is4() || src == dst || (proto != "tcp" && proto != "udp") || pe != nil || p == 0 || strconv.FormatUint(p, 10) != port || ve != nil || ee != nil || (w.Expected != "allow" && w.Expected != "deny") || strings.TrimSpace(w.Name) == "" || len(w.Name) > 128 || term.SingleLine(w.Name) != w.Name {
 		return query.Request{}, bootstrap.FieldError("firemon.patrol.targets")
 	}
-	return query.Request{Src: traffic.NewAddressSet(netip.PrefixFrom(src, 32)), Dst: traffic.NewAddressSet(netip.PrefixFrom(dst, 32)), Service: service, Strict: true, At: at}, nil
+	for _, value := range []string{w.VR, w.FromZone, w.ToZone} {
+		if len(value) > 128 || term.SingleLine(value) != value || strings.TrimSpace(value) != value {
+			return query.Request{}, bootstrap.FieldError("firemon.patrol.targets")
+		}
+	}
+	if w.At != "" {
+		instant, err := time.Parse(time.RFC3339, w.At)
+		if err != nil || instant.IsZero() {
+			return query.Request{}, bootstrap.FieldError("firemon.patrol.at")
+		}
+		at = instant
+	}
+	return query.Request{VirtualRouter: w.VR, FromZone: w.FromZone, ToZone: w.ToZone, Src: traffic.NewAddressSet(netip.PrefixFrom(src, 32)), Dst: traffic.NewAddressSet(netip.PrefixFrom(dst, 32)), Service: service, Strict: true, At: at}, nil
 }
 
-func (w flowWatch) check(ctx context.Context, s *configuration.SnapshotSet, at time.Time) (string, error) {
+func (w flowWatch) key() string {
+	return strings.Join([]string{w.Src, w.Dst, w.Service, w.VR, w.FromZone, w.ToZone, w.At}, "\x00")
+}
+
+func (w flowWatch) check(ctx context.Context, s *configuration.SnapshotSet, at time.Time) (string, string, error) {
 	if s == nil {
-		return "unknown", nil
+		return "unknown", "flow_evidence_incomplete", nil
 	}
 	req, err := w.request(at)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	result, err := access.NewAnalyzer(s.Inventory).Evaluate(ctx, req)
 	if err != nil {
-		return "", err
+		return "", "", err
+	}
+	if result.Status == access.StatusNeedNew && !result.NeedsReview && len(result.CoverageGaps) == 0 && len(result.MissingConfigurations) == 0 && len(result.Firewalls) > 0 {
+		return "unknown", "no_matching_rule", nil
 	}
 	if result.NeedsReview || len(result.CoverageGaps) > 0 || len(result.MissingConfigurations) > 0 || len(result.Firewalls) == 0 {
-		return "unknown", nil
+		return "unknown", "flow_evidence_incomplete", nil
 	}
 	var decision string
 	switch {
@@ -68,18 +89,18 @@ func (w flowWatch) check(ctx context.Context, s *configuration.SnapshotSet, at t
 	default:
 		// A missing allow rule, an unknown owner, or an incomplete path is not
 		// proof of an explicit policy deny.
-		return "unknown", nil
+		return "unknown", "flow_evidence_incomplete", nil
 	}
 	if decision == w.Expected {
-		return "pass", nil
+		return "pass", decision, nil
 	}
-	return "fail", nil
+	return "fail", decision, nil
 }
 
 func prepareFlows(watches []flowWatch, q patrol.Query) error {
 	seen := map[string]bool{}
 	for i, w := range watches {
-		key := w.Src + " " + w.Dst + " " + w.Service
+		key := w.key()
 		if _, err := w.request(q.Now); err != nil || seen[key] {
 			return bootstrap.FieldError("firemon.patrol.targets")
 		}
@@ -116,7 +137,10 @@ func ReadPatrol(ctx context.Context, q patrol.Query) (patrol.Report, error) {
 		out.Gaps = append(out.Gaps, "snapshot_unavailable")
 		return out, ctx.Err()
 	}
-	if q.Scheduled && !matchesPatrolRound(current, q.AfterRound) {
+	// One verified scheduler receipt still names a concrete physical snapshot.
+	// It need not have a predecessor to require the membership and clock checks.
+	regular := q.Scheduled || q.AfterRound.Job != ""
+	if regular && !matchesPatrolRound(current, q.AfterRound) {
 		out.Gaps = append(out.Gaps, "invalid_receipt")
 		return out, ctx.Err()
 	}
@@ -133,18 +157,19 @@ func ReadPatrol(ctx context.Context, q patrol.Query) (patrol.Report, error) {
 	prior := priorPatrolSnapshot(ctx, q, current, gap == "", &out)
 	// Imported snapshots have no device clock and cannot establish live health.
 	// They still support explicitly labelled offline policy inspection.
-	usable := completePatrolSet(current) && (gap == "" || gap == "import_time_only" && !q.Scheduled)
+	usable := completePatrolSet(current) && (gap == "" || gap == "import_time_only" && !regular)
+	out.Coverage = map[string]int{"firewall_clusters": len(current.Inventory.Roster().Clusters()), "watched_flows": len(watches)}
 	for i, name := range current.Inventory.Roster().Clusters() {
 		subject := term.SingleLine(name)
 		if q.Assistant {
 			subject = fmt.Sprintf("FW-%d", i+1)
 		}
-		if err := inspectPolicy(ctx, &out, subject, name, current, prior, q.Now, usable); err != nil {
+		if err := inspectPolicy(ctx, &out, subject, name, current, prior, q.EvaluationTime(), usable, q.Assistant); err != nil {
 			return out, err
 		}
 	}
 	for _, w := range watches {
-		if err := inspectFlow(ctx, &out, w, current, prior, q.Now, usable); err != nil {
+		if err := inspectFlow(ctx, &out, w, current, prior, q.EvaluationTime(), usable); err != nil {
 			return out, err
 		}
 	}
@@ -153,21 +178,38 @@ func ReadPatrol(ctx context.Context, q patrol.Query) (patrol.Report, error) {
 
 func inspectFlow(ctx context.Context, out *patrol.Report, w flowWatch, current, prior *configuration.SnapshotSet, now time.Time, usable bool) error {
 	var err error
-	item := patrol.Item{Subject: w.Name, Rule: "access." + w.Expected, Severity: cmp.Or(w.Severity, "high"), Next: "firemon.search", Status: "unknown", Summary: "固定配置或路径证据不足，无法确认访问策略"}
+	item := patrol.Item{Identity: w.key(), Verify: []string{"核对区域、路由实例、首命中策略和 NAT 转换", "取得同一源、目的、服务的变更后端到端访问结果"}, Subject: w.Name, Rule: "access." + w.Expected, Severity: cmp.Or(w.Severity, "high"), Next: "firemon.search", Status: "unknown", Summary: "固定配置或路径证据不足，无法确认访问策略"}
+	item.DecisionInputs = "access.v1\x00" + w.Expected
+	item.DecisionMode = "current_conditions"
+	item.EvaluatedAt = now
+	if w.At != "" {
+		// prepareFlows has already validated the configured RFC3339 instant.
+		item.EvaluatedAt, _ = time.Parse(time.RFC3339, w.At)
+	}
 	before := "unknown"
 	if usable {
-		item.Status, err = w.check(ctx, current, now)
+		var reason string
+		item.Status, reason, err = w.check(ctx, current, now)
 		if err != nil {
 			return err
 		}
+		decision := "明确允许"
+		if reason == "deny" {
+			decision = "明确拒绝"
+		}
 		switch item.Status {
+		case "unknown":
+			item.Gaps = []string{reason}
+			if reason == "no_matching_rule" {
+				item.Summary = "固定配置未匹配到允许或明确拒绝策略，需复核"
+			}
 		case "pass":
-			item.Summary = "固定配置的访问判定符合预期"
+			item.Summary = "固定配置" + decision + "，符合预期"
 		case "fail":
-			item.Summary = "固定配置的访问判定与预期相反"
+			item.Summary = "固定配置" + decision + "，与预期相反"
 			item.Impact, item.Unit = 1, "条关键访问流"
 		}
-		before, err = w.check(ctx, prior, now)
+		before, _, err = w.check(ctx, prior, now)
 		if err != nil {
 			return err
 		}
@@ -176,13 +218,16 @@ func inspectFlow(ctx context.Context, out *patrol.Report, w flowWatch, current, 
 	return nil
 }
 
-func inspectPolicy(ctx context.Context, out *patrol.Report, subject, name string, current, prior *configuration.SnapshotSet, at time.Time, usable bool) error {
-	base := patrol.Item{Subject: subject, Rule: "policy.health", Severity: "medium", Next: "firemon.health", Status: "unknown", Summary: "配置、解析或主备证据不足，无法核实策略健康"}
+func inspectPolicy(ctx context.Context, out *patrol.Report, subject, name string, current, prior *configuration.SnapshotSet, at time.Time, usable, assistant bool) error {
+	base := patrol.Item{Identity: name, Verify: []string{"核对策略首命中及日志，索取同目标、同时间段的业务访问结果"}, Subject: subject, Rule: "policy.health", Severity: "medium", Next: "firemon.health", Status: "unknown", Summary: "配置、解析或主备证据不足，无法核实策略健康"}
+	base.DecisionInputs = "policy.v1"
+	base.DecisionMode = "current_conditions"
+	base.EvaluatedAt = at
 	if !usable {
 		appendPatrolItem(out, base, -1, -1)
 		return nil
 	}
-	after, err := policyCounts(ctx, current, name, at)
+	after, err := reviewPolicies(ctx, current, name, at)
 	if err != nil {
 		return err
 	}
@@ -190,7 +235,7 @@ func inspectPolicy(ctx context.Context, out *patrol.Report, subject, name string
 		appendPatrolItem(out, base, -1, -1)
 		return nil
 	}
-	before, err := policyCounts(ctx, prior, name, at)
+	before, err := reviewPolicies(ctx, prior, name, at)
 	if err != nil {
 		return err
 	}
@@ -205,6 +250,7 @@ func inspectPolicy(ctx context.Context, out *patrol.Report, subject, name string
 	} {
 		i := base
 		i.Rule = "policy." + v.rule
+		i.Identity = after.scope + "\x00" + v.rule
 		i.Severity = v.severity
 		i.Status = "pass"
 		i.Summary = "固定配置未见" + v.label
@@ -223,24 +269,12 @@ func inspectPolicy(ctx context.Context, out *patrol.Report, subject, name string
 				i.Summary = "存在解析异常，无法排除" + v.label
 			}
 		}
+		if v.before >= 0 && v.rule != "unreadable" && policyDeltas(out, i, before, after, v.rule, v.label, assistant) {
+			continue
+		}
 		appendPatrolItem(out, i, v.before, v.after)
 	}
 	return nil
-}
-
-func policyCounts(ctx context.Context, s *configuration.SnapshotSet, name string, at time.Time) (health.Counts, error) {
-	if s == nil {
-		return health.Counts{}, nil
-	}
-	fw := s.Inventory.Firewall(name)
-	if fw == nil || len(fw.EvaluationGaps()) > 0 {
-		return health.Counts{}, nil
-	}
-	review, err := converge.AnalyzeContext(ctx, fw, converge.Options{Now: func() time.Time { return at }})
-	if err != nil {
-		return health.Counts{}, err
-	}
-	return health.CountsOf(fw, review), nil
 }
 
 func patrolValue(status string) int {
@@ -254,6 +288,11 @@ func patrolValue(status string) int {
 }
 
 func appendPatrolItem(out *patrol.Report, item patrol.Item, before, after int) {
+	item.Layer = "configuration"
+	item.ObservedAt = out.ObservedAt
+	if item.Status == "unknown" && len(item.Gaps) == 0 {
+		item.Gaps = []string{"policy_evidence_incomplete"}
+	}
 	item.Evidence = []string{out.After}
 	item.Change = "incomparable"
 	if before >= 0 && after >= 0 {

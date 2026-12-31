@@ -4,6 +4,11 @@ All notable changes are documented here, following [Keep a Changelog](https://ke
 
 ## [Unreleased]
 
+## v0.37.0（2026-12-31）
+
+- 新增 `firemon review`。按原快照、对象和判定时间复查访问，核验成员身份及覆盖范围。
+- 固定复核沿用原判定依据。未携带依据时标注按当前条件重评，策略匹配和端到端通信分开判断。
+
 ## v0.36.0（2026-12-29）
 
 - 新增 firemon patrol，检查快照覆盖、HA 和可选关键流。配置判定与实际通信分开呈现，只有导入时间时保留缺证提示。

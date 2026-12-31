@@ -125,7 +125,7 @@ func catalog(s scope) []op.Operation {
 		return call.run(ctx, args, out, errOut)
 	}, routes)
 	for i := range ops {
-		if ops[i].ID == "firemon.patrol" {
+		if ops[i].ID == "firemon.patrol" || ops[i].ID == "firemon.review" {
 			continue
 		}
 		t, ok := definitions[ops[i].ID]
@@ -153,11 +153,11 @@ func catalog(s scope) []op.Operation {
 		}
 	}
 	if s.bound {
-		ops = patrol.Bind(ops, "firemon", ReadPatrol, cmp.Or(s.environment, "default"))
-		grants = append(grants, op.AccessGroup{Effect: "read", Permission: "read", Scope: "environment", Names: "patrol"})
+		ops = patrol.BindWithReview(ops, "firemon", ReadPatrol, cmp.Or(s.environment, "default"))
+		grants = append(grants, op.AccessGroup{Effect: "read", Permission: "read", Scope: "environment", Names: "patrol review"})
 		return op.DeclareAccess(ops, grants)
 	}
-	return patrol.Bind(ops, "firemon", ReadPatrol)
+	return patrol.BindWithReview(ops, "firemon", ReadPatrol)
 }
 
 func configure(item *op.Operation, t task, cmd *cobra.Command, s scope) {

@@ -239,7 +239,7 @@ func (o *options) root(ctx context.Context) *cobra.Command {
 	root.SetFlagErrorFunc(func(_ *cobra.Command, err error) error { return &usageError{err} })
 	//nolint:contextcheck // cobra hands the command context to resolveDefaults through cmd.Context()
 	root.PersistentPreRunE = func(cmd *cobra.Command, _ []string) error {
-		if cmd.Name() == "patrol" {
+		if cmd.Name() == "patrol" || cmd.Name() == "review" {
 			if o.settings != "" || o.noSettings {
 				return &usageError{errors.New("patrol 只读环境内的 config/firemon/patrol.yml，不接受设置覆盖")}
 			}
@@ -284,12 +284,12 @@ func (o *options) root(ctx context.Context) *cobra.Command {
 	root.AddCommand(newCacheCmd(o, cachecmd.Command), newCacheCmd(o, cachecmd.Snapshots), newCheckCmd(o), newNATCmd(o), newBlockCmd(o), newChangeCmd(o), newOrderCmd(o), newCollectCmd(o), newHitsCmd(o), newConvergeCmd(o), newHealthCmd(o), newZonesCmd(o), newAuditCmd(o), newMigrateCmd(o), newParseCmd(o), newServicesCmd(o), newUsageCmd(o), newObjectsCmd(o)) //nolint:contextcheck // cobra hands the context to RunE through cmd.Context()
 	o.bindOperationFlags(root)
 	o.bindCloudCommands(root) //nolint:contextcheck // Registered Cobra callbacks consume the execution context from cmd.Context().
-	root.AddCommand(patrol.Command("firemon", ReadPatrol, deps.layout()))
+	root.AddCommand(patrol.Command("firemon", ReadPatrol, deps.layout()), patrol.ReviewCommand("firemon", ReadPatrol, deps.layout()))
 	ncli.ApplySections(root,
 		ncli.Section{ID: "baseline", Title: "配置与设备基线", Commands: []string{"cache", "collect", "config", "parse", "settings", "snapshot"}},
 		ncli.Section{ID: "access", Title: "访问核查与路径定位", Commands: []string{"search", "nat", "usage", "zones", "predefined-service"}},
 		ncli.Section{ID: "change", Title: "变更设计与复核", Commands: []string{"block", "change", "migrate", "order"}},
-		ncli.Section{ID: "audit", Title: "审计、收敛与命中分析", Commands: []string{"patrol", "audit", "converge", "health", "hits"}},
+		ncli.Section{ID: "audit", Title: "审计、收敛与命中分析", Commands: []string{"patrol", "review", "audit", "converge", "health", "hits"}},
 	)
 	return root
 }

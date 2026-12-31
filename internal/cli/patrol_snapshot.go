@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/gatework/firemon/configuration"
@@ -150,13 +151,24 @@ func matchesPatrolRound(s *configuration.SnapshotSet, r patrol.Round) bool {
 	if s.Origin != "collect" || s.ID != r.Snapshot || s.Environment != r.Environment || len(s.Members) != r.Members || r.Members == 0 || r.At.IsZero() || r.Finished.Before(r.At) {
 		return false
 	}
+	// A backup has exactly one configuration dimension per physical member.
+	// Mirror patrol.Round.Confirm's sorted coverage encoding so a different
+	// fleet cannot substitute a snapshot of equal size in the same time slot.
+	keys := make([]string, 0, len(s.Members))
 	for _, m := range s.Members {
 		at := m.Evidence.CollectedAt
 		if at.Before(r.At) || at.After(r.Finished) {
 			return false
 		}
+		keys = append(keys, store.DeviceKey(m.Device, m.Device.Labels["view"]))
 	}
-	return true
+	slices.Sort(keys)
+	var coverage strings.Builder
+	for _, k := range keys {
+		coverage.WriteString(k)
+		coverage.WriteString("\x00configuration\n")
+	}
+	return string(evidence.DigestString(coverage.String())) == r.Coverage
 }
 
 func priorPatrolSnapshot(ctx context.Context, q patrol.Query, current *configuration.SnapshotSet, fresh bool, out *patrol.Report) *configuration.SnapshotSet {
