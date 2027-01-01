@@ -4,6 +4,10 @@ All notable changes are documented here, following [Keep a Changelog](https://ke
 
 ## [Unreleased]
 
+## v0.37.1（2027-01-01）
+
+- 更新共享依赖 netops/v2 至 v2.19.0，与本轮 Gatework 命令行套件保持一致。
+
 ## v0.37.0（2026-12-31）
 
 - 新增 `firemon review`。按原快照、对象和判定时间复查访问，核验成员身份及覆盖范围。
